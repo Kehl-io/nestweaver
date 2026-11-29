@@ -4309,35 +4309,28 @@ fn collect_constant_reads(
     }
 }
 
-/// Macros whose first string literal is a format string (nw-964).
-const RUST_FORMAT_MACROS: &[&str] = &[
-    "println",
-    "print",
-    "eprintln",
-    "eprint",
-    "format",
-    "format_args",
-    "write",
-    "writeln",
-    "panic",
-    "unreachable",
-    "todo",
-    "unimplemented",
-    "assert",
-    "assert_eq",
-    "assert_ne",
-    "debug_assert",
-    "debug_assert_eq",
-    "debug_assert_ne",
-    "trace",
-    "debug",
-    "info",
-    "warn",
-    "error",
-    "bail",
-    "ensure",
-    "anyhow",
-];
+/// Where the format string sits in a macro's top-level arguments (nw-964).
+enum FormatStringPosition {
+    /// A fixed zero-based argument index.
+    Argument(usize),
+    /// `log`/`tracing` level macros: the first lone literal argument, so a
+    /// leading `target: "x"` or `field = "v"` pair is skipped.
+    FirstLoneLiteral,
+}
+
+/// Format-family macros by the last segment of their name, with the position
+/// of the format-string argument.
+fn rust_format_macro_position(name: &str) -> Option<FormatStringPosition> {
+    use FormatStringPosition::{Argument, FirstLoneLiteral};
+    Some(match name {
+        "println" | "print" | "eprintln" | "eprint" | "format" | "format_args" | "panic"
+        | "unreachable" | "todo" | "unimplemented" | "anyhow" | "bail" => Argument(0),
+        "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Argument(1),
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Argument(2),
+        "trace" | "debug" | "info" | "warn" | "error" => FirstLoneLiteral,
+        _ => return None,
+    })
+}
 
 /// nw-964: a SCREAMING_SNAKE constant named only inside a Rust format string
 /// (`{NAME}`, `{NAME:?}`, `{:>WIDTH$}`) is a read, but the name lives inside a
@@ -4345,6 +4338,16 @@ const RUST_FORMAT_MACROS: &[&str] = &[
 /// string of known format-family macros and record a `ReadAccess` for each
 /// inline capture that is SCREAMING_SNAKE and not shadowed by an explicit
 /// `NAME = expr` argument.
+///
+/// The format string is chosen by the macro's argument position and must be a
+/// lone string or raw-string literal (the whole argument), so a data literal
+/// such as `assert_eq!(out, "{LIMIT}")` is never scanned: a false read would
+/// hide a genuinely dead constant.
+///
+/// Known limits: macros nested inside another macro's arguments
+/// (`println!("{}", format!("{NAME}"))`) are not scanned, which only misses a
+/// read; and a same-named user macro (`info!`, `debug!`, ...) or a pre-2021
+/// single-argument `panic!` is treated as a format macro.
 fn collect_rust_format_captures(
     root: tree_sitter::Node<'_>,
     source_bytes: &[u8],
@@ -4374,9 +4377,9 @@ fn collect_format_captures_in_macro(
         return;
     };
     let macro_name = macro_text.rsplit("::").next().unwrap_or(macro_text).trim();
-    if !RUST_FORMAT_MACROS.contains(&macro_name) {
+    let Some(position) = rust_format_macro_position(macro_name) else {
         return;
-    }
+    };
     let mut cursor = invocation.walk();
     let Some(tree) = invocation
         .children(&mut cursor)
@@ -4386,15 +4389,27 @@ fn collect_format_captures_in_macro(
     };
     let mut cursor = tree.walk();
     let children = tree.children(&mut cursor).collect::<Vec<_>>();
-    let literal_index = children.iter().enumerate().position(|(index, child)| {
-        matches!(child.kind(), "string_literal" | "raw_string_literal")
-            && index > 0
-            && (index == 1 || children[index - 1].kind() == ",")
-    });
-    let Some(literal_index) = literal_index else {
+    // Top-level arguments: split on depth-0 commas, ignoring the delimiters.
+    let inner = children
+        .get(1..children.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let arguments = inner.split(|child| child.kind() == ",").collect::<Vec<_>>();
+    let is_lone_literal = |argument: &[tree_sitter::Node<'_>]| {
+        argument.len() == 1 && matches!(argument[0].kind(), "string_literal" | "raw_string_literal")
+    };
+    let literal = match position {
+        FormatStringPosition::Argument(index) => arguments
+            .get(index)
+            .copied()
+            .filter(|argument| is_lone_literal(argument)),
+        FormatStringPosition::FirstLoneLiteral => arguments
+            .iter()
+            .copied()
+            .find(|argument| is_lone_literal(argument)),
+    };
+    let Some(literal) = literal.map(|argument| argument[0]) else {
         return;
     };
-    let literal = children[literal_index];
     let Ok(text) = literal.utf8_text(source_bytes) else {
         return;
     };
@@ -4475,9 +4490,15 @@ fn format_string_captures(body: &str) -> Vec<(String, usize)> {
                 {
                     position += 1;
                 }
-                let word = &spec[start..position];
+                let mut word = &spec[start..position];
+                let mut word_start = start;
+                // A zero flag runs into the name: `{:0WIDTH$}`.
+                if word.starts_with('0') && word[1..].starts_with(is_ident_start) {
+                    word = &word[1..];
+                    word_start += 1;
+                }
                 if word.starts_with(is_ident_start) && spec_bytes.get(position) == Some(&b'$') {
-                    captures.push((word.to_string(), inner_start + spec_offset + start));
+                    captures.push((word.to_string(), inner_start + spec_offset + word_start));
                 }
             }
         }
@@ -13618,6 +13639,60 @@ fn check(items: &[u8]) {
         assert_eq!(
             reads,
             vec![("FIRST".to_string(), 3), ("SECOND".to_string(), 4)]
+        );
+    }
+
+    #[test]
+    fn format_capture_data_literal_in_an_assert_is_not_a_format_string() {
+        for source in [
+            r#"fn m() { assert_eq!(out, "{LIMIT}"); }"#,
+            r#"fn m() { assert_ne!(a, "{LIMIT}"); }"#,
+            r#"fn m() { assert!("{LIMIT}" == s); }"#,
+            r#"fn m() { println!("{}", "{NAME}"); }"#,
+        ] {
+            assert!(format_capture_reads(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn format_capture_message_argument_of_asserts_and_write_is_scanned_once() {
+        for source in [
+            r#"fn m() { assert_eq!(a, b, "{LIMIT}"); }"#,
+            r#"fn m() { assert!(ok, "{LIMIT}"); }"#,
+            r#"fn m(f: &mut F) { write!(f, "{LIMIT}"); }"#,
+        ] {
+            assert_eq!(
+                format_capture_reads(source),
+                vec![("LIMIT".to_string(), 1)],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_capture_escaped_braces_around_a_real_capture() {
+        let reads = format_capture_reads(r#"fn m() { println!("{{{NAME}}}"); }"#);
+        assert_eq!(reads, vec![("NAME".to_string(), 1)]);
+    }
+
+    #[test]
+    fn format_capture_non_ascii_text_before_a_capture_keeps_the_line() {
+        let source = "fn m() {\n    println!(\"caf\u{e9} \u{4e2d}\n\u{e9} {FIRST} \u{4e2d} {SECOND}\");\n}\n";
+        let reads = format_capture_reads(source);
+        assert_eq!(
+            reads,
+            vec![("FIRST".to_string(), 3), ("SECOND".to_string(), 3)]
+        );
+    }
+
+    #[test]
+    fn format_capture_zero_flag_before_a_named_width() {
+        let reads = format_capture_reads(r#"fn m() { println!("{:0WIDTH$}", 1); }"#);
+        assert_eq!(reads, vec![("WIDTH".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { println!("{:>0WIDTH$.PREC$}", 1); }"#);
+        assert_eq!(
+            reads,
+            vec![("WIDTH".to_string(), 1), ("PREC".to_string(), 1)]
         );
     }
 
