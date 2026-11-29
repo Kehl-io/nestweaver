@@ -8694,6 +8694,20 @@ fn known() -> usize {
     }
 
     #[test]
+    fn format_capture_constant_gets_an_accesses_edge() {
+        let src = "const GREETING: &str = \"hi\";\nconst OTHER: u32 = 1;\nfn main() {\n    println!(\"{GREETING} {}\", OTHER);\n}\n";
+        let (files, edges) = review_edges(&[("src/main.rs", src)], Language::Rust);
+        for constant in ["GREETING", "OTHER"] {
+            assert!(
+                edges.iter().any(|edge| edge.edge_type == EdgeType::Accesses
+                    && edge.source_uid == uid(&files, "src/main.rs", "main")
+                    && edge.target_uid == uid(&files, "src/main.rs", constant)),
+                "main -> {constant} ACCESSES missing: {edges:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn review4_rust_module_impl_trait_and_nested_function_classification() {
         let path = "src/lib.rs";
         let source = "struct S;\nimpl S { fn method(&self) {} }\ntrait T { fn trait_method(&self) {} }\nmod tests { fn module_free() {} }\nfn enclosing() {\n fn nested_free() {}\n nested_free();\n}\n";

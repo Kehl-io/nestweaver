@@ -2644,6 +2644,11 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     if let Some(rules) = constant_read_rules(lang) {
         collect_constant_reads(tree.root_node(), source_bytes, &rules, &mut references);
     }
+    // nw-964: `println!("{LIMIT}")` reads LIMIT through a format-string
+    // inline capture, which no `identifier` node records.
+    if lang == Language::Rust {
+        collect_rust_format_captures(tree.root_node(), source_bytes, &mut references);
+    }
 
     // nw-291 follow-up: promote functions a Rust harness macro REGISTERS as
     // roots. See RUST_ENTRY_POINT_REGISTRATION_MACROS.
@@ -4302,6 +4307,183 @@ fn collect_constant_reads(
             stack.push(child);
         }
     }
+}
+
+/// Macros whose first string literal is a format string (nw-964).
+const RUST_FORMAT_MACROS: &[&str] = &[
+    "println",
+    "print",
+    "eprintln",
+    "eprint",
+    "format",
+    "format_args",
+    "write",
+    "writeln",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "trace",
+    "debug",
+    "info",
+    "warn",
+    "error",
+    "bail",
+    "ensure",
+    "anyhow",
+];
+
+/// nw-964: a SCREAMING_SNAKE constant named only inside a Rust format string
+/// (`{NAME}`, `{NAME:?}`, `{:>WIDTH$}`) is a read, but the name lives inside a
+/// string literal, so [`collect_constant_reads`] never sees it. Scan the format
+/// string of known format-family macros and record a `ReadAccess` for each
+/// inline capture that is SCREAMING_SNAKE and not shadowed by an explicit
+/// `NAME = expr` argument.
+fn collect_rust_format_captures(
+    root: tree_sitter::Node<'_>,
+    source_bytes: &[u8],
+    references: &mut Vec<RawReference>,
+) {
+    let mut stack = vec![root];
+    while let Some(current) = stack.pop() {
+        if current.kind() == "macro_invocation" {
+            collect_format_captures_in_macro(current, source_bytes, references);
+        }
+        let mut cursor = current.walk();
+        for child in current.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+}
+
+fn collect_format_captures_in_macro(
+    invocation: tree_sitter::Node<'_>,
+    source_bytes: &[u8],
+    references: &mut Vec<RawReference>,
+) {
+    let Some(macro_node) = invocation.child_by_field_name("macro") else {
+        return;
+    };
+    let Ok(macro_text) = macro_node.utf8_text(source_bytes) else {
+        return;
+    };
+    let macro_name = macro_text.rsplit("::").next().unwrap_or(macro_text).trim();
+    if !RUST_FORMAT_MACROS.contains(&macro_name) {
+        return;
+    }
+    let mut cursor = invocation.walk();
+    let Some(tree) = invocation
+        .children(&mut cursor)
+        .find(|child| child.kind() == "token_tree")
+    else {
+        return;
+    };
+    let mut cursor = tree.walk();
+    let children = tree.children(&mut cursor).collect::<Vec<_>>();
+    let literal_index = children.iter().enumerate().position(|(index, child)| {
+        matches!(child.kind(), "string_literal" | "raw_string_literal")
+            && index > 0
+            && (index == 1 || children[index - 1].kind() == ",")
+    });
+    let Some(literal_index) = literal_index else {
+        return;
+    };
+    let literal = children[literal_index];
+    let Ok(text) = literal.utf8_text(source_bytes) else {
+        return;
+    };
+    let (Some(open), Some(close)) = (text.find('"'), text.rfind('"')) else {
+        return;
+    };
+    if close <= open {
+        return;
+    }
+    let body = &text[open + 1..close];
+    let named_arguments = children
+        .windows(2)
+        .filter(|pair| pair[0].kind() == "identifier" && pair[1].kind() == "=")
+        .filter_map(|pair| pair[0].utf8_text(source_bytes).ok())
+        .collect::<Vec<_>>();
+    let base_row = literal.start_position().row as u32;
+    for (name, offset) in format_string_captures(body) {
+        if !is_screaming_snake_case(&name) || named_arguments.contains(&name.as_str()) {
+            continue;
+        }
+        let newlines = body[..offset].matches('\n').count() as u32;
+        references.push(RawReference {
+            scope: None,
+            name,
+            kind: ReferenceKind::ReadAccess,
+            start_line: base_row + newlines + 1,
+            context: String::new(),
+            receiver: None,
+        });
+    }
+}
+
+/// Identifier captures in a format string body, each with its byte offset.
+/// Skips `{{`, positional `{}` / `{0}`, and returns both `{NAME:spec}` names
+/// and `width$` / `precision$` names inside the spec.
+fn format_string_captures(body: &str) -> Vec<(String, usize)> {
+    fn is_ident_start(c: char) -> bool {
+        c.is_ascii_alphabetic() || c == '_'
+    }
+    let bytes = body.as_bytes();
+    let mut captures = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'{') {
+            index += 2;
+            continue;
+        }
+        let Some(length) = body[index + 1..].find('}') else {
+            break;
+        };
+        let inner_start = index + 1;
+        let inner = &body[inner_start..inner_start + length];
+        let (argument, spec) = match inner.find(':') {
+            Some(colon) => (&inner[..colon], Some((colon + 1, &inner[colon + 1..]))),
+            None => (inner, None),
+        };
+        let trimmed = argument.trim();
+        if trimmed.starts_with(is_ident_start) {
+            let leading = argument.len() - argument.trim_start().len();
+            captures.push((trimmed.to_string(), inner_start + leading));
+        }
+        if let Some((spec_offset, spec)) = spec {
+            let spec_bytes = spec.as_bytes();
+            let mut position = 0;
+            while position < spec_bytes.len() {
+                if !(spec_bytes[position].is_ascii_alphanumeric() || spec_bytes[position] == b'_') {
+                    position += 1;
+                    continue;
+                }
+                let start = position;
+                while position < spec_bytes.len()
+                    && (spec_bytes[position].is_ascii_alphanumeric()
+                        || spec_bytes[position] == b'_')
+                {
+                    position += 1;
+                }
+                let word = &spec[start..position];
+                if word.starts_with(is_ident_start) && spec_bytes.get(position) == Some(&b'$') {
+                    captures.push((word.to_string(), inner_start + spec_offset + start));
+                }
+            }
+        }
+        index = inner_start + length + 1;
+    }
+    captures
 }
 
 /// `MAX`, `SESSION_TTL_SECS`, `HTTP2_MAX` — upper-case, digits and underscores
@@ -13336,6 +13518,84 @@ fn check(items: &[u8]) {
             "items.len() inside assert! is a call"
         );
         assert_eq!(len_calls[0].receiver.as_deref(), Some("items"));
+    }
+
+    #[test]
+    fn format_capture_in_println_is_a_constant_read() {
+        let source =
+            "const GREETING: &str = \"x\";\nfn main() {\n    println!(\"{GREETING}\");\n}\n";
+        let parsed = parse_source(Path::new("t.rs"), source).unwrap();
+        let reads: Vec<_> = parsed
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::ReadAccess && r.name == "GREETING")
+            .collect();
+        assert_eq!(reads.len(), 1, "got {reads:?}");
+        assert_eq!(reads[0].start_line, 3);
+    }
+
+    fn format_capture_reads(source: &str) -> Vec<(String, u32)> {
+        let parsed = parse_source(Path::new("t.rs"), source).unwrap();
+        parsed
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::ReadAccess)
+            .map(|r| (r.name.clone(), r.start_line))
+            .collect()
+    }
+
+    #[test]
+    fn format_capture_controls_record_nothing_extra() {
+        for source in [
+            r#"fn m() { println!("{{GREETING}}"); }"#,
+            r#"fn m() { println!("{}", 1); println!("{0}", 1); println!("{:?}", 1); }"#,
+            r#"fn m() { println!("{greeting}"); }"#,
+            r#"fn m() { let _ = vec!["{GREETING}"]; }"#,
+        ] {
+            assert!(format_capture_reads(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn format_capture_shadowed_by_a_named_argument_is_not_added() {
+        // The `NAME` in `NAME = 1` is read by the identifier path; the scanner
+        // must not add a second one.
+        let reads = format_capture_reads(r#"fn m() { println!("{NAME}", NAME = 1); }"#);
+        assert_eq!(reads, vec![("NAME".to_string(), 1)]);
+    }
+
+    #[test]
+    fn format_capture_positional_argument_is_not_duplicated() {
+        let reads = format_capture_reads(r#"fn m() { println!("{}", OTHER); }"#);
+        assert_eq!(reads, vec![("OTHER".to_string(), 1)]);
+    }
+
+    #[test]
+    fn format_capture_specs_and_macro_shapes() {
+        let reads = format_capture_reads(r#"fn m() { println!("{GREETING:?}"); }"#);
+        assert_eq!(reads, vec![("GREETING".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { println!("{:>WIDTH$}", 1); }"#);
+        assert_eq!(reads, vec![("WIDTH".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { println!("{:WID$.PREC$}", 1); }"#);
+        assert_eq!(reads, vec![("WID".to_string(), 1), ("PREC".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m(f: &mut F) { write!(f, "{LIMIT}"); }"#);
+        assert_eq!(reads, vec![("LIMIT".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { assert_eq!(a, b, "{LIMIT}"); }"#);
+        assert_eq!(reads, vec![("LIMIT".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { log::info!(target: "x", "{LIMIT}"); }"#);
+        assert_eq!(reads, vec![("LIMIT".to_string(), 1)]);
+        let reads = format_capture_reads(r##"fn m() { println!(r#"{LIMIT}"#); }"##);
+        assert_eq!(reads, vec![("LIMIT".to_string(), 1)]);
+    }
+
+    #[test]
+    fn format_capture_line_number_inside_a_multiline_literal() {
+        let source = "fn m() {\n    println!(\"a\n{FIRST}\nb {SECOND}\");\n}\n";
+        let reads = format_capture_reads(source);
+        assert_eq!(
+            reads,
+            vec![("FIRST".to_string(), 3), ("SECOND".to_string(), 4)]
+        );
     }
 
     #[test]
