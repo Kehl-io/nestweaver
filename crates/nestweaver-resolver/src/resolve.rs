@@ -9539,12 +9539,11 @@ abstract class Base {
         let has = |name: &str| call_edges.iter().any(|(s, _)| *s == sources[name]);
         assert!(has("run"), "{call_edges:#?}");
         assert!(has("runD"), "{call_edges:#?}");
-        // Methods of an `abstract class` carry no parent_name today (nw-798
-        // follow-up), so receiver resolution inside one is not asserted here;
-        // the parser test covers the abstract-class Property symbol.
-        // A method-local parameter named like the field behaves exactly as it
-        // does for an explicitly declared field.
-        assert_eq!(has("runShadow"), has("runFieldShadow"), "{call_edges:#?}");
+        assert!(has("runBase"), "{call_edges:#?}");
+        // A method-local parameter named like the field does not hide the
+        // `this.` field: both resolve to the field type's method.
+        assert!(has("runShadow"), "{call_edges:#?}");
+        assert!(has("runFieldShadow"), "{call_edges:#?}");
         assert!(!has("runPlain"), "{call_edges:#?}");
         assert!(!has("runUntyped"), "{call_edges:#?}");
         assert!(!has("runNonCtor"), "{call_edges:#?}");
@@ -9557,6 +9556,78 @@ abstract class Base {
                 .unwrap()
         };
         assert_ne!(target_of("run"), target_of("runD"));
+        assert_eq!(target_of("runShadow"), target_of("run"));
+        assert_eq!(target_of("runFieldShadow"), target_of("run"));
+    }
+
+    #[test]
+    fn ts_parameter_property_cross_file_injected_type() {
+        let hero = "src/hero.service.ts";
+        let other = "src/other.service.ts";
+        let app = "src/app.ts";
+        let inputs = [
+            (hero, "export class HeroService { fetch() {} }\n"),
+            (other, "export class OtherService { fetch() {} }\n"),
+            (
+                app,
+                r#"import { HeroService } from './hero.service';
+import { OtherService } from './other.service';
+export class App {
+ constructor(private readonly heroService: HeroService) {}
+ run() { this.heroService.fetch(); }
+}
+export class Local {
+ constructor(private heroService: HeroService) {}
+ runLocal() { const heroService = new OtherService(); this.heroService.fetch(); heroService.fetch(); }
+}
+export abstract class Base {
+ constructor(protected heroService: HeroService) {}
+ runBase() { this.heroService.fetch(); }
+}
+"#,
+            ),
+        ];
+        let (files, edges) = review_edges(&inputs, Language::TypeScript);
+        let run = uid(&files, app, "run");
+        let run_local = uid(&files, app, "runLocal");
+        let run_base = uid(&files, app, "runBase");
+        let hero_callers = review_callers(&files, &edges, hero, "fetch");
+        assert!(
+            hero_callers.contains(&run)
+                && hero_callers.contains(&run_local)
+                && hero_callers.contains(&run_base),
+            "{hero_callers:#?} {edges:#?}"
+        );
+        let other_callers = review_callers(&files, &edges, other, "fetch");
+        assert!(other_callers.contains(&run_local), "{edges:#?}");
+        assert!(
+            !other_callers.contains(&run) && !other_callers.contains(&run_base),
+            "{other_callers:#?}"
+        );
+        let local_edges_to = |target: String| {
+            edges
+                .iter()
+                .filter(|e| {
+                    e.edge_type == EdgeType::Calls
+                        && e.source_uid == run_local
+                        && e.target_uid == target
+                })
+                .count()
+        };
+        assert_eq!(local_edges_to(uid(&files, hero, "fetch")), 1, "{edges:#?}");
+        assert_eq!(local_edges_to(uid(&files, other, "fetch")), 1, "{edges:#?}");
+    }
+
+    #[test]
+    fn ts_parameter_property_unsupported_type_matches_explicit_field() {
+        let path = "src/u.ts";
+        let source = "class Unique { onlyHere() {} }\nclass P { constructor(private u: Unique | null) {} runP() { this.u.onlyHere(); } }\nclass F { u: Unique | null; runF() { this.u.onlyHere(); } }\n";
+        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
+        let callers = review_callers(&files, &edges, path, "onlyHere");
+        let run_p = callers.contains(&uid(&files, path, "runP"));
+        let run_f = callers.contains(&uid(&files, path, "runF"));
+        assert_eq!(run_p, run_f, "{edges:#?}");
+        assert!(!run_p, "{edges:#?}");
     }
 
     #[test]
@@ -14084,6 +14155,7 @@ func InsideCase(value int) { switch value { case 1: client := inner.New(); clien
             "an initializer's RHS still sees the imported package before its own binding: {edges:#?}"
         );
     }
+
     #[test]
     fn go_parenthesized_value_composites_resolve_exact_package_and_scope() {
         let app = r#"package app

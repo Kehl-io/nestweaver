@@ -1638,28 +1638,30 @@ fn dedupe_js_assignment_properties(symbols: &mut Vec<RawSymbol>, assignments: &[
     });
 }
 
-/// Walk the tree-sitter AST parent chain from `node` to find the enclosing
-/// class, struct, impl, trait, or interface. Returns the parent type/class name
-/// (e.g. `"GraphStore"` for a method inside `impl GraphStore { ... }`).
-/// The class owning a TS constructor parameter property. Unlike
-/// [`find_parent_name`] this also accepts `abstract class`.
+/// The class owning a TS constructor parameter property: the nearest enclosing
+/// class declaration (abstract included). `None` for a class expression or no
+/// class, so the parameter mints no symbol.
 fn ts_parameter_property_owner(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
     let mut current = node.parent();
     while let Some(parent) = current {
-        if matches!(
-            parent.kind(),
-            "class_declaration" | "abstract_class_declaration"
-        ) {
-            return parent
-                .child_by_field_name("name")
-                .and_then(|name| name.utf8_text(source).ok())
-                .map(str::to_string);
+        match parent.kind() {
+            "class_declaration" | "abstract_class_declaration" => {
+                return parent
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source).ok())
+                    .map(str::to_string);
+            }
+            "class" => return None,
+            _ => {}
         }
         current = parent.parent();
     }
     None
 }
 
+/// Walk the tree-sitter AST parent chain from `node` to find the enclosing
+/// class, struct, impl, trait, or interface. Returns the parent type/class name
+/// (e.g. `"GraphStore"` for a method inside `impl GraphStore { ... }`).
 fn find_parent_name(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
     let mut current = node.parent();
     while let Some(parent) = current {
@@ -1683,7 +1685,7 @@ fn find_parent_name(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
                         .map(str::to_string);
                 }
             }
-            "class_declaration" | "class_definition" => {
+            "class_declaration" | "class_definition" | "abstract_class_declaration" => {
                 return parent
                     .child_by_field_name("name")
                     .and_then(|n| n.utf8_text(source).ok())
@@ -2120,6 +2122,25 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     continue;
                 }
 
+                // nw-798: a TS constructor parameter property is a class field
+                // only when it is typed and has an owning class declaration.
+                // Skip before the dedupe so a skipped parameter does not take
+                // the `(name, line)` slot of a later symbol.
+                let is_parameter_property = lang == Language::TypeScript
+                    && kind == SymbolKind::Property
+                    && matches!(node.kind(), "required_parameter" | "optional_parameter");
+                let parameter_owner = if is_parameter_property {
+                    if node.child_by_field_name("type").is_none() {
+                        continue;
+                    }
+                    match ts_parameter_property_owner(node, source_bytes) {
+                        Some(owner) => Some(owner),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+
                 if !seen_symbols.insert((name.clone(), start_line)) {
                     continue;
                 }
@@ -2221,21 +2242,8 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                         return_type: None,
                     });
                 }
-                // nw-798: a TS constructor parameter property is a class field
-                // only when it carries a declared type; untyped ones mint
-                // nothing because no receiver type can be resolved from them.
-                let is_parameter_property = lang == Language::TypeScript
-                    && kind == SymbolKind::Property
-                    && matches!(node.kind(), "required_parameter" | "optional_parameter");
-                if is_parameter_property
-                    && type_info
-                        .as_ref()
-                        .is_none_or(|info| info.declared_type.is_none())
-                {
-                    continue;
-                }
                 let parent_name = if is_parameter_property {
-                    ts_parameter_property_owner(node, source_bytes)
+                    parameter_owner
                 } else if matches!(kind, SymbolKind::Method | SymbolKind::Property) {
                     if commonjs_object_methods.contains(&node.start_byte()) {
                         Some("module.exports".into())
@@ -5167,7 +5175,10 @@ impl<'tree> JsFieldInventory<'tree> {
         }
         let mut stack = vec![(root, None)];
         while let Some((node, mut class)) = stack.pop() {
-            if matches!(node.kind(), "class_declaration" | "class") {
+            if matches!(
+                node.kind(),
+                "class_declaration" | "abstract_class_declaration" | "class"
+            ) {
                 class = Some(node.id());
             }
             if let Some(class) = class {
@@ -8045,8 +8056,11 @@ const whole = require('express');\n";
         );
     }
 
-    fn ts_parameter_property_fields(source: &str) -> Vec<(String, String, Option<String>)> {
-        let parsed = parse_source(Path::new("c.ts"), source).unwrap();
+    fn ts_parameter_property_fields(
+        path: &str,
+        source: &str,
+    ) -> Vec<(String, String, Option<String>)> {
+        let parsed = parse_source(Path::new(path), source).unwrap();
         let mut fields: Vec<_> = parsed
             .symbols
             .iter()
@@ -8066,6 +8080,7 @@ const whole = require('express');\n";
     #[test]
     fn parse_ts_parameter_properties_mint_typed_fields() {
         let fields = ts_parameter_property_fields(
+            "c.ts",
             "class A { constructor(private s: Svc, public readonly t: T, protected u?: U, plain: V, readonly w, x?: X) {} }",
         );
         assert_eq!(
@@ -8082,6 +8097,7 @@ const whole = require('express');\n";
     #[test]
     fn parse_ts_parameter_properties_abstract_class_and_generics() {
         let fields = ts_parameter_property_fields(
+            "c.ts",
             "abstract class B { constructor(protected readonly repo: Repo<Item>) {} }",
         );
         assert_eq!(
@@ -8093,6 +8109,7 @@ const whole = require('express');\n";
     #[test]
     fn parse_ts_parameter_properties_ignore_non_constructor_and_destructured() {
         let fields = ts_parameter_property_fields(
+            "c.ts",
             "class A { run(private s: Svc) {} other({ a }: Opts) {} }",
         );
         assert!(fields.is_empty(), "{fields:?}");
@@ -8100,12 +8117,168 @@ const whole = require('express');\n";
 
     #[test]
     fn parse_ts_parameter_property_keeps_declared_field() {
-        let fields =
-            ts_parameter_property_fields("class A { s: Declared; constructor(private s: Svc) {} }");
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A { s: Declared; constructor(private s: Svc) {} }",
+        );
         assert_eq!(
             fields,
             vec![("A".into(), "s".into(), Some("Declared".into()))]
         );
+    }
+
+    fn ts_props(path: &str, source: &str) -> Vec<RawSymbol> {
+        parse_source(Path::new(path), source)
+            .unwrap()
+            .symbols
+            .into_iter()
+            .filter(|s| s.kind == SymbolKind::Property)
+            .collect()
+    }
+
+    fn field(owner: &str, name: &str, ty: Option<&str>) -> (String, String, Option<String>) {
+        (owner.into(), name.into(), ty.map(str::to_string))
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_unsupported_types_mint_untyped_field() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A { constructor(private a: ns.Svc, private b: Svc | null, private c: typeof X, private d: Svc[], private t = new T()) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![
+                field("A", "a", None),
+                field("A", "b", None),
+                field("A", "c", None),
+                field("A", "d", None)
+            ]
+        );
+        let control = ts_parameter_property_fields("c.ts", "class F { a: ns.Svc; b: Svc | null; }");
+        assert_eq!(control, vec![field("F", "a", None), field("F", "b", None)]);
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_override_and_decorators() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A extends B { constructor(override s: Svc, @Inject(TOKEN) private readonly t: T, @Optional() protected override u?: U) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![
+                field("A", "s", Some("Svc")),
+                field("A", "t", Some("T")),
+                field("A", "u", Some("U"))
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_default_values() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A { constructor(private s: Svc = new Svc(), public n: number = 1) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![field("A", "n", None), field("A", "s", Some("Svc"))]
+        );
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_constructor_overloads() {
+        let props = ts_props(
+            "c.ts",
+            "class A {\n  constructor(s: Svc);\n  constructor(private s: Svc) {}\n}\n",
+        );
+        assert_eq!(props.len(), 1, "{props:#?}");
+        assert_eq!(props[0].name, "s");
+        assert_eq!(props[0].parent_name.as_deref(), Some("A"));
+        assert_eq!(props[0].start_line, 3);
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_mint_once_per_parameter() {
+        for source in [
+            "class A { constructor(public readonly t: T, private override readonly o: O) {} }",
+            "class A {\n constructor(\n  public readonly t: T,\n  private override readonly o: O,\n ) {}\n}\n",
+        ] {
+            let props = ts_props("c.ts", source);
+            for name in ["t", "o"] {
+                assert_eq!(
+                    props.iter().filter(|s| s.name == name).count(),
+                    1,
+                    "{name}: {props:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_class_expression_mints_nothing() {
+        let props = ts_props(
+            "c.ts",
+            "const X = class { constructor(public readonly s: S) {} };",
+        );
+        assert!(props.iter().all(|s| s.name != "s"), "{props:#?}");
+        let props = ts_props(
+            "c.ts",
+            "class Outer { make() { return class { constructor(private s: S) {} }; } }",
+        );
+        assert!(props.iter().all(|s| s.name != "s"), "{props:#?}");
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_tsx() {
+        let fields = ts_parameter_property_fields(
+            "c.tsx",
+            "class A { constructor(private s: Svc) {} render() { return <div />; } }",
+        );
+        assert_eq!(fields, vec![field("A", "s", Some("Svc"))]);
+    }
+
+    #[test]
+    fn parse_ts_abstract_class_members_have_parent() {
+        let parsed = parse_source(
+            Path::new("c.ts"),
+            "abstract class B { f: X; m() {} abstract n(): void; constructor(protected readonly r: R) {} }",
+        )
+        .unwrap();
+        let find = |kind: SymbolKind, name: &str| {
+            parsed
+                .symbols
+                .iter()
+                .find(|s| s.kind == kind && s.name == name)
+                .unwrap_or_else(|| panic!("{name} missing: {:#?}", parsed.symbols))
+        };
+        for (kind, name) in [
+            (SymbolKind::Method, "m"),
+            (SymbolKind::Method, "n"),
+            (SymbolKind::Property, "f"),
+        ] {
+            assert_eq!(find(kind, name).parent_name.as_deref(), Some("B"), "{name}");
+        }
+        let r = find(SymbolKind::Property, "r");
+        assert_eq!(r.parent_name.as_deref(), Some("B"));
+        assert_eq!(
+            r.type_info
+                .as_ref()
+                .and_then(|t| t.declared_type.as_deref()),
+            Some("R")
+        );
+    }
+
+    #[test]
+    fn parse_ts_abstract_class_field_inventory_sees_writes() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "abstract class B { x = new Foo(); m() { this.x = new Bar(); } }",
+        );
+        assert_eq!(fields, vec![field("B", "x", None)]);
+        let fields = ts_parameter_property_fields("c.ts", "abstract class C { y = new Foo(); }");
+        assert_eq!(fields, vec![field("C", "y", Some("Foo"))]);
     }
 
     #[test]

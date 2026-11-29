@@ -97,17 +97,17 @@
   name: (property_identifier) @name) @definition.property
 
 ; TS constructor parameter properties: `constructor(private svc: Svc)` declares
-; a class field. Only a parameter with an accessibility or `readonly` modifier
+; a class field. Only a parameter with an accessibility, `override` or `readonly` modifier
 ; of a method named `constructor` counts (nw-798).
 (method_definition
   name: (property_identifier) @_ctor
   parameters: (formal_parameters
     [
       (required_parameter
-        [(accessibility_modifier) "readonly"]
+        [(accessibility_modifier) (override_modifier) "readonly"]
         pattern: (identifier) @name) @definition.property
       (optional_parameter
-        [(accessibility_modifier) "readonly"]
+        [(accessibility_modifier) (override_modifier) "readonly"]
         pattern: (identifier) @name) @definition.property
     ])
   (#eq? @_ctor "constructor"))
