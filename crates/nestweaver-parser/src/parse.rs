@@ -2899,7 +2899,7 @@ fn trimmed_end_line(node: tree_sitter::Node<'_>, node_text: &str) -> u32 {
 }
 
 /// nw-965: true for a Scala `val_definition` / `var_definition` nested in a
-/// function, block, lambda or case clause before reaching the enclosing
+/// function, block (braced or indented), lambda or case clause before reaching the enclosing
 /// template body or compilation unit.
 fn is_scala_method_local_binding(node: tree_sitter::Node<'_>) -> bool {
     if !matches!(node.kind(), "val_definition" | "var_definition") {
@@ -2909,7 +2909,12 @@ fn is_scala_method_local_binding(node: tree_sitter::Node<'_>) -> bool {
     while let Some(ancestor) = current {
         match ancestor.kind() {
             "template_body" | "compilation_unit" => return false,
-            "function_definition" | "block" | "lambda_expression" | "case_clause" => {
+            "function_definition"
+            | "block"
+            | "lambda_expression"
+            | "case_clause"
+            | "indented_block"
+            | "indented_cases" => {
                 return true;
             }
             _ => {}
@@ -7899,6 +7904,35 @@ mod tests {
         let parsed = parse_source(Path::new("t.js"), source).unwrap();
         let f = parsed.symbols.iter().find(|s| s.name == "f").unwrap();
         assert_eq!((f.start_line, f.end_line), (1, 3));
+
+        // A node that consumes its trailing newline: the C `#define` ends at
+        // the next row, so only the trim keeps it on its own line.
+        let source = "#define LIMIT 10\n\n\nint other(void) { return 1; }\n";
+        let parsed = parse_source(Path::new("t.c"), source).unwrap();
+        let limit = parsed.symbols.iter().find(|s| s.name == "LIMIT").unwrap();
+        assert_eq!((limit.start_line, limit.end_line), (1, 1));
+    }
+
+    #[test]
+    fn nw965_scala_braceless_val_with_indented_block_keeps_only_the_outer_binding() {
+        let source = "class C:\n  val x =\n    val y = 1\n    y + 1\n  def g = 2\n";
+        let parsed = parse_source(Path::new("t.scala"), source).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"x"), "{names:?}");
+        assert!(!names.contains(&"y"), "{names:?}");
+    }
+
+    #[test]
+    fn nw965_scala_local_class_member_val_and_lazy_val_are_kept() {
+        let source = "class C {\n  lazy val cached = 1\n  def f(): Int = {\n    class Local {\n      val member = 2\n    }\n    val local = 3\n    local\n  }\n}\n";
+        let parsed = parse_source(Path::new("t.scala"), source).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"cached"), "lazy val dropped: {names:?}");
+        assert!(
+            names.contains(&"member"),
+            "local-class member dropped: {names:?}"
+        );
+        assert!(!names.contains(&"local"), "{names:?}");
     }
 
     #[test]

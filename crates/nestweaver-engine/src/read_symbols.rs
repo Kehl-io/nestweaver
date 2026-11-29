@@ -961,7 +961,13 @@ pub fn read_symbols_budgeted(
                 .ok()
                 .map(|text| {
                     // nw-965: a UTF-8 BOM would prefix the first line's body.
-                    let text = nestweaver_parser::strip_bom(&text).to_owned();
+                    // Allocate only when a BOM is actually present.
+                    let stripped_len = nestweaver_parser::strip_bom(&text).len();
+                    let text = if stripped_len == text.len() {
+                        text
+                    } else {
+                        nestweaver_parser::strip_bom(&text).to_owned()
+                    };
                     let parsed =
                         nestweaver_parser::parse_source(Path::new(&sym.file_path), &text).ok();
                     (text, parsed)
