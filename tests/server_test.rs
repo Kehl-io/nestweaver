@@ -2547,6 +2547,137 @@ async fn hybrid_brain_context_merge_preserves_honesty_fields() {
     );
 }
 
+/// nw-969: a fallback-mode upstream turns a local not-found status into an Ok
+/// payload. That payload must be a `not_found` envelope carrying the bare
+/// engine sentence (with the `nestweaver investigate` hint), never a
+/// `brain_context` result shape (no `connected`), so the CLI cannot fail with
+/// `missing field connected`. Merge mode and a daemon-only client keep the
+/// error route.
+#[tokio::test]
+async fn hybrid_brain_context_fallback_miss_is_a_not_found_payload_not_a_context_result() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let server_repo = dir.path().join("repo_a");
+    let db_server = dir.path().join("server").join("server.lbug");
+    write_repo_files(
+        &server_repo,
+        &[(
+            "main.js",
+            "function serverctxfn(x) { return x; }\n\
+             function sharedctxfn(x) { return serverctxfn(x); }",
+        )],
+    );
+    index_repo(&server_repo, &db_server);
+
+    let local_repo = dir.path().join("repo_b");
+    let db_local = dir.path().join("local").join("local.lbug");
+    write_repo_files(
+        &local_repo,
+        &[(
+            "main.js",
+            "function localctxfn(x) { return x; }\n\
+             function sharedctxfn(x) { return localctxfn(x); }",
+        )],
+    );
+    index_repo(&local_repo, &db_local);
+
+    let server = helpers::server_guard::ServerGuard::start_with_auth(&db_server, HYBRID_TOKEN);
+    let cfg_path = dir.path().join("instance.toml");
+    write_upstream_config(&cfg_path, "server", &server.grpc_addr(), HYBRID_TOKEN);
+    let _local_guard = helpers::server_guard::ServerGuard::start_with_config(&db_local, &cfg_path);
+
+    let local = connect_local(&db_local).await;
+    let fallback = UpstreamHandle::from_config(&UpstreamConfig {
+        name: Some("server".to_string()),
+        url: server.grpc_addr(),
+        token: Some(HYBRID_TOKEN.to_string()),
+        mode: RoutingMode::Fallback,
+        repos: vec![],
+        timeout: "15s".to_string(),
+        fallback_timeout: Some("15s".into()),
+        vault_mappings: Default::default(),
+        ca_cert: None,
+    })
+    .expect("build fallback upstream handle");
+    let mut hybrid = HybridClient::from_parts(local, vec![fallback]);
+
+    // The seed resolves on neither tier.
+    let payload = hybrid
+        .query(
+            "brain_context",
+            &json!({ "seeds": ["zzzqqqxx"], "token_budget": 4000 }),
+        )
+        .await
+        .expect("a fallback-mode miss is an Ok not_found payload");
+    assert_eq!(
+        payload["status"],
+        json!("not_found"),
+        "fallback miss must be a not_found payload; got {payload}"
+    );
+    assert!(
+        payload.get("connected").is_none(),
+        "a not_found payload must not look like a brain_context result; got {payload}"
+    );
+    let message = payload["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("nestweaver investigate"),
+        "message must carry the investigate hint; got {payload}"
+    );
+    assert!(
+        message.contains("No seeds resolved"),
+        "message must be the engine sentence; got {payload}"
+    );
+    assert!(
+        !message.contains("status:") && !message.contains("RPC failed"),
+        "message must not carry the tonic Status Display wrapper; got {message:?}"
+    );
+
+    // Counterweight: a resolvable seed is a real context result.
+    let found = hybrid
+        .query(
+            "brain_context",
+            &json!({ "seeds": ["sharedctxfn"], "token_budget": 4000 }),
+        )
+        .await
+        .expect("fallback brain_context for a resolvable seed");
+    assert!(
+        found
+            .get("connected")
+            .and_then(Value::as_array)
+            .is_some_and(|c| !c.is_empty()),
+        "resolvable seed must return a non-empty `connected`; got {found}"
+    );
+    assert_ne!(found.get("status"), Some(&json!("not_found")));
+
+    // Error route unchanged: a daemon-only client and a merge-mode client
+    // both surface the miss as an Err, not an Ok payload.
+    let mut local_only = HybridClient::from_parts(connect_local(&db_local).await, vec![]);
+    assert!(
+        local_only
+            .query(
+                "brain_context",
+                &json!({ "seeds": ["zzzqqqxx"], "token_budget": 4000 }),
+            )
+            .await
+            .is_err(),
+        "daemon-only miss must stay an Err"
+    );
+    let mut merge = HybridClient::from_parts(
+        connect_local(&db_local).await,
+        vec![merge_upstream(server.grpc_addr(), HYBRID_TOKEN)],
+    );
+    assert!(
+        merge
+            .query(
+                "brain_context",
+                &json!({ "seeds": ["zzzqqqxx"], "token_budget": 4000 }),
+            )
+            .await
+            .is_err(),
+        "merge-mode miss must stay an Err"
+    );
+}
+
 /// ATTEMPT: two-tier `blast_radius`. The local daemon indexes a file under
 /// `local/`, the server a file under `server/`. With both paths in
 /// `changed_files`, the two-tier response must carry a populated `local_impact`

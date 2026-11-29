@@ -15292,8 +15292,12 @@ fn brain_context_repo_filter_keeps_its_failure_class() {
     });
 }
 
-/// nw-969: an unresolved seed exits 2 with the investigate hint on the
-/// daemon route (text and `--json`), never `missing field connected`.
+/// nw-969: guards the direct route's contract: an unresolved seed exits 2
+/// with the investigate hint (text and `--json`), never `missing field
+/// connected`. This test runs with `NESTWEAVER_NO_DAEMON=1`, so it does not
+/// exercise the daemon or hybrid route; that path is covered by
+/// `hybrid_brain_context_fallback_miss_is_a_not_found_payload_not_a_context_result`
+/// in `tests/server_test.rs`.
 #[test]
 fn brain_context_unresolved_seed_exits_2_with_investigate_hint() {
     let dir = tempfile::tempdir().unwrap();
