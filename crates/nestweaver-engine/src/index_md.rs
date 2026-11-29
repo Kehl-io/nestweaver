@@ -10441,6 +10441,75 @@ sub b body
         );
     }
 
+    /// nw-815: the CPU throttle may sleep, so the vault index must never
+    /// consult it while the write gate is held. Per-note parse checks and the
+    /// write-headroom reserve all happen before the gate is acquired.
+    /// Mirrors the code-path test in `index.rs`.
+    #[test]
+    fn vault_cpu_throttle_is_not_consulted_while_the_write_gate_is_held() {
+        struct Probe {
+            throttle: &'static crate::cpu_throttle::CpuThrottle,
+            events: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, usize)>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let checks = crate::cpu_throttle::test_seam::checks(self.throttle);
+                self.events.lock().unwrap().push(("release", checks));
+            }
+        }
+
+        let files = [
+            ("README.md", "# Readme\n\nbody\n"),
+            ("docs/guide.md", "# Guide\n\n## Setup\n\nsteps\n"),
+            ("docs/other.md", "# Other\n\nmore\n"),
+        ];
+        let note_count = files.len();
+        let (_tmp, bare, sha) = setup_bare_repo(&files);
+        let reader = crate::content_reader::GitBareReader::new(&bare, &sha);
+        let store = GraphStore::in_memory().unwrap();
+
+        // The index entry point fetches `CpuThrottle::global()` on this
+        // thread, so it gets this (disabled, counting) throttle.
+        let throttle = crate::cpu_throttle::test_seam::install_counting_throttle();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        index_markdown_with_reader_and_write_gate(
+            &reader,
+            &store,
+            "test-instance",
+            "vault-repo",
+            &sha,
+            || {
+                let checks = crate::cpu_throttle::test_seam::checks(throttle);
+                events.lock().unwrap().push(("acquire", checks));
+                Ok::<_, anyhow::Error>(Probe {
+                    throttle,
+                    events: std::sync::Arc::clone(&events),
+                })
+            },
+        )
+        .unwrap();
+
+        let events = events.lock().unwrap().clone();
+        let acquired = events.iter().find(|(e, _)| *e == "acquire").unwrap().1;
+        let released = events
+            .iter()
+            .rev()
+            .find(|(e, _)| *e == "release")
+            .unwrap()
+            .1;
+        // One check per parsed note plus the write-headroom reserve, all
+        // before the gate.
+        assert!(
+            acquired >= note_count + 1,
+            "parse checks and the write-headroom reserve must happen before the gate: {events:?}"
+        );
+        assert_eq!(
+            acquired, released,
+            "the throttle was consulted while the write gate was held: {events:?}"
+        );
+    }
+
     /// A full vault index must advance the graph generation, mirroring
     /// the code path (`index.rs`). Without the bump the trigram posting
     /// table's staleness check is blind to vault mutations.
