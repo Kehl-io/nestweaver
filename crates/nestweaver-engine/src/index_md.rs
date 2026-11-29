@@ -9705,6 +9705,34 @@ sub b body
         assert_eq!(missing.get("Absent#^blk1"), Some(&None));
     }
 
+    /// nw-976: a block id that appears only inside a code fence is not a
+    /// block reference, so a link to it stays unresolved.
+    #[test]
+    fn fenced_block_id_does_not_resolve_block_link() {
+        let (_dir, root) = make_vault(&[
+            (
+                "beta.md",
+                "# Beta\n\n```\ncode ^infence\n```\n\nReal text ^blk1\n",
+            ),
+            ("alpha.md", "# Alpha\n\n[[Beta#^infence]] [[Beta#^blk1]]\n"),
+        ]);
+        let (result, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        assert_eq!(result.resolved_link_edges, 1);
+        let targets: HashSet<_> = store
+            .all_unresolved_wikilinks()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.4)
+            .collect();
+        assert_eq!(targets, HashSet::from(["Beta#^infence".into()]));
+        let broken = crate::brain_docgraph::broken_links(&store, 3).unwrap();
+        let missing: HashMap<_, _> = broken
+            .iter()
+            .map(|link| (link.wikilink_text.as_str(), link.missing_anchor.as_deref()))
+            .collect();
+        assert_eq!(missing.get("Beta#^infence"), Some(&Some("^infence")));
+    }
+
     /// SECURITY regression test: a symlink whose target is outside the
     /// vault root must NOT be indexed. Verifies the architecture doc's
     /// path-traversal hardening on the indexer side.

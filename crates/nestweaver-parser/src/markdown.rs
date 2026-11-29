@@ -246,7 +246,7 @@ pub fn parse_markdown(rel_path: &str, source: &str) -> Result<ParsedNote, Markdo
     let code_languages = extract_code_languages(body);
 
     // 11. Obsidian block references (`^block-id`).
-    let block_refs = extract_block_refs(body);
+    let block_refs = extract_block_refs(&masked_body);
 
     // nw-185: shift every line number from body-relative to FILE-absolute.
     //
@@ -2628,6 +2628,27 @@ top 2 body
         let note = parse_markdown("x.md", src).unwrap();
         let ids: Vec<&str> = note.block_refs.iter().map(|(_, id)| id.as_str()).collect();
         assert_eq!(ids, vec!["list-id"]);
+    }
+
+    #[test]
+    fn block_id_inside_fenced_code_is_ignored() {
+        for fence in ["```", "~~~", "```rust"] {
+            let close = if fence.starts_with('~') { "~~~" } else { "```" };
+            let src = format!("# n\n\n{fence}\ncode ^infence\n{close}\n\nreal ^real-id\n");
+            let note = parse_markdown("x.md", &src).unwrap();
+            assert_eq!(
+                note.block_refs,
+                vec![(7, "real-id".to_string())],
+                "fence {fence}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_id_after_closed_fence_and_in_list_own_line_still_extracted() {
+        let src = "# n\n\n```\ncode ^infence\n```\n\n- one\n- two\n\n^list-id\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        assert_eq!(note.block_refs, vec![(10, "list-id".to_string())]);
     }
 
     #[test]
