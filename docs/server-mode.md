@@ -1427,8 +1427,11 @@ A save that was killed leaves `<archive>.partial.<pid>.<n>`; the next save into
 the same directory removes those whose process is gone.
 
 The backup process:
-1. Quiesces writes (blocks new write transactions)
-2. Runs SQLite CHECKPOINT
+1. Quiesces graph publication (blocks new write transactions) and refuses to
+   back up a dirty index publication
+2. Compacts the embedding index and runs a LadybugDB CHECKPOINT; both are
+   skipped for a database opened through the legacy read-only exemption,
+   which is copied as it is
 3. Copies the database + Tantivy index
 4. Compresses into a `.nwsnap.zst` archive
 5. Resumes writes
