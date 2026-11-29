@@ -2003,7 +2003,13 @@ fn resolve_single_reference(
                     && !bare_call_names_member(reference, sym, language)
             })
             .collect();
-        same_pkg.sort_by_key(|(path, _)| *path);
+        // nw-963: an exact-language candidate beats a cross-language one; path order breaks ties.
+        same_pkg.sort_by_key(|(path, _)| {
+            (
+                nestweaver_parser::detect_language(std::path::Path::new(path)) != Some(language),
+                *path,
+            )
+        });
         if let Some((candidate_file, sym)) = same_pkg.into_iter().next() {
             let target_uid = symbol_uid(repo_uid, candidate_file, &sym.name, sym.start_line);
             let confidence = confidence_score(MatchType::SamePackageFallback, language);
@@ -4555,6 +4561,15 @@ fn degenerate_spans_possible(language: Language) -> bool {
     )
 }
 
+/// nw-963: the languages whose parser mints a `<module>` owner symbol
+/// (`module_owner_symbol` in `nestweaver-parser`). Must stay in sync with it.
+fn module_owner_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::JavaScript | Language::TypeScript | Language::Python | Language::Php
+    )
+}
+
 /// `find_enclosing_symbol`, but a `Degenerate` guess is only kept for the
 /// languages whose spans can really be degenerate; elsewhere it is module
 /// scope (nw-963). JS/TS/Python/PHP (the `<module>`-owner languages) keep
@@ -4568,11 +4583,7 @@ fn find_enclosing_symbol_for<'a>(
 ) -> Enclosing<'a> {
     match find_enclosing_symbol(symbols, ref_line) {
         Enclosing::Degenerate(_)
-            if !degenerate_spans_possible(language)
-                && !matches!(
-                    language,
-                    Language::JavaScript | Language::TypeScript | Language::Python | Language::Php
-                ) =>
+            if !degenerate_spans_possible(language) && !module_owner_language(language) =>
         {
             Enclosing::ModuleScope
         }
@@ -4581,9 +4592,13 @@ fn find_enclosing_symbol_for<'a>(
 }
 
 /// nw-963: whether a bare same-directory name may bind across these two
-/// languages. Families that legitimately share symbols: the web trio plus
-/// JS/TS, C/C++/Objective-C headers, and the JVM languages. Everything else
-/// only binds to itself.
+/// languages. Compatible means same family. The families are {JavaScript,
+/// TypeScript, Vue, Svelte, Astro}, {C, Cpp, ObjectiveC, Swift} (mixed Apple
+/// targets share one module through the bridging header) and {Java, Kotlin,
+/// Scala, Groovy}; every other language matches only itself. FFI callers
+/// (Rust, Zig, Fortran) are deliberately not in the C family: they redeclare
+/// the foreign symbol in their own language, so a name-only cross-language
+/// bind there is mostly coincidence.
 pub(crate) fn languages_compatible(a: Language, b: Language) -> bool {
     fn family(language: Language) -> Language {
         match language {
@@ -4592,7 +4607,7 @@ pub(crate) fn languages_compatible(a: Language, b: Language) -> bool {
             | Language::Vue
             | Language::Svelte
             | Language::Astro => Language::JavaScript,
-            Language::C | Language::Cpp | Language::ObjectiveC => Language::Cpp,
+            Language::C | Language::Cpp | Language::ObjectiveC | Language::Swift => Language::Cpp,
             Language::Java | Language::Kotlin | Language::Scala | Language::Groovy => {
                 Language::Java
             }
@@ -5069,6 +5084,10 @@ mod tests {
             ("src/a.rs", "src/b.go", Language::Rust),
             ("src/a.rb", "src/b.py", Language::Ruby),
             ("src/a.go", "src/b.unknown", Language::Go),
+            ("src/a.rs", "src/b.c", Language::Rust),
+            ("src/a.zig", "src/b.c", Language::Zig),
+            ("src/a.f90", "src/b.c", Language::Fortran),
+            ("src/a.swift", "src/b.kt", Language::Swift),
         ] {
             let edges = same_dir_bare_call(caller, callee, language);
             assert!(
@@ -5091,6 +5110,10 @@ mod tests {
             ("src/a.kt", "src/b.java", Language::Kotlin),
             ("src/a.java", "src/b.kt", Language::Java),
             ("src/a.py", "src/b.py", Language::Python),
+            ("src/a.swift", "src/b.m", Language::Swift),
+            ("src/a.swift", "src/b.c", Language::Swift),
+            ("src/a.swift", "src/b.h", Language::Swift),
+            ("src/a.m", "src/b.swift", Language::ObjectiveC),
         ] {
             let edges = same_dir_bare_call(caller, callee, language);
             let calls = resolved_calls(&edges);
@@ -5107,12 +5130,45 @@ mod tests {
         }
     }
 
+    /// nw-963: an exact-language same-directory candidate wins over a
+    /// cross-language one, whatever the path order.
+    #[test]
+    fn same_package_fallback_prefers_same_language_candidate() {
+        let mut caller = make_symbol("caller", 10);
+        caller.end_line = 40;
+        let files = vec![
+            (
+                "src/z.swift".to_string(),
+                vec![caller],
+                vec![make_ref("helper", ReferenceKind::Call, 20)],
+            ),
+            (
+                "src/a.c".to_string(),
+                vec![make_symbol("helper", 3)],
+                vec![],
+            ),
+            (
+                "src/b.swift".to_string(),
+                vec![make_symbol("helper", 3)],
+                vec![],
+            ),
+        ];
+        let edges = resolve_references(&files, Language::Swift, "repo:test:abc");
+        let calls = resolved_calls(&edges);
+        assert_eq!(calls.len(), 1, "{edges:?}");
+        assert_eq!(
+            calls[0].target_uid,
+            symbol_uid("repo:test:abc", "src/b.swift", "helper", 3),
+            "{edges:?}"
+        );
+    }
+
     #[test]
     fn language_family_table_is_symmetric_and_closed() {
         use Language::*;
         let families: [&[Language]; 3] = [
             &[JavaScript, TypeScript, Vue, Svelte, Astro],
-            &[C, Cpp, ObjectiveC],
+            &[C, Cpp, ObjectiveC, Swift],
             &[Java, Kotlin, Scala, Groovy],
         ];
         for family in families {
@@ -5128,6 +5184,12 @@ mod tests {
             (Java, Cpp),
             (Php, JavaScript),
             (Bash, Python),
+            (Rust, C),
+            (Zig, C),
+            (Fortran, Cpp),
+            (Go, C),
+            (Swift, Java),
+            (Swift, Python),
         ] {
             assert!(!languages_compatible(a, b), "{a:?} !~ {b:?}");
             assert!(!languages_compatible(b, a), "{b:?} !~ {a:?}");
@@ -6888,6 +6950,65 @@ mod tests {
         }
     }
 
+    /// nw-963 audit helper: whether the zero-height symbol starting at 0-based
+    /// line `idx` plausibly opens a multi-line body.
+    fn zero_height_line_opens_block(lines: &[&str], idx: usize) -> bool {
+        let text = lines.get(idx).copied().unwrap_or("");
+        let opens =
+            |open: char, close: char| text.matches(open).count() > text.matches(close).count();
+        let words: Vec<&str> = text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .collect();
+        if opens('{', '}')
+            || opens('(', ')')
+            || words.contains(&"do")
+            || words.contains(&"then")
+            || text.trim_end().ends_with(':')
+        {
+            return true;
+        }
+        let Some(next) = lines
+            .iter()
+            .skip(idx + 1)
+            .find(|line| !line.trim().is_empty())
+        else {
+            return false;
+        };
+        let next_trim = next.trim();
+        if next_trim == "{" || next_trim.split_whitespace().next() == Some("begin") {
+            return true;
+        }
+        let indent = |line: &str| line.chars().take_while(|c| c.is_whitespace()).count();
+        !text.trim_end().ends_with(';')
+            && !text.contains('}')
+            && !words.contains(&"end")
+            && indent(next) > indent(text)
+    }
+
+    #[test]
+    fn fixture_audit_block_trigger_covers_keyword_languages() {
+        for case in [
+            &["def f", "  1", "end"][..],
+            &["function f()", "  return 1", "end"],
+            &["subroutine s", "  x = 1", "end subroutine"],
+            &["procedure P;", "begin", "end;"],
+            &["f()", "{", "  echo y", "}"],
+            &["int f() {", "  return 1;", "}"],
+        ] {
+            assert!(zero_height_line_opens_block(case, 0), "{case:?}");
+        }
+        for case in [
+            &["def f; end", "x"][..],
+            &["function f() return 1 end", "f()"],
+            &["void f();", "    int y;"],
+            &["fun f() = 1", "fun g() = 2"],
+            &["f() { echo y; }", "f"],
+            &["def f"],
+        ] {
+            assert!(!zero_height_line_opens_block(case, 0), "{case:?}");
+        }
+    }
+
     /// nw-963 audit: outside `degenerate_spans_possible`, no fixture emits a
     /// code-bearing zero-height symbol whose source line opens a block.
     /// Permanent guard: a language that starts doing so must be allowlisted
@@ -6905,60 +7026,48 @@ mod tests {
             .collect();
         dirs.sort();
         for dir in dirs {
-            let Some(fixture) = std::fs::read_dir(&dir)
+            let mut fixtures: Vec<_> = std::fs::read_dir(&dir)
                 .into_iter()
                 .flatten()
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
-                .find(|path| path.file_stem().and_then(|stem| stem.to_str()) == Some("simple"))
-            else {
-                continue;
-            };
-            let Some(language) = nestweaver_parser::detect_language(&fixture) else {
-                continue;
-            };
-            if degenerate_spans_possible(language) {
-                continue;
-            }
-            let Ok(source) = std::fs::read_to_string(&fixture) else {
-                continue;
-            };
-            let parsed = nestweaver_parser::parse_source(&fixture, &source)
-                .unwrap_or_else(|error| panic!("parse {}: {error}", fixture.display()));
-            audited += 1;
-            let lines: Vec<&str> = source.lines().collect();
-            for symbol in &parsed.symbols {
-                // Callable bodies only: a stray zero-height type symbol (the C
-                // `struct S*` parameter type) opens no body.
-                if symbol.end_line > symbol.start_line
-                    || !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
-                {
+                .filter(|path| path.file_stem().and_then(|stem| stem.to_str()) == Some("simple"))
+                .collect();
+            fixtures.sort();
+            for fixture in fixtures {
+                let Some(language) = nestweaver_parser::detect_language(&fixture) else {
+                    continue;
+                };
+                if degenerate_spans_possible(language) {
                     continue;
                 }
-                let text = lines
-                    .get((symbol.start_line as usize).saturating_sub(1))
-                    .copied()
-                    .unwrap_or("");
-                let opens = |open: char, close: char| {
-                    text.matches(open).count() > text.matches(close).count()
+                let Ok(source) = std::fs::read_to_string(&fixture) else {
+                    continue;
                 };
-                let words: Vec<&str> = text
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .collect();
-                if opens('{', '}')
-                    || opens('(', ')')
-                    || words.contains(&"do")
-                    || words.contains(&"then")
-                    || text.trim_end().ends_with(':')
-                {
-                    offenders.push(format!(
-                        "{language:?} {:?} {}:{} {} `{}`",
-                        symbol.kind,
-                        fixture.display(),
-                        symbol.start_line,
-                        symbol.name,
-                        text.trim()
-                    ));
+                let parsed = nestweaver_parser::parse_source(&fixture, &source)
+                    .unwrap_or_else(|error| panic!("parse {}: {error}", fixture.display()));
+                audited += 1;
+                let lines: Vec<&str> = source.lines().collect();
+                for symbol in &parsed.symbols {
+                    // Callable bodies only: a stray zero-height type symbol (the C
+                    // `struct S*` parameter type) opens no body.
+                    if symbol.end_line > symbol.start_line
+                        || !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+                    {
+                        continue;
+                    }
+                    let idx = (symbol.start_line as usize).saturating_sub(1);
+                    let text = lines.get(idx).copied().unwrap_or("");
+                    if zero_height_line_opens_block(&lines, idx) {
+                        offenders.push(format!(
+                            "{language:?} {:?} {}:{} {} `{}`",
+                            symbol.kind,
+                            fixture.display(),
+                            symbol.start_line,
+                            symbol.name,
+                            text.trim()
+                        ));
+                    }
                 }
             }
         }
@@ -7941,7 +8050,7 @@ mod tests {
         let expected_target = symbol_uid("repo:test:abc", "src/store.ts", "query", 5);
         assert_eq!(
             edge.target_uid, expected_target,
-            "self.store.query() should resolve to Store::query in store.rs"
+            "self.store.query() should resolve to Store::query in store.ts"
         );
     }
 
