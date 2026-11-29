@@ -24990,6 +24990,12 @@ mod server_mode_tests {
         index_bare_fixture(tmp.path(), &workspace, &store, "one", "a.js", FIRST_FN);
         index_bare_fixture(tmp.path(), &workspace, &store, "two", "b.js", SECOND_FN);
 
+        let targets = ["greet".to_string(), "hello".to_string()];
+        let (groups, unresolved) = group_targets_by_repo(&store, &targets);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(groups.len(), 2, "fixtures must be two repositories");
+        assert_ne!(groups[0].0, groups[1].0);
+
         let zero = bare_read_symbols(&store, &["greet", "hello"], Some(0));
         let symbols = zero["symbols"].as_array().unwrap();
         assert_eq!(symbols.len(), 1, "{zero}");
@@ -25001,6 +25007,16 @@ mod server_mode_tests {
         assert_eq!(
             overrun["returned_tokens"].as_u64().unwrap() as usize,
             first_cost
+        );
+
+        let one = bare_read_symbols(&store, &["greet", "hello"], Some(1));
+        let symbols = one["symbols"].as_array().unwrap();
+        assert_eq!(symbols.len(), 1, "{one}");
+        assert_eq!(symbols[0]["body_truncated"], true, "{one}");
+        assert_eq!(one["dropped"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(
+            one["budget_exceeded_by_first_symbol"]["requested_tokens"], 1,
+            "{one}"
         );
     }
 

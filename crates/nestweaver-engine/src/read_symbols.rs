@@ -155,14 +155,28 @@ impl ReadSymbolsResult {
     /// (nw-938). The first overrun wins: only the overall first returned
     /// symbol is exempt from the budget.
     pub fn absorb(&mut self, partial: ReadSymbolsResult) {
-        self.symbols.extend(partial.symbols);
-        self.not_found.extend(partial.not_found);
-        self.ambiguous.extend(partial.ambiguous);
-        self.qualifier_ignored.extend(partial.qualifier_ignored);
-        self.dropped.extend(partial.dropped);
-        self.truncated = self.truncated || partial.truncated;
+        // Exhaustive on purpose: a new field is a compile error here until it
+        // is merged. `did_you_mean` and `did_you_mean_by_target` are attached
+        // by the callers after merging, so they are deliberately not carried.
+        let ReadSymbolsResult {
+            symbols,
+            not_found,
+            ambiguous,
+            dropped,
+            truncated,
+            budget_exceeded_by_first_symbol,
+            qualifier_ignored,
+            did_you_mean: _,
+            did_you_mean_by_target: _,
+        } = partial;
+        self.symbols.extend(symbols);
+        self.not_found.extend(not_found);
+        self.ambiguous.extend(ambiguous);
+        self.qualifier_ignored.extend(qualifier_ignored);
+        self.dropped.extend(dropped);
+        self.truncated = self.truncated || truncated;
         if self.budget_exceeded_by_first_symbol.is_none() {
-            self.budget_exceeded_by_first_symbol = partial.budget_exceeded_by_first_symbol;
+            self.budget_exceeded_by_first_symbol = budget_exceeded_by_first_symbol;
         }
     }
 }
