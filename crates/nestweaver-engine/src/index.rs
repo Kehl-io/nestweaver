@@ -9675,16 +9675,39 @@ fn prepare_missing_committed_sources(
                     PreparedIncrementalOutcome::PolicySkipped(SkippedFile::new(
                         path.to_string_lossy().into_owned(),
                         SkipReasonCode::ReadError,
-                        format!(
-                            "committed source could not be read or parsed ({error:#}), so it \
-                             is not in the graph; restore it and re-run the index"
-                        ),
+                        committed_source_unreadable_reason(&error),
                     )),
                 );
             }
         }
     }
     Ok(prepared)
+}
+
+/// The `ReadError` text for a committed source the restore pass could not
+/// prepare. A path whose error chain holds an `io::ErrorKind::NotFound` is
+/// gone from the working tree (deleted or renamed since HEAD), so "restore it"
+/// alone would send the user to resurrect a file they removed on purpose.
+/// Readers with no filesystem metadata never produce that error, so they keep
+/// the generic wording.
+fn committed_source_unreadable_reason(error: &anyhow::Error) -> String {
+    let gone = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    });
+    if gone {
+        format!(
+            "committed source is gone from the working tree (deleted or renamed since HEAD) \
+             ({error:#}), so it is not in the graph; commit the deletion (or `git rm` it) to \
+             clear this, or restore it and re-run the index"
+        )
+    } else {
+        format!(
+            "committed source could not be read or parsed ({error:#}), so it is not in the \
+             graph; restore it and re-run the index"
+        )
+    }
 }
 
 /// Oversized and minified sources are policy skips. Stat them instead of
@@ -12898,6 +12921,69 @@ mod tests {
             1
         );
         assert!(run().skipped_files.is_empty());
+    }
+
+    fn restore_pass_skip_reason(repo: &Path, sha: &str, path: &str) -> String {
+        let store = GraphStore::in_memory().unwrap();
+        let reader = crate::content_reader::FilesystemReader::new(repo);
+        let local_root = repo.display().to_string();
+        let result = index_into_store(
+            &reader,
+            &store,
+            "test",
+            "https://example.test/tracked-source-remedy",
+            sha,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&local_root),
+        )
+        .unwrap();
+        let skipped = result
+            .skipped_files
+            .iter()
+            .find(|skipped| skipped.path == path)
+            .unwrap_or_else(|| panic!("{path} must be disclosed: {:?}", result.skipped_files));
+        assert_eq!(skipped.reason_code, SkipReasonCode::ReadError);
+        skipped.reason.clone()
+    }
+
+    #[test]
+    fn deleted_tracked_source_remedy_names_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("kept.py"), "def kept():\n    return 1\n").unwrap();
+        fs::write(repo.join("gone.py"), "def gone():\n    return 2\n").unwrap();
+        let git = commit_all_in(&repo, "initial");
+        let sha = git(&["rev-parse", "HEAD"]);
+        fs::remove_file(repo.join("gone.py")).unwrap();
+        let reason = restore_pass_skip_reason(&repo, &sha, "gone.py");
+        assert!(reason.contains("deleted or renamed"), "{reason}");
+        assert!(reason.contains("commit the deletion"), "{reason}");
+    }
+
+    #[test]
+    fn unreadable_tracked_source_remedy_keeps_restore_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("pkg")).unwrap();
+        fs::write(repo.join("kept.py"), "def kept():\n    return 1\n").unwrap();
+        fs::write(repo.join("pkg/mod.py"), "def modded():\n    return 2\n").unwrap();
+        let git = commit_all_in(&repo, "initial");
+        let sha = git(&["rev-parse", "HEAD"]);
+        // The directory becomes a plain file: stat fails with "not a
+        // directory", which is not a deletion.
+        fs::remove_dir_all(repo.join("pkg")).unwrap();
+        fs::write(repo.join("pkg"), "not a directory\n").unwrap();
+        let reason = restore_pass_skip_reason(&repo, &sha, "pkg/mod.py");
+        assert!(
+            reason.contains("restore it and re-run the index"),
+            "{reason}"
+        );
+        assert!(!reason.contains("deleted or renamed"), "{reason}");
     }
 
     /// A committed file missing from the graph and deleted in the worktree

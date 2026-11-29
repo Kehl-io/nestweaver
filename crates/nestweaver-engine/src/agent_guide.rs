@@ -1202,6 +1202,12 @@ pub fn generate_claude_md_with_rules(
          `null` when genuinely unknown; it is not zero.\n",
     );
     out.push_str(
+        "- `truncated_by` (on `project_context`) — `token_budget` means your \
+         `token_budget` cut rows (raise it); `output_cap` means the MCP output cap cut \
+         rows after that (narrow the scope instead). `more_available` counts every \
+         undelivered row.\n",
+    );
+    out.push_str(
         "- `semantic_applied` / `degraded_components` — retrieval that fell back to \
          lexical ranking orders results differently. Say so rather than implying \
          relevance you did not get. `degraded_components` has exactly one value \
