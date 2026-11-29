@@ -15085,6 +15085,48 @@ func Call() { r := (inner.New()); r.Ping() }
     }
 
     #[test]
+    fn go_slice_index_receivers_chain_through_method_return_types() {
+        let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
+             func (c Local) Next() Other { return Other{} }\n\
+             type Deliverer interface { Deliver() }\n\
+             func (c Local) Pick() Deliverer { return nil }\n\
+             func chain(clients []Local, i int) { clients[i].Next().Deliver() }\n\
+             func ifaceChain(clients []Local, i int) { clients[i].Pick().Deliver() }\n";
+        let (files, edges) = review_edges(&[("app.go", source)], Language::Go);
+        assert!(
+            qa_calls(
+                &files,
+                &edges,
+                ("app.go", "chain"),
+                ("app.go", "Deliver", 5)
+            ),
+            "{edges:#?}"
+        );
+        for line in [3, 7] {
+            assert!(
+                !qa_calls(
+                    &files,
+                    &edges,
+                    ("app.go", "chain"),
+                    ("app.go", "Deliver", line)
+                ),
+                "chain -> line {line}: {edges:#?}"
+            );
+        }
+        for line in [3, 5, 7] {
+            assert!(
+                !qa_calls(
+                    &files,
+                    &edges,
+                    ("app.go", "ifaceChain"),
+                    ("app.go", "Deliver", line)
+                ),
+                "interface-returning chain resolved to line {line}: {edges:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn go_slice_index_receivers_preserve_qualified_element_owners() {
         let app = "package app\nimport helper \"store\"\nfunc values(clients []helper.Client, i int) { clients[i].Send() }\nfunc pointers(clients []*helper.Client, i int) { clients[i].Send() }\nfunc literal() { items := []helper.Client{}; items[0].Send() }\n";
         let input = [
@@ -15126,6 +15168,9 @@ func Call() { r := (inner.New()); r.Ping() }
     fn go_slice_index_receivers_leave_unsupported_forms_unresolved() {
         let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
              type Holder struct{ clients []Local }\n\
+             type Deliverer interface { Deliver() }\n\
+             type Box[T any] struct{}\n\
+             func (b Box[T]) Deliver() {}\n\
              func unknownBase(i int) { missing[i].Deliver() }\n\
              func shadow(clients []Local, i int) { { clients := unknown(); clients[i].Deliver() } }\n\
              func array(clients [3]Local, i int) { clients[i].Deliver() }\n\
@@ -15157,7 +15202,7 @@ func Call() { r := (inner.New()); r.Ping() }
             "generic",
             "callBase",
         ] {
-            for line in [3, 5] {
+            for line in [3, 5, 8] {
                 assert!(
                     !qa_calls(
                         &files,
@@ -15213,12 +15258,15 @@ func Call() { r := (inner.New()); r.Ping() }
         assert!(!is_go_index_receiver("get()[i]"));
         assert!(!is_go_index_receiver("m[k]x"));
         // Other languages keep their behaviour: no inference for `v[0].m()`.
-        let source = "class K { m() {} }\nclass J { m() {} }\nfunction t(v: K[]) { v[0].m(); }\n";
+        let source =
+            "class K {\n  m() {}\n}\nclass J {\n  m() {}\n}\nfunction t(v: K[]) { v[0].m(); }\n";
         let (files, edges) = review_edges(&[("a.ts", source)], Language::TypeScript);
-        assert!(
-            !qa_calls(&files, &edges, ("a.ts", "t"), ("a.ts", "m", 1)),
-            "{edges:#?}"
-        );
+        for line in [2, 5] {
+            assert!(
+                !qa_calls(&files, &edges, ("a.ts", "t"), ("a.ts", "m", line)),
+                "TypeScript index receiver must not resolve to m at line {line}: {edges:#?}"
+            );
+        }
     }
 
     #[test]
