@@ -23290,10 +23290,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     payload["gate_state"].as_str().unwrap_or("unknown")
                 );
                 println!(
-                    "Affected: {} symbols, {} processes (blast radius {})",
-                    payload["affected_symbol_count"].as_u64().unwrap_or(0),
+                    "Changed: {} symbols, {} processes; {} transitive dependents",
+                    payload["changed_symbol_count"]
+                        .as_u64()
+                        .or_else(|| payload["affected_symbol_count"].as_u64())
+                        .unwrap_or(0),
                     payload["affected_process_count"].as_u64().unwrap_or(0),
-                    payload["blast_radius"].as_u64().unwrap_or(0)
+                    payload["dependent_symbol_count"]
+                        .as_u64()
+                        .map_or_else(|| "unavailable".to_string(), |n| n.to_string())
                 );
                 // nw-544: real levels via the blast-radius renderer; notes
                 // (now contributed by blast radius) fold unless --verbose.

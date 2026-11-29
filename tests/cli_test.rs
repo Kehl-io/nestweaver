@@ -2754,6 +2754,17 @@ fn detect_changes_and_blast_radius_agree_on_risk_and_gate() {
             detect["gate_state"], blast["gate_state"],
             "{files:?}: gate differs\ndetect: {detect}\nblast: {blast}"
         );
+        // nw-698: the counts name their populations. Dependents equal
+        // blast-radius's `affected_symbol_count`; the changed count equals its
+        // `changed_symbol_count`.
+        assert_eq!(
+            detect["dependent_symbol_count"], blast["affected_symbol_count"],
+            "{files:?}: dependent count differs\ndetect: {detect}\nblast: {blast}"
+        );
+        assert_eq!(
+            detect["changed_symbol_count"], blast["changed_symbol_count"],
+            "{files:?}: changed count differs\ndetect: {detect}\nblast: {blast}"
+        );
         if files.contains(&"Makefile") {
             assert_ne!(detect["gate_state"], "ok", "{files:?}: {detect}");
             assert_ne!(detect["risk"], "low", "{files:?}: {detect}");
@@ -2828,6 +2839,14 @@ fn detect_changes_text_prints_notifications_at_their_real_level() {
         verbose.contains("[note] no cluster data"),
         "--verbose shows the note at its real level: {verbose}"
     );
+
+    // nw-698: the count line names changed symbols versus transitive dependents.
+    let counts = text(&["src/a.js"], false);
+    assert!(
+        counts.contains("Changed: 1 symbols, ") && counts.contains("5 transitive dependents"),
+        "{counts}"
+    );
+    assert!(!counts.contains("blast radius"), "{counts}");
 
     // COUNTERWEIGHT: a genuine Warning still prints, as a warning.
     let makefile = text(&["Makefile"], false);

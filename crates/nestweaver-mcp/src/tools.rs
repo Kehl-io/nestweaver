@@ -14862,7 +14862,7 @@ fn build_flow_tree(
 fn tool_schema_detect_changes() -> Value {
     json!({
         "name": "detect_changes",
-        "description": "Assess file-level blast radius for a set of changed files. Maps files to symbols, traces transitive dependents, and returns a risk assessment with explicit trust status.\n\nGuidelines:\n- Use BEFORE committing or reviewing changes\n- Pass repo-relative file paths; returns affected symbols, flows, and risk level (low/medium/high, or unknown when a changed file maps to no indexed symbols — never read unknown as low)\n- `risk` and `gate_state` are the verdict `blast_radius` returns for the same files at its default depth (nw-544), so a gate built on either tool agrees; `affected_processes` is detail, not a risk input\n- `affected_symbols`/`affected_symbol_count` are the symbols DEFINED IN the changed files (also reported as `changed_symbol_count`, the name blast_radius uses for the same population); the transitive dependent count is `blast_radius`. blast_radius's own `affected_symbol_count` counts dependents, so the two tools' `affected_symbol_count` values are different populations\n- A process whose `affected_symbol_count` is 0 is listed because a member file's top-level code (its `path::<module>` owner, never a changed symbol) changed; it carries `top_level_code_changed: true`\n- A changed file that is only top-level code gets a `changed-file-top-level-only` warning; files that load it only for its side effects are not tracked, so the run is `status: partial` and `gate_state: degraded-unknown`\n- Gate on `gate_state`, not `status` (nw-467): a run that merely stopped at its configured depth is `status: partial` but `gate_state: ok` — bounded, not broken, and the normal state at the default depth. `degraded-unknown` means stale/errored/refused/cancelled and requires reindexing or manual review\n- For single-symbol impact use brain_impact; for git diff details use brain_diff\n\nLimitations:\n- Static call-graph analysis only — misses runtime/reflection-based dependencies\n- For cross-repo impact use cross_repo_contracts\n- `resolver_stale_repos`, when present, is repo UIDs with generation-mismatched edges that own or are linked to a changed file (a stale repo unrelated to the change is only named in a `resolver-generation-stale-unrelated` warning) — a different population from `stale_check`'s or `hub_nodes`'s own `stale_repos` (same key name, different tools, different meanings — nw-371)",
+        "description": "Assess file-level blast radius for a set of changed files. Maps files to symbols, traces transitive dependents, and returns a risk assessment with explicit trust status.\n\nGuidelines:\n- Use BEFORE committing or reviewing changes\n- Pass repo-relative file paths; returns affected symbols, flows, and risk level (low/medium/high, or unknown when a changed file maps to no indexed symbols — never read unknown as low)\n- `risk` and `gate_state` are the verdict `blast_radius` returns for the same files at its default depth (nw-544), so a gate built on either tool agrees; `affected_processes` is detail, not a risk input\n- `affected_symbols`/`affected_symbol_count` are the symbols DEFINED IN the changed files (also reported as `changed_symbol_count`, the name blast_radius uses for the same population); the transitive dependent count is `dependent_symbol_count`, equal to blast_radius's `affected_symbol_count` for the same files. Do not read this tool's `affected_symbol_count` as that dependent count: the two tools' `affected_symbol_count` values are different populations. `blast_radius` here is changed symbols plus affected processes, kept for compatibility; it is not the dependent count\n- A process whose `affected_symbol_count` is 0 is listed because a member file's top-level code (its `path::<module>` owner, never a changed symbol) changed; it carries `top_level_code_changed: true`\n- A changed file that is only top-level code gets a `changed-file-top-level-only` warning; files that load it only for its side effects are not tracked, so the run is `status: partial` and `gate_state: degraded-unknown`\n- A process-traversal work-budget overrun is disclosed (`work_budget_exceeded`, a `change-impact-work-budget` warning, `status: partial`) but does not change `gate_state`, which stays the `blast_radius` verdict; the 60-second read deadline, an incomplete symbol scan, resolver staleness and unassessed files still force `degraded-unknown`\n- Gate on `gate_state`, not `status` (nw-467): a run that merely stopped at its configured depth is `status: partial` but `gate_state: ok` — bounded, not broken, and the normal state at the default depth. `degraded-unknown` means stale/errored/refused/cancelled and requires reindexing or manual review\n- For single-symbol impact use brain_impact; for git diff details use brain_diff\n\nLimitations:\n- Static call-graph analysis only — misses runtime/reflection-based dependencies\n- For cross-repo impact use cross_repo_contracts\n- `resolver_stale_repos`, when present, is repo UIDs with generation-mismatched edges that own or are linked to a changed file (a stale repo unrelated to the change is only named in a `resolver-generation-stale-unrelated` warning) — a different population from `stale_check`'s or `hub_nodes`'s own `stale_repos` (same key name, different tools, different meanings — nw-371)",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -15031,6 +15031,8 @@ fn tool_detect_changes_scoped(
             "affected_symbols": affected_symbols,
             "affected_symbol_count": total,
             "changed_symbol_count": total,
+            // Transitive dependents are not computed on the restricted route.
+            "dependent_symbol_count": Value::Null,
             "affected_processes": [],
             "affected_process_count": 0,
             "process_analysis_unavailable": true,
@@ -15139,6 +15141,9 @@ fn tool_detect_changes_scoped(
         // `blast_radius`). The old key stays for compatibility; this one
         // names the population the same way both tools now can.
         "changed_symbol_count": impact.affected_symbols.len(),
+        // nw-698: transitive dependents of the changed symbols -- the
+        // population `blast_radius` reports as its `affected_symbol_count`.
+        "dependent_symbol_count": impact.dependent_symbol_count,
         "affected_processes": affected_processes,
         "affected_process_count": impact.affected_processes.len(),
         "process_analysis_unavailable": false,
@@ -31443,6 +31448,67 @@ mod arg_alias_tests {
         );
     }
 
+    /// nw-698: `dependent_symbol_count` is the transitive-dependent population
+    /// `blast_radius` reports as its `affected_symbol_count`, and it is a
+    /// different number from the changed-symbol count.
+    #[test]
+    fn detect_changes_dependent_count_equals_blast_radius_affected_count() {
+        let store = GraphStore::in_memory().unwrap();
+        let symbol = |uid: &str, name: &str, file: &str| nestweaver_schema::Symbol {
+            uid: uid.into(),
+            name: name.into(),
+            kind: nestweaver_schema::SymbolKind::Function,
+            repo_uid: "repo:r".into(),
+            file_path: file.into(),
+            start_line: 1,
+            end_line: 2,
+            signature: format!("fn {name}()"),
+            summary: None,
+            content_hash: format!("h-{uid}"),
+            embedding: None,
+            pagerank_score: None,
+            is_entry_point: false,
+            entry_point_kind: None,
+            visibility: nestweaver_schema::Visibility::Public,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        store
+            .insert_symbol(&symbol("sym:target", "target", "src/a.rs"))
+            .unwrap();
+        store
+            .insert_symbol(&symbol("sym:other", "other", "src/a.rs"))
+            .unwrap();
+        store
+            .insert_symbol(&symbol("sym:caller", "caller", "src/b.rs"))
+            .unwrap();
+        store
+            .insert_edge(&nestweaver_schema::ResolvedEdge {
+                source_uid: "sym:caller".into(),
+                target_uid: "sym:target".into(),
+                edge_type: nestweaver_schema::EdgeType::Calls,
+                confidence: 1.0,
+                link_type: None,
+                evidence: vec![],
+            })
+            .unwrap();
+        let detect = tool_detect_changes(&store, json!({ "changed_files": ["src/a.rs"] })).unwrap();
+        let blast = tool_blast_radius(&store, json!({ "changed_files": ["src/a.rs"] }), None, None)
+            .unwrap();
+        assert_eq!(detect["changed_symbol_count"], 2, "{detect}");
+        assert_eq!(
+            detect["changed_symbol_count"],
+            blast["changed_symbol_count"]
+        );
+        assert_eq!(detect["dependent_symbol_count"], 1, "{detect}");
+        assert_eq!(
+            detect["dependent_symbol_count"], blast["affected_symbol_count"],
+            "detect: {detect}\nblast: {blast}"
+        );
+        assert_eq!(detect["gate_state"], blast["gate_state"]);
+    }
+
     #[test]
     fn detect_changes_accepts_changed_files_and_files_alias() {
         let store = GraphStore::in_memory().unwrap();
@@ -32872,6 +32938,11 @@ mod blast_radius_visibility_tests {
         assert!(
             has_descriptor(&restricted),
             "the restricted route must carry the same descriptor: {restricted}"
+        );
+        // nw-698: dependents are not computed on the restricted route.
+        assert!(
+            restricted["dependent_symbol_count"].is_null(),
+            "{restricted}"
         );
         assert_eq!(restricted["deadline_exceeded"], false);
         assert_eq!(restricted["work_budget_exceeded"], false);
