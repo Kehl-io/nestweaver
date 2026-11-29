@@ -1958,6 +1958,16 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     }
                 };
 
+                // nw-965: a method-local Scala `val`/`var` is not a symbol.
+                if lang == Language::Scala && is_scala_method_local_binding(node) {
+                    continue;
+                }
+                // nw-965: an object-like `#define NAME value` is a constant;
+                // only the function-like form is a Function.
+                if node.kind() == "preproc_def" && kind_str == "macro" {
+                    kind = SymbolKind::Constant;
+                }
+
                 // nw-356 (B). `Type name(initializer);` — a local variable
                 // directly initialized with an anonymous/local struct type —
                 // is grammatically identical to a function declarator
@@ -2282,7 +2292,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     name,
                     kind,
                     start_line,
-                    end_line: node.end_position().row as u32 + 1,
+                    end_line: trimmed_end_line(node, node_text),
                     signature,
                     content_hash,
                     is_entry_point: ep_kind.is_some(),
@@ -2878,6 +2888,35 @@ fn module_owner_symbol(
         parent_name: None,
         scope_chain: None,
     })
+}
+
+/// nw-965: last non-whitespace row (1-based) of `node`. Some grammars let a
+/// node consume its trailing newline, ending at (next row, column 0); trimming
+/// the node text keeps `end_line` on the row that holds the last real token.
+fn trimmed_end_line(node: tree_sitter::Node<'_>, node_text: &str) -> u32 {
+    let newlines = node_text.trim_end().matches('\n').count() as u32;
+    node.start_position().row as u32 + newlines + 1
+}
+
+/// nw-965: true for a Scala `val_definition` / `var_definition` nested in a
+/// function, block, lambda or case clause before reaching the enclosing
+/// template body or compilation unit.
+fn is_scala_method_local_binding(node: tree_sitter::Node<'_>) -> bool {
+    if !matches!(node.kind(), "val_definition" | "var_definition") {
+        return false;
+    }
+    let mut current = node.parent();
+    while let Some(ancestor) = current {
+        match ancestor.kind() {
+            "template_body" | "compilation_unit" => return false,
+            "function_definition" | "block" | "lambda_expression" | "case_clause" => {
+                return true;
+            }
+            _ => {}
+        }
+        current = ancestor.parent();
+    }
+    false
 }
 
 /// Recognize an actual module-level runtime declaration while its AST node
@@ -7802,6 +7841,87 @@ mod tests {
             greet.start_line
         );
         assert_eq!(greet.end_line, 3, "the 3-line function body ends on line 3");
+    }
+
+    #[test]
+    fn nw965_c_define_spans_and_kinds() {
+        let source = "#define SQUARE(x) ((x) * (x))\n#define LIMIT 10\n";
+        for (name, path) in [("c", "t.c"), ("cpp", "t.cpp")] {
+            let parsed = parse_source(Path::new(path), source).unwrap();
+            let get = |n: &str| parsed.symbols.iter().find(|s| s.name == n).unwrap();
+            let square = get("SQUARE");
+            assert_eq!(
+                (square.start_line, square.end_line, square.kind),
+                (1, 1, SymbolKind::Function),
+                "{name}"
+            );
+            let limit = get("LIMIT");
+            assert_eq!(
+                (limit.start_line, limit.end_line, limit.kind),
+                (2, 2, SymbolKind::Constant),
+                "{name}"
+            );
+        }
+        // Same shape with preceding lines: SQUARE 3-3, LIMIT 4-4.
+        let source = "int a;\n\n#define SQUARE(x) ((x) * (x))\n#define LIMIT 10\n";
+        let parsed = parse_source(Path::new("t.c"), source).unwrap();
+        let spans: Vec<_> = parsed
+            .symbols
+            .iter()
+            .filter(|s| s.name == "SQUARE" || s.name == "LIMIT")
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line, s.kind))
+            .collect();
+        assert!(
+            spans.contains(&("SQUARE", 3, 3, SymbolKind::Function)),
+            "{spans:?}"
+        );
+        assert!(
+            spans.contains(&("LIMIT", 4, 4, SymbolKind::Constant)),
+            "{spans:?}"
+        );
+    }
+
+    #[test]
+    fn nw965_fortran_subroutine_end_line_excludes_trailing_newline() {
+        let source = "module mm\ncontains\nsubroutine sub_one()\n  integer :: i\nend subroutine sub_one\nend module mm\n";
+        let parsed = parse_source(Path::new("t.f90"), source).unwrap();
+        let one = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == "sub_one")
+            .expect("sub_one");
+        assert_eq!((one.start_line, one.end_line), (3, 5));
+    }
+
+    #[test]
+    fn nw965_function_ending_in_blank_line_keeps_closing_brace_end_line() {
+        let source = "function f() {\n  return 1;\n}\n\n\n";
+        let parsed = parse_source(Path::new("t.js"), source).unwrap();
+        let f = parsed.symbols.iter().find(|s| s.name == "f").unwrap();
+        assert_eq!((f.start_line, f.end_line), (1, 3));
+    }
+
+    #[test]
+    fn nw965_scala_method_local_val_var_are_not_symbols() {
+        let source = "class C {\n  val field = 1\n  var counter = 2\n  def f(x: Int): Int = {\n    val y = x + 1\n    var z = y\n    val g = (a: Int) => { val w = a; w }\n    z\n  }\n  def h(x: Int) = x match {\n    case 1 => { val q = 1; q }\n    case _ => 0\n  }\n}\nobject O {\n  val top = 3\n  var mut = 4\n}\n";
+        let parsed = parse_source(Path::new("t.scala"), source).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        for local in ["y", "z", "g", "w", "q"] {
+            assert!(!names.contains(&local), "local {local} minted: {names:?}");
+        }
+        for kept in ["field", "counter", "top", "mut", "f", "h"] {
+            assert!(names.contains(&kept), "{kept} missing: {names:?}");
+        }
+    }
+
+    #[test]
+    fn nw965_scala_indentation_method_local_val_is_not_a_symbol() {
+        let source = "object O:\n  val top = 1\n  def f(x: Int): Int =\n    val y = x + 1\n    y\n";
+        let parsed = parse_source(Path::new("t.scala"), source).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(!names.contains(&"y"), "{names:?}");
+        assert!(names.contains(&"top"), "{names:?}");
+        assert!(names.contains(&"f"), "{names:?}");
     }
 
     #[test]

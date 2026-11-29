@@ -960,6 +960,8 @@ pub fn read_symbols_budgeted(
                 .read_file(Path::new(&sym.file_path))
                 .ok()
                 .map(|text| {
+                    // nw-965: a UTF-8 BOM would prefix the first line's body.
+                    let text = nestweaver_parser::strip_bom(&text).to_owned();
                     let parsed =
                         nestweaver_parser::parse_source(Path::new(&sym.file_path), &text).ok();
                     (text, parsed)
@@ -2103,6 +2105,19 @@ app();
         assert!(w.body.ends_with("}"), "{w:?}");
         assert!(w.body.contains("x + y"), "{w:?}");
         assert_eq!((w.start_line, w.end_line), (2, 6), "{w:?}");
+    }
+
+    /// nw-965: a file that starts with a UTF-8 BOM must not leak U+FEFF into
+    /// the first line of a symbol body read from it.
+    #[test]
+    fn body_of_a_symbol_on_the_first_line_has_no_bom() {
+        let src = "class Api {\n    void run() {}\n}\n";
+        let (dir, store) = fixture_file("src/Api.java", src);
+        fs::write(dir.path().join("src/Api.java"), format!("\u{feff}{src}")).unwrap();
+        let w = read_one(&dir, &store, "Api");
+        assert!(w.body_available && !w.stale_span, "{w:?}");
+        assert!(!w.body.contains('\u{feff}'), "{w:?}");
+        assert!(w.body.starts_with("class Api"), "{w:?}");
     }
 
     #[test]

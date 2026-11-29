@@ -487,13 +487,18 @@ fn sha256_hex(text: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Drop a leading UTF-8 byte order mark (U+FEFF), if present.
+pub fn strip_bom(source: &str) -> &str {
+    source.strip_prefix('\u{feff}').unwrap_or(source)
+}
+
 /// Split YAML frontmatter (delimited by lines containing exactly `---`) from the
 /// body. Returns `(Some(frontmatter), body)` if present, else `(None, source)`.
 ///
 /// Obsidian/Jekyll convention: file must START with `---\n`, and the next
 /// matching `---\n` ends the block.
 pub fn split_frontmatter(source: &str) -> (Option<&str>, &str) {
-    let trimmed = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let trimmed = strip_bom(source);
     let Some(rest) = trimmed
         .strip_prefix("---\n")
         .or_else(|| trimmed.strip_prefix("---\r\n"))
