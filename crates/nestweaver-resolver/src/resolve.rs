@@ -872,7 +872,8 @@ fn resolve_single_reference(
     // return type, followed through the chain.
     let inferred_receiver = if edge_type == EdgeType::Calls
         && let Some(receiver) = reference.receiver.as_deref()
-        && is_expression_receiver(receiver)
+        && (is_expression_receiver(receiver)
+            || language == Language::Go && is_go_index_receiver(receiver))
     {
         receiver_inference
             .infer(receiver, 0)
@@ -2510,6 +2511,24 @@ fn is_expression_receiver(receiver: &str) -> bool {
     receiver.ends_with(')') || receiver.starts_with("new ")
 }
 
+/// `(base, index)` of a Go element receiver `base[index]`: a plain identifier
+/// indexed once by a non-empty expression with no brackets of its own and no
+/// top-level `:` (a slice expression is not an element). Nested, chained,
+/// field-based and call-based index receivers are not matched.
+fn go_index_receiver_parts(receiver: &str) -> Option<(&str, &str)> {
+    let receiver = receiver.trim();
+    let inner = receiver.strip_suffix(']')?;
+    let (base, index) = inner.split_once('[')?;
+    let index = index.trim();
+    (is_identifier(base) && !index.is_empty() && !index.contains(['[', ']', ':']))
+        .then_some((base, index))
+}
+
+/// Whether a Go receiver is a single-element index expression `name[index]`.
+fn is_go_index_receiver(receiver: &str) -> bool {
+    go_index_receiver_parts(receiver).is_some()
+}
+
 /// `callee` of a trailing call `callee(args)`, or `None` when `expr` does not
 /// end in one balanced argument list.
 fn split_trailing_call(expr: &str) -> Option<&str> {
@@ -2696,6 +2715,9 @@ impl ReceiverInference<'_, '_, '_> {
                 None => None,
             };
         }
+        if self.language == Language::Go && is_go_index_receiver(expr) {
+            return self.go_index_element_type(expr);
+        }
         if depth > 0 && is_identifier(expr) {
             return self.identifier_type(expr);
         }
@@ -2737,9 +2759,10 @@ impl ReceiverInference<'_, '_, '_> {
                 && self.graph.go_requires_qualifier(self.file_path, file))
     }
 
-    fn identifier_type(&self, name: &str) -> Option<InferredReceiverType> {
+    /// The lexically active type binding of `name` at the reference.
+    fn identifier_binding(&self, name: &str) -> Option<&crate::type_extractors::TypeBinding> {
         let env = self.env?;
-        let binding = if is_self_receiver(name) {
+        if is_self_receiver(name) {
             env.lookup_self(self.reference.start_line)
         } else if let Some(call_scope) = self.reference.scope {
             let declaration =
@@ -2747,7 +2770,22 @@ impl ReceiverInference<'_, '_, '_> {
             env.lookup_declaration(name, declaration.scope?, call_scope.position)
         } else {
             env.lookup(name, self.reference.start_line)
-        }?;
+        }
+    }
+
+    /// The element type of a Go `name[index]` receiver whose base is a typed
+    /// slice (`[]T`, `[]*T`, `[]pkg.T`). Arrays, maps, nested slices and
+    /// unbound bases have no `go_slice_element` and stay unknown.
+    fn go_index_element_type(&self, receiver: &str) -> Option<InferredReceiverType> {
+        let (base, _) = go_index_receiver_parts(receiver)?;
+        let binding = self.identifier_binding(base)?;
+        let parts = binding.type_name_parts();
+        let element = crate::types::go_slice_element(parts.raw_type)?;
+        self.declared_type(parts.origin_file.unwrap_or(self.file_path), &element, None)
+    }
+
+    fn identifier_type(&self, name: &str) -> Option<InferredReceiverType> {
+        let binding = self.identifier_binding(name)?;
         let parts = binding.type_name_parts();
         let name = untagged_type(&binding.type_name);
         if self.language == Language::Go {
@@ -14873,6 +14911,172 @@ func Call() { r := (inner.New()); r.Ping() }
                 );
             }
         }
+    }
+
+    #[test]
+    fn go_slice_index_receivers_resolve_value_and_pointer_elements() {
+        let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
+             func values(clients []Local, i int) { clients[i].Deliver() }\n\
+             func pointers(clients []*Local, i int) { clients[i].Deliver() }\n\
+             func literal() { items := []Local{}; items[0].Deliver() }\n\
+             func pointerLiteral() { items := []*Local{}; items[0].Deliver() }\n\
+             func direct(c Local) { c.Deliver() }\n\
+             func ranged(items []Local) { for _, e := range items { e.Deliver() } }\n";
+        let (files, edges) = review_edges(&[("app.go", source)], Language::Go);
+        for caller in [
+            "values",
+            "pointers",
+            "literal",
+            "pointerLiteral",
+            "direct",
+            "ranged",
+        ] {
+            assert!(
+                qa_calls(&files, &edges, ("app.go", caller), ("app.go", "Deliver", 3)),
+                "{caller}: {edges:#?}"
+            );
+            assert!(
+                !qa_calls(&files, &edges, ("app.go", caller), ("app.go", "Deliver", 5)),
+                "wrong owner in {caller}: {edges:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receivers_preserve_qualified_element_owners() {
+        let app = "package app\nimport helper \"store\"\nfunc values(clients []helper.Client, i int) { clients[i].Send() }\nfunc pointers(clients []*helper.Client, i int) { clients[i].Send() }\nfunc literal() { items := []helper.Client{}; items[0].Send() }\n";
+        let input = [
+            ("store/types.go", "package store\ntype Client struct{}\n"),
+            (
+                "store/methods.go",
+                "package store\nfunc (c *Client) Send() {}\n",
+            ),
+            (
+                "other/types.go",
+                "package other\ntype Client struct{}\nfunc (c *Client) Send() {}\n",
+            ),
+            ("app.go", app),
+        ];
+        let (files, edges) = review_edges(&input, Language::Go);
+        for caller in ["values", "pointers", "literal"] {
+            assert!(
+                qa_calls(
+                    &files,
+                    &edges,
+                    ("app.go", caller),
+                    ("store/methods.go", "Send", 2)
+                ),
+                "{caller}: {edges:#?}"
+            );
+            assert!(
+                !qa_calls(
+                    &files,
+                    &edges,
+                    ("app.go", caller),
+                    ("other/types.go", "Send", 3)
+                ),
+                "foreign homonym in {caller}: {edges:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receivers_leave_unsupported_forms_unresolved() {
+        let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
+             type Holder struct{ clients []Local }\n\
+             func unknownBase(i int) { missing[i].Deliver() }\n\
+             func shadow(clients []Local, i int) { { clients := unknown(); clients[i].Deliver() } }\n\
+             func array(clients [3]Local, i int) { clients[i].Deliver() }\n\
+             func mapIndex(m map[string]Local, k string) { m[k].Deliver() }\n\
+             func nested(grid [][]Local, i int, j int) { grid[i][j].Deliver() }\n\
+             func sliceExpr(clients []Local) { clients[1:].Deliver() }\n\
+             func nestedIndex(clients []Local, idx []int) { clients[idx[0]].Deliver() }\n\
+             func field(s Holder, i int) { s.clients[i].Deliver() }\n\
+             func iface(clients []Deliverer, i int) { clients[i].Deliver() }\n\
+             func untyped(clients []interface{}, i int) { clients[i].Deliver() }\n\
+             func empty(clients []Local) { clients[].Deliver() }\n\
+             func sliceOfPointerSlices(clients []*[]Local, i int) { clients[i].Deliver() }\n\
+             func generic(clients []Box[Local], i int) { clients[i].Deliver() }\n\
+             func callBase(i int) { get()[i].Deliver() }\n";
+        let (files, edges) = review_edges(&[("app.go", source)], Language::Go);
+        for caller in [
+            "unknownBase",
+            "shadow",
+            "array",
+            "mapIndex",
+            "nested",
+            "sliceExpr",
+            "nestedIndex",
+            "field",
+            "iface",
+            "untyped",
+            "empty",
+            "sliceOfPointerSlices",
+            "generic",
+            "callBase",
+        ] {
+            for line in [3, 5] {
+                assert!(
+                    !qa_calls(
+                        &files,
+                        &edges,
+                        ("app.go", caller),
+                        ("app.go", "Deliver", line)
+                    ),
+                    "unsupported index form {caller} produced an edge to line {line}: {edges:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receiver_binding_is_lexical_not_name_only() {
+        // Another function's `clients []Other` must not type this function's
+        // untyped `clients`, and an inner scope's typed slice must not leak.
+        let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
+             func elsewhere(clients []Other, i int) { clients[i].Deliver() }\n\
+             func here(i int) { clients := unknown(); clients[i].Deliver() }\n\
+             func inner(i int) { { clients := []Local{}; _ = clients }; clients[i].Deliver() }\n";
+        let (files, edges) = review_edges(&[("app.go", source)], Language::Go);
+        assert!(qa_calls(
+            &files,
+            &edges,
+            ("app.go", "elsewhere"),
+            ("app.go", "Deliver", 5)
+        ));
+        for caller in ["here", "inner"] {
+            for line in [3, 5] {
+                assert!(
+                    !qa_calls(
+                        &files,
+                        &edges,
+                        ("app.go", caller),
+                        ("app.go", "Deliver", line)
+                    ),
+                    "{caller} -> line {line}: {edges:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receiver_gate_is_go_only_and_bracket_balanced() {
+        assert!(is_go_index_receiver("clients[i]"));
+        assert!(!is_go_index_receiver("clients[idx[0]]"));
+        assert!(is_go_index_receiver("items[0]"));
+        assert!(!is_go_index_receiver("clients[]"));
+        assert!(!is_go_index_receiver("clients[1:]"));
+        assert!(!is_go_index_receiver("clients[i][j]"));
+        assert!(!is_go_index_receiver("s.clients[i]"));
+        assert!(!is_go_index_receiver("get()[i]"));
+        assert!(!is_go_index_receiver("m[k]x"));
+        // Other languages keep their behaviour: no inference for `v[0].m()`.
+        let source = "class K { m() {} }\nclass J { m() {} }\nfunction t(v: K[]) { v[0].m(); }\n";
+        let (files, edges) = review_edges(&[("a.ts", source)], Language::TypeScript);
+        assert!(
+            !qa_calls(&files, &edges, ("a.ts", "t"), ("a.ts", "m", 1)),
+            "{edges:#?}"
+        );
     }
 
     #[test]
