@@ -145,6 +145,12 @@ pub fn modularity(graph: &Graph, assignment: &[u32]) -> f64 {
 /// Louvain-style local-moving community detection (single-level; no Leiden
 /// refinement/aggregation phases — see the module note).
 ///
+/// The result depends on node order and on neighbour-list order (the visit
+/// order is a seeded shuffle of node indices, and ties resolve by index), so
+/// a hand-built `graph` in store order is not reproducible. Callers must
+/// build the graph with [`canonical_graph`] (nodes sorted by uid, parallel
+/// edges folded, neighbours sorted) to get stable partitions and ids.
+///
 /// - `resolution` controls community size (typical range 0.5–2.0; 1.0 = standard modularity).
 ///   Non-finite or non-positive values are clamped to 1.0 so a garbage CLI/MCP
 ///   argument degrades to the standard partition instead of a nonsense one.
