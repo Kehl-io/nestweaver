@@ -9467,6 +9467,85 @@ class CallbackController {
     }
 
     #[test]
+    fn ts_parameter_property_is_typed_receiver_and_ordinary_param_is_not() {
+        let path = "src/c.ts";
+        let source = r#"class HeroService { getHeroes() {} }
+class OtherService { getHeroes() {} }
+class C {
+ constructor(private heroService: HeroService) {}
+ run() { this.heroService.getHeroes(); }
+}
+class D {
+ constructor(public readonly heroService: OtherService) {}
+ runD() { this.heroService.getHeroes(); }
+}
+class Plain {
+ constructor(heroService: HeroService) {}
+ runPlain() { this.heroService.getHeroes(); }
+}
+class Untyped {
+ constructor(readonly heroService) {}
+ runUntyped() { this.heroService.getHeroes(); }
+}
+class Shadow {
+ constructor(protected heroService: HeroService) {}
+ runShadow(heroService: OtherService) { this.heroService.getHeroes(); }
+}
+class FieldShadow {
+ heroService: HeroService;
+ runFieldShadow(heroService: OtherService) { this.heroService.getHeroes(); }
+}
+class NonCtor {
+ setup(private heroService: HeroService) {}
+ runNonCtor() { this.heroService.getHeroes(); }
+}
+abstract class Base {
+ constructor(protected readonly heroService: HeroService) {}
+ runBase() { this.heroService.getHeroes(); }
+}
+"#;
+        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
+        let call_edges: Vec<_> = edges
+            .iter()
+            .filter(|e| e.edge_type == EdgeType::Calls && !e.target_uid.starts_with("unresolved:"))
+            .map(|e| (e.source_uid.clone(), e.target_uid.clone()))
+            .collect();
+        let names = [
+            "run",
+            "runD",
+            "runPlain",
+            "runUntyped",
+            "runShadow",
+            "runNonCtor",
+            "runBase",
+            "runFieldShadow",
+        ];
+        let sources: std::collections::BTreeMap<_, _> =
+            names.iter().map(|n| (*n, uid(&files, path, n))).collect();
+        let has = |name: &str| call_edges.iter().any(|(s, _)| *s == sources[name]);
+        assert!(has("run"), "{call_edges:#?}");
+        assert!(has("runD"), "{call_edges:#?}");
+        // Methods of an `abstract class` carry no parent_name today (nw-798
+        // follow-up), so receiver resolution inside one is not asserted here;
+        // the parser test covers the abstract-class Property symbol.
+        // A method-local parameter named like the field behaves exactly as it
+        // does for an explicitly declared field.
+        assert_eq!(has("runShadow"), has("runFieldShadow"), "{call_edges:#?}");
+        assert!(!has("runPlain"), "{call_edges:#?}");
+        assert!(!has("runUntyped"), "{call_edges:#?}");
+        assert!(!has("runNonCtor"), "{call_edges:#?}");
+        // Each class resolves to its own service type, not the sibling's.
+        let target_of = |name: &str| {
+            call_edges
+                .iter()
+                .find(|(s, _)| *s == sources[name])
+                .map(|(_, t)| t.clone())
+                .unwrap()
+        };
+        assert_ne!(target_of("run"), target_of("runD"));
+    }
+
+    #[test]
     fn review4_commonjs_literal_method_does_not_export_same_named_free_function() {
         let path = "src/provider.js";
         let (files, edges) = review_edges(
