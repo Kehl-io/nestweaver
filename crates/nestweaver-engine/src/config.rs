@@ -1394,6 +1394,110 @@ impl InstanceConfig {
         }
         Ok(config)
     }
+
+    /// [`Self::from_file`] followed by [`Self::validate_semantics`]: the one
+    /// load every entry point that must agree on validity (`config validate`,
+    /// daemon start, daemon config reload) shares. Problems are joined with
+    /// `"; "` so each entry point reports the same text.
+    pub fn from_file_validated(path: &std::path::Path) -> Result<Self, anyhow::Error> {
+        let config = Self::from_file(path)?;
+        let problems = config.validate_semantics(path.parent());
+        if problems.is_empty() {
+            Ok(config)
+        } else {
+            Err(anyhow::anyhow!("{}", problems.join("; ")))
+        }
+    }
+
+    /// Semantic rules beyond "it parses", shared by `config validate`, daemon
+    /// start and daemon config reload (nw-838). Not part of
+    /// [`Self::from_toml_str`] on purpose: many readers load configs they do
+    /// not enforce these rules on.
+    ///
+    /// The runtime blends the three retrieval weights as given, without
+    /// normalising them, so the documented rule (non-negative, summing to 1.0)
+    /// is an error; and two `[[repos]]` entries with the same name or URL leave
+    /// every name selector ambiguous. Local repository paths are compared
+    /// after lexical normalisation (`.`/`..` resolved against `config_dir`,
+    /// trailing `/` dropped) so `/evil/` and `/x/../evil` collide; the
+    /// filesystem is never consulted. Remote URLs compare as written.
+    pub fn validate_semantics(&self, config_dir: Option<&std::path::Path>) -> Vec<String> {
+        let mut problems = Vec::new();
+        let embedding = &self.embedding;
+        let weights = [
+            ("weight_ppr", embedding.weight_ppr),
+            ("weight_bm25", embedding.weight_bm25),
+            ("weight_semantic", embedding.weight_semantic),
+        ];
+        for (name, weight) in weights {
+            if !weight.is_finite() || weight < 0.0 {
+                problems.push(format!(
+                    "[embedding] {name} = {weight} must be a non-negative number"
+                ));
+            }
+        }
+        let sum: f64 = weights.iter().map(|(_, weight)| weight).sum();
+        if sum.is_finite() && (sum - 1.0).abs() > 1e-6 {
+            problems.push(format!(
+                "[embedding] weight_ppr + weight_bm25 + weight_semantic = {sum}, but the weights \
+                 must sum to 1.0"
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut urls = std::collections::HashSet::new();
+        for repo in &self.repos {
+            if let Some(name) = repo.name.as_deref()
+                && !names.insert(name.to_lowercase())
+            {
+                problems.push(format!("duplicate [[repos]] name {name:?}"));
+            }
+            let key = normalize_local_repo_path(&repo.url, config_dir)
+                .map_or_else(|| repo.url.clone(), |local| format!("local:{local}"));
+            if !urls.insert(key) {
+                problems.push(format!("duplicate [[repos]] url {:?}", repo.url));
+            }
+        }
+        problems
+    }
+}
+
+/// Lexically normalise a `[[repos]]` url that is a plain local path, for
+/// duplicate detection only. `None` for anything with a scheme (`://`) or an
+/// scp-like `host:path` form, which compare as written. Never touches the
+/// filesystem.
+fn normalize_local_repo_path(url: &str, base: Option<&std::path::Path>) -> Option<String> {
+    use std::path::Component;
+    if url.contains("://") {
+        return None;
+    }
+    if let Some(colon) = url.find(':')
+        && !url[..colon].contains('/')
+    {
+        return None;
+    }
+    let path = std::path::Path::new(url);
+    let joined = match base {
+        Some(base) if !path.is_absolute() => base.join(path),
+        _ => path.to_path_buf(),
+    };
+    let mut out = std::path::PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    Some(out.to_string_lossy().into_owned())
 }
 
 /// Largest instance config read, in bytes. A real config is a few KiB; the
@@ -1403,7 +1507,24 @@ pub const MAX_INSTANCE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 fn read_bounded_config(path: &std::path::Path) -> Result<String, anyhow::Error> {
     use std::io::Read;
-    let file = std::fs::File::open(path)?;
+    // nw-838: opening a FIFO for reading blocks until a writer appears, which
+    // would defeat the size bound below. Open without blocking and judge the
+    // OPENED handle (fstat), so a path swapped for a FIFO between a check and
+    // the open cannot slip through. Symlinks to regular files are followed.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        anyhow::bail!(
+            "{} is not a regular file (FIFO, socket, device or directory); refusing to read it",
+            path.display()
+        );
+    }
     let mut bytes = Vec::new();
     file.take(MAX_INSTANCE_CONFIG_BYTES + 1)
         .read_to_end(&mut bytes)?;
@@ -3146,6 +3267,104 @@ path_deboost = []
     }
 
     /// nw-900: a symlinked instance.toml stays a symlink; its target is updated.
+    /// Run `f` on a thread and fail in seconds instead of hanging if it blocks.
+    fn within_watchdog<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("call blocked: a non-regular config file must be refused without opening it")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// nw-838: a FIFO with no writer used to block `open` forever.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_config_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("instance.toml");
+        make_fifo(&fifo);
+        let error = within_watchdog(move || InstanceConfig::from_file(&fifo).unwrap_err());
+        assert!(error.to_string().contains("regular file"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_config_is_refused_and_symlink_to_regular_file_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = InstanceConfig::from_file(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("regular file"), "{error:#}");
+        let target = dir.path().join("real.toml");
+        let link = dir.path().join("link.toml");
+        std::fs::write(&target, MINIMAL_TOML).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(InstanceConfig::from_file(&link).is_ok());
+    }
+
+    fn semantic_problems(extra: &str, base: Option<&str>) -> Vec<String> {
+        InstanceConfig::from_toml_str(&format!("{MINIMAL_TOML}{extra}"))
+            .unwrap()
+            .validate_semantics(base.map(std::path::Path::new))
+    }
+
+    #[test]
+    fn semantic_validator_checks_weights() {
+        assert!(semantic_problems("", None).is_empty());
+        let sum = semantic_problems(
+            "[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
+            None,
+        );
+        assert!(sum.iter().any(|p| p.contains("must sum to 1.0")), "{sum:?}");
+        let negative = semantic_problems(
+            "[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n",
+            None,
+        );
+        assert!(
+            negative.iter().any(|p| p.contains("non-negative")),
+            "{negative:?}"
+        );
+    }
+
+    #[test]
+    fn semantic_validator_normalises_local_duplicate_paths() {
+        let repos =
+            |a: &str, b: &str| format!("[[repos]]\nurl = \"{a}\"\n[[repos]]\nurl = \"{b}\"\n");
+        for (a, b) in [
+            ("/evil/", "/x/../evil"),
+            ("/evil", "/evil/./"),
+            ("./a/../evil", "evil"),
+            ("/cfg/evil", "evil"),
+        ] {
+            let problems = semantic_problems(&repos(a, b), Some("/cfg"));
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("duplicate [[repos]] url")),
+                "{a} vs {b}: {problems:?}"
+            );
+        }
+        // Distinct local paths, distinct remotes, and remote spellings that
+        // were never folded together stay valid.
+        for (a, b) in [
+            ("/evil", "/other"),
+            ("https://h/a", "https://h/b"),
+            ("https://h/a", "https://h/a.git"),
+            ("git@h:org/a", "git@h:org/b"),
+        ] {
+            let problems = semantic_problems(&repos(a, b), Some("/cfg"));
+            assert!(problems.is_empty(), "{a} vs {b}: {problems:?}");
+        }
+        let same_remote = semantic_problems(&repos("https://h/a", "https://h/a"), None);
+        assert!(!same_remote.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn append_follows_symlinked_config_and_keeps_the_link() {

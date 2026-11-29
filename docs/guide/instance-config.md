@@ -15,8 +15,12 @@ nestweaver config validate nestweaver-instance.toml
 `config validate` parses the file and also checks what parsing alone does not:
 the `[embedding]` retrieval weights must be non-negative and sum to 1.0, and no
 two `[[repos]]` entries may share a `name` (case-insensitive) or a `url`. A
-violation exits 1 (`--json`: `"valid": false`). A config file larger than 4 MiB
-is refused on every route.
+violation exits 1 (`--json`: `"valid": false`). Local repository paths are
+compared after `.`/`..` and trailing slashes are resolved, so `/evil/` and
+`/x/../evil` count as the same `url`. These checks are also enforced at daemon
+start and on config reload, so a config that `config validate` rejects cannot
+start a daemon. A config file larger than 4 MiB, or one that is not a regular
+file (a FIFO, socket, device or directory), is refused on every route.
 
 It contains every required setting and no repository declarations:
 

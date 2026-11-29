@@ -8,7 +8,7 @@ pub(crate) fn run_config(command: ConfigCommands) -> anyhow::Result<(i32, Option
     match command {
         ConfigCommands::Validate { path, json } => {
             let loaded = nestweaver_engine::InstanceConfig::from_file(&path).and_then(|config| {
-                let problems = config_validate_problems(&config);
+                let problems = config_validate_problems(&config, path.parent());
                 if problems.is_empty() {
                     Ok(config)
                 } else {
@@ -52,46 +52,13 @@ pub(crate) fn run_config(command: ConfigCommands) -> anyhow::Result<(i32, Option
     }
 }
 
-/// What `config validate` checks beyond "it parses". The runtime blends the
-/// three retrieval weights as given, without normalising them, so the
-/// documented rule (non-negative, summing to 1.0) is an error here; and two
-/// `[[repos]]` entries with the same name or URL leave every name selector
-/// ambiguous.
-fn config_validate_problems(config: &nestweaver_engine::InstanceConfig) -> Vec<String> {
-    let mut problems = Vec::new();
-    let embedding = &config.embedding;
-    let weights = [
-        ("weight_ppr", embedding.weight_ppr),
-        ("weight_bm25", embedding.weight_bm25),
-        ("weight_semantic", embedding.weight_semantic),
-    ];
-    for (name, weight) in weights {
-        if !weight.is_finite() || weight < 0.0 {
-            problems.push(format!(
-                "[embedding] {name} = {weight} must be a non-negative number"
-            ));
-        }
-    }
-    let sum: f64 = weights.iter().map(|(_, weight)| weight).sum();
-    if sum.is_finite() && (sum - 1.0).abs() > 1e-6 {
-        problems.push(format!(
-            "[embedding] weight_ppr + weight_bm25 + weight_semantic = {sum}, but the weights \
-             must sum to 1.0"
-        ));
-    }
-    let mut names = std::collections::HashSet::new();
-    let mut urls = std::collections::HashSet::new();
-    for repo in &config.repos {
-        if let Some(name) = repo.name.as_deref()
-            && !names.insert(name.to_lowercase())
-        {
-            problems.push(format!("duplicate [[repos]] name {name:?}"));
-        }
-        if !urls.insert(repo.url.as_str()) {
-            problems.push(format!("duplicate [[repos]] url {:?}", repo.url));
-        }
-    }
-    problems
+/// What `config validate` checks beyond "it parses": the engine's shared
+/// semantic validator, which daemon start and reload also apply (nw-838).
+fn config_validate_problems(
+    config: &nestweaver_engine::InstanceConfig,
+    config_dir: Option<&std::path::Path>,
+) -> Vec<String> {
+    config.validate_semantics(config_dir)
 }
 
 /// nw-359 leg (3). Disclose that a daemon-only operation cannot honour a
@@ -527,7 +494,7 @@ credential_method = "ssh"
     fn problems(extra: &str) -> Vec<String> {
         let config =
             nestweaver_engine::InstanceConfig::from_toml_str(&format!("{BASE}{extra}")).unwrap();
-        config_validate_problems(&config)
+        config_validate_problems(&config, Some(std::path::Path::new("/cfg")))
     }
 
     /// QA: `config validate` accepted weights that do not sum to 1.0,
@@ -554,6 +521,11 @@ credential_method = "ssh"
             dup.iter().any(|p| p.contains("duplicate [[repos]] name")),
             "{dup:?}"
         );
+        let alias = problems("[[repos]]\nurl = \"/evil/\"\n[[repos]]\nurl = \"/x/../evil\"\n");
+        assert!(
+            alias.iter().any(|p| p.contains("duplicate [[repos]] url")),
+            "{alias:?}"
+        );
     }
 
     /// QA: `config validate /dev/zero` read without bound.
@@ -562,6 +534,10 @@ credential_method = "ssh"
     fn an_endless_config_file_is_refused_promptly() {
         let error = nestweaver_engine::InstanceConfig::from_file(std::path::Path::new("/dev/zero"))
             .unwrap_err();
-        assert!(error.to_string().contains("larger than"), "{error:#}");
+        // nw-838: a device is refused by type, before any read.
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:#}"
+        );
     }
 }

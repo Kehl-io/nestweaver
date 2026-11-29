@@ -2695,7 +2695,7 @@ fn load_daemon_instance_config(
 )> {
     match config_path {
         None => Ok((None, EffectiveConfigProvenance::CompiledDefaults)),
-        Some(path) => match nestweaver_engine::InstanceConfig::from_file(path) {
+        Some(path) => match nestweaver_engine::InstanceConfig::from_file_validated(path) {
             Ok(config) => {
                 let provenance = configured_provenance(path)?;
                 tracing::info!(
@@ -2735,9 +2735,12 @@ fn current_repo_eligibility_config(
     match &state.effective_config {
         EffectiveConfigProvenance::CompiledDefaults => Ok(state.instance_cfg.clone()),
         EffectiveConfigProvenance::Configured(path) => {
-            let config = nestweaver_engine::InstanceConfig::from_file(path).with_context(|| {
-                format!("reload repository eligibility from {}", path.display())
-            })?;
+            // nw-838: the same semantic validation as start and `config
+            // validate`; a rejected reload leaves the running config in place.
+            let config = nestweaver_engine::InstanceConfig::from_file_validated(path)
+                .with_context(|| {
+                    format!("reload repository eligibility from {}", path.display())
+                })?;
             // Invalid patterns must fail before watcher registration can replace
             // a healthy incumbent, rather than failing in the spawned worker.
             for repo in &config.repos {
@@ -31186,6 +31189,76 @@ credential_method = "gh"
             message.contains("explicitly supplied config must be honored"),
             "{message}"
         );
+    }
+
+    const BAD_WEIGHTS: &str =
+        "\n[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n";
+
+    /// nw-838: daemon start applies the same semantic validation as
+    /// `config validate`, so weights that validate rejects cannot start it.
+    #[test]
+    fn load_daemon_instance_config_refuses_what_config_validate_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("instance.toml");
+        write_provenance_test_config(&config_path, dir.path());
+        assert!(load_daemon_instance_config(Some(&config_path), false).is_ok());
+
+        let mut text = std::fs::read_to_string(&config_path).unwrap();
+        text.push_str(BAD_WEIGHTS);
+        std::fs::write(&config_path, text).unwrap();
+        let error = load_daemon_instance_config(Some(&config_path), false).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("must sum to 1.0"), "{message}");
+        assert!(message.contains("--config"), "{message}");
+    }
+
+    /// nw-838: a reload that now fails semantic validation is rejected and the
+    /// running daemon keeps its startup config.
+    #[test]
+    fn eligibility_reload_rejects_semantically_invalid_config_and_keeps_serving() {
+        let Ok(mut state) = Arc::try_unwrap(test_state_with_writer()) else {
+            panic!("the test state has one owner");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("instance.toml");
+        write_provenance_test_config(&config_path, dir.path());
+        let (config, provenance) = load_daemon_instance_config(Some(&config_path), false).unwrap();
+        state.instance_cfg = config;
+        state.effective_config = provenance;
+        assert!(current_repo_eligibility_config(&state).unwrap().is_some());
+
+        let mut text = std::fs::read_to_string(&config_path).unwrap();
+        text.push_str(BAD_WEIGHTS);
+        std::fs::write(&config_path, text).unwrap();
+        let error = current_repo_eligibility_config(&state).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("must sum to 1.0"),
+            "{error:#}"
+        );
+        assert_eq!(
+            state.instance_cfg.as_ref().unwrap().instance_id,
+            "provenance-test",
+            "the running config is untouched"
+        );
+    }
+
+    /// nw-838: a FIFO given as --config is refused without blocking.
+    #[cfg(unix)]
+    #[test]
+    fn load_daemon_instance_config_refuses_a_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("instance.toml");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_daemon_instance_config(Some(&fifo), false).map(|_| ()));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("daemon config load blocked on a FIFO");
+        assert!(format!("{:#}", result.unwrap_err()).contains("regular file"));
     }
 
     /// nw-483: build a `test_state_with_writer()` state whose `instance_cfg`
