@@ -259,11 +259,16 @@ pub fn resolve_references_with_file_languages(
     let extends_map: std::collections::HashMap<String, Vec<String>> = {
         let mut map: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for ((_, _, references), sorted_syms) in files.iter().zip(sorted_symbols_per_file.iter()) {
+        for ((file, _, references), sorted_syms) in files.iter().zip(sorted_symbols_per_file.iter())
+        {
             for reference in references {
                 if reference.kind == ReferenceKind::Extends
-                    && let Some(sym) =
-                        find_enclosing_symbol(sorted_syms, reference.start_line).symbol()
+                    && let Some(sym) = find_enclosing_symbol_for(
+                        sorted_syms,
+                        reference.start_line,
+                        language_for(file),
+                    )
+                    .symbol()
                     // nw-330: `Extension` belongs here. A Rust `impl Trait
                     // for Type` block IS the symbol that encloses the `Extends`
                     // reference to the trait, and it used to be
@@ -554,7 +559,9 @@ pub fn resolve_references_with_file_languages(
             .iter()
             .filter(|reference| reference.kind == ReferenceKind::Import)
         {
-            let Some(source) = find_enclosing_symbol(sorted, reference.start_line).symbol() else {
+            let Some(source) =
+                find_enclosing_symbol_for(sorted, reference.start_line, Language::Rust).symbol()
+            else {
                 continue;
             };
             let Some(name) = reference.name.rsplit("::").next() else {
@@ -756,7 +763,7 @@ fn resolve_single_reference(
             .copied()
             .filter(|s| edge_type == EdgeType::Calls && s.is_module_owner())
     };
-    let source_sym = match find_enclosing_symbol(sorted_syms, reference.start_line) {
+    let source_sym = match find_enclosing_symbol_for(sorted_syms, reference.start_line, language) {
         Enclosing::Exact(s) => s,
         Enclosing::Degenerate(s) => module_owner().unwrap_or(s),
         Enclosing::ModuleScope => module_owner()?,
@@ -1976,6 +1983,10 @@ fn resolve_single_reference(
             .iter()
             .filter(|(candidate_file, _)| {
                 *candidate_file != file_path
+                    && nestweaver_parser::detect_language(std::path::Path::new(candidate_file))
+                        .is_some_and(|candidate_language| {
+                            languages_compatible(language, candidate_language)
+                        })
                     && if matches!(language, Language::Kotlin | Language::Java) {
                         graph.jvm_same_package(file_path, candidate_file)
                     } else {
@@ -4007,7 +4018,7 @@ fn name_is_locally_bound(
             },
         );
     }
-    let enclosing = match find_enclosing_symbol(sorted_syms, reference.start_line) {
+    let enclosing = match find_enclosing_symbol_for(sorted_syms, reference.start_line, language) {
         Enclosing::Exact(symbol) | Enclosing::Degenerate(symbol) => symbol,
         Enclosing::ModuleScope => return false,
     };
@@ -4477,32 +4488,80 @@ fn is_bodiless_module(symbol: &RawSymbol) -> bool {
 }
 
 /// nw-113: the symbol whose body scopes a binding declared on `line`, or
-/// `None` for module scope. Only an exact span scopes. JS/TS/Python/PHP spans
-/// are exact (the languages that mint a `<module>` owner), so a degenerate
-/// guess there is module-level code: it reads as module scope, mirroring how
-/// `resolve_single_reference` maps a degenerate call source to the owner. In
-/// other languages the guess stands, matching the source it is compared to.
+/// `None` for module scope. Only an exact span scopes, except in the regex
+/// scanner languages that can emit zero-height spans (nw-963), where the
+/// degenerate guess stands, matching the source it is compared to.
 fn scoping_owner<'a>(
     sorted_syms: &'a [&'a RawSymbol],
     line: u32,
     language: Language,
 ) -> Option<&'a RawSymbol> {
-    match find_enclosing_symbol(sorted_syms, line) {
+    match find_enclosing_symbol_for(sorted_syms, line, language) {
         Enclosing::Exact(symbol) => Some(symbol),
-        Enclosing::Degenerate(_) if has_exact_spans(language) => None,
-        Enclosing::Degenerate(symbol) => Some(symbol),
-        Enclosing::ModuleScope => None,
+        Enclosing::Degenerate(symbol) if degenerate_spans_possible(language) => Some(symbol),
+        Enclosing::Degenerate(_) | Enclosing::ModuleScope => None,
     }
 }
 
-/// The languages whose code-bearing spans always cover their bodies, so a
-/// line outside every span is module-level code (and may get a `<module>`
-/// owner).
-fn has_exact_spans(language: Language) -> bool {
+/// nw-963: the languages whose code-bearing spans can still be zero-height
+/// for a multi-line body. These are the regex scanners (Svelte/Vue/Astro
+/// script blocks, COBOL paragraphs). Every other language gets exact
+/// tree-sitter spans, so a line outside every span is module-level code, not
+/// the tail of the nearest preceding one-line symbol. The
+/// `degenerate_span_allowlist_matches_fixture_audit` test keeps this list
+/// honest against `testdata/<lang>/simple.*`.
+fn degenerate_spans_possible(language: Language) -> bool {
     matches!(
         language,
-        Language::JavaScript | Language::TypeScript | Language::Python | Language::Php
+        Language::Svelte | Language::Vue | Language::Astro | Language::Cobol
     )
+}
+
+/// `find_enclosing_symbol`, but a `Degenerate` guess is only kept for the
+/// languages whose spans can really be degenerate; elsewhere it is module
+/// scope (nw-963). JS/TS/Python/PHP (the `<module>`-owner languages) keep
+/// their long-standing handling: `resolve_single_reference` maps a call's
+/// degenerate guess to the owner, and non-call references keep the guess
+/// (pinned by `module_level_uses_and_accesses_keep_the_degenerate_guess`).
+fn find_enclosing_symbol_for<'a>(
+    symbols: &'a [&'a RawSymbol],
+    ref_line: u32,
+    language: Language,
+) -> Enclosing<'a> {
+    match find_enclosing_symbol(symbols, ref_line) {
+        Enclosing::Degenerate(_)
+            if !degenerate_spans_possible(language)
+                && !matches!(
+                    language,
+                    Language::JavaScript | Language::TypeScript | Language::Python | Language::Php
+                ) =>
+        {
+            Enclosing::ModuleScope
+        }
+        other => other,
+    }
+}
+
+/// nw-963: whether a bare same-directory name may bind across these two
+/// languages. Families that legitimately share symbols: the web trio plus
+/// JS/TS, C/C++/Objective-C headers, and the JVM languages. Everything else
+/// only binds to itself.
+pub(crate) fn languages_compatible(a: Language, b: Language) -> bool {
+    fn family(language: Language) -> Language {
+        match language {
+            Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro => Language::JavaScript,
+            Language::C | Language::Cpp | Language::ObjectiveC => Language::Cpp,
+            Language::Java | Language::Kotlin | Language::Scala | Language::Groovy => {
+                Language::Java
+            }
+            other => other,
+        }
+    }
+    family(a) == family(b)
 }
 
 /// Find the enclosing symbol: the innermost symbol whose span contains the
@@ -4928,6 +4987,114 @@ mod tests {
                 .any(|e| e.edge_type == EdgeType::Calls && e.target_uid == expected),
             "database.connect() should still resolve to database.js"
         );
+    }
+
+    /// nw-963: resolved CALLS edges (target not `unresolved:`).
+    fn resolved_calls(edges: &[ResolvedEdge]) -> Vec<&ResolvedEdge> {
+        edges
+            .iter()
+            .filter(|e| e.edge_type == EdgeType::Calls && !e.target_uid.starts_with("unresolved:"))
+            .collect()
+    }
+
+    /// One bare call from `caller_file` to a same-directory `callee_file`
+    /// declaring `helper`, resolved with `language` as the source language.
+    fn same_dir_bare_call(
+        caller_file: &str,
+        callee_file: &str,
+        language: Language,
+    ) -> Vec<ResolvedEdge> {
+        let mut caller = make_symbol("caller", 10);
+        caller.end_line = 40;
+        let files = vec![
+            (
+                caller_file.to_string(),
+                vec![caller],
+                vec![make_ref("helper", ReferenceKind::Call, 20)],
+            ),
+            (
+                callee_file.to_string(),
+                vec![make_symbol("helper", 3)],
+                vec![],
+            ),
+        ];
+        resolve_references(&files, language, "repo:test:abc")
+    }
+
+    /// nw-963: a bare call never binds a same-directory symbol in a file of an
+    /// incompatible language family.
+    #[test]
+    fn same_package_fallback_rejects_incompatible_language_families() {
+        for (caller, callee, language) in [
+            ("src/a.py", "src/b.js", Language::Python),
+            ("src/a.js", "src/b.py", Language::JavaScript),
+            ("src/a.rs", "src/b.go", Language::Rust),
+            ("src/a.rb", "src/b.py", Language::Ruby),
+            ("src/a.go", "src/b.unknown", Language::Go),
+        ] {
+            let edges = same_dir_bare_call(caller, callee, language);
+            assert!(
+                resolved_calls(&edges).is_empty(),
+                "{caller} -> {callee} must stay unresolved: {edges:?}"
+            );
+        }
+    }
+
+    /// nw-963: families that legitimately share symbols still bind.
+    #[test]
+    fn same_package_fallback_keeps_compatible_language_families() {
+        for (caller, callee, language) in [
+            ("src/a.ts", "src/b.js", Language::TypeScript),
+            ("src/a.vue", "src/b.ts", Language::Vue),
+            ("src/a.svelte", "src/b.js", Language::Svelte),
+            ("src/a.js", "src/b.vue", Language::JavaScript),
+            ("src/a.c", "src/b.cpp", Language::Cpp),
+            ("src/a.cpp", "src/b.h", Language::Cpp),
+            ("src/a.kt", "src/b.java", Language::Kotlin),
+            ("src/a.java", "src/b.kt", Language::Java),
+            ("src/a.py", "src/b.py", Language::Python),
+        ] {
+            let edges = same_dir_bare_call(caller, callee, language);
+            let calls = resolved_calls(&edges);
+            assert_eq!(
+                calls.len(),
+                1,
+                "{caller} -> {callee} must resolve: {edges:?}"
+            );
+            assert_eq!(
+                calls[0].evidence.first().map(|e| e.kind.as_str()),
+                Some("same_package"),
+                "{caller} -> {callee}: {edges:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn language_family_table_is_symmetric_and_closed() {
+        use Language::*;
+        let families: [&[Language]; 3] = [
+            &[JavaScript, TypeScript, Vue, Svelte, Astro],
+            &[C, Cpp, ObjectiveC],
+            &[Java, Kotlin, Scala, Groovy],
+        ];
+        for family in families {
+            for a in family {
+                for b in family {
+                    assert!(languages_compatible(*a, *b), "{a:?} ~ {b:?}");
+                }
+            }
+        }
+        for (a, b) in [
+            (Python, JavaScript),
+            (Go, Rust),
+            (Java, Cpp),
+            (Php, JavaScript),
+            (Bash, Python),
+        ] {
+            assert!(!languages_compatible(a, b), "{a:?} !~ {b:?}");
+            assert!(!languages_compatible(b, a), "{b:?} !~ {a:?}");
+        }
+        assert!(languages_compatible(Python, Python));
     }
 
     /// nw-327 / nw-308: the nw-150 receiver gate was applied to the
@@ -6534,6 +6701,240 @@ mod tests {
         );
     }
 
+    /// A one-line function followed, after a blank line, by a top-level call.
+    fn one_line_fn_then_top_level_call(
+        file: &str,
+        language: Language,
+        functions: &[(&str, u32)],
+        call: (&str, u32),
+    ) -> Vec<ResolvedEdge> {
+        let symbols = functions
+            .iter()
+            .map(|(name, line)| {
+                let mut sym = make_symbol(name, *line);
+                sym.end_line = *line;
+                sym
+            })
+            .collect();
+        let files = vec![(
+            file.to_string(),
+            symbols,
+            vec![make_ref(call.0, ReferenceKind::Call, call.1)],
+        )];
+        resolve_references(&files, language, "repo:test:abc")
+    }
+
+    /// nw-963: `ga(){ gb; }` / `gb(){ echo y; }` / blank / top-level `ga`.
+    /// The later top-level call belongs to no function: no gb -> ga edge and
+    /// so no ga <-> gb cycle.
+    #[test]
+    fn bash_top_level_call_after_one_line_functions_gets_no_function_source() {
+        let mut ga = make_symbol("ga", 1);
+        ga.end_line = 1;
+        let mut gb = make_symbol("gb", 2);
+        gb.end_line = 2;
+        let files = vec![(
+            "scripts/run.sh".to_string(),
+            vec![ga, gb],
+            vec![
+                make_ref("gb", ReferenceKind::Call, 1),
+                make_ref("ga", ReferenceKind::Call, 4),
+            ],
+        )];
+        let edges = resolve_references(&files, Language::Bash, "repo:test:abc");
+        let ga_uid = symbol_uid("repo:test:abc", "scripts/run.sh", "ga", 1);
+        let gb_uid = symbol_uid("repo:test:abc", "scripts/run.sh", "gb", 2);
+        assert!(
+            !edges
+                .iter()
+                .any(|e| e.source_uid == gb_uid && e.target_uid == ga_uid),
+            "top-level `ga` must not be attributed to gb: {edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.source_uid == ga_uid && e.target_uid == gb_uid),
+            "the same-line call inside ga still resolves: {edges:?}"
+        );
+    }
+
+    /// nw-963: `fa(){..} fb(){..}` then top-level `fa` must not become a
+    /// fa -> fa self edge.
+    #[test]
+    fn bash_top_level_call_after_one_line_functions_makes_no_self_edge() {
+        let edges = one_line_fn_then_top_level_call(
+            "scripts/run.sh",
+            Language::Bash,
+            &[("fa", 1), ("fb", 3)],
+            ("fa", 6),
+        );
+        assert!(
+            resolved_calls(&edges).is_empty(),
+            "no edge expected for a top-level call: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn go_lua_rust_one_line_function_does_not_own_later_top_level_calls() {
+        for (file, language) in [
+            ("main.go", Language::Go),
+            ("init.lua", Language::Lua),
+            ("src/lib.rs", Language::Rust),
+            ("lib/app.rb", Language::Ruby),
+            ("src/App.java", Language::Java),
+        ] {
+            let edges = one_line_fn_then_top_level_call(
+                file,
+                language,
+                &[("tiny", 1), ("other", 3)],
+                ("tiny", 9),
+            );
+            assert!(
+                resolved_calls(&edges).is_empty(),
+                "{file}: later top-level call must have no function source: {edges:?}"
+            );
+        }
+    }
+
+    /// nw-963 control: JS/TS/Python/PHP still attribute a top-level call after
+    /// a one-line function to the `<module>` owner.
+    #[test]
+    fn module_owner_still_owns_top_level_call_after_one_line_function() {
+        for (file, language) in [
+            ("src/a.js", Language::JavaScript),
+            ("src/a.ts", Language::TypeScript),
+            ("src/a.py", Language::Python),
+            ("src/a.php", Language::Php),
+        ] {
+            let mut owner = make_symbol("<module>", 1);
+            owner.kind = SymbolKind::Module;
+            owner.end_line = 1;
+            owner.entry_point_kind = Some(nestweaver_schema::EntryPointKind::ModuleInit);
+            assert!(owner.is_module_owner(), "fixture must be a module owner");
+            let mut tiny = make_symbol("tiny", 2);
+            tiny.end_line = 2;
+            let files = vec![(
+                file.to_string(),
+                vec![owner, tiny],
+                vec![make_ref("tiny", ReferenceKind::Call, 6)],
+            )];
+            let edges = resolve_references(&files, language, "repo:test:abc");
+            let calls = resolved_calls(&edges);
+            assert_eq!(calls.len(), 1, "{file}: {edges:?}");
+            assert_eq!(
+                calls[0].source_uid,
+                symbol_uid("repo:test:abc", file, "<module>", 1),
+                "{file}: source must be the module owner"
+            );
+        }
+    }
+
+    /// nw-963: the regex-scanner languages keep the degenerate guess.
+    #[test]
+    fn degenerate_span_languages_keep_their_call_edge() {
+        for (file, language) in [
+            ("src/App.svelte", Language::Svelte),
+            ("src/App.vue", Language::Vue),
+            ("src/App.astro", Language::Astro),
+            ("src/PROG.cbl", Language::Cobol),
+        ] {
+            let edges = one_line_fn_then_top_level_call(
+                file,
+                language,
+                &[("helper", 1), ("caller", 10)],
+                ("helper", 12),
+            );
+            let calls = resolved_calls(&edges);
+            assert_eq!(calls.len(), 1, "{file}: {edges:?}");
+            assert!(calls[0].source_uid.ends_with(":10"), "{file}: {edges:?}");
+        }
+    }
+
+    /// nw-963 audit: outside `degenerate_spans_possible`, no fixture emits a
+    /// code-bearing zero-height symbol whose source line opens a block.
+    /// Permanent guard: a language that starts doing so must be allowlisted
+    /// (and its degenerate guess kept) deliberately.
+    #[test]
+    fn degenerate_span_allowlist_matches_fixture_audit() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let mut offenders = Vec::new();
+        let mut audited = 0;
+        let mut dirs: Vec<_> = std::fs::read_dir(&root)
+            .expect("testdata dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let Some(fixture) = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.file_stem().and_then(|stem| stem.to_str()) == Some("simple"))
+            else {
+                continue;
+            };
+            let Some(language) = nestweaver_parser::detect_language(&fixture) else {
+                continue;
+            };
+            if degenerate_spans_possible(language) {
+                continue;
+            }
+            let Ok(source) = std::fs::read_to_string(&fixture) else {
+                continue;
+            };
+            let parsed = nestweaver_parser::parse_source(&fixture, &source)
+                .unwrap_or_else(|error| panic!("parse {}: {error}", fixture.display()));
+            audited += 1;
+            let lines: Vec<&str> = source.lines().collect();
+            for symbol in &parsed.symbols {
+                // Callable bodies only: a stray zero-height type symbol (the C
+                // `struct S*` parameter type) opens no body.
+                if symbol.end_line > symbol.start_line
+                    || !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+                {
+                    continue;
+                }
+                let text = lines
+                    .get((symbol.start_line as usize).saturating_sub(1))
+                    .copied()
+                    .unwrap_or("");
+                let opens = |open: char, close: char| {
+                    text.matches(open).count() > text.matches(close).count()
+                };
+                let words: Vec<&str> = text
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .collect();
+                if opens('{', '}')
+                    || opens('(', ')')
+                    || words.contains(&"do")
+                    || words.contains(&"then")
+                    || text.trim_end().ends_with(':')
+                {
+                    offenders.push(format!(
+                        "{language:?} {:?} {}:{} {} `{}`",
+                        symbol.kind,
+                        fixture.display(),
+                        symbol.start_line,
+                        symbol.name,
+                        text.trim()
+                    ));
+                }
+            }
+        }
+        assert!(
+            audited > 10,
+            "fixture audit saw too few languages: {audited}"
+        );
+        assert!(
+            offenders.is_empty(),
+            "languages emitting zero-height spans for block bodies must join \
+             degenerate_spans_possible: {offenders:#?}"
+        );
+    }
+
     #[test]
     fn python_module_level_call_after_last_def_gets_no_edge() {
         // def main(): ...        lines 1-2
@@ -7444,12 +7845,12 @@ mod tests {
 
         let files = vec![
             (
-                "src/store.rs".to_string(),
+                "src/store.ts".to_string(),
                 vec![store_class, store_query],
                 vec![],
             ),
             (
-                "src/service.rs".to_string(),
+                "src/service.ts".to_string(),
                 vec![service_class, handle_method],
                 vec![chained_call],
             ),
@@ -7481,7 +7882,7 @@ mod tests {
                 },
             ),
         ]);
-        type_envs.insert("src/service.rs".to_string(), env);
+        type_envs.insert("src/service.ts".to_string(), env);
 
         let edges = resolve_references_with_context(
             &files,
@@ -7499,7 +7900,7 @@ mod tests {
         assert_eq!(call_edges.len(), 1, "should have exactly one call edge");
 
         let edge = &call_edges[0];
-        let expected_target = symbol_uid("repo:test:abc", "src/store.rs", "query", 5);
+        let expected_target = symbol_uid("repo:test:abc", "src/store.ts", "query", 5);
         assert_eq!(
             edge.target_uid, expected_target,
             "self.store.query() should resolve to Store::query in store.rs"
@@ -12393,11 +12794,11 @@ export function readIt() { return value(); }
         );
     }
 
-    /// Languages outside the owner gate keep the degenerate guess unchanged:
-    /// no `<module>` symbol, and a Lua one-line function still owns the
+    /// Languages outside the owner gate have exact tree-sitter spans (nw-963):
+    /// no `<module>` symbol, and a Lua one-line function no longer owns the
     /// module-level calls after it.
     #[test]
-    fn languages_without_an_owner_keep_the_degenerate_guess() {
+    fn languages_without_an_owner_do_not_guess_a_one_line_function_source() {
         let lua = (
             "boot.lua",
             "local function helper() return 1 end\nprint('x')\nhelper()\n",
@@ -12409,12 +12810,9 @@ export function readIt() { return value(); }
                 .iter()
                 .any(|s| s.name == nestweaver_schema::MODULE_OWNER_NAME)
         );
-        let helper = uid(&files, "boot.lua", "helper");
-        let mut expected = vec![helper.clone(), "unresolved:print".to_string()];
-        expected.sort();
         assert_eq!(
             call_targets(&files, &edges, "boot.lua", "helper"),
-            expected,
+            Vec::<String>::new(),
             "{edges:#?}"
         );
 
