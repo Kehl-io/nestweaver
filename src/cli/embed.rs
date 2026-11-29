@@ -36,6 +36,24 @@ pub(crate) fn render_daemon_embed_outcome(
         );
         return (lines, EXIT_SUCCESS);
     }
+    // nw-488: a repair-only response (no pass counters) from a daemon that
+    // loaded the model through its main-loop reload channel. The daemon only
+    // returns this after the load succeeded; failures arrive as errors.
+    let ran_no_pass = resp.succeeded == 0
+        && resp.failed == 0
+        && resp.rejected == 0
+        && resp.scoped == 0
+        && resp.eligible == 0
+        && resp.skipped == 0
+        && !resp.model_seeded;
+    if resp.identity_repaired && ran_no_pass {
+        lines.push(
+            "The embedding model is loaded. Run `nestweaver embed --force` to regenerate \
+             embeddings."
+                .to_string(),
+        );
+        return (lines, EXIT_SUCCESS);
+    }
     if resp.rejected > 0 {
         lines.push(format!(
             "Error: {} embedding(s) rejected by the embedding guards \

@@ -12385,12 +12385,78 @@ impl NestWeaverDaemon for DaemonService {
                                     })
                             })
                             .await?;
-                        return Ok(Response::new(EmbedResponse {
-                            identity_repaired: true,
-                            restart_required: true,
-                            discarded_embeddings: discarded,
-                            ..EmbedResponse::default()
-                        }));
+                        // nw-488: the reset is committed and the write gate is
+                        // released (`run_unary_mutation` returned). Hand the model
+                        // load to the main loop through the same reload channel
+                        // the seeding branch uses. The reload servicer coalesces
+                        // requests and skips the load when the runtime is already
+                        // ready, so a repair-triggered reload racing a config
+                        // reload is idempotent. No lock is held across these
+                        // awaits and the handler never loads the model itself.
+                        let mut shutdown_sub = self.state.shutdown_tx.subscribe();
+                        let repaired = format!(
+                            "the embedding identity was repaired ({discarded} embedding(s) discarded)"
+                        );
+                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                        let sent = tokio::select! {
+                            sent = self
+                                .state
+                                .embedding_reload_tx
+                                .send(EmbeddingReloadRequest { reply: reply_tx }) => Some(sent.is_ok()),
+                            _ = shutdown_sub.changed() => None,
+                        };
+                        match sent {
+                            Some(true) => {}
+                            Some(false) => {
+                                return Err(Status::unavailable(format!(
+                                    "{repaired}, but the daemon reload channel is closed so the \
+                                     model was not loaded; restart the daemon to load the \
+                                     configured embedding model"
+                                )));
+                            }
+                            None => {
+                                return Err(Status::unavailable(format!(
+                                    "{repaired}, but the daemon is shutting down so the model was \
+                                     not loaded; restart the daemon to load the configured \
+                                     embedding model"
+                                )));
+                            }
+                        }
+                        let reload_outcome = tokio::select! {
+                            result = reply_rx => result,
+                            _ = shutdown_sub.changed() => {
+                                return Err(Status::unavailable(format!(
+                                    "{repaired}; a model reload was requested but the daemon is \
+                                     shutting down, so the result is unknown; restart the daemon \
+                                     to load the configured embedding model"
+                                )));
+                            }
+                        };
+                        return match reload_outcome {
+                            Ok(EmbeddingReloadOutcome::Loaded(_)) => {
+                                Ok(Response::new(EmbedResponse {
+                                    identity_repaired: true,
+                                    restart_required: false,
+                                    discarded_embeddings: discarded,
+                                    ..EmbedResponse::default()
+                                }))
+                            }
+                            Ok(EmbeddingReloadOutcome::Unavailable(reload_status)) => {
+                                Err(Status::failed_precondition(format!(
+                                    "{repaired}, but loading the embedding model failed: {}. \
+                                     If the model is not cached, run `nestweaver embed` to \
+                                     download it",
+                                    reload_status.error
+                                )))
+                            }
+                            Ok(EmbeddingReloadOutcome::ShuttingDown) | Err(_) => {
+                                Err(Status::unavailable(format!(
+                                    "{repaired}, but the daemon is shutting down so the model was \
+                                     not loaded; restart the daemon to load the configured \
+                                     embedding model"
+                                )))
+                            }
+                        };
                     }
                     None => {
                         // nw-484: recover in ONE command. `nestweaver embed`
@@ -32540,9 +32606,15 @@ external_model = "external-model"
         );
     }
 
+    /// Build a degraded-identity state (unreadable embedding metadata, one
+    /// stored vector) with a live reload-channel receiver.
     #[cfg(feature = "embed")]
-    #[tokio::test]
-    async fn explicit_daemon_identity_repair_discards_unverified_space() {
+    fn degraded_identity_state() -> (
+        Arc<DaemonState>,
+        Arc<GraphStore>,
+        std::path::PathBuf,
+        tokio::sync::mpsc::Receiver<EmbeddingReloadRequest>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("malformed-embedding.lbug");
         let store = GraphStore::open_or_create(&db_path).unwrap();
@@ -32560,12 +32632,18 @@ external_model = "external-model"
         let degraded = Arc::new(GraphStore::open(&db_path).unwrap());
         assert!(degraded.embedding_identity_error().is_some());
 
-        let mut state = test_state_with_writer();
+        let (mut state, rx) = test_state_with_writer_generation(None);
         let state_mut = Arc::get_mut(&mut state).expect("test state must be uniquely owned");
         state_mut.store = Arc::clone(&degraded);
         state_mut.selected_db_path = db_path.clone();
         state_mut.db_path = db_path;
-        let service = DaemonService::new(state);
+        // Keep the temp dir alive for the duration of the test process.
+        std::mem::forget(dir);
+        (state, degraded, embedding_path, rx)
+    }
+
+    #[cfg(feature = "embed")]
+    fn identity_repair_request() -> Request<EmbedRequest> {
         let mut request = Request::new(EmbedRequest {
             scope: "all".to_string(),
             force: true,
@@ -32573,15 +32651,114 @@ external_model = "external-model"
             repair_identity: true,
         });
         request.extensions_mut().insert(crate::auth::IsAdmin(true));
+        request
+    }
 
-        let response = service.embed(request).await.unwrap().into_inner();
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn explicit_daemon_identity_repair_discards_unverified_space() {
+        let (state, degraded, embedding_path, rx) = degraded_identity_state();
+        let loader_calls = Arc::new(AtomicU32::new(0));
+        let servicer =
+            spawn_fake_reload_servicer(Arc::clone(&state), rx, Arc::clone(&loader_calls));
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let response = service
+            .embed(identity_repair_request())
+            .await
+            .unwrap()
+            .into_inner();
         assert!(response.identity_repaired);
-        assert!(response.restart_required);
+        assert!(
+            !response.restart_required,
+            "the main-loop reload replaces the restart advice"
+        );
         assert_eq!(response.discarded_embeddings, 1);
         assert_eq!(degraded.embedding_identity_error(), None);
         assert_eq!(degraded.get_embedding_pipeline().unwrap(), None);
         assert_eq!(degraded.embedding_count(), 0);
         assert!(!embedding_path.exists());
+        assert_eq!(loader_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.embedding_runtime.status().state, "ready");
+        assert!(state.write_gate.holder_snapshot().is_none());
+        servicer.abort();
+    }
+
+    /// The reload servicer reports a failed load: the identity stays repaired
+    /// but the RPC must say the load failed, never ready, never restart.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_reports_reload_failure() {
+        let (state, degraded, _path, mut rx) = degraded_identity_state();
+        let servicer_state = Arc::clone(&state);
+        let servicer = tokio::spawn(async move {
+            let mut shutdown = servicer_state.shutdown_tx.subscribe();
+            while let Some(first) = rx.recv().await {
+                let failing_state = Arc::clone(&servicer_state);
+                let load = async move {
+                    let mut status = failing_state.embedding_runtime.status();
+                    status.state = "failed".to_string();
+                    status.error = "model files are missing".to_string();
+                    failing_state.embedding_runtime.publish_unavailable(status);
+                    Err(EmbeddingLoadFailure::default())
+                };
+                service_embedding_reloads(&servicer_state, first, &mut rx, &mut shutdown, load)
+                    .await;
+            }
+        });
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a failed load must not be reported as success");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("identity was repaired"));
+        assert!(status.message().contains("model files are missing"));
+        assert_eq!(degraded.embedding_identity_error(), None);
+        assert_ne!(state.embedding_runtime.status().state, "ready");
+        servicer.abort();
+    }
+
+    /// Receiver dropped: the channel is closed, so the response must be an
+    /// error that still tells the operator to restart, never an Ok.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_with_closed_reload_channel_is_unavailable() {
+        let (state, degraded, _path, rx) = degraded_identity_state();
+        drop(rx);
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a closed reload channel must not report success");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.message().contains("identity was repaired"));
+        assert!(status.message().contains("restart the daemon"));
+        assert_eq!(degraded.embedding_identity_error(), None);
+        assert_ne!(state.embedding_runtime.status().state, "ready");
+    }
+
+    /// Shutdown drain: the repair is refused before touching the store.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_after_shutdown_started_is_refused() {
+        let (state, degraded, _path, rx) = degraded_identity_state();
+        let loader_calls = Arc::new(AtomicU32::new(0));
+        let servicer =
+            spawn_fake_reload_servicer(Arc::clone(&state), rx, Arc::clone(&loader_calls));
+        state.shutdown_started.store(true, Ordering::SeqCst);
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a repair during shutdown drain must be refused");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(loader_calls.load(Ordering::Relaxed), 0);
+        assert!(degraded.embedding_identity_error().is_some());
+        servicer.abort();
     }
 
     #[tokio::test]

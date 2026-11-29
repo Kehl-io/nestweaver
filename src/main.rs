@@ -34994,11 +34994,8 @@ mod render_daemon_embed_outcome_tests {
         assert!(!joined.contains("run `nestweaver embed`"), "{lines:?}");
     }
 
-    /// `restart_required` (the SEPARATE identity-repair path, nw-488 follow-up,
-    /// out of scope for nw-484) is the one case that legitimately still
-    /// prints restart text — pinned so the nw-484 "no restart" guarantees
-    /// above are known not to have silently swallowed this real, unrelated
-    /// case.
+    /// An older daemon still answers an identity repair with
+    /// `restart_required`; the CLI keeps its restart line for that peer.
     #[test]
     fn restart_required_still_prints_its_own_restart_line() {
         let resp = nestweaver_proto::EmbedResponse {
@@ -35011,6 +35008,32 @@ mod render_daemon_embed_outcome_tests {
             render_daemon_embed_outcome(&resp, std::time::Duration::from_secs(1), false);
         assert_eq!(exit, EXIT_SUCCESS);
         assert!(lines.iter().any(|line| line.contains("Restart the daemon")));
+    }
+
+    /// nw-488: a current daemon reloads the model itself, so the repair
+    /// response carries no restart advice and the CLI says so.
+    #[test]
+    fn identity_repair_without_restart_required_prints_no_restart_text() {
+        let resp = nestweaver_proto::EmbedResponse {
+            restart_required: false,
+            identity_repaired: true,
+            discarded_embeddings: 5,
+            ..Default::default()
+        };
+        let (lines, exit) =
+            render_daemon_embed_outcome(&resp, std::time::Duration::from_secs(1), false);
+        assert_eq!(exit, EXIT_SUCCESS);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Discarded 5 embedding(s)"), "{lines:?}");
+        assert!(joined.contains("nestweaver embed --force"), "{lines:?}");
+        assert!(
+            !joined.to_ascii_lowercase().contains("restart"),
+            "{lines:?}"
+        );
+        assert!(
+            !joined.starts_with("Done:") && !joined.contains("Done:"),
+            "{lines:?}"
+        );
     }
 
     #[test]
