@@ -1,4 +1,4 @@
-import { isFileSelection, isNoteSelection, isSymbolKind } from "../../api/kinds";
+import { isFileSelection, isNoteSelection, isSymbolKind, isTagSelection } from "../../api/kinds";
 import { useStore } from "../../stores";
 import { GlassPanel } from "../panels/GlassPanel";
 import { DiffDetail } from "./DiffDetail";
@@ -9,6 +9,7 @@ import { LlmResultDetail } from "../llm/LlmResultDetail";
 import { NoteDetail } from "./NoteDetail";
 import { PathDetail } from "./PathDetail";
 import { SymbolDetail } from "./SymbolDetail";
+import { TagDetail } from "./TagDetail";
 import { NodeActionBar } from "../actions/NodeActionBar";
 import { LensSummaryPanel } from "../workspace/LensSummaryPanel";
 import { useSymbolQuery } from "../../hooks/useSymbolQuery";
@@ -106,6 +107,7 @@ export function DetailPanel() {
   const isSymbol = isSymbolSelection;
   const isNote = isNoteSelection(selectedNodeId, selectedNodeKind);
   const isFile = isFileSelection(selectedNodeId, selectedNodeKind);
+  const isTag = isTagSelection(selectedNodeId, selectedNodeKind);
 
   return (
     <GlassPanel data-testid="detail-panel" className="flex h-full flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)]">
@@ -133,6 +135,8 @@ export function DetailPanel() {
           <SymbolDetail key={selectedNodeId} uid={selectedNodeId} />
         ) : isNote ? (
           <NoteDetail key={selectedNodeId} uid={selectedNodeId} />
+        ) : isTag ? (
+          <TagDetail key={selectedNodeId} uid={selectedNodeId} kind={selectedNodeKind} />
         ) : isFile ? (
           <FileDetail key={selectedNodeId} path={selectedNodeId} />
         ) : (

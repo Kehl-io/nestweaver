@@ -60,6 +60,10 @@ function sanitizedPreview(data: PreviewData) {
     };
   }
 
+  if (data.type === "tag") {
+    return { type: "tag", tag: data.tag, notes: data.notes.slice(0, 24), incomplete: data.incomplete };
+  }
+
   return {
     type: "note",
     note: data.detail.note,

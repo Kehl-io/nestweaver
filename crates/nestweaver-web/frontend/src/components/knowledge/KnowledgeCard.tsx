@@ -52,6 +52,10 @@ function excerptFor(data: PreviewData, fallback: KnowledgeCardNode): string {
     return `${data.symbols.length} indexed symbol${data.symbols.length === 1 ? "" : "s"} in ${data.path}.`;
   }
 
+  if (data.type === "tag") {
+    return `${data.notes.length} tagged note${data.notes.length === 1 ? "" : "s"}${data.incomplete ? " shown; more are beyond the context limit" : ""}.`;
+  }
+
   const preview = stripFrontmatterAndHeadings(data.detail.body);
   return preview || "No note excerpt is available.";
 }
@@ -65,6 +69,7 @@ function roleFor(data: PreviewData, fallback: KnowledgeCardNode): string {
   if (data.type === "file") {
     return `Indexed file with ${data.symbols.length} symbol${data.symbols.length === 1 ? "" : "s"}`;
   }
+  if (data.type === "tag") return "Tag";
   return `${data.detail.note.note_kind} note`;
 }
 
@@ -76,6 +81,7 @@ function locationFor(data: PreviewData, fallback: KnowledgeCardNode): string {
   if (data.type === "file") {
     return data.path;
   }
+  if (data.type === "tag") return data.tag.uid;
   return data.detail.note.file_path;
 }
 
@@ -97,16 +103,20 @@ export function KnowledgeCard({
       ? data.detail.symbol.kind
       : data?.type === "note"
         ? "note"
-        : data?.type === "file"
-          ? "file"
-          : node.kind,
+        : data?.type === "tag"
+          ? "tag"
+          : data?.type === "file"
+            ? "file"
+            : node.kind,
     label: data?.type === "symbol"
       ? data.detail.symbol.name
       : data?.type === "note"
         ? data.detail.note.title
-        : data?.type === "file"
-          ? data.path.split("/").pop() || data.path
-          : node.label,
+        : data?.type === "tag"
+          ? data.tag.name
+          : data?.type === "file"
+            ? data.path.split("/").pop() || data.path
+            : node.label,
   };
   const state = loading ? "loading" : error ? "error" : data ? "ready" : "empty";
   const excerpt = excerptFor(data, node);

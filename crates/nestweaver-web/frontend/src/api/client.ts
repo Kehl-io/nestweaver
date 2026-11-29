@@ -139,8 +139,8 @@ export const api = {
     return get<Vault[]>("/api/v1/brain/vaults");
   },
 
-  brainTags() {
-    return get<Tag[]>("/api/v1/brain/tags");
+  brainTags(init?: RequestInit) {
+    return get<Tag[]>("/api/v1/brain/tags", init);
   },
 
   // NotesTab is a catalog, not a "top N" view, so it requests the API maximum
