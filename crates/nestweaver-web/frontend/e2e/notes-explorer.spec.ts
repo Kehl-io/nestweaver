@@ -363,7 +363,7 @@ async function openAlphaTag(page: import("@playwright/test").Page) {
   const explorer = page.getByTestId("explorer-panel");
   await explorer.getByRole("tab", { name: "Notes", exact: true }).click();
   await explorer.getByRole("button", { name: /Tags/ }).click();
-  await explorer.getByRole("button", { name: "alpha", exact: true }).click();
+  await explorer.getByRole("button", { name: "# alpha", exact: true }).click();
 }
 
 test("selecting a tag outside the visible graph resolves its label and tagged notes without a symbol request", async ({ page }) => {
