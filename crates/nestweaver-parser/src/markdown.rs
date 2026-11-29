@@ -245,7 +245,9 @@ pub fn parse_markdown(rel_path: &str, source: &str) -> Result<ParsedNote, Markdo
     // 10. Code block language tags.
     let code_languages = extract_code_languages(body);
 
-    // 11. Obsidian block references (`^block-id`).
+    // 11. Obsidian block references (`^block-id`). Scan the masked body so ids
+    // inside code blocks, inline code, math and HTML comments are not block
+    // references; masking preserves line numbers.
     let block_refs = extract_block_refs(&masked_body);
 
     // nw-185: shift every line number from body-relative to FILE-absolute.
@@ -2645,10 +2647,27 @@ top 2 body
     }
 
     #[test]
-    fn block_id_after_closed_fence_and_in_list_own_line_still_extracted() {
+    fn block_id_on_its_own_line_after_a_list_is_still_extracted() {
         let src = "# n\n\n```\ncode ^infence\n```\n\n- one\n- two\n\n^list-id\n";
         let note = parse_markdown("x.md", src).unwrap();
         assert_eq!(note.block_refs, vec![(10, "list-id".to_string())]);
+    }
+
+    #[test]
+    fn block_id_directly_after_fence_and_after_inline_code_is_kept() {
+        let src = "# n\n\n```\ncode\n```\n^code-id\n\nsome `code` here ^inline-id\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        assert_eq!(
+            note.block_refs,
+            vec![(6, "code-id".to_string()), (8, "inline-id".to_string())]
+        );
+    }
+
+    #[test]
+    fn block_id_after_math_block_is_kept_and_unterminated_fence_masks_to_end() {
+        let src = "# n\n\n$$\nx = 1\n$$\n^math-id\n\n```\nunterminated ^lost\n\nmore ^also-lost\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        assert_eq!(note.block_refs, vec![(6, "math-id".to_string())]);
     }
 
     #[test]
