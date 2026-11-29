@@ -13237,6 +13237,39 @@ export function readIt() { return value(); }
         }
     }
 
+    /// nw-863: an unqualified same-namespace static receiver binds to its own
+    /// class even when an earlier-declared class in the same file has a method
+    /// of the same name, in either declaration order.
+    #[test]
+    fn php_static_call_picks_named_class_over_earlier_same_file_homonym() {
+        let counter_first = "<?php\nnamespace BuiltinCase;\nclass Counter {\n public function count() { return count([]); }\n public function instanceCaller() { return $this->count(); }\n public function qualifiedBuiltin() { return \\count([]); }\n}\nclass StaticCounter {\n public static function count() { return count([]); }\n}\nfunction staticCaller() { return StaticCounter::count(); }\n";
+        let static_first = "<?php\nnamespace BuiltinCase;\nclass StaticCounter {\n public static function count() { return count([]); }\n}\nclass Counter {\n public function count() { return count([]); }\n public function instanceCaller() { return $this->count(); }\n public function qualifiedBuiltin() { return \\count([]); }\n}\nfunction staticCaller() { return StaticCounter::count(); }\n";
+        // (source, StaticCounter::count line, Counter::count line)
+        for (source, static_line, counter_line) in [(counter_first, 9, 4), (static_first, 4, 7)] {
+            let (files, edges) = review_edges(&[("case.php", source)], Language::Php);
+            let intended = uid_at(&files, "case.php", "count", static_line);
+            let homonym = uid_at(&files, "case.php", "count", counter_line);
+            assert_eq!(
+                call_targets(&files, &edges, "case.php", "staticCaller"),
+                vec![intended],
+                "{edges:#?}"
+            );
+            assert_eq!(
+                call_targets(&files, &edges, "case.php", "instanceCaller"),
+                vec![homonym.clone()],
+                "{edges:#?}"
+            );
+            for caller in ["qualifiedBuiltin"] {
+                assert!(
+                    call_targets(&files, &edges, "case.php", caller)
+                        .iter()
+                        .all(|target| target != &homonym),
+                    "{caller}: {edges:#?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn php_relative_static_receivers_obey_inheritance_and_late_binding() {
         let base = "<?php\nnamespace BaseSpace;\nclass Base {\n public static function inherited() {}\n final public static function sealed() {}\n protected static function guarded() {}\n private static function hidden() {}\n public function instance() {}\n}\n";
