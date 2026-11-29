@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use nestweaver_store::{GraphStore, SymbolBasic};
 
-use crate::clustering::{self, Graph};
+use crate::clustering;
 
 /// Top-level clustering output, persisted to the sidecar JSON file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,40 +135,26 @@ pub fn compute_clusters(store: &GraphStore, resolution: f64) -> Result<Clusterin
         });
     }
 
-    // Build UID -> index mapping.
-    let uid_to_idx: HashMap<&str, usize> = symbols
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.uid.as_str(), i))
-        .collect();
-
-    let n = symbols.len();
-
-    // Build adjacency list (undirected, confidence as weight).
-    let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
-    let mut total_weight = 0.0;
-
-    for (src, dst, confidence) in &edges {
-        if let (Some(&si), Some(&di)) = (uid_to_idx.get(src.as_str()), uid_to_idx.get(dst.as_str()))
-        {
-            neighbors[si].push((di, *confidence));
-            neighbors[di].push((si, *confidence));
-            total_weight += *confidence;
-        }
-    }
-
-    let graph = Graph {
-        n,
-        neighbors,
-        total_weight,
-    };
+    // nw-958: canonical (uid-sorted) node order and order-independent edge
+    // folding, so store row order cannot change the partition or its ids.
+    let uids: Vec<&str> = symbols.iter().map(|s| s.uid.as_str()).collect();
+    let canon = clustering::canonical_graph(
+        &uids,
+        edges
+            .iter()
+            .map(|(src, dst, confidence)| (src.as_str(), dst.as_str(), *confidence)),
+    );
 
     // Run Louvain-style local-moving clustering.
-    let result = clustering::leiden(&graph, resolution, 100);
+    let result = clustering::leiden(&canon.graph, resolution, 100);
 
-    // Build community output from the result. Local member index == index
-    // into `symbols` here, since the graph was built over the WHOLE corpus.
-    let communities = build_community_infos(&symbols, |local_idx| local_idx, &result.communities);
+    // Local member index is a canonical index; `order` maps it back into
+    // `symbols`.
+    let communities = build_community_infos(
+        &symbols,
+        |local_idx| canon.order[local_idx],
+        &result.communities,
+    );
 
     Ok(ClusteringOutput {
         resolution,
@@ -299,20 +285,13 @@ pub fn compute_clusters_scoped(
         .collect();
     let in_scope = |global_idx: usize| resolved_repos.contains(&symbols[global_idx].repo_uid);
 
-    // The induced subgraph's node set: only in-scope symbols, reindexed to a
-    // dense local `0..n` range so `Graph`/`leiden` never allocate or iterate
-    // over out-of-scope nodes.
+    // The induced subgraph's node set: only in-scope symbols. The graph is
+    // built canonically (uid order, nw-958), over the in-scope uids only, so
+    // `Graph`/`leiden` never allocate or iterate over out-of-scope nodes.
     let scoped_indices: Vec<usize> = (0..symbols.len()).filter(|&i| in_scope(i)).collect();
-    let global_to_local: HashMap<usize, usize> = scoped_indices
-        .iter()
-        .enumerate()
-        .map(|(local, &global)| (global, local))
-        .collect();
-
     let n = scoped_indices.len();
-    let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
-    let mut total_weight = 0.0;
     let mut cross_repo_edges_excluded: usize = 0;
+    let mut induced_edges: Vec<(&str, &str, f64)> = Vec::new();
 
     for (src, dst, confidence) in &edges {
         let (Some(&sg), Some(&dg)) = (
@@ -322,20 +301,8 @@ pub fn compute_clusters_scoped(
             continue;
         };
         match (in_scope(sg), in_scope(dg)) {
-            // `.get()`, not indexing: `sg`/`dg` are in scope by construction
-            // here (every in-scope global index was inserted into
-            // `global_to_local` above), so this should always hit -- but a
-            // future edit to either construction site must not be able to
-            // turn that invariant into a panic. A miss is treated the same
-            // as "not part of the induced subgraph" rather than crashing.
-            (true, true) => {
-                if let (Some(&sl), Some(&dl)) = (global_to_local.get(&sg), global_to_local.get(&dg))
-                {
-                    neighbors[sl].push((dl, *confidence));
-                    neighbors[dl].push((sl, *confidence));
-                    total_weight += *confidence;
-                }
-            }
+            // Both endpoints in scope: part of the induced subgraph.
+            (true, true) => induced_edges.push((src.as_str(), dst.as_str(), *confidence)),
             // Exactly one endpoint is in scope: this edge touches the scope
             // but is cut by the induced-subgraph boundary.
             (true, false) | (false, true) => cross_repo_edges_excluded += 1,
@@ -344,23 +311,24 @@ pub fn compute_clusters_scoped(
         }
     }
 
-    let graph = Graph {
-        n,
-        neighbors,
-        total_weight,
-    };
+    let scoped_uids: Vec<&str> = scoped_indices
+        .iter()
+        .map(|&i| symbols[i].uid.as_str())
+        .collect();
+    let canon = clustering::canonical_graph(&scoped_uids, induced_edges);
+    let graph = &canon.graph;
 
     let resolution = sanitize_resolution(
         resolution.unwrap_or_else(|| default_cluster_resolution_for_symbol_count(n)),
     );
 
-    let result = clustering::leiden(&graph, resolution, 100);
+    let result = clustering::leiden(graph, resolution, 100);
 
-    // Local member index -> index into the FULL `symbols` slice, via the
-    // subgraph's own node list.
+    // Canonical member index -> index into the FULL `symbols` slice, via the
+    // canonical order and then the subgraph's own node list.
     let communities = build_community_infos(
         &symbols,
-        |local_idx| scoped_indices[local_idx],
+        |local_idx| scoped_indices[canon.order[local_idx]],
         &result.communities,
     );
 
@@ -430,8 +398,13 @@ fn build_community_infos(
         });
     }
 
-    // Sort communities by size descending.
-    out.sort_by_key(|c| std::cmp::Reverse(c.member_count));
+    // Size descending, then id: ids already run (size desc, lowest member uid
+    // asc) from `leiden`, so this is the same order made explicit (nw-958).
+    out.sort_by(|a, b| {
+        b.member_count
+            .cmp(&a.member_count)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     out
 }
 
@@ -1128,6 +1101,186 @@ mod tests {
                     );
                 }
             }
+        }
+
+        fn make_edge_of(
+            src: &str,
+            tgt: &str,
+            edge_type: EdgeType,
+            confidence: f32,
+        ) -> ResolvedEdge {
+            ResolvedEdge {
+                source_uid: src.to_string(),
+                target_uid: tgt.to_string(),
+                edge_type,
+                confidence,
+                link_type: None,
+                evidence: vec![],
+            }
+        }
+
+        /// Deterministic Fisher-Yates over a fixed LCG.
+        fn shuffled<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
+            let mut v = items.to_vec();
+            let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            for i in (1..v.len()).rev() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                v.swap(i, ((state >> 33) as usize) % (i + 1));
+            }
+            v
+        }
+
+        /// The fixture content, as plain data: 3 repos x 16 symbols in four
+        /// loose groups each, varied confidences, CALLS plus IMPORTS between
+        /// the same pair (parallel edges), cross-repo edges and bridges.
+        fn reproducibility_content() -> (Vec<Symbol>, Vec<ResolvedEdge>) {
+            let repos = ["repo-a", "repo-b", "repo-c"];
+            let mut symbols = Vec::new();
+            let mut edges = Vec::new();
+            let mut state = 99u64;
+            for (r, repo) in repos.iter().enumerate() {
+                for i in 0..16 {
+                    let mut sym = make_symbol_in_repo(
+                        &format!("{}{:02}", &repo[5..], i),
+                        &format!("fn_{r}_{i}"),
+                        repo,
+                    );
+                    sym.file_path = format!("src/m{}/f{}.rs", i % 4, i % 3);
+                    symbols.push(sym);
+                }
+            }
+            let uid = |r: usize, i: usize| format!("{}{:02}", &repos[r][5..], i);
+            for r in 0..3 {
+                for a in 0..16 {
+                    for b in 0..16 {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(13);
+                        let same_group = a / 4 == b / 4;
+                        if a != b && same_group && (state >> 40) % 2 == 0 {
+                            let conf = 0.5 + ((state >> 20) % 6) as f32 * 0.1;
+                            edges.push(make_edge_of(&uid(r, a), &uid(r, b), EdgeType::Calls, conf));
+                            if (state >> 10) % 3 == 0 {
+                                edges.push(make_edge_of(
+                                    &uid(r, a),
+                                    &uid(r, b),
+                                    EdgeType::Imports,
+                                    0.7,
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Equal-weight bridges between groups, and to the next repo.
+                for g in 0..4 {
+                    edges.push(make_edge_of(
+                        &uid(r, g * 4),
+                        &uid(r, ((g + 1) % 4) * 4 + 1),
+                        EdgeType::Calls,
+                        0.6,
+                    ));
+                    edges.push(make_edge_of(
+                        &uid(r, g * 4 + 2),
+                        &uid((r + 1) % 3, g * 4 + 2),
+                        EdgeType::Calls,
+                        0.6,
+                    ));
+                }
+            }
+            (symbols, edges)
+        }
+
+        fn store_from(symbols: &[Symbol], edges: &[ResolvedEdge]) -> GraphStore {
+            let store = GraphStore::in_memory().unwrap();
+            for repo in ["repo-a", "repo-b", "repo-c"] {
+                insert_test_repo(&store, repo);
+            }
+            for s in symbols {
+                store.insert_symbol(s).unwrap();
+            }
+            for e in edges {
+                store.insert_edge(e).unwrap();
+            }
+            store
+        }
+
+        /// nw-958: identical content built into stores with different
+        /// insertion orders (reversed, plus seeded shuffles) must give a
+        /// byte-identical clusters payload, global and scoped, including the
+        /// community ids, member order, names, cohesion and modularity.
+        #[test]
+        fn clusters_are_identical_for_any_insertion_order() {
+            let (symbols, edges) = reproducibility_content();
+            let render = |store: &GraphStore| {
+                let global = compute_clusters(store, 0.8).unwrap();
+                let one =
+                    compute_clusters_scoped(store, &["repo-a".to_string()], Some(0.8)).unwrap();
+                let two = compute_clusters_scoped(
+                    store,
+                    &["repo-b".to_string(), "repo-c".to_string()],
+                    None,
+                )
+                .unwrap();
+                assert!(global.communities.len() > 2, "fixture must split");
+                (
+                    serde_json::to_string(&global).unwrap(),
+                    serde_json::to_string(&one).unwrap(),
+                    serde_json::to_string(&two).unwrap(),
+                )
+            };
+            let base_store = store_from(&symbols, &edges);
+            let baseline = render(&base_store);
+            let base_raw = base_store.load_code_symbols_and_edges().unwrap();
+
+            let mut orders: Vec<(Vec<Symbol>, Vec<ResolvedEdge>)> = vec![(
+                symbols.iter().rev().cloned().collect(),
+                edges.iter().rev().cloned().collect(),
+            )];
+            for seed in [5u64, 17, 31] {
+                orders.push((shuffled(&symbols, seed), shuffled(&edges, seed + 500)));
+            }
+            let mut raw_order_differed = false;
+            for (i, (s, e)) in orders.iter().enumerate() {
+                let store = store_from(s, e);
+                let raw = store.load_code_symbols_and_edges().unwrap();
+                let same_raw = raw
+                    .0
+                    .iter()
+                    .map(|x| &x.uid)
+                    .eq(base_raw.0.iter().map(|x| &x.uid))
+                    && raw
+                        .1
+                        .iter()
+                        .map(|x| (&x.0, &x.1))
+                        .eq(base_raw.1.iter().map(|x| (&x.0, &x.1)));
+                raw_order_differed |= !same_raw;
+                let got = render(&store);
+                assert_eq!(got.0, baseline.0, "order {i}: global clusters");
+                assert_eq!(got.1, baseline.1, "order {i}: scoped (one repo)");
+                assert_eq!(got.2, baseline.2, "order {i}: scoped (two repos)");
+            }
+            assert!(
+                raw_order_differed,
+                "premise: the store must hand rows back in insertion-dependent order"
+            );
+        }
+
+        /// Community ids run (size desc, lowest member uid asc).
+        #[test]
+        fn cluster_ids_follow_size_then_lowest_member_uid() {
+            let (symbols, edges) = reproducibility_content();
+            let store = store_from(&symbols, &edges);
+            let out = compute_clusters(&store, 0.8).unwrap();
+            for (i, c) in out.communities.iter().enumerate() {
+                assert_eq!(c.id as usize, i, "ids are dense in output order");
+                let uids: Vec<&str> = c.members.iter().map(|m| m.uid.as_str()).collect();
+                assert!(uids.windows(2).all(|w| w[0] < w[1]), "members by uid");
+            }
+            assert!(out.communities.windows(2).all(|w| {
+                w[0].member_count > w[1].member_count
+                    || (w[0].member_count == w[1].member_count
+                        && w[0].members[0].uid < w[1].members[0].uid)
+            }));
         }
 
         /// The disclosed count must equal exactly the edges that TOUCH the

@@ -12,7 +12,7 @@ use anyhow::Result;
 use nestweaver_store::{BrokenWikilinkRow, GraphStore, NoteLite};
 use serde::{Deserialize, Serialize};
 
-use crate::clustering::{self, Graph};
+use crate::clustering;
 
 /// Default allowlist of index / MOC notes excluded from orphan detection.
 /// Matched case-insensitively against the note's file path and title; entries
@@ -448,44 +448,45 @@ pub fn topic_clusters(store: &GraphStore, resolution: f64) -> Result<Vec<TopicCl
         .note_wikilink_edges()
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    let uid_to_idx: HashMap<&str, usize> = notes
+    Ok(topic_clusters_from(&notes, &edges, resolution))
+}
+
+/// Pure core of [`topic_clusters`]: cluster `notes` joined by `edges`
+/// (source uid, target uid). Split out so a test can feed the same content in
+/// different orders.
+fn topic_clusters_from(
+    notes: &[NoteLite],
+    edges: &[(String, String)],
+    resolution: f64,
+) -> Vec<TopicCluster> {
+    // nw-958: nodes in uid order, parallel links folded into one weighted
+    // pair (weight = number of links), so store row order cannot reach Leiden.
+    let uids: Vec<&str> = notes.iter().map(|n| n.uid.as_str()).collect();
+    let canon = clustering::canonical_graph(
+        &uids,
+        edges.iter().map(|(s, d)| (s.as_str(), d.as_str(), 1.0)),
+    );
+    let sorted: Vec<&NoteLite> = canon.order.iter().map(|&i| &notes[i]).collect();
+    let degree: Vec<usize> = canon
+        .graph
+        .neighbors
         .iter()
-        .enumerate()
-        .map(|(i, n)| (n.uid.as_str(), i))
+        .map(|list| list.iter().map(|(_, w)| w.round() as usize).sum())
         .collect();
-    let n = notes.len();
+    let result = clustering::leiden(&canon.graph, resolution, 100);
 
-    let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
-    let mut total_weight = 0.0;
-    let mut degree: Vec<usize> = vec![0; n];
-    for (src, dst) in &edges {
-        if let (Some(&si), Some(&di)) = (uid_to_idx.get(src.as_str()), uid_to_idx.get(dst.as_str()))
-        {
-            neighbors[si].push((di, 1.0));
-            neighbors[di].push((si, 1.0));
-            total_weight += 1.0;
-            degree[si] += 1;
-            degree[di] += 1;
-        }
-    }
-
-    let graph = Graph {
-        n,
-        neighbors,
-        total_weight,
-    };
-    let result = clustering::leiden(&graph, resolution, 100);
-
+    // `leiden` numbers communities (size desc, lowest member index asc), and
+    // indices are uid-ordered, so ids and member lists are content-derived.
     let mut clusters: Vec<TopicCluster> = Vec::new();
     for community in &result.communities {
         if community.members.is_empty() {
             continue;
         }
-        let label = label_for(&community.members, &notes, &degree);
+        let label = label_for(&community.members, &sorted, &degree);
         let members: Vec<String> = community
             .members
             .iter()
-            .map(|&idx| notes[idx].uid.clone())
+            .map(|&idx| sorted[idx].uid.clone())
             .collect();
         clusters.push(TopicCluster {
             cluster_id: community.id,
@@ -493,13 +494,18 @@ pub fn topic_clusters(store: &GraphStore, resolution: f64) -> Result<Vec<TopicCl
             label,
         });
     }
-    clusters.sort_by_key(|c| std::cmp::Reverse(c.members.len()));
-    Ok(clusters)
+    clusters.sort_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+    });
+    clusters
 }
 
 /// Pick a label for a cluster: title of the highest-PageRank member, breaking
-/// ties (e.g. PageRank all zero) by wikilink degree, then by member order.
-fn label_for(member_idxs: &[usize], notes: &[NoteLite], degree: &[usize]) -> String {
+/// ties (e.g. PageRank all zero) by wikilink degree, then by lowest uid.
+fn label_for(member_idxs: &[usize], notes: &[&NoteLite], degree: &[usize]) -> String {
     member_idxs
         .iter()
         .max_by(|&&a, &&b| {
@@ -508,6 +514,7 @@ fn label_for(member_idxs: &[usize], notes: &[NoteLite], degree: &[usize]) -> Str
                 .partial_cmp(&notes[b].pagerank_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| degree[a].cmp(&degree[b]))
+                .then_with(|| notes[b].uid.cmp(&notes[a].uid))
         })
         .map(|&idx| notes[idx].title.clone())
         .unwrap_or_default()
@@ -1462,6 +1469,94 @@ mod tests {
         assert_eq!(stats.total_notes, 6);
         assert!(stats.orphans >= 1, "Island is an orphan");
         assert!(stats.wikilink_edges > 0);
+    }
+
+    /// Deterministic Fisher-Yates over a fixed LCG, so the test needs no RNG
+    /// crate and every run uses the same permutations.
+    fn shuffled<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
+        let mut v = items.to_vec();
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        for i in (1..v.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            v.swap(i, ((state >> 33) as usize) % (i + 1));
+        }
+        v
+    }
+
+    /// nw-958: the same notes and wikilinks, handed over in different store
+    /// orders (reversed and seeded shuffles), must give identical clusters:
+    /// ids, member lists and labels. Sixty notes in four loosely bridged
+    /// communities, with duplicate section links (parallel edges) and ties in
+    /// PageRank so label choice is also exercised.
+    #[test]
+    fn topic_clusters_are_identical_for_any_store_order() {
+        let uid = |i: usize| format!("note-{i:03}");
+        let notes: Vec<NoteLite> = (0..60)
+            .map(|i| NoteLite {
+                uid: uid(i),
+                title: format!("Title {i:03}"),
+                file_path: format!("n/{i:03}.md"),
+                vault_uid: "v".to_string(),
+                pagerank_score: if i % 7 == 0 { 0.25 } else { 0.0 },
+            })
+            .collect();
+        let mut edges: Vec<(String, String)> = Vec::new();
+        let mut state = 7u64;
+        for g in 0..4 {
+            for a in 0..15 {
+                for b in 0..15 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(11);
+                    if a != b && (state >> 40) % 3 == 0 {
+                        edges.push((uid(g * 15 + a), uid(g * 15 + b)));
+                        if (state >> 20) % 4 == 0 {
+                            // duplicate section link
+                            edges.push((uid(g * 15 + a), uid(g * 15 + b)));
+                        }
+                    }
+                }
+            }
+            // equal-weight bridges around the ring
+            for k in 0..3 {
+                edges.push((uid(g * 15 + k), uid(((g + 1) % 4) * 15 + 14 - k)));
+            }
+        }
+
+        let baseline = topic_clusters_from(&notes, &edges, 0.5);
+        assert!(baseline.len() >= 2, "fixture must form several clusters");
+        let ids: Vec<u32> = baseline.iter().map(|c| c.cluster_id).collect();
+        assert_eq!(ids, (0..baseline.len() as u32).collect::<Vec<_>>());
+        assert!(
+            baseline.windows(2).all(|w| {
+                w[0].members.len() > w[1].members.len()
+                    || (w[0].members.len() == w[1].members.len()
+                        && w[0].members[0] < w[1].members[0])
+            }),
+            "ids run (size desc, lowest uid asc)"
+        );
+
+        let mut orders: Vec<(Vec<NoteLite>, Vec<(String, String)>)> = vec![(
+            notes.iter().rev().cloned().collect(),
+            edges.iter().rev().cloned().collect(),
+        )];
+        for seed in [11u64, 23, 47] {
+            orders.push((shuffled(&notes, seed), shuffled(&edges, seed + 1000)));
+        }
+        let flat = |cs: &[TopicCluster]| {
+            cs.iter()
+                .map(|c| (c.cluster_id, c.members.clone(), c.label.clone()))
+                .collect::<Vec<_>>()
+        };
+        for (i, (n, e)) in orders.iter().enumerate() {
+            let got = topic_clusters_from(n, e, 0.5);
+            assert_eq!(flat(&got), flat(&baseline), "order {i}");
+            assert_eq!(
+                serde_json::to_string(&got).unwrap(),
+                serde_json::to_string(&baseline).unwrap(),
+                "order {i}: serialised payload"
+            );
+        }
     }
 
     #[test]
