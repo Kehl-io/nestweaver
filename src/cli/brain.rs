@@ -2808,6 +2808,15 @@ pub(crate) fn run_brain(
                     other => other?,
                 };
                 if let Some(result_json) = context_response {
+                    // nw-969: the hybrid layer turns an upstream miss into an
+                    // `Ok` not-found payload, which has no `connected`.
+                    if let Some(error) = brain_context_not_found_from_payload(&result_json) {
+                        let candidates = value_did_you_mean(&result_json);
+                        return Ok((
+                            report_brain_context_not_found_with(&error, json, &seeds, &candidates)?,
+                            None,
+                        ));
+                    }
                     if payload_is_ambiguous(&result_json) {
                         let label = seeds.first().map(String::as_str).unwrap_or("seed");
                         return report_ambiguous_name_payload(
@@ -4075,22 +4084,44 @@ pub(crate) fn report_brain_context_not_found(
     json: bool,
     seeds: &[String],
 ) -> anyhow::Result<i32> {
-    let message = brain_context_not_found_message(error);
     // nw-113: a qualified seed that named nothing carries the same
     // `path::name` suggestions `impact` gives.
     let candidates = envelope_did_you_mean(error);
+    report_brain_context_not_found_with(error, json, seeds, &candidates)
+}
+
+/// nw-969: an `Ok` payload with `status: "not_found"` as the error the
+/// not-found report takes, or `None` for any other payload.
+pub(crate) fn brain_context_not_found_from_payload(
+    payload: &serde_json::Value,
+) -> Option<anyhow::Error> {
+    if payload.get("status").and_then(|v| v.as_str()) != Some("not_found") {
+        return None;
+    }
+    let message = payload
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("No seeds resolved.");
+    Some(anyhow::anyhow!(message.to_string()))
+}
+
+fn report_brain_context_not_found_with(
+    error: &anyhow::Error,
+    json: bool,
+    seeds: &[String],
+    candidates: &[String],
+) -> anyhow::Result<i32> {
+    let message = brain_context_not_found_message(error);
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&brain_context_not_found_payload(
-                &message,
-                seeds,
-                &candidates
+                &message, seeds, candidates
             ))?
         );
     } else {
         eprintln!("{message}");
-        eprint_did_you_mean(&candidates);
+        eprint_did_you_mean(candidates);
     }
     Ok(EXIT_NOT_FOUND)
 }
@@ -4207,6 +4238,30 @@ mod brain_context_not_found_tests {
         assert_eq!(payload["status"], "empty");
         assert_ne!(payload["error"], "not found");
         assert_eq!(payload["empty_seeds"], serde_json::json!(["vlt:x"]));
+    }
+
+    /// nw-969: a hybrid `Ok` not-found payload is reported, not decoded as a
+    /// `BrainContextResult` (which fails with `missing field connected`).
+    #[test]
+    fn a_not_found_payload_is_reported_not_decoded() {
+        let payload = serde_json::json!({
+            "status": "not_found",
+            "message": ENGINE,
+            "_meta": {"sources": ["local"]},
+        });
+        let error = brain_context_not_found_from_payload(&payload).expect("not_found payload");
+        let message = brain_context_not_found_message(&error);
+        assert!(message.contains("nestweaver investigate"), "{message}");
+        assert!(!message.contains("missing field"), "{message}");
+        let seeds = vec!["how does auth work".to_string()];
+        assert_eq!(
+            report_brain_context_not_found_with(&error, true, &seeds, &[]).unwrap(),
+            EXIT_NOT_FOUND
+        );
+        // COUNTERWEIGHT: a real result is not a miss.
+        assert!(
+            brain_context_not_found_from_payload(&serde_json::json!({"connected": []})).is_none()
+        );
     }
 
     /// COUNTERWEIGHT: the direct route's bare engine error is used as is.

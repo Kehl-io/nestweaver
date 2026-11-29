@@ -15261,6 +15261,47 @@ fn brain_context_repo_filter_keeps_its_failure_class() {
     });
 }
 
+/// nw-969: an unresolved seed exits 2 with the investigate hint on the
+/// daemon route (text and `--json`), never `missing field connected`.
+#[test]
+fn brain_context_unresolved_seed_exits_2_with_investigate_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _exact) = two_web_apps(dir.path());
+
+    let text = nestweaver_cmd()
+        .args(["brain", "context", "zzzqqqxx", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert_eq!(text.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("nestweaver investigate"), "{stderr}");
+    assert!(!stderr.contains("missing field"), "{stderr}");
+
+    let json = nestweaver_cmd()
+        .args(["brain", "context", "zzzqqqxx", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(json.status.code(), Some(2));
+    let payload: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(payload["status"], "not_found", "{payload}");
+    assert!(
+        payload["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("nestweaver investigate")),
+        "{payload}"
+    );
+
+    // COUNTERWEIGHT: a resolvable seed still exits 0.
+    let found = nestweaver_cmd()
+        .args(["brain", "context", "greet_one", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(found.status.code(), Some(0));
+}
+
 /// `repo:web-app` used to MERGE both repos (a substring match on the UID)
 /// instead of refusing the ambiguous name.
 #[test]

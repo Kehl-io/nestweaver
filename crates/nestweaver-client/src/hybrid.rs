@@ -495,7 +495,7 @@ impl HybridClient {
             Err(error)
                 if classify_upstream_rejection(&error) == UpstreamRejection::TargetNotFound =>
             {
-                serde_json::json!({"status":"not_found", "message":format!("{error:#}")})
+                not_found_payload_from_error(&error)
             }
             Err(error) => return Err(error),
         };
@@ -1306,6 +1306,45 @@ fn classify_upstream_rejection(err: &anyhow::Error) -> UpstreamRejection {
         return UpstreamRejection::TargetNotFound;
     }
     UpstreamRejection::Other
+}
+
+/// nw-969: the `Ok` payload a target-not-found rejection is converted into.
+/// Prefers the not-found envelope the daemon carries in the status details
+/// (`message`, `seeds`, `did_you_mean`); otherwise the bare status message
+/// with the transport's `tool <name> failed: ` prefix removed, never the
+/// rendered `Status` wrapper. Always keeps `status: "not_found"`.
+fn not_found_payload_from_error(error: &anyhow::Error) -> Value {
+    let status = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tonic::Status>());
+    if let Some(status) = status
+        && let Ok(envelope) = serde_json::from_slice::<Value>(status.details())
+        && envelope.get("status").and_then(Value::as_str) == Some("not_found")
+        && let Some(object) = envelope.as_object()
+    {
+        let mut payload = object.clone();
+        if !payload.get("message").is_some_and(Value::is_string) {
+            payload.insert(
+                "message".into(),
+                Value::String(bare_status_message(status.message())),
+            );
+        }
+        return Value::Object(payload);
+    }
+    let message = match status {
+        Some(status) => bare_status_message(status.message()),
+        None => format!("{error:#}"),
+    };
+    serde_json::json!({"status":"not_found", "message": message})
+}
+
+/// A status message without the daemon's `tool <name> failed: ` prefix.
+fn bare_status_message(message: &str) -> String {
+    message
+        .strip_prefix("tool ")
+        .and_then(|rest| rest.split_once(" failed: "))
+        .map_or(message, |(_, bare)| bare)
+        .to_string()
 }
 
 /// Log a rejection from a healthy upstream with its real gRPC status. The old
@@ -2454,6 +2493,41 @@ mod tests {
             classify_upstream_rejection(&anyhow::anyhow!("plain")),
             UpstreamRejection::Other
         );
+    }
+
+    // ── nw-969: not-found payload from a rejection ───────────────────────
+
+    #[test]
+    fn not_found_payload_prefers_the_status_envelope() {
+        let envelope = serde_json::json!({
+            "status": "not_found",
+            "message": "No seeds resolved. Unresolved: [\"zz\"]",
+            "seeds": ["zz"],
+            "did_you_mean": ["a::zz"],
+        });
+        let mut status = tonic::Status::with_details(
+            tonic::Code::NotFound,
+            "tool brain_context failed: No seeds resolved. Unresolved: [\"zz\"]",
+            serde_json::to_vec(&envelope).unwrap().into(),
+        );
+        status.metadata_mut().insert(
+            nestweaver_engine::node_scope::NW_ERROR_CODE_METADATA_KEY,
+            TARGET_NOT_FOUND_CODE.parse().unwrap(),
+        );
+        let err = anyhow::Error::new(status).context("brain_context RPC failed");
+        let payload = not_found_payload_from_error(&err);
+        assert_eq!(payload["status"], "not_found");
+        assert_eq!(payload["message"], envelope["message"]);
+        assert_eq!(payload["did_you_mean"], serde_json::json!(["a::zz"]));
+        assert!(!payload["message"].as_str().unwrap().contains("status:"));
+    }
+
+    #[test]
+    fn not_found_payload_without_details_uses_the_bare_engine_sentence() {
+        let status = tonic::Status::not_found("tool brain_context failed: No seeds resolved.");
+        let payload = not_found_payload_from_error(&anyhow::Error::new(status));
+        assert_eq!(payload["status"], "not_found");
+        assert_eq!(payload["message"], "No seeds resolved.");
     }
 
     // ── nw-906: stale-repo targeting ─────────────────────────────────────
