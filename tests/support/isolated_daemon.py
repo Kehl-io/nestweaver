@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """Daemon-only release fixture. Never builds binaries or opens a graph store.
 
-Run with --binary /absolute/path/to/nestweaver. Artifacts remain under a unique
-/tmp/nw-release-* directory, including on failure. Import IsolatedDaemon for
-additional CLI/MCP/HTTP acceptance cases using the same isolated environment.
+Run with --binary /absolute/path/to/nestweaver. --binary must be the native
+ELF/Mach-O artifact, never the npm launcher: the launcher spawns the daemon as a
+grandchild whose PID differs from the fixture-owned child. Artifacts remain under
+a unique private nw-release-* directory, including on failure. That directory is
+created inside the scratch base: --scratch-root, else the NW_FIXTURE_SCRATCH_ROOT
+environment variable (not NESTWEAVER_-prefixed, which the fixture strips from the
+child), else /tmp. The base must exist, be writable, and be owned by the current
+user or be a root-owned sticky directory such as /tmp; all disk-capacity guards measure the filesystem that holds the
+fixture root. Import IsolatedDaemon for additional CLI/MCP/HTTP acceptance
+cases using the same isolated environment.
 """
 import argparse
 import hashlib
@@ -11,7 +18,9 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -26,11 +35,54 @@ def github_runner_context(environment=None):
     )
 
 
+NATIVE_MAGIC = (b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf",
+                b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+SCRATCH_ENV = "NW_FIXTURE_SCRATCH_ROOT"
+DEFAULT_SCRATCH_ROOT = "/tmp"
+
+
+def resolve_native_executable(path):
+    """Resolve path and require a native ELF/Mach-O executable; no side effects."""
+    resolved = Path(path).resolve(strict=True)
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise ValueError(f"{resolved} is not an executable regular file")
+    with resolved.open("rb") as source:
+        magic = source.read(4)
+    if magic[:2] == b"#!":
+        raise ValueError(
+            f"{resolved} is a script, not the native artifact; an npm launcher spawns "
+            "a child with a different PID than the fixture-owned process, so supply "
+            "the native binary from the platform package")
+    if magic not in NATIVE_MAGIC:
+        raise ValueError(f"{resolved} is not a native ELF/Mach-O executable; "
+                         "the fixture needs the native artifact")
+    return resolved
+
+
+def resolve_scratch_root(scratch_root=None):
+    """Select and validate the scratch base: kwarg, then env var, then /tmp."""
+    selected = scratch_root or os.environ.get(SCRATCH_ENV) or DEFAULT_SCRATCH_ROOT
+    base = Path(selected)
+    if not base.is_dir():
+        raise ValueError(f"scratch root {selected} must be an existing directory")
+    base = base.resolve()
+    info = base.stat()
+    # Accept our own directory, or a root-owned sticky one such as /tmp.
+    if info.st_uid != os.getuid() and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX):
+        raise ValueError(f"scratch root {base} must be owned by the current user "
+                         "or be a root-owned sticky directory such as /tmp")
+    if not (info.st_mode & 0o300 == 0o300 and os.access(base, os.W_OK | os.X_OK)):
+        raise ValueError(f"scratch root {base} must be writable")
+    return base
+
+
 class IsolatedDaemon:
-    def __init__(self, binary, timeout=120):
-        self.binary = Path(binary).resolve(strict=True)
+    def __init__(self, binary, timeout=120, scratch_root=None):
+        # Validate everything before the first filesystem effect.
+        self.binary = resolve_native_executable(binary)
+        self.scratch = resolve_scratch_root(scratch_root)
         self.timeout = timeout
-        self.root = Path(tempfile.mkdtemp(prefix="nw-release-", dir="/tmp")).resolve()
+        self.root = Path(tempfile.mkdtemp(prefix="nw-release-", dir=self.scratch)).resolve()
         self.db = self.root / "fixture.lbug"
         self.repo = self.root / "repo"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("NESTWEAVER_", "GIT_"))}
@@ -62,6 +114,10 @@ class IsolatedDaemon:
         self.socket_path = self.runtime / "daemon.sock"
         if len(os.fsencode(self.socket_path)) >= 104:
             self.socket_path = self.root / "sock" / self.instance / "daemon.sock"
+        if len(os.fsencode(self.socket_path)) >= 104:
+            shutil.rmtree(self.root, ignore_errors=True)
+            raise ValueError(f"scratch root {self.scratch} is too long for a Unix socket "
+                             "path; choose a base of at most 58 bytes")
         self.initial_daemons = self.daemons()
         self.record(kind="fixture", db=str(self.db), root=str(self.root),
                     binary=str(self.binary), binary_sha256=self.binary_digest(),
@@ -91,9 +147,11 @@ class IsolatedDaemon:
                 and " run" in parts[1]}
 
     @staticmethod
-    def is_temp_rooted(command):
-        """True when a daemon command line serves a database under a temp dir."""
-        roots = {tempfile.gettempdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"}
+    def is_temp_rooted(command, extra_roots=()):
+        """True when a daemon command line serves a database under a temp dir
+        or a selected fixture scratch base (extra_roots)."""
+        roots = {tempfile.gettempdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders",
+                 *map(str, extra_roots)}
         return any(f" {root}/" in command or f"={root}/" in command for root in roots)
 
     def record(self, **event):
@@ -355,7 +413,8 @@ class IsolatedDaemon:
         # touched anything. A daemon on a real database path that vanished or
         # changed identity still fails the guard.
         changed = {pid: command for pid, command in self.initial_daemons.items()
-                   if after.get(pid) != command and not self.is_temp_rooted(command)}
+                   if after.get(pid) != command
+                   and not self.is_temp_rooted(command, (self.scratch,))}
         self.record(kind="production_daemon_check", unchanged=not changed, changed=changed)
         if changed:
             raise AssertionError(f"pre-existing daemon identity changed: {changed}")
@@ -379,8 +438,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--ci-policy-test", action="store_true", help="CI-only standard artifact rejection probes")
+    parser.add_argument("--scratch-root", help=f"Fixture scratch base (default ${SCRATCH_ENV} or /tmp)")
     args = parser.parse_args()
-    fixture = IsolatedDaemon(args.binary)
+    fixture = IsolatedDaemon(args.binary, scratch_root=args.scratch_root)
     print(f"Release fixture artifacts: {fixture.root}", flush=True)
     with fixture:
         fixture.bootstrap()

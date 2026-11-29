@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from isolated_daemon import IsolatedDaemon, github_runner_context
+from isolated_daemon import IsolatedDaemon, github_runner_context, resolve_native_executable
 
 
 class FixtureSafetyTests(unittest.TestCase):
@@ -71,6 +71,142 @@ class FixtureSafetyTests(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertFalse(list((external / ".git" / "refs" / "heads").iterdir()))
             self.assertEqual(list(external.iterdir()), [external / ".git"])
+
+    def test_launcher_and_wrapper_inputs_are_refused_before_any_filesystem_effect(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            node = base / "nestweaver"
+            node.write_text("#!/usr/bin/env node\nconsole.log('launcher');\n")
+            node.chmod(0o755)
+            wrapper = base / "wrapper"
+            wrapper.write_text("#!/bin/sh\nexec true\n")
+            wrapper.chmod(0o755)
+            link = base / "linked"
+            link.symlink_to(node)
+            with tempfile.TemporaryDirectory() as selected:
+                for path in (node, wrapper, link):
+                    with self.subTest(path=path.name), \
+                            patch("isolated_daemon.subprocess.Popen") as popen, \
+                            patch("isolated_daemon.tempfile.mkdtemp") as make:
+                        with self.assertRaisesRegex(ValueError, "native"):
+                            IsolatedDaemon(path, scratch_root=selected)
+                        popen.assert_not_called()
+                        make.assert_not_called()
+                with patch("isolated_daemon.subprocess.Popen") as popen, \
+                        patch("isolated_daemon.tempfile.mkdtemp") as make:
+                    with self.assertRaisesRegex(ValueError, "npm launcher"):
+                        IsolatedDaemon(node, scratch_root=selected)
+                    popen.assert_not_called()
+                    make.assert_not_called()
+                self.assertEqual(list(Path(selected).iterdir()), [])
+
+    def test_missing_and_non_executable_inputs_refuse(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            elf = base / "plain"
+            elf.write_bytes(b"\x7fELF" + bytes(60))
+            elf.chmod(0o644)
+            with tempfile.TemporaryDirectory() as selected:
+                for bad, errors in ((base / "absent", FileNotFoundError),
+                                    (elf, (ValueError, PermissionError)),
+                                    (base, (ValueError, PermissionError))):
+                    with self.subTest(bad=bad.name), \
+                            patch("isolated_daemon.tempfile.mkdtemp") as make:
+                        with self.assertRaises(errors):
+                            IsolatedDaemon(bad, scratch_root=selected)
+                        make.assert_not_called()
+                self.assertEqual(list(Path(selected).iterdir()), [])
+
+    def test_native_executable_still_accepted(self):
+        fixture = self.make_fixture()
+        self.assertEqual(fixture.binary, Path(sys.executable).resolve())
+        with tempfile.TemporaryDirectory() as scratch:
+            for name, magic in (("elf", b"\x7fELF"), ("m32", b"\xfe\xed\xfa\xce"),
+                                ("m64", b"\xfe\xed\xfa\xcf"), ("m32r", b"\xce\xfa\xed\xfe"),
+                                ("m64r", b"\xcf\xfa\xed\xfe"), ("fat", b"\xca\xfe\xba\xbe")):
+                path = Path(scratch) / name
+                path.write_bytes(magic + bytes(12))
+                path.chmod(0o755)
+                with self.subTest(name=name):
+                    self.assertEqual(resolve_native_executable(path), path.resolve())
+            short = Path(scratch) / "short"
+            short.write_bytes(b"\x7fE")
+            short.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "native"):
+                resolve_native_executable(short)
+
+    def test_scratch_root_kwarg_and_env_select_private_child(self):
+        with tempfile.TemporaryDirectory(prefix="nw scratch ") as first, \
+                tempfile.TemporaryDirectory(prefix="nw other ") as second:
+            kwarg = IsolatedDaemon(sys.executable, scratch_root=first)
+            self.addCleanup(shutil.rmtree, kwarg.root, True)
+            self.assertEqual(kwarg.root.parent, Path(first).resolve())
+            self.assertEqual(kwarg.root.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(kwarg.root.stat().st_uid, os.getuid())
+            with patch.dict(os.environ, {"NW_FIXTURE_SCRATCH_ROOT": second}):
+                from_env = IsolatedDaemon(sys.executable)
+                self.addCleanup(shutil.rmtree, from_env.root, True)
+                self.assertEqual(from_env.root.parent, Path(second).resolve())
+                wins = IsolatedDaemon(sys.executable, scratch_root=first)
+                self.addCleanup(shutil.rmtree, wins.root, True)
+                self.assertEqual(wins.root.parent, Path(first).resolve())
+        with patch.dict(os.environ):
+            os.environ.pop("NW_FIXTURE_SCRATCH_ROOT", None)
+            default = self.make_fixture()
+            self.assertEqual(default.root.parent, Path("/tmp").resolve())
+
+    def test_unusable_scratch_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            plain = base / "file"
+            plain.write_text("x")
+            locked = base / "locked"
+            locked.mkdir()
+            locked.chmod(0o500)
+            try:
+                for bad in (base / "missing", plain, locked):
+                    with self.subTest(bad=bad.name), \
+                            patch("isolated_daemon.tempfile.mkdtemp") as make:
+                        with self.assertRaises(ValueError):
+                            IsolatedDaemon(sys.executable, scratch_root=bad)
+                        make.assert_not_called()
+            finally:
+                locked.chmod(0o700)
+            with self.subTest(bad="foreign"):
+                if os.getuid() == 0:
+                    self.skipTest("needs a non-root owner")
+                foreign = base / "foreign"
+                foreign.mkdir()
+                foreign.chmod(0o1777)
+                with patch("isolated_daemon.os.getuid",
+                           return_value=foreign.stat().st_uid + 1), \
+                        patch("isolated_daemon.tempfile.mkdtemp") as make:
+                    with self.assertRaisesRegex(ValueError, "root-owned sticky"):
+                        IsolatedDaemon(sys.executable, scratch_root=foreign)
+                    make.assert_not_called()
+
+    def test_long_base_uses_socket_fallback(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as scratch:
+            prefix = Path(scratch).resolve()
+            base = prefix / ("x" * (52 - len(os.fsencode(prefix)) - 1))
+            base.mkdir()
+            self.assertEqual(len(os.fsencode(base)), 52)
+            fixture = IsolatedDaemon(sys.executable, scratch_root=base)
+            self.addCleanup(shutil.rmtree, fixture.root, True)
+            self.assertGreaterEqual(len(os.fsencode(fixture.runtime / "daemon.sock")), 104)
+            self.assertEqual(fixture.socket_path.parent.parent, fixture.root / "sock")
+            self.assertLess(len(os.fsencode(fixture.socket_path)), 104)
+            self.assertTrue(IsolatedDaemon.is_temp_rooted(
+                f"x --db {fixture.scratch}/a/b run", (fixture.scratch,)))
+            self.assertFalse(IsolatedDaemon.is_temp_rooted("x --db /srv/prod/a run", (fixture.scratch,)))
+
+    def test_overlong_scratch_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch) / ("long" * 25)
+            base.mkdir()
+            with self.assertRaisesRegex(ValueError, "too long"):
+                IsolatedDaemon(sys.executable, scratch_root=base)
+            self.assertEqual(list(base.iterdir()), [])
 
     def test_status_accepts_live_fixture(self):
         result = subprocess.CompletedProcess([], 0, json.dumps(dict(

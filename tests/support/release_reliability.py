@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from isolated_daemon import IsolatedDaemon
+from isolated_daemon import IsolatedDaemon, resolve_scratch_root
 
 MIB = 1024 * 1024
 SOURCE_LIMIT = 32 * MIB
@@ -29,7 +29,7 @@ class Incomplete(RuntimeError):
 
 
 class ReliabilityDaemon(IsolatedDaemon):
-    def __init__(self, binary, seconds):
+    def __init__(self, binary, seconds, scratch_root=None):
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.deadline = time.monotonic() + seconds
@@ -37,9 +37,10 @@ class ReliabilityDaemon(IsolatedDaemon):
         self.errors = []
         self.intervals = []
         self.high_water = 0
-        self.minimum_free = shutil.disk_usage('/tmp').free
+        scratch = resolve_scratch_root(scratch_root)
+        self.minimum_free = shutil.disk_usage(scratch).free
         self.indexing_observed = False
-        super().__init__(binary, timeout=min(10, seconds))
+        super().__init__(binary, timeout=min(10, seconds), scratch_root=scratch)
         self.env.pop('CI', None)
         self.env.pop('GITHUB_ACTIONS', None)
 
@@ -211,10 +212,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True)
     parser.add_argument('--seconds', type=int, default=60, choices=range(20, 61), metavar='20..60')
+    parser.add_argument('--scratch-root', help='Fixture scratch base (default $NW_FIXTURE_SCRATCH_ROOT or /tmp)')
     args = parser.parse_args()
-    if shutil.disk_usage('/tmp').free < FREE_FLOOR:
-        parser.error('requires at least 20 GiB free on the fixture filesystem')
-    fixture = ReliabilityDaemon(args.binary, args.seconds)
+    try:
+        scratch = resolve_scratch_root(args.scratch_root)
+    except ValueError as error:
+        parser.error(str(error))
+    available = shutil.disk_usage(scratch).free
+    if available < FREE_FLOOR:
+        parser.error(f'requires at least 20 GiB free on the fixture filesystem: '
+                     f'scratch root {scratch} has {available} bytes available, {FREE_FLOOR} required')
+    fixture = ReliabilityDaemon(args.binary, args.seconds, scratch_root=scratch)
     print(f'Reliability artifacts: {fixture.root}', flush=True)
     threads = []
     monitor_done = threading.Event()

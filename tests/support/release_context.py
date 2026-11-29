@@ -14,12 +14,12 @@ import shutil
 import subprocess
 import time
 
-from isolated_daemon import IsolatedDaemon
+from isolated_daemon import IsolatedDaemon, resolve_native_executable
 
 
 class ContextDaemon(IsolatedDaemon):
-    def __init__(self, binary, model_cache, model_id, timeout):
-        super().__init__(binary, timeout=timeout)
+    def __init__(self, binary, model_cache, model_id, timeout, scratch_root=None):
+        super().__init__(binary, timeout=timeout, scratch_root=scratch_root)
         source = Path(model_cache).resolve(strict=True)
         if not source.is_dir():
             raise ValueError("--model-cache must be a populated Hugging Face cache directory")
@@ -34,8 +34,13 @@ class ContextDaemon(IsolatedDaemon):
         if any(path.is_symlink() and path.is_dir() for path in selected_cache.rglob("*")):
             raise ValueError("model cache directory symlinks are not supported by the bounded fixture")
         model_bytes = sum(path.stat().st_size for path in selected_cache.rglob("*") if path.is_file())
-        if model_bytes > 2 * 1024**3 or shutil.disk_usage(self.root).free - model_bytes < 20 * 1024**3:
-            raise RuntimeError("model fixture exceeds its 2 GiB budget or 20 GiB free-space floor")
+        available = shutil.disk_usage(self.root).free
+        required = model_bytes + 20 * 1024**3
+        if model_bytes > 2 * 1024**3 or available < required:
+            raise RuntimeError(
+                f"model fixture exceeds its 2 GiB budget or 20 GiB free-space floor: "
+                f"fixture root {self.root} has {available} bytes available, "
+                f"{required} required for a {model_bytes}-byte model")
         shutil.copytree(selected_cache, self.models / model_folder)
         self.config = self.root / "instance.toml"
         self.config.write_text(f'''instance_id = "default"
@@ -194,8 +199,10 @@ def main():
     parser.add_argument("--embed-client", help="Daemon-only setup client for an older same-version baseline daemon")
     parser.add_argument("--model-id", default="sentence-transformers/all-MiniLM-L6-v2")
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--scratch-root", help="Fixture scratch base (default $NW_FIXTURE_SCRATCH_ROOT or /tmp)")
     args = parser.parse_args()
-    fixture = ContextDaemon(args.binary, args.model_cache, args.model_id, args.timeout)
+    fixture = ContextDaemon(args.binary, args.model_cache, args.model_id, args.timeout,
+                            scratch_root=args.scratch_root)
     print(f"Context evidence: {fixture.root}", flush=True)
     with fixture:
         vault = fixture.root / "vault"
@@ -212,7 +219,7 @@ def main():
         try:
             if args.embed_client:
                 old_version = fixture.run("--version").stdout.strip()
-                fixture.binary = Path(args.embed_client).resolve(strict=True)
+                fixture.binary = resolve_native_executable(args.embed_client)
                 assert fixture.run("--version").stdout.strip() == old_version, "setup client must not trigger a version restart"
                 fixture.record(kind="embedding_setup_client", binary=str(fixture.binary),
                                binary_sha256=fixture.binary_digest(), daemon_binary=str(original_binary))
