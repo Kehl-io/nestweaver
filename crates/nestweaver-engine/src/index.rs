@@ -9675,7 +9675,7 @@ fn prepare_missing_committed_sources(
                     PreparedIncrementalOutcome::PolicySkipped(SkippedFile::new(
                         path.to_string_lossy().into_owned(),
                         SkipReasonCode::ReadError,
-                        committed_source_unreadable_reason(&error),
+                        committed_source_unreadable_reason(reader, &path, &error),
                     )),
                 );
             }
@@ -9690,12 +9690,21 @@ fn prepare_missing_committed_sources(
 /// alone would send the user to resurrect a file they removed on purpose.
 /// Readers with no filesystem metadata never produce that error, so they keep
 /// the generic wording.
-fn committed_source_unreadable_reason(error: &anyhow::Error) -> String {
+fn committed_source_unreadable_reason(
+    reader: &dyn crate::content_reader::ContentReader,
+    path: &Path,
+    error: &anyhow::Error,
+) -> String {
+    // A dangling symlink also fails with NotFound, but the link itself still
+    // exists: only a path that `symlink_metadata` cannot find is deleted.
     let gone = error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    });
+    }) && matches!(
+        std::fs::symlink_metadata(reader.root().join(path)),
+        Err(io) if io.kind() == std::io::ErrorKind::NotFound
+    );
     if gone {
         format!(
             "committed source is gone from the working tree (deleted or renamed since HEAD) \
@@ -12963,6 +12972,29 @@ mod tests {
         let reason = restore_pass_skip_reason(&repo, &sha, "gone.py");
         assert!(reason.contains("deleted or renamed"), "{reason}");
         assert!(reason.contains("commit the deletion"), "{reason}");
+    }
+
+    /// The restore pass never lists a symlink today (a link is not a parsed
+    /// source), so this exercises the wording decision directly: a NotFound
+    /// from stat-ing a link whose target is gone must not read as a deletion.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_tracked_symlink_remedy_keeps_restore_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink("missing_target.py", repo.join("link.py")).unwrap();
+        let reader = crate::content_reader::FilesystemReader::new(&repo);
+        let not_found = || {
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))
+                .context("stat failed")
+        };
+        let link = committed_source_unreadable_reason(&reader, Path::new("link.py"), &not_found());
+        assert!(link.contains("restore it and re-run the index"), "{link}");
+        assert!(!link.contains("commit the deletion"), "{link}");
+        let absent =
+            committed_source_unreadable_reason(&reader, Path::new("absent.py"), &not_found());
+        assert!(absent.contains("commit the deletion"), "{absent}");
     }
 
     #[test]

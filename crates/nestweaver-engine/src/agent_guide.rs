@@ -1203,9 +1203,12 @@ pub fn generate_claude_md_with_rules(
     );
     out.push_str(
         "- `truncated_by` (on `project_context`) — `token_budget` means your \
-         `token_budget` cut rows (raise it); `output_cap` means the MCP output cap cut \
-         rows after that (narrow the scope instead). `more_available` counts every \
-         undelivered row.\n",
+         `token_budget` cut rows (raise it); `output_cap` means the transport's byte cap cut \
+         rows after that on a non-federated response (narrow the scope instead; a \
+         federated, merged response still reports `token_budget`). `more_available` \
+         counts every undelivered row; `tokens_used` is an estimate of roughly one \
+         token per four bytes, recomputed from the delivered payload only after a \
+         byte cut.\n",
     );
     out.push_str(
         "- `semantic_applied` / `degraded_components` — retrieval that fell back to \

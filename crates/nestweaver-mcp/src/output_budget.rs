@@ -489,6 +489,7 @@ fn connected_items_omitted(omitted: &BTreeMap<String, Value>) -> u64 {
 fn reconcile_project_context(payload: &mut Value, before: u64, removed: u64) {
     if removed == 0
         || !payload["connected"].is_array()
+        || payload.get("project_uid").is_none()
         || payload.get("truncated_by").is_none()
         || payload.get("tokens_used").is_none()
     {
@@ -497,16 +498,35 @@ fn reconcile_project_context(payload: &mut Value, before: u64, removed: u64) {
     payload["truncated_by"] = json!("output_cap");
     payload["more_available"] = json!(before + removed);
     let budget = payload["token_budget"].as_u64();
-    // The size includes the field being written; iterate to a fixed point.
-    for _ in 0..4 {
+    // The size includes the fields being written, so iterate until the pair is
+    // unchanged by its own measurement. At an exact length boundary the budget
+    // flag can oscillate (`false` is one byte longer than `true`); after 8
+    // passes keep the largest estimate and derive the flag once from it, so the
+    // pair stays self-consistent and errs toward reporting exceeded.
+    let mut previous = (
+        payload["tokens_used"].as_u64(),
+        payload["budget_exceeded"].as_bool(),
+    );
+    let mut largest = 0u64;
+    for _ in 0..8 {
         let Ok(bytes) = serde_json::to_vec(payload) else {
             return;
         };
         let tokens = bytes.len().div_ceil(4) as u64;
+        largest = largest.max(tokens);
+        let exceeded = budget.map(|budget| tokens > budget);
         payload["tokens_used"] = json!(tokens);
-        if let Some(budget) = budget {
-            payload["budget_exceeded"] = json!(tokens > budget);
+        if let Some(exceeded) = exceeded {
+            payload["budget_exceeded"] = json!(exceeded);
         }
+        if previous == (Some(tokens), exceeded) {
+            return;
+        }
+        previous = (Some(tokens), exceeded);
+    }
+    payload["tokens_used"] = json!(largest);
+    if let Some(budget) = budget {
+        payload["budget_exceeded"] = json!(largest > budget);
     }
 }
 /// Finalize after all transport-specific metadata is attached. Limits apply to
@@ -1003,7 +1023,7 @@ mod tests {
             .map(|i| json!({"kind":"Symbol","title":format!("symbol_number_{i}"),"location":format!("src/module_{i}/file_{i}.rs:{i}")}))
             .collect();
         json!({
-            "project":"p","connected":connected,"token_budget":token_budget,
+            "project":"p","project_uid":"project:p","connected":connected,"token_budget":token_budget,
             "more_available":dropped,"truncated":dropped > 0,
             "truncated_by": if dropped > 0 { json!("token_budget") } else { Value::Null },
             "tokens_used":1,"budget_exceeded":false
@@ -1063,6 +1083,47 @@ mod tests {
             finalize(json!({"content":[],"isError":false,"structuredContent":structured.clone()}));
         assert_eq!(result["structuredContent"], structured);
         assert_eq!(result["structuredContent"]["truncated_by"], "token_budget");
+    }
+
+    #[test]
+    fn byte_cap_leaves_a_lookalike_without_project_uid_alone() {
+        let mut lookalike = project_context_payload(500, 16_000, 0);
+        lookalike.as_object_mut().unwrap().remove("project_uid");
+        let result = finalize(json!({"content":[],"isError":false,"structuredContent":lookalike}));
+        let payload = &result["structuredContent"];
+        assert!(payload["connected"].as_array().unwrap().len() < 500);
+        assert_eq!(payload["truncated_by"], Value::Null);
+        assert_eq!(payload["more_available"], 0);
+        assert_eq!(payload["tokens_used"], 1);
+    }
+
+    /// At the exact boundary `false` is one byte longer than `true`, so the
+    /// budget flag oscillates by one token. The final pair must still agree.
+    #[test]
+    fn project_context_reconcile_pair_is_consistent_at_the_flag_boundary() {
+        let budget: u64 = 2000;
+        let build = |pad: usize, more: u64, exceeded: bool, tokens: u64| {
+            json!({
+                "project":"p","project_uid":"project:p","connected":[{"title":"t"}],
+                "token_budget":budget,"more_available":more,"truncated":true,
+                "truncated_by":"output_cap","tokens_used":tokens,
+                "budget_exceeded":exceeded,"pad":"x".repeat(pad)
+            })
+        };
+        // Pad so the payload with `false` is 4 * budget + 1 bytes.
+        let pad = (0..9000)
+            .find(|&pad| {
+                serde_json::to_vec(&build(pad, 6, false, budget))
+                    .unwrap()
+                    .len() as u64
+                    == 4 * budget + 1
+            })
+            .expect("a pad length hits the boundary");
+        let mut payload = build(pad, 5, false, budget);
+        reconcile_project_context(&mut payload, 5, 1);
+        let tokens = payload["tokens_used"].as_u64().unwrap();
+        assert_eq!(payload["budget_exceeded"], tokens > budget, "{tokens}");
+        assert_eq!(payload["more_available"], 6);
     }
 
     #[test]
