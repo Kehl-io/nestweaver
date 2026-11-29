@@ -1021,373 +1021,23 @@ pub(crate) fn run_brain(
             require_openable_db(&db_path)?;
 
             // ── daemon guard ──────────────────────────────────────
-            if let Some(value) = try_hybrid_json_rpc_checked(
+            let value = if let Some(value) = try_hybrid_json_rpc_checked(
                 use_daemon,
                 &db_path,
                 config.as_deref(),
                 "stale_check",
                 serde_json::json!({}),
             )? {
-                // Emit the exact JSON shape the direct path
-                // produces (the hybrid `_meta` envelope — whose background
-                // `stale_repos` verdict could contradict the tool's fresh
-                // `any_stale` — is replaced by a top-level `stale_repos`
-                // computed from the actual stale list).
-                let urls_where = |field: &str| -> Vec<serde_json::Value> {
-                    value
-                        .get("repos")
-                        .and_then(|v| v.as_array())
-                        .map(|repos| {
-                            repos
-                                .iter()
-                                .filter(|r| r[field].as_bool().unwrap_or(false))
-                                .filter_map(|r| r["url"].as_str().map(serde_json::Value::from))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let stale_urls = urls_where("is_stale");
-                // nw-163: `stale_repos` narrowed along with `is_stale`, so it
-                // no longer names an `incomplete` or `missing` repo — yet those
-                // still exit 2, and the CI recipe tells a job to re-index what
-                // this array names. `needs_reindex_repos` is the actionable
-                // set; `stale_repos` stays behind-HEAD only.
-                let needs_reindex_urls = urls_where("needs_reindex");
-                // nw-370: read the daemon's OWN per-row verdict rather than
-                // recomputing one. The client refuses to talk to a
-                // version-mismatched daemon at all — it restarts it (see
-                // `NestweaverClient::connect`) — so the daemon serving this
-                // reply is always this binary's own `tool_stale_check`, and a
-                // client-side fallback here would be dead code pretending to
-                // be a safety net.
-                let resolver_stale_urls = urls_where("resolver_stale");
-                let any_stale = value
-                    .get("any_stale")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                // Falls back to `any_stale` only for an older daemon that does
-                // not send the field — never silently reports "nothing to do".
-                let any_needs_reindex = value
-                    .get("any_needs_reindex")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(any_stale);
-
-                if json {
-                    let normalized = serde_json::json!({
-                        "repo_count": value.get("repo_count").cloned().unwrap_or(serde_json::json!(0)),
-                        "any_stale": any_stale,
-                        "any_needs_reindex": any_needs_reindex,
-                        "stale_repos": stale_urls,
-                        "needs_reindex_repos": needs_reindex_urls,
-                        "resolver_stale_repos": resolver_stale_urls,
-                        "repos": value.get("repos").cloned().unwrap_or_else(|| serde_json::json!([])),
-                    });
-                    println!("{}", serde_json::to_string_pretty(&normalized)?);
-                } else {
-                    let repo_count = value
-                        .get("repo_count")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let repos = value
-                        .get("repos")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-
-                    if repos.is_empty() {
-                        println!("No repos indexed.");
-                    } else {
-                        println!(
-                            "Stale check: {} repo(s), {}",
-                            repo_count,
-                            // Gated on the union, not `any_stale`: an `incomplete`
-                            // repo exits 2, and a banner reading "up to date"
-                            // above that exit code is the exact dishonesty this
-                            // contract exists to remove.
-                            if any_needs_reindex {
-                                "NEEDS REINDEX"
-                            } else {
-                                "up to date"
-                            }
-                        );
-                        for r in &repos {
-                            println!("{}", stale_check_row_line(r));
-                        }
-                    }
-                }
-                // nw-370: the remedy, on stderr in BOTH modes — the same
-                // channel and the same renderer `hubs`/`bridges` use, so the
-                // migration instruction cannot drift between the command that
-                // detects the condition and the commands that suffer from it.
-                // A `--json` gate reads `resolver_stale_repos`; stdout stays
-                // pure JSON either way.
-                //
-                // This route knows the denominator (`repo_count` is on the
-                // payload), unlike the `hubs` daemon route, so it passes
-                // `Some` rather than printing a floor.
-                let resolver_stale_names: Vec<String> = resolver_stale_urls
-                    .iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect();
-                if let Some(note) = nestweaver_engine::resolver_generation::staleness_note_for(
-                    &resolver_stale_names,
-                    value
-                        .get("repo_count")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as usize),
-                ) {
-                    eprintln!("warning: {note}");
-                }
-                // Stale-check is a freshness gate — exit non-zero when stale.
-                //
-                // nw-370: generation staleness reuses EXIT_NEEDS_REINDEX (2)
-                // rather than taking a fifth code. `2` already means "at least
-                // one repo needs re-indexing", the remedy is identical, and
-                // `docs/ci-integration.md` plus the shipped pre-push hook
-                // already gate on it — so every existing CI gate catches the
-                // 9.0.0 migration with no edit. A new code would be silently
-                // ignored by exactly the gates that need to fire, which is the
-                // opposite of what a migration signal is for. Callers that
-                // must distinguish the states read `status` /
-                // `resolver_stale_repos`, which is what those fields are for.
-                return Ok((
-                    if any_needs_reindex {
-                        EXIT_NEEDS_REINDEX
-                    } else {
-                        EXIT_SUCCESS
-                    },
-                    None,
-                ));
-            }
-
-            let store = open_store(Some(&db_path))?;
-            // A freshness GATE that cannot read the database must fail, not
-            // report "No repos indexed." and exit 0. The daemon path already
-            // propagates this; only the direct path swallowed it.
-            let repos = store
-                .list_repos(None)
-                .map_err(|error| anyhow::anyhow!("list repos: {error}"))?;
-
-            // nw-370: the fourth rung. See `tool_stale_check` — the two
-            // routes must answer identically, so this is the same decision
-            // made from the same computation.
-            //
-            // `ResolverStaleness::from_store` is the existing direct-route
-            // constructor (`hubs`, `bridges`), which wraps
-            // `ResolverGenerations::stale_repos`, the sole computation
-            // (nw-358). No fourth decider is added here; this reads the same
-            // verdict and joins it to the rows by uid.
-            let resolver_stale: std::collections::HashSet<String> =
-                ResolverStaleness::from_store(&store)
-                    .stale_repos
-                    .into_iter()
-                    .collect();
-
-            let mut any_stale = false;
-            let mut any_needs_reindex = false;
-            let mut results: Vec<serde_json::Value> = Vec::new();
-
-            for repo in &repos {
-                // A local working tree that no longer exists on disk is
-                // unverifiable — flag it `[missing]` and count it as stale
-                // instead of silently reporting `[ok]`.
-                let local_missing = repo
-                    .local_root()
-                    .map(|p| !std::path::Path::new(p).exists())
-                    .unwrap_or(false);
-
-                // nw-266: the `else` here was a hardcoded `None`, while the
-                // MCP route asked the REMOTE. `local_root()` is `None`
-                // whenever `root_path` is empty and the url is not `file://`,
-                // which is exactly the case `remote_head` exists to serve — so
-                // the CLI reported `ok` and exited 0 for a repo the daemon
-                // called stale, and a CI gate built on it passed.
-                //
-                // Third divergence in this function pair, after nw-163
-                // (`is_stale`) and nw-256 (`commits_behind`). Both of those
-                // fixes left a comment saying the routes must not drift, and
-                // the next divergence appeared underneath it — so the decision
-                // now lives in one place both routes CALL.
-                let current_head = nestweaver_engine::repo_head::current_head(
-                    local_missing,
-                    repo.local_root(),
-                    &repo.url,
-                );
-
-                // nw-256: `Option<u64>`, mirroring `tool_stale_check`. The
-                // note directly below is about `is_stale` diverging between
-                // these two routes for exactly this reason; #310 fixed the
-                // daemon side of the COUNT and left this one on
-                // `unwrap_or(0)`, so the same defect recurred in the same
-                // function pair. A failed `git rev-list` means "could not
-                // count", and this branch is only reached when HEAD already
-                // differs from the indexed SHA — so a zero here is a
-                // self-contradiction ("stale, 0 commits behind"), not an
-                // answer. The decision lives in `repo_head::commits_behind`,
-                // which `list-repos` also calls.
-                let commits_behind = nestweaver_engine::repo_head::commits_behind(
-                    current_head.as_deref(),
-                    repo.local_root(),
-                    &repo.indexed_sha,
-                    repo.staleness_commits_behind,
-                );
-                // nw-163: BEHIND HEAD and nothing else — a deleted working
-                // tree is `status: "missing"` and `needs_reindex: true`, not
-                // "stale". The daemon path (`tool_stale_check`) was changed to
-                // this and the direct path was not, so the same repo answered
-                // `is_stale: true` without a daemon and `false` with one.
-                let is_stale = match &current_head {
-                    Some(head) => head != &repo.indexed_sha,
-                    // The working tree is GONE, so HEAD is unknowable and
-                    // "behind HEAD" cannot be asserted. The stored counter is
-                    // a leftover from the last successful check; reporting it
-                    // as staleness presents a stale guess as a fact. `status`
-                    // says "missing" and `needs_reindex` is true, which is the
-                    // actionable truth.
-                    None if local_missing => false,
-                    // An uncountable distance is not a claim of zero: if HEAD
-                    // is unknown AND the stored counter cannot be read,
-                    // staleness is simply not assertable here.
-                    None => commits_behind.is_some_and(|behind| behind > 0),
-                };
-                // A repo whose SHA was committed but whose content never
-                // landed (interrupted index) compares equal to HEAD yet
-                // serves an empty graph — flag it stale so the gate catches
-                // it. Mirrors the daemon path's `stale_check` tool; errors
-                // propagate (a gate that cannot answer must fail).
-                let content_missing = store
-                    .repo_index_incomplete(repo)
-                    .map_err(|e| anyhow::anyhow!("repo_index_incomplete: {e}"))?;
-                let empty_complete = store
-                    .repo_index_empty_complete(repo)
-                    .map_err(|e| anyhow::anyhow!("repo_index_empty_complete: {e}"))?;
-
-                // nw-163: `is_stale` means BEHIND HEAD and nothing else; the
-                // actionable union lives in `needs_reindex`. Mirrors
-                // `tool_stale_check` exactly — the two paths must not drift.
-                //
-                // nw-370: `outdated_resolver` sits BELOW the three git-derived
-                // states, matching `tool_stale_check`. `resolver_stale` on the
-                // row keeps the fact visible when that precedence reports a git
-                // reason instead.
-                let repo_resolver_stale = resolver_stale.contains(&repo.uid);
-                let status = if local_missing {
-                    "missing"
-                } else if content_missing {
-                    "incomplete"
-                } else if empty_complete {
-                    "no_indexable_content"
-                } else if is_stale {
-                    "stale"
-                } else if repo_resolver_stale {
-                    "outdated_resolver"
-                } else {
-                    "ok"
-                };
-                let needs_reindex = status != "ok" && status != "no_indexable_content";
-                if is_stale {
-                    any_stale = true;
-                }
-                if needs_reindex {
-                    any_needs_reindex = true;
-                }
-
-                results.push(serde_json::json!({
-                    // nw-634: `uid`/`root_path`/`name`/`display_name`,
-                    // matching `tool_stale_check` exactly — same fields, same
-                    // resolver (`nestweaver_engine::repo_display_name`), so a
-                    // caller cannot tell which route answered.
-                    "uid": repo.uid,
-                    "root_path": repo.root_path,
-                    "name": repo.name,
-                    "display_name": nestweaver_engine::repo_display_name(repo),
-                    "url": repo.url,
-                    "indexed_sha": repo.indexed_sha,
-                    "current_head": current_head,
-                    "is_stale": is_stale,
-                    // nw-370: independent of `is_stale`, matching
-                    // `tool_stale_check`.
-                    "resolver_stale": repo_resolver_stale,
-                    "needs_reindex": needs_reindex,
-                    "staleness_commits_behind": commits_behind,
-                    "status": status,
-                }));
-            }
-
-            if json {
-                // Include the actual stale list so `any_stale: true`
-                // never sits next to an empty stale set.
-                let urls_where = |field: &str| -> Vec<serde_json::Value> {
-                    results
-                        .iter()
-                        .filter(|r| r[field].as_bool().unwrap_or(false))
-                        .filter_map(|r| r["url"].as_str().map(serde_json::Value::from))
-                        .collect()
-                };
-                let stale_urls = urls_where("is_stale");
-                let needs_reindex_urls = urls_where("needs_reindex");
-                // nw-370: NOT folded into `stale_repos` — that key means
-                // behind-HEAD here and generation-stale on `hub_nodes`, and
-                // merging the two populations under one name is how those
-                // surfaces would start contradicting each other.
-                let resolver_stale_urls = urls_where("resolver_stale");
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "repo_count": repos.len(),
-                        "any_stale": any_stale,
-                        "any_needs_reindex": any_needs_reindex,
-                        "stale_repos": stale_urls,
-                        "needs_reindex_repos": needs_reindex_urls,
-                        "resolver_stale_repos": resolver_stale_urls,
-                        "repos": results,
-                    }))?
-                );
-            } else if repos.is_empty() {
-                println!("No repos indexed.");
+                value
             } else {
-                println!(
-                    "Stale check: {} repo(s), {}",
-                    repos.len(),
-                    // Gated on the union, not `any_stale`: an `incomplete`
-                    // repo exits 2, and a banner reading "up to date"
-                    // above that exit code is the exact dishonesty this
-                    // contract exists to remove.
-                    if any_needs_reindex {
-                        "NEEDS REINDEX"
-                    } else {
-                        "up to date"
-                    }
-                );
-                for r in &results {
-                    println!("{}", stale_check_row_line(r));
-                }
-            }
-            // nw-370: same note, same renderer, same stream as the daemon
-            // route above. This route holds the store, so the denominator is
-            // exact.
-            let resolver_stale_names: Vec<String> = results
-                .iter()
-                .filter(|r| r["resolver_stale"].as_bool().unwrap_or(false))
-                .filter_map(|r| r["url"].as_str().map(String::from))
-                .collect();
-            if let Some(note) = nestweaver_engine::resolver_generation::staleness_note_for(
-                &resolver_stale_names,
-                Some(repos.len()),
-            ) {
-                eprintln!("warning: {note}");
-            }
-            // Stale-check is a freshness gate — exit non-zero when stale.
-            // nw-370: see the daemon route for why generation staleness reuses
-            // EXIT_NEEDS_REINDEX rather than taking a code of its own.
-            Ok((
-                if any_needs_reindex {
-                    EXIT_NEEDS_REINDEX
-                } else {
-                    EXIT_SUCCESS
-                },
-                None,
-            ))
+                // nw-661: the direct route runs the SAME `tool_stale_check`
+                // the daemon serves (unrestricted, `visible = None`, as this
+                // route always was) and hands its document to the shared
+                // renderer, so there is exactly one row builder.
+                let store = open_store(Some(&db_path))?;
+                direct_stale_check_document(&store, &db_path)?
+            };
+            Ok((render_stale_check(&value, json)?, None))
         }
 
         BrainCommands::Watch {
@@ -3781,6 +3431,222 @@ impl RefreshSkipRow {
             row["excluded_by_request"] = self.excluded_by_request.into();
         }
         row
+    }
+}
+
+/// nw-661: the direct (no-daemon) `stale-check` document — the shared
+/// `stale_check` tool's own payload, so the two CLI routes cannot drift.
+///
+/// A store that cannot be read fails here rather than rendering as
+/// `No repos indexed.`: a freshness gate that cannot answer must not pass.
+pub(crate) fn direct_stale_check_document(
+    store: &nestweaver_store::GraphStore,
+    db_path: &std::path::Path,
+) -> anyhow::Result<serde_json::Value> {
+    // The tool reads the resolver-generation evidence next to the database.
+    nestweaver_mcp::tools::set_current_db_path(db_path.to_path_buf());
+    nestweaver_mcp::tools::dispatch_cli(store, None, "stale_check", serde_json::json!({}), None)
+}
+
+/// Rebuild the `stale-check --json` document from the tool payload: the hybrid
+/// `_meta` envelope (whose background `stale_repos` verdict could contradict
+/// the tool's fresh `any_stale`) is replaced by top-level URL lists computed
+/// from the actual rows.
+fn normalize_stale_check(value: &serde_json::Value) -> serde_json::Value {
+    let urls_where = |field: &str| -> Vec<serde_json::Value> {
+        value
+            .get("repos")
+            .and_then(|v| v.as_array())
+            .map(|repos| {
+                repos
+                    .iter()
+                    .filter(|r| r[field].as_bool().unwrap_or(false))
+                    .filter_map(|r| r["url"].as_str().map(serde_json::Value::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let any_stale = value
+        .get("any_stale")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // Falls back to `any_stale` only for an older daemon that does not send
+    // the field — never silently reports "nothing to do".
+    let any_needs_reindex = value
+        .get("any_needs_reindex")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(any_stale);
+    serde_json::json!({
+        "repo_count": value.get("repo_count").cloned().unwrap_or(serde_json::json!(0)),
+        "any_stale": any_stale,
+        "any_needs_reindex": any_needs_reindex,
+        // nw-163: behind-HEAD only; `needs_reindex_repos` is the actionable
+        // set (it also names `incomplete` and `missing` repos).
+        "stale_repos": urls_where("is_stale"),
+        "needs_reindex_repos": urls_where("needs_reindex"),
+        // nw-370: NOT folded into `stale_repos` — that key means behind-HEAD
+        // here and generation-stale on `hub_nodes`. Read from the row's own
+        // verdict rather than recomputed: the client refuses a
+        // version-mismatched daemon, so the reply is this binary's own tool.
+        "resolver_stale_repos": urls_where("resolver_stale"),
+        "repos": value.get("repos").cloned().unwrap_or_else(|| serde_json::json!([])),
+    })
+}
+
+/// Render a `stale_check` tool payload (from either route) and return the
+/// exit code: `EXIT_NEEDS_REINDEX` when any repo needs re-indexing.
+fn render_stale_check(value: &serde_json::Value, json: bool) -> anyhow::Result<i32> {
+    let normalized = normalize_stale_check(value);
+    let any_needs_reindex = normalized["any_needs_reindex"].as_bool().unwrap_or(false);
+    let repo_count = normalized["repo_count"].as_u64().unwrap_or(0);
+    let repos = normalized["repos"].as_array().cloned().unwrap_or_default();
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&normalized)?);
+    } else if repos.is_empty() {
+        println!("No repos indexed.");
+    } else {
+        println!(
+            "Stale check: {} repo(s), {}",
+            repo_count,
+            // Gated on the union, not `any_stale`: an `incomplete` repo exits
+            // 2, and a banner reading "up to date" above that exit code is
+            // the exact dishonesty this contract exists to remove.
+            if any_needs_reindex {
+                "NEEDS REINDEX"
+            } else {
+                "up to date"
+            }
+        );
+        for r in &repos {
+            println!("{}", stale_check_row_line(r));
+        }
+    }
+    // nw-370: the remedy, on stderr in BOTH modes — the same channel and the
+    // same renderer `hubs`/`bridges` use. A `--json` gate reads
+    // `resolver_stale_repos`; stdout stays pure JSON either way.
+    let resolver_stale_names: Vec<String> = normalized["resolver_stale_repos"]
+        .as_array()
+        .map(|urls| {
+            urls.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(note) = nestweaver_engine::resolver_generation::staleness_note_for(
+        &resolver_stale_names,
+        normalized["repo_count"].as_u64().map(|n| n as usize),
+    ) {
+        eprintln!("warning: {note}");
+    }
+    // Stale-check is a freshness gate — exit non-zero when stale.
+    //
+    // nw-370: generation staleness reuses EXIT_NEEDS_REINDEX (2) rather than
+    // taking a fifth code. `2` already means "at least one repo needs
+    // re-indexing", the remedy is identical, and `docs/ci-integration.md` plus
+    // the shipped pre-push hook already gate on it. Callers that must
+    // distinguish the states read `status` / `resolver_stale_repos`.
+    Ok(if any_needs_reindex {
+        EXIT_NEEDS_REINDEX
+    } else {
+        EXIT_SUCCESS
+    })
+}
+
+#[cfg(test)]
+mod stale_check_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn repo(uid: &str, url: &str, sha: &str, root: Option<&str>) -> nestweaver_schema::Repo {
+        nestweaver_schema::Repo {
+            uid: uid.to_string(),
+            url: url.to_string(),
+            indexed_sha: sha.to_string(),
+            staleness_commits_behind: 0,
+            instance_id: "test".to_string(),
+            name: None,
+            root_path: root.map(str::to_string),
+        }
+    }
+
+    /// nw-661: the direct route's document IS the tool's, with every row
+    /// built by `tool_stale_check` — including repos that share a URL, which
+    /// are told apart by uid.
+    #[test]
+    fn direct_stale_check_document_equals_tool_payload() {
+        let store = nestweaver_store::GraphStore::in_memory().expect("in_memory store");
+        let gone = tempfile::tempdir().unwrap();
+        let gone_path = gone.path().display().to_string();
+        let live = tempfile::tempdir().unwrap();
+        let live_path = live.path().display().to_string();
+        store
+            .insert_repo(&repo(
+                "repo:gone",
+                &format!("file://{gone_path}"),
+                "abc",
+                Some(&gone_path),
+            ))
+            .unwrap();
+        std::fs::remove_dir_all(gone.path()).unwrap();
+        // Two repos sharing one URL (different instances / roots).
+        for uid in ["repo:dup-a", "repo:dup-b"] {
+            store
+                .insert_repo(&repo(
+                    uid,
+                    "https://example.test/dup",
+                    "abc",
+                    Some(&live_path),
+                ))
+                .unwrap();
+        }
+
+        let db_path = std::path::Path::new("unused.lbug");
+        let document = direct_stale_check_document(&store, db_path).unwrap();
+        let tool =
+            nestweaver_mcp::tools::dispatch_cli(&store, None, "stale_check", json!({}), None)
+                .unwrap();
+        assert_eq!(document, tool);
+
+        let rows = document["repos"].as_array().unwrap();
+        assert_eq!(document["repo_count"], json!(3), "{document}");
+        let by_uid = |uid: &str| rows.iter().find(|r| r["uid"] == uid).unwrap();
+        assert_eq!(by_uid("repo:gone")["status"], "missing", "{document}");
+        assert_eq!(by_uid("repo:gone")["needs_reindex"], true, "{document}");
+        assert_ne!(by_uid("repo:dup-a")["status"], "missing", "{document}");
+        assert_eq!(document["any_needs_reindex"], true, "{document}");
+    }
+
+    /// The renderer's normaliser derives the URL lists from the rows, so a
+    /// payload's own (possibly contradictory) summaries cannot leak through.
+    #[test]
+    fn normalized_stale_check_derives_lists_from_rows() {
+        let payload = json!({
+            "repo_count": 2,
+            "any_stale": true,
+            "stale_repos": ["https://wrong.example/x"],
+            "repos": [
+                {"uid": "a", "url": "https://example.test/dup", "is_stale": true,
+                 "needs_reindex": true, "resolver_stale": false, "status": "stale"},
+                {"uid": "b", "url": "https://example.test/dup", "is_stale": false,
+                 "needs_reindex": true, "resolver_stale": true, "status": "missing"},
+            ],
+        });
+        let normalized = normalize_stale_check(&payload);
+        assert_eq!(
+            normalized["stale_repos"],
+            json!(["https://example.test/dup"])
+        );
+        assert_eq!(
+            normalized["needs_reindex_repos"],
+            json!(["https://example.test/dup", "https://example.test/dup"])
+        );
+        assert_eq!(
+            normalized["resolver_stale_repos"],
+            json!(["https://example.test/dup"])
+        );
+        // Older daemons without `any_needs_reindex` fall back to `any_stale`.
+        assert_eq!(normalized["any_needs_reindex"], json!(true));
     }
 }
 

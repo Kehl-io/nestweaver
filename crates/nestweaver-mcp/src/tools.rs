@@ -11988,7 +11988,16 @@ pub fn brain_status_repo_inventory(
             let inventory = root
                 .and_then(|root| FilesystemReader::new(root).excluding(excludes).ok())
                 .map(|reader| reader.exclusion_inventory());
-            json!({ "url": repo.url, "sha": repo.indexed_sha, "exclusion_inventory": inventory })
+            // nw-661: `uid` and `display_name` (the resolver `stale_check`
+            // rows use) so a caller can tell which repo an entry names
+            // without joining on `url`, which is not unique across instances.
+            json!({
+                "uid": repo.uid,
+                "display_name": nestweaver_engine::repo_display_name(repo),
+                "url": repo.url,
+                "sha": repo.indexed_sha,
+                "exclusion_inventory": inventory,
+            })
         })
         .collect()
 }
@@ -29585,6 +29594,54 @@ mod cache_dispatch_tests {
             status.get("_meta").is_none(),
             "provenance is added by the serving layer, not the builder: {status}"
         );
+    }
+
+    /// nw-661: `brain status --json` repo entries identify the repo by `uid`
+    /// and a resolved `display_name` (the same resolver `stale_check` rows
+    /// use), additively: the existing `url` / `sha` / `exclusion_inventory`
+    /// keys stay exactly as they were.
+    #[test]
+    fn brain_status_repo_entries_carry_display_name() {
+        reset_session();
+        let (_dir, db_path) = index_on_disk();
+        set_current_db_path(db_path.clone());
+        let store = GraphStore::open(&db_path).unwrap();
+        // A second repo with a configured name, so both resolver branches
+        // are covered.
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:named".to_string(),
+                url: "https://example.test/named-repo".to_string(),
+                indexed_sha: "abc".to_string(),
+                staleness_commits_behind: 0,
+                instance_id: "test".to_string(),
+                name: Some("pretty-name".to_string()),
+                root_path: None,
+            })
+            .unwrap();
+
+        let status = brain_status_json(&store, None).unwrap();
+        let repos = store.list_repos(None).unwrap();
+        assert_eq!(repos.len(), 2, "{status}");
+        let rows = status["repos"].as_array().expect("repos array");
+        assert_eq!(rows.len(), 2, "{status}");
+        for repo in &repos {
+            let row = rows
+                .iter()
+                .find(|row| row["uid"] == json!(repo.uid))
+                .unwrap_or_else(|| panic!("no entry for {}: {status}", repo.uid));
+            assert_eq!(
+                row["display_name"],
+                json!(nestweaver_engine::repo_display_name(repo)),
+                "{status}"
+            );
+            // Existing keys unchanged.
+            assert_eq!(row["url"], json!(repo.url), "{status}");
+            assert_eq!(row["sha"], json!(repo.indexed_sha), "{status}");
+            assert!(row.get("exclusion_inventory").is_some(), "{status}");
+        }
+        let named = rows.iter().find(|row| row["uid"] == "repo:named").unwrap();
+        assert_eq!(named["display_name"], "pretty-name", "{status}");
     }
 
     #[test]

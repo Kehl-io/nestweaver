@@ -5774,6 +5774,37 @@ fn list_repos_and_stale_check_json_carry_uid_and_display_name() {
         row["display_name"].as_str().is_some_and(|s| !s.is_empty()),
         "display_name must always resolve on stale-check rows too:\n{stdout}"
     );
+
+    // nw-661: `brain status --json` repo entries carry the same identity. The
+    // daemon serves status from a background snapshot, so poll until it
+    // reflects the freshly indexed repo.
+    let mut status = serde_json::Value::Null;
+    let mut stdout = String::new();
+    for _ in 0..60 {
+        let status_out = nestweaver_cmd()
+            .args(["brain", "status", "--json", "--db"])
+            .arg(&db_path)
+            .env("NESTWEAVER_NO_DAEMON", "1")
+            .env("NESTWEAVER_ALLOW_NO_DAEMON", "1")
+            .output()
+            .unwrap();
+        stdout = String::from_utf8_lossy(&status_out.stdout).into_owned();
+        status = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("brain status --json: {e}\n{stdout}"));
+        if status["repos"].as_array().is_some_and(|r| !r.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let entry = &status["repos"][0];
+    assert_eq!(
+        entry["uid"], row["uid"],
+        "brain status repo entry must carry the repo uid:\n{stdout}"
+    );
+    assert_eq!(
+        entry["display_name"], row["display_name"],
+        "brain status repo entry must carry the resolved display_name:\n{stdout}"
+    );
 }
 
 /// nw-560: `investigate-expand` with an OMITTED `--root`, run from a working
