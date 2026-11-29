@@ -2915,6 +2915,12 @@ pub(crate) const IGNORE_FILE_ROW_PREFIX: &str = "ignore file `";
 /// symlink row from a walk row (a linked directory resolves as a directory).
 pub(crate) const SYMLINK_ROW_PREFIX: &str = "symlink to a ";
 
+/// Start of the reason on a vault directory pruned by the default skip-dir
+/// policy (nw-959: the coverage predicate matches it, so the wording lives in
+/// one place).
+pub(crate) const VAULT_PRUNED_DIR_ROW_PREFIX: &str =
+    "directory pruned by vault indexing's default skip-dir policy";
+
 /// A symlink the walk did not follow. Only a VAULT discloses it, and only
 /// when it could hold a note: a link to a directory, or a Markdown-named link
 /// to a file. A code repo keeps its long-standing silent skip (links there are
@@ -3108,7 +3114,7 @@ pub(crate) fn disclose_pruned_dir(
             // indexing config surface — even though it narrows coverage
             // further rather than restoring what this specific policy pruned.
             SkipDirCaller::Vault => format!(
-                "directory pruned by vault indexing's default skip-dir policy \
+                "{VAULT_PRUNED_DIR_ROW_PREFIX} \
                  ({}); there is no `[[repos]] unskip` for vaults — that config \
                  governs code repos only. Rename the directory if it holds \
                  notes you want indexed; vault-specific indexing exclusions \

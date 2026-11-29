@@ -100,13 +100,48 @@ pub fn skip_excluded_by_request(reason_code: SkipReasonCode, reason: &str) -> bo
     matches!(reason_code, SkipReasonCode::Ignored) && reason == BRAINIGNORE_SKIP_REASON
 }
 
+/// nw-959: whether one skip row is a coverage loss. Only skips the vault's own
+/// policy chose are exempt; every other row stays a loss, so a new skip kind is
+/// DEGRADED until someone decides it is policy here.
+///
+/// Exempt (nothing the operator wanted indexed was lost; the rows are still
+/// listed and counted, as "Excluded by request" or "Not indexed by policy"):
+/// - `Ignored`: a `.brainignore` match, a directory pruned by the default
+///   skip-dir policy, an ignore file the walk could not apply (everything was
+///   read; the rule was dropped), or a configured exclude.
+/// - `Unsupported` rows that start with [`crate::index::SYMLINK_ROW_PREFIX`]
+///   (a symlink the walk does not follow).
+///
+/// Every other code and every other `Ignored` or `Unsupported` reason (for
+/// example a git-tracked file dropped by `.gitignore`) degrades coverage:
+/// `Oversized`, `Binary`, `ReadError` (including an unreadable directory),
+/// `ParseError`, `Cancelled`, `Other` (including pending watcher
+/// reconciliation). `markdown_derivation::is_coverage_gap` answers a different
+/// question (can a link be derived without this note) and deliberately does not
+/// treat `Oversized` and `Binary` as gaps; that is unchanged.
+pub fn skip_degrades_coverage(reason_code: SkipReasonCode, reason: &str) -> bool {
+    match reason_code {
+        SkipReasonCode::Ignored => {
+            !(reason == BRAINIGNORE_SKIP_REASON
+                || reason.starts_with(crate::index::VAULT_PRUNED_DIR_ROW_PREFIX)
+                || reason.starts_with(crate::index::IGNORE_FILE_ROW_PREFIX)
+                || reason.starts_with("directory pruned before enumeration by a configured")
+                || reason.starts_with("file pruned during enumeration by the configured")
+                || reason.starts_with("file pruned during enumeration by a configured"))
+        }
+        SkipReasonCode::Unsupported => !reason.starts_with(crate::index::SYMLINK_ROW_PREFIX),
+        _ => true,
+    }
+}
+
 /// Whether a vault run's coverage is degraded: some note was skipped for a
-/// reason OTHER than an exclusion the operator requested. `.brainignore`-only
-/// skips are complete coverage on every route (nw-196 review N2).
+/// reason that is a real loss (see [`skip_degrades_coverage`]). Skips the
+/// operator asked for or that policy chose (`.brainignore`, symlinks,
+/// default-pruned directories) are complete coverage on every route.
 pub fn vault_coverage_degraded(skipped: &[SkippedFile]) -> bool {
     skipped
         .iter()
-        .any(|row| !skip_excluded_by_request(row.reason_code, &row.reason))
+        .any(|row| skip_degrades_coverage(row.reason_code, &row.reason))
 }
 
 /// [`skip_excluded_by_request`] for a skip row as it crosses the daemon wire
@@ -149,20 +184,34 @@ pub fn format_markdown_refresh_summary(result: &MarkdownRefreshResult) -> String
         result.index.unresolved_link_targets,
     );
     if !result.index.skipped.is_empty() {
-        let excluded = result
-            .index
-            .skipped
+        let skipped = &result.index.skipped;
+        let excluded = skipped
             .iter()
             .filter(|file| skip_excluded_by_request(file.reason_code, &file.reason))
             .count();
-        let degraded = result.index.skipped.len() - excluded;
+        let degraded_rows: Vec<&SkippedFile> = skipped
+            .iter()
+            .filter(|file| skip_degrades_coverage(file.reason_code, &file.reason))
+            .collect();
+        let degraded = degraded_rows.len();
+        let by_policy = skipped.len() - degraded - excluded;
         if degraded > 0 {
-            summary.push_str(&format!(
-                " Coverage DEGRADED: {degraded} note file(s) skipped."
-            ));
+            // An unreadable directory is a directory row, not a note file.
+            let unit = if degraded_rows
+                .iter()
+                .any(|file| file.reason.starts_with("directory `"))
+            {
+                "path(s)"
+            } else {
+                "note file(s)"
+            };
+            summary.push_str(&format!(" Coverage DEGRADED: {degraded} {unit} skipped."));
         }
         if excluded > 0 {
             summary.push_str(&format!(" Excluded by request: {excluded} note file(s)."));
+        }
+        if by_policy > 0 {
+            summary.push_str(&format!(" Not indexed by policy: {by_policy} path(s)."));
         }
         for sf in &result.index.skipped {
             summary.push_str(&format!("\n  {} - {}", sf.path, sf.reason));
@@ -6839,6 +6888,50 @@ mod tests {
         ));
     }
 
+    /// nw-959: which skip rows are a coverage loss, over every code.
+    #[test]
+    fn skip_degrades_coverage_exempts_only_policy_rows() {
+        use SkipReasonCode as C;
+        let pruned = format!(
+            "{} (node_modules); rename it",
+            crate::index::VAULT_PRUNED_DIR_ROW_PREFIX
+        );
+        let symlink = format!(
+            "{}directory is not followed",
+            crate::index::SYMLINK_ROW_PREFIX
+        );
+        let ignore_file = format!(
+            "{}.brainignore` could not be applied",
+            crate::index::IGNORE_FILE_ROW_PREFIX
+        );
+        let exempt = [
+            (C::Ignored, BRAINIGNORE_SKIP_REASON),
+            (C::Ignored, pruned.as_str()),
+            (C::Ignored, ignore_file.as_str()),
+            (C::Unsupported, symlink.as_str()),
+        ];
+        for (code, reason) in exempt {
+            assert!(!skip_degrades_coverage(code, reason), "{code:?} {reason}");
+        }
+        let degrading = [
+            (C::Ignored, "tracked by git but dropped by the indexer"),
+            (C::Unsupported, "unsupported file type"),
+            (C::Oversized, "too large"),
+            (C::Binary, "binary"),
+            (C::ReadError, "directory `d` could not be read"),
+            (C::ReadError, symlink.as_str()),
+            (C::ParseError, "bad"),
+            (C::Cancelled, "cancelled"),
+            (C::Other, "watch reconciliation pending"),
+            (C::Other, symlink.as_str()),
+            (C::Oversized, BRAINIGNORE_SKIP_REASON),
+        ];
+        for (code, reason) in degrading {
+            assert!(skip_degrades_coverage(code, reason), "{code:?} {reason}");
+        }
+        assert!(!vault_coverage_degraded(&[]));
+    }
+
     use super::*;
     use std::fs;
 
@@ -10202,6 +10295,10 @@ sub b body
         std::fs::write(root.join(".brainignore"), "ignored-link.md\n").unwrap();
 
         let expect = |skipped: &[SkippedFile], route: &str| {
+            assert!(
+                !vault_coverage_degraded(skipped),
+                "{route}: symlink and .brainignore rows are not a coverage loss: {skipped:?}"
+            );
             let mut symlinks: Vec<&str> = skipped
                 .iter()
                 .filter(|row| row.reason.contains("symlink"))
@@ -10239,6 +10336,72 @@ sub b body
                 .iter()
                 .any(|row| row.path == "linked-dir"),
             "the sidecar carries the disclosure: {sidecar:?}"
+        );
+    }
+
+    #[test]
+    fn policy_only_skips_report_complete_coverage_and_real_losses_still_degrade() {
+        // nw-959. A symlinked directory, a default-pruned directory and a
+        // `.brainignore` match lose no note the operator wanted indexed, so
+        // they are listed but are not a DEGRADED coverage loss. An oversized
+        // note beside them is a real loss and still degrades, counted alone.
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = make_vault(&[
+            ("keep.md", "# Keep\n"),
+            ("real/inner.md", "# Inner\n"),
+            ("node_modules/pkg/readme.md", "# Pruned\n"),
+            ("ignored.md", "# Ignored\n"),
+        ]);
+        symlink(root.join("real"), root.join("linked-dir")).unwrap();
+        std::fs::write(root.join(".brainignore"), "ignored.md\n").unwrap();
+        let db = root.join("scratch.lbug");
+        let mut result = index_markdown_directory_with_ignore_and_deletion_count(
+            &root,
+            &db,
+            "default",
+            "v",
+            &[],
+        )
+        .unwrap();
+        let paths: Vec<&str> = result
+            .index
+            .skipped
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect();
+        for expected in ["linked-dir", "node_modules", "ignored.md"] {
+            assert!(paths.contains(&expected), "{expected} missing: {paths:?}");
+        }
+        assert!(
+            !vault_coverage_degraded(&result.index.skipped),
+            "{:?}",
+            result.index.skipped
+        );
+        let summary = format_markdown_refresh_summary(&result);
+        assert!(!summary.contains("Coverage DEGRADED"), "{summary}");
+        assert!(
+            summary.contains("Excluded by request: 1")
+                && summary.contains("Not indexed by policy: 2 path(s)."),
+            "{summary}"
+        );
+        for expected in ["linked-dir", "node_modules", "ignored.md"] {
+            assert!(
+                summary.contains(expected),
+                "row {expected} listed: {summary}"
+            );
+        }
+
+        result.index.skipped.push(SkippedFile::new(
+            "large.md",
+            SkipReasonCode::Oversized,
+            "too large",
+        ));
+        assert!(vault_coverage_degraded(&result.index.skipped));
+        let mixed = format_markdown_refresh_summary(&result);
+        assert!(
+            mixed.contains("Coverage DEGRADED: 1 note file(s) skipped.")
+                && mixed.contains("Not indexed by policy: 2 path(s)."),
+            "{mixed}"
         );
     }
 
