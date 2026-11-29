@@ -18822,8 +18822,9 @@ fn tool_stale_check(
             .unwrap_or(false);
 
         // Local working tree → read HEAD from disk; otherwise ask the remote.
-        // nw-266: shared with the CLI route, which hand-rolled this and
-        // dropped the remote branch entirely. See `repo_head`.
+        // nw-266: the CLI direct route used to hand-roll this and dropped the
+        // remote branch entirely; it now calls this tool, so there is one row
+        // builder (nw-661). See `repo_head`.
         let current_head =
             nestweaver_engine::repo_head::current_head(local_missing, repo.local_root(), &repo.url);
 
@@ -18947,10 +18948,11 @@ fn tool_stale_check(
     }
 
     // nw-315: the two PRE-SUMMARISED lists, authored here rather than in the
-    // CLI. Both routes of `stale-check --json` derived them from `repos`
-    // themselves — Route A by post-processing the daemon's payload
-    // (`src/main.rs`), Route B by a complete second implementation of this
-    // whole loop — so an MCP caller was told "at least one repo needs
+    // CLI. Both routes of `stale-check --json` used to derive them from `repos`
+    // themselves — the daemon route by post-processing the payload, the direct
+    // route by a complete second implementation of this whole loop, which now
+    // calls this tool instead so there is one row builder (nw-661) — so an MCP
+    // caller was told "at least one repo needs
     // re-indexing" and had to linearly scan a 43-entry array to learn which.
     // `needs_reindex_repos` is the field 8.0.0 added as a documented breaking
     // change and it had never reached the MCP surface at all.
@@ -26905,10 +26907,11 @@ mod cache_dispatch_tests {
         );
     }
 
-    /// The `stale_check` half of nw-315: both CLI routes derived
-    /// `stale_repos` / `needs_reindex_repos` from `repos` themselves — Route A
-    /// by post-processing the daemon payload, Route B in a complete second
-    /// implementation of the whole loop — so the agent was told "at least one
+    /// The `stale_check` half of nw-315: both CLI routes used to derive
+    /// `stale_repos` / `needs_reindex_repos` from `repos` themselves — the
+    /// daemon route by post-processing the payload, the direct route in a
+    /// complete second implementation of the whole loop, which now calls this
+    /// tool so there is one row builder (nw-661) — so the agent was told "at least one
     /// repo needs re-indexing" and had to scan a 43-entry array to learn which.
     /// `needs_reindex_repos` is the field 8.0.0 added as a documented breaking
     /// change and it had never reached the MCP surface.

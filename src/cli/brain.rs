@@ -3613,7 +3613,9 @@ mod stale_check_tests {
         let by_uid = |uid: &str| rows.iter().find(|r| r["uid"] == uid).unwrap();
         assert_eq!(by_uid("repo:gone")["status"], "missing", "{document}");
         assert_eq!(by_uid("repo:gone")["needs_reindex"], true, "{document}");
-        assert_ne!(by_uid("repo:dup-a")["status"], "missing", "{document}");
+        assert_eq!(rows.len(), 3, "{document}");
+        assert_eq!(by_uid("repo:dup-a")["url"], by_uid("repo:dup-b")["url"]);
+        assert_ne!(by_uid("repo:dup-a")["uid"], by_uid("repo:dup-b")["uid"]);
         assert_eq!(document["any_needs_reindex"], true, "{document}");
     }
 
@@ -3647,6 +3649,131 @@ mod stale_check_tests {
         );
         // Older daemons without `any_needs_reindex` fall back to `any_stale`.
         assert_eq!(normalized["any_needs_reindex"], json!(true));
+    }
+
+    /// Human row lines, with expectations copied from the pre-nw-661
+    /// `stale_check_row_line` (unchanged by that commit).
+    #[test]
+    fn stale_check_row_line_human_output_is_unchanged() {
+        let row =
+            |status: &str, stale: bool, head: serde_json::Value, behind: serde_json::Value| {
+                json!({
+                    "url": "https://example.test/r",
+                    "indexed_sha": "abcdef0123456789",
+                    "current_head": head,
+                    "status": status,
+                    "is_stale": stale,
+                    "staleness_commits_behind": behind,
+                })
+            };
+        let head = || json!("1234567890abcdef");
+        let unavailable = "  (commits behind: unavailable — could not be counted)";
+        let base = "https://example.test/r  indexed=abcdef01  HEAD=12345678";
+        assert_eq!(
+            stale_check_row_line(&row("ok", false, head(), json!(0))),
+            format!("  [ok] {base}")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("stale", true, head(), json!(3))),
+            format!("  [STALE] {base}  (3 commits behind)")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("stale", true, head(), json!(null))),
+            format!("  [STALE] {base}{unavailable}")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("missing", true, json!(null), json!(null))),
+            format!(
+                "  [missing] https://example.test/r  indexed=abcdef01  HEAD=unknown{unavailable}"
+            )
+        );
+        assert_eq!(
+            stale_check_row_line(&row("incomplete", false, head(), json!(0))),
+            format!("  [incomplete] {base}")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("no_indexable_content", false, head(), json!(0))),
+            format!("  [empty] {base}  (indexed successfully; no eligible source files)")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("outdated_resolver", false, head(), json!(0))),
+            format!("  [OLD-RESOLVER] {base}  (edges built by an older resolver — re-index)")
+        );
+    }
+
+    #[test]
+    fn render_stale_check_exit_codes() {
+        let ok_row = json!({"uid": "a", "url": "https://example.test/a", "indexed_sha": "abcdef0123",
+            "current_head": "abcdef0123", "status": "ok", "is_stale": false,
+            "needs_reindex": false, "resolver_stale": false});
+        let bad_row = json!({"uid": "a", "url": "https://example.test/a", "indexed_sha": "abcdef0123",
+            "current_head": "abcdef0123", "status": "outdated_resolver", "is_stale": false,
+            "needs_reindex": true, "resolver_stale": true});
+        // (a)
+        let a = json!({"repo_count": 1, "any_stale": false, "any_needs_reindex": false,
+            "repos": [ok_row]});
+        assert_eq!(render_stale_check(&a, true).unwrap(), EXIT_SUCCESS);
+        // (b)
+        let b = json!({"repo_count": 1, "any_stale": false, "any_needs_reindex": true,
+            "repos": [bad_row.clone()]});
+        assert_eq!(render_stale_check(&b, true).unwrap(), EXIT_NEEDS_REINDEX);
+        // (c)
+        let c = json!({"repo_count": 0, "any_stale": false, "any_needs_reindex": false,
+            "repos": []});
+        assert_eq!(render_stale_check(&c, true).unwrap(), EXIT_SUCCESS);
+        assert_eq!(render_stale_check(&c, false).unwrap(), EXIT_SUCCESS);
+        // (d) older daemon: no `any_needs_reindex` key
+        let d = json!({"repo_count": 1, "any_stale": true, "repos": [ok_row]});
+        assert_eq!(render_stale_check(&d, true).unwrap(), EXIT_NEEDS_REINDEX);
+        // (e) resolver-stale is the only problem
+        let e = json!({"repo_count": 1, "any_stale": false, "any_needs_reindex": true,
+            "repos": [bad_row]});
+        assert_eq!(render_stale_check(&e, true).unwrap(), EXIT_NEEDS_REINDEX);
+    }
+
+    #[test]
+    fn normalize_stale_check_document_shape() {
+        let payload = json!({
+            "repo_count": 2,
+            "any_stale": true,
+            "stale_repos": ["https://wrong.example/x"],
+            "_meta": {"stale_repos": ["https://wrong.example/y"]},
+            "repos": [
+                {"uid": "a", "url": "https://example.test/dup", "is_stale": true,
+                 "needs_reindex": true, "resolver_stale": false, "status": "stale"},
+                {"uid": "b", "url": "https://example.test/dup", "is_stale": false,
+                 "needs_reindex": true, "resolver_stale": true, "status": "missing"},
+            ],
+        });
+        let normalized = normalize_stale_check(&payload);
+        let mut keys: Vec<&str> = normalized
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected = vec![
+            "repo_count",
+            "any_stale",
+            "any_needs_reindex",
+            "stale_repos",
+            "needs_reindex_repos",
+            "resolver_stale_repos",
+            "repos",
+        ];
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert!(normalized.get("_meta").is_none());
+
+        let empty = normalize_stale_check(&json!({}));
+        assert_eq!(empty["repo_count"], json!(0));
+        assert_eq!(empty["any_stale"], json!(false));
+        assert_eq!(empty["any_needs_reindex"], json!(false));
+        for key in ["stale_repos", "needs_reindex_repos", "resolver_stale_repos"] {
+            assert_eq!(empty[key], json!([]), "{key}");
+        }
+        assert_eq!(empty["repos"], json!([]));
     }
 }
 

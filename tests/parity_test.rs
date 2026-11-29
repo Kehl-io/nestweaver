@@ -3182,8 +3182,9 @@ fn parity_brain_status_direct_vs_daemon() {
     assert_both_ran_for_real("brain status", "json", &direct, &daemon);
     let daemon_json = parse_stdout("brain status (daemon)", &daemon);
 
-    // `repos[]` rows carry no `uid` (only `url`/`sha`/`exclusion_inventory` —
-    // see `brain_status_repo_inventory`), so `url` is the identity compared.
+    // `repos[]` rows carry `uid`, `display_name`, `url`, `sha` and
+    // `exclusion_inventory` (see `brain_status_repo_inventory`); `url` is still
+    // the identity compared because the sets are url-keyed.
     let repo_urls = |value: &serde_json::Value| -> std::collections::BTreeSet<String> {
         value["repos"]
             .as_array()
