@@ -95,6 +95,9 @@ test("layout-only Force Scale change does not refetch source previews", async ({
 
 test("committed graph update refreshes both source previews with owner identity", async ({ page }) => {
   const { state, baseline } = await openSourceHarness(page);
+  // No late initial request may be in flight when the revision flips, or it
+  // would be served the new revision and pass without an event-driven refetch.
+  expect(state.requests).toBe(baseline);
   state.revision = "source-after-index";
   await emit(page);
   for (const preview of previews(page)) await expect(preview).toContainText(state.revision);
