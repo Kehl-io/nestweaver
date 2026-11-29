@@ -4659,6 +4659,8 @@ pub struct ScopedGoRangeBinding {
 pub struct ScopedRustEvidence {
     pub go_ranges: Vec<ScopedGoRangeBinding>,
     pub go_slice_literals: Vec<AstTypeBinding>,
+    /// Parenthesized named value composites such as `r := (pkg.Client{})`.
+    pub go_value_literals: Vec<AstTypeBinding>,
     pub call_assignments: Vec<ScopedCallAssignment>,
     pub alias_assignments: Vec<ScopedAliasAssignment>,
     pub local_declarations: Vec<RawReference>,
@@ -4714,8 +4716,8 @@ pub fn scoped_go_assignment_evidence(source: &str) -> ScopedRustEvidence {
     );
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if let Some((name, value)) = go_single_initializer(node)
-            && let Some(value) = go_unwrap_parentheses(value)
+        if let Some((name, original)) = go_single_initializer(node)
+            && let Some(value) = go_unwrap_parentheses(original)
             && name.kind() == "identifier"
             && let (Ok(variable), Some(scope)) =
                 (name.utf8_text(source.as_bytes()), lexical_scope(name))
@@ -4724,6 +4726,17 @@ pub fn scoped_go_assignment_evidence(source: &str) -> ScopedRustEvidence {
                 result.call_assignments.push(call);
             } else if let Some(type_name) = go_slice_literal_type(value, source.as_bytes()) {
                 result.go_slice_literals.push(AstTypeBinding {
+                    var_name: variable.into(),
+                    scope: Some(scope),
+                    type_name,
+                    line: name.start_position().row as u32 + 1,
+                    kind: AstBindingKind::Constructor,
+                });
+            } else if original.kind() == "parenthesized_expression"
+                && let Some(type_name) = go_named_composite_type(value, source.as_bytes())
+            {
+                // Unparenthesized composites are bound by go_types.scm.
+                result.go_value_literals.push(AstTypeBinding {
                     var_name: variable.into(),
                     scope: Some(scope),
                     type_name,
@@ -4819,6 +4832,16 @@ fn go_single_initializer(
         }
         _ => None,
     }
+}
+
+fn go_named_composite_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "composite_literal" {
+        return None;
+    }
+    let kind = node.child_by_field_name("type")?;
+    matches!(kind.kind(), "type_identifier" | "qualified_type")
+        .then(|| kind.utf8_text(source).ok().map(str::to_string))
+        .flatten()
 }
 
 fn go_slice_literal_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
@@ -14282,6 +14305,36 @@ fn main() {
             })
             .unwrap();
         assert_eq!(&source[call.call_position..call.call_position + 5], "All()");
+    }
+
+    #[test]
+    fn go_value_literal_parenthesized_composites_bind_only_named_types() {
+        let source = "package app\nfunc f(){ r := (helper.Client{}); q := ((Local{})); var v = (Local{}); s := (&Local{}); t := Local{}; u := (g()); w := ([]Local{}) }\n";
+        let evidence = scoped_go_assignment_evidence(source);
+        let mut found: Vec<(&str, &str)> = evidence
+            .go_value_literals
+            .iter()
+            .map(|b| (b.var_name.as_str(), b.type_name.as_str()))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [("q", "Local"), ("r", "helper.Client"), ("v", "Local")],
+            "only parenthesized named composites; unparenthesized is the query's job"
+        );
+        for binding in &evidence.go_value_literals {
+            assert_eq!(binding.kind, AstBindingKind::Constructor);
+            let scope = binding.scope.unwrap();
+            let declaration = source
+                .find(&format!("{} :=", binding.var_name))
+                .or_else(|| source.find(&format!("var {} =", binding.var_name)))
+                .unwrap();
+            assert!(
+                scope.initialized_at > declaration,
+                "binding {} visible only after its declaration",
+                binding.var_name
+            );
+        }
     }
 
     #[test]

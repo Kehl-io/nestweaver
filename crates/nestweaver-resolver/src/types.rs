@@ -213,6 +213,7 @@ impl TypeEnvironment {
             public_root_uses,
             module_types,
             inline_type_imports,
+            go_value_literals,
         } = if language == Language::Rust {
             nestweaver_parser::parse::scoped_rust_assignment_evidence(source, ast_bindings)
         } else if language == Language::Go {
@@ -220,7 +221,7 @@ impl TypeEnvironment {
         } else {
             Default::default()
         };
-        for literal in go_slice_literals {
+        for literal in go_slice_literals.into_iter().chain(go_value_literals) {
             if let Some(scope) = literal.scope {
                 scoped_bindings
                     .entry((literal.var_name, scope.position, scope.start, scope.end))

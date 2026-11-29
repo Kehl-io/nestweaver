@@ -14084,6 +14084,50 @@ func InsideCase(value int) { switch value { case 1: client := inner.New(); clien
             "an initializer's RHS still sees the imported package before its own binding: {edges:#?}"
         );
     }
+    #[test]
+    fn go_parenthesized_value_composites_resolve_exact_package_and_scope() {
+        let app = r#"package app
+import outer "outer"
+import inner "inner"
+func Paren() { r := (outer.Client{}); r.Ping() }
+func Nested() { r := ((outer.Client{})); r.Ping() }
+func VarForm() { var r = (outer.Client{}); r.Ping() }
+func Plain() { r := outer.Client{}; r.Ping() }
+func AfterIf() { r := (outer.Client{}); if r := inner.New(); true { _ = r }; r.Ping() }
+func InsideIf() { r := (outer.Client{}); if r := inner.New(); true { r.Ping() } }
+func Call() { r := (inner.New()); r.Ping() }
+"#;
+        let (files, edges) = review_edges(
+            &[
+                (
+                    "outer/outer.go",
+                    "package outer\ntype Client struct{}\nfunc (value Client) Ping() {}\n",
+                ),
+                (
+                    "inner/inner.go",
+                    "package inner\ntype Client struct{}\nfunc New() Client { return Client{} }\nfunc (value Client) Ping() {}\n",
+                ),
+                ("app.go", app),
+            ],
+            Language::Go,
+        );
+        assert_eq!(
+            review_callers(&files, &edges, "outer/outer.go", "Ping"),
+            ["Paren", "Nested", "VarForm", "Plain", "AfterIf"]
+                .into_iter()
+                .map(|caller| uid(&files, "app.go", caller))
+                .collect(),
+            "parenthesized composites resolve to the declaring package: {edges:#?}"
+        );
+        assert_eq!(
+            review_callers(&files, &edges, "inner/inner.go", "Ping"),
+            ["InsideIf", "Call"]
+                .into_iter()
+                .map(|caller| uid(&files, "app.go", caller))
+                .collect(),
+            "shadowing initializer wins inside its block only: {edges:#?}"
+        );
+    }
 
     #[test]
     fn go_range_residual_forms_keep_exact_owners_in_fresh_and_incremental_resolution() {
