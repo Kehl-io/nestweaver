@@ -266,7 +266,12 @@ export function TopBar() {
   const darkLogo = theme === "dark" || (theme === "system" && prefersDark);
 
   return (
-    <header data-testid="top-bar" className="sticky top-0 z-50 flex min-w-0 h-12 shrink-0 items-center gap-2 overflow-visible border-b border-[var(--color-border)] bg-[var(--color-surface)] px-2 sm:gap-3 sm:px-4">
+    // nw-566: below sm the header wraps to two rows (logo, workspace, view and
+    // theme on the first; full-width search and scope on the second) so the
+    // search input keeps a usable width at phone widths.
+    <header
+      data-testid="top-bar"
+      className="sticky top-0 z-50 flex min-h-12 min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 overflow-visible border-b border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1.5 sm:h-12 sm:flex-nowrap sm:gap-3 sm:px-4 sm:py-0">
       <img
         src={darkLogo ? "/logo-icon-dark.svg" : "/logo-icon-light.svg"}
         alt="NestWeaver"
@@ -280,7 +285,7 @@ export function TopBar() {
 
       <WorkspaceSwitcher />
 
-      <div className="relative min-w-0 flex-1 sm:max-w-md">
+      <div className="order-5 min-w-0 flex-1 sm:relative sm:order-none sm:max-w-md">
         <input
           data-testid="search-input"
           ref={inputRef}
@@ -296,15 +301,21 @@ export function TopBar() {
         {searchOpen && <SearchDropdown onSelect={handleSelect} />}
       </div>
 
-      <ScopeSelect
-        value={scopeFilter}
-        onChange={setScopeFilter}
-        label="Search filter"
-        compact
-      />
+      <div className="order-6 shrink-0 sm:order-none sm:contents">
+        <ScopeSelect
+          value={scopeFilter}
+          onChange={setScopeFilter}
+          label="Search filter"
+          compact
+        />
+      </div>
 
-      <PerspectiveSelector />
-      <ThemeMenu />
+      {/* nw-566: CSS order moves View/theme to row 1 below sm; tab order intentionally stays DOM order (same as desktop). */}
+      <div className="order-3 ml-auto flex shrink-0 items-center gap-2 sm:order-none sm:contents">
+        <PerspectiveSelector />
+        <ThemeMenu />
+      </div>
+      <div aria-hidden="true" className="order-4 h-0 basis-full sm:hidden" />
     </header>
   );
 }

@@ -45,7 +45,7 @@ export function StatusBar() {
   const noteCount = selectedWorkspace?.counts.note_count ?? status?.note_count;
 
   return (
-    <footer data-testid="status-bar" className="flex h-6 shrink-0 items-center gap-3 overflow-hidden border-t border-[var(--color-border)] px-4 text-xs text-[var(--color-text-muted)]">
+    <footer data-testid="status-bar" className="flex min-h-6 shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 border-t border-[var(--color-border)] px-2 py-0.5 text-xs whitespace-nowrap text-[var(--color-text-muted)] sm:h-6 sm:flex-nowrap sm:overflow-hidden sm:px-4 sm:py-0">
       <WorkspaceStatusChip
         workspace={selectedWorkspace}
         metadata={sceneMetadata}

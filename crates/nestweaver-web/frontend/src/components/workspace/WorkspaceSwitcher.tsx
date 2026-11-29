@@ -111,7 +111,7 @@ export function WorkspaceSwitcher() {
           className="inline-flex min-w-0 h-8 max-w-full items-center justify-between gap-2 rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] px-2 text-xs text-[var(--color-text)] outline-none transition-colors hover:bg-[var(--color-surface)] focus-visible:ring-2 focus-visible:ring-[var(--color-graph-selection)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--color-surface)]"
         >
           <TriggerIcon className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-muted)]" />
-          <Select.Value>
+          <Select.Value asChild>
             <span className="block min-w-0 truncate">{loading ? "Loading..." : triggerLabel}</span>
           </Select.Value>
           <Select.Icon asChild>
