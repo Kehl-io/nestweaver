@@ -2765,6 +2765,15 @@ fn detect_changes_and_blast_radius_agree_on_risk_and_gate() {
             detect["changed_symbol_count"], blast["changed_symbol_count"],
             "{files:?}: changed count differs\ndetect: {detect}\nblast: {blast}"
         );
+        let expected_relation = if blast["status"] == "complete" {
+            "eq"
+        } else {
+            "gte"
+        };
+        assert_eq!(
+            detect["dependent_symbol_count_relation"], expected_relation,
+            "{files:?}: relation differs\ndetect: {detect}\nblast: {blast}"
+        );
         if files.contains(&"Makefile") {
             assert_ne!(detect["gate_state"], "ok", "{files:?}: {detect}");
             assert_ne!(detect["risk"], "low", "{files:?}: {detect}");
@@ -2842,8 +2851,21 @@ fn detect_changes_text_prints_notifications_at_their_real_level() {
 
     // nw-698: the count line names changed symbols versus transitive dependents.
     let counts = text(&["src/a.js"], false);
+    let a_json = {
+        let output = nestweaver_cmd()
+            .args(["detect-changes", "--files", "src/a.js", "--json", "--db"])
+            .arg(&db_path)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let expected_dependents = if a_json["dependent_symbol_count_relation"] == "gte" {
+        "; at least 5 transitive dependents"
+    } else {
+        "; 5 transitive dependents"
+    };
     assert!(
-        counts.contains("Changed: 1 symbols, ") && counts.contains("5 transitive dependents"),
+        counts.contains("Changed: 1 symbols, ") && counts.contains(expected_dependents),
         "{counts}"
     );
     assert!(!counts.contains("blast radius"), "{counts}");

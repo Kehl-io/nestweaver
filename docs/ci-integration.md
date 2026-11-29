@@ -613,7 +613,9 @@ The 60-second read deadline, an incomplete symbol scan, a stale resolver and
 unassessed changed files still gate `degraded-unknown`. Counts: `detect-changes`
 `changed_symbol_count` is the symbols defined in the changed files (the same
 name and population `blast-radius` uses), and `dependent_symbol_count` is the
-transitive dependents, equal to `blast-radius`'s `affected_symbol_count`. Its
+transitive dependents, equal to `blast-radius`'s `affected_symbol_count`. It is
+null when no blast-radius verdict was produced, and
+`dependent_symbol_count_relation` is `gte` when the count is a floor. Its
 own `affected_symbol_count` is the legacy name for the changed count, and
 `blast_radius` is changed symbols plus affected processes; neither is the
 dependent count.

@@ -72,9 +72,15 @@ pub struct ChangeImpact {
     /// nw-698: transitive dependents of the changed symbols, the population
     /// `blast-radius` calls `affected_symbol_count` (copied from the shared
     /// blast verdict). Distinct from `affected_symbols`, which is the symbols
-    /// DEFINED IN the changed files.
+    /// DEFINED IN the changed files. `None` means blast radius produced no
+    /// verdict (the read deadline failed the run).
     #[serde(default)]
-    pub dependent_symbol_count: usize,
+    pub dependent_symbol_count: Option<usize>,
+    /// nw-698: true when `dependent_symbol_count` is a floor: the blast
+    /// verdict was not `Complete` (depth-bounded, cancelled, degraded, or a
+    /// changed file it could not assess) or the read deadline expired.
+    #[serde(default)]
+    pub dependent_symbol_count_lower_bound: bool,
 }
 
 /// A symbol affected by a file change.
@@ -441,6 +447,8 @@ fn detect_changes_impact_bounded(
     match result {
         Ok(mut result) if std::time::Instant::now() >= deadline => {
             result.deadline_exceeded = true;
+            result.budget_only_incomplete = false;
+            result.dependent_symbol_count_lower_bound = true;
             result.status = result.status.max(AnalysisStatus::Partial);
             result.gate_state = GateState::DegradedUnknown;
             result.notifications.push(deadline_notification());
@@ -467,7 +475,8 @@ fn detect_changes_impact_bounded(
             traversal_steps: 0,
             phase_millis: std::collections::BTreeMap::new(),
             budget_only_incomplete: false,
-            dependent_symbol_count: 0,
+            dependent_symbol_count: None,
+            dependent_symbol_count_lower_bound: false,
         }),
         other => other,
     }
@@ -498,7 +507,8 @@ fn adopt_blast_verdict(
     verdict: &crate::blast_radius::BlastRadiusResult,
 ) {
     let process_status = impact.status;
-    impact.dependent_symbol_count = verdict.affected_symbol_count;
+    impact.dependent_symbol_count = Some(verdict.affected_symbol_count);
+    impact.dependent_symbol_count_lower_bound = verdict.status != AnalysisStatus::Complete;
     impact.risk = verdict.risk_level;
     impact.status = impact.status.max(verdict.status);
     for notification in &verdict.notifications {
@@ -526,12 +536,15 @@ fn adopt_blast_verdict(
     // Only a pure traversal work-budget overrun is supplementary (nw-698); it
     // stays disclosed through `status` and the `change-impact-work-budget`
     // warning. Every other incomplete cause keeps the gate degraded.
-    impact.gate_state =
-        if process_status == AnalysisStatus::Complete || impact.budget_only_incomplete {
-            verdict.gate_state
-        } else {
-            GateState::DegradedUnknown
-        };
+    // Clamped like `derive_gate_state`'s `bounded_only`: the flag can only
+    // excuse Partial.
+    impact.gate_state = if process_status == AnalysisStatus::Complete
+        || (impact.budget_only_incomplete && process_status <= AnalysisStatus::Partial)
+    {
+        verdict.gate_state
+    } else {
+        GateState::DegradedUnknown
+    };
 }
 
 /// Identity of a per-file changed-file notification: its descriptor and the
@@ -656,7 +669,8 @@ fn detect_changes_impact_with_work_budget(
             traversal_steps: 0,
             phase_millis,
             budget_only_incomplete: false,
-            dependent_symbol_count: 0,
+            dependent_symbol_count: None,
+            dependent_symbol_count_lower_bound: false,
         });
     }
 
@@ -791,7 +805,7 @@ fn detect_changes_impact_with_work_budget(
         notifications.push(Notification {
             level: NotificationLevel::Warning,
             descriptor: "change-impact-work-budget".into(),
-            message: format!("process analysis reached its {work_budget}-step traversal budget; process counts and risk are lower bounds. Split the changed-file request or run the full test suite; raising the display limit does not raise this budget."),
+            message: format!("process analysis reached its {work_budget}-step traversal budget; the affected-process list and process counts are lower bounds. Risk and gate_state come from the blast-radius verdict, which this budget does not bound. Split the changed-file request to list every affected process; raising the display limit does not raise this budget."),
         });
     }
 
@@ -817,7 +831,8 @@ fn detect_changes_impact_with_work_budget(
         traversal_steps: work_budget - remaining_steps,
         phase_millis,
         budget_only_incomplete,
-        dependent_symbol_count: 0,
+        dependent_symbol_count: None,
+        dependent_symbol_count_lower_bound: false,
     })
 }
 
@@ -1755,8 +1770,13 @@ mod tests {
     /// nw-698 fixture: `src/a.js` has five root callers (five processes and
     /// five transitive dependents); `src/leaf.js` is isolated.
     fn nw698_store() -> GraphStore {
-        use nestweaver_schema::{EdgeType, Repo, ResolvedEdge, Symbol, SymbolKind, Visibility};
         let store = GraphStore::in_memory().expect("in_memory store");
+        nw698_populate(&store);
+        store
+    }
+
+    fn nw698_populate(store: &GraphStore) {
+        use nestweaver_schema::{EdgeType, Repo, ResolvedEdge, Symbol, SymbolKind, Visibility};
         store
             .insert_repo(&Repo {
                 uid: "repo:1".into(),
@@ -1810,7 +1830,6 @@ mod tests {
         store
             .insert_symbol(&function("sym:leaf", "leafHelper", "src/leaf.js"))
             .expect("insert leaf");
-        store
     }
 
     fn far_deadline() -> std::time::Instant {
@@ -1834,7 +1853,14 @@ mod tests {
         assert!(!complete.work_budget_exceeded);
         assert!(!complete.budget_only_incomplete);
         assert_eq!(complete.gate_state, blast.gate_state);
-        assert_eq!(complete.dependent_symbol_count, blast.affected_symbol_count);
+        assert_eq!(
+            complete.dependent_symbol_count,
+            Some(blast.affected_symbol_count)
+        );
+        assert_eq!(
+            complete.dependent_symbol_count_lower_bound,
+            blast.status != AnalysisStatus::Complete
+        );
         assert_eq!(blast.affected_symbol_count, 5);
         assert_eq!(complete.affected_symbols.len(), 1);
 
@@ -1845,13 +1871,15 @@ mod tests {
         assert_eq!(limited.status, AnalysisStatus::Partial);
         assert_eq!(limited.gate_state, blast.gate_state);
         assert_eq!(limited.gate_state, complete.gate_state);
-        assert_eq!(limited.dependent_symbol_count, blast.affected_symbol_count);
-        assert!(
-            limited
-                .notifications
-                .iter()
-                .any(|n| n.descriptor == "change-impact-work-budget")
+        assert_eq!(
+            limited.dependent_symbol_count,
+            Some(blast.affected_symbol_count)
         );
+        assert!(limited.notifications.iter().any(|n| {
+            n.descriptor == "change-impact-work-budget"
+                && n.message
+                    .contains("Risk and gate_state come from the blast-radius verdict")
+        }));
 
         // COUNTERWEIGHT: an unassessed Makefile makes the process leg
         // incomplete BEFORE the budget runs out, so the overrun is not "only"
@@ -1863,6 +1891,120 @@ mod tests {
         assert!(mixed.work_budget_exceeded);
         assert!(!mixed.budget_only_incomplete);
         assert_eq!(mixed.gate_state, GateState::DegradedUnknown);
+    }
+
+    /// nw-698: a budget overrun on top of a stale resolver is NOT budget-only;
+    /// the gate stays degraded. Recording the generation removes the
+    /// staleness and the gate then follows the blast verdict, proving
+    /// staleness was the only thing holding it down.
+    #[test]
+    fn work_budget_overrun_on_a_stale_resolver_stays_degraded() {
+        use crate::blast_radius::{BlastRadiusOptions, analyze_blast_radius};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("g.lbug");
+        let store = GraphStore::open_or_create(&db).expect("open store");
+        nw698_populate(&store);
+        let files = vec!["src/a.js".to_string()];
+
+        let stale = detect_changes_impact_bounded(&store, &files, 10, Some(&db), far_deadline(), 3)
+            .expect("stale");
+        assert!(stale.work_budget_exceeded);
+        assert!(!stale.budget_only_incomplete);
+        assert_eq!(stale.resolver_stale_repos, vec!["repo:1".to_string()]);
+        assert!(stale.status >= AnalysisStatus::Degraded);
+        assert_eq!(stale.gate_state, GateState::DegradedUnknown);
+
+        crate::resolver_generation::record(&db, "repo:1").expect("record generation");
+        let fresh = detect_changes_impact_bounded(&store, &files, 10, Some(&db), far_deadline(), 3)
+            .expect("fresh");
+        assert!(fresh.work_budget_exceeded);
+        assert!(fresh.budget_only_incomplete);
+        let blast = analyze_blast_radius(
+            &store,
+            &[std::path::PathBuf::from("src/a.js")],
+            &BlastRadiusOptions::default(),
+            None,
+            Some(&db),
+        )
+        .expect("blast");
+        assert_eq!(fresh.gate_state, blast.gate_state);
+    }
+
+    /// nw-698: a budget overrun on top of an incomplete symbol scan is not
+    /// budget-only either; the gate stays degraded.
+    #[test]
+    fn work_budget_overrun_on_an_incomplete_symbol_scan_stays_degraded() {
+        use nestweaver_schema::{EdgeType, ResolvedEdge, Symbol, SymbolKind, Visibility};
+
+        let store = GraphStore::in_memory().expect("in_memory store");
+        let mk = |uid: &str, name: &str, file: &str, sig: &str, entry: bool| Symbol {
+            uid: uid.to_string(),
+            name: name.to_string(),
+            kind: SymbolKind::Function,
+            repo_uid: "repo:1".to_string(),
+            file_path: file.to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: sig.to_string(),
+            summary: None,
+            content_hash: uid.to_string(),
+            embedding: None,
+            pagerank_score: None,
+            is_entry_point: entry,
+            entry_point_kind: None,
+            visibility: Visibility::Inferred,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        for s in [
+            mk(
+                "sym:target",
+                "target",
+                "src/target.rs",
+                "fn target()",
+                false,
+            ),
+            mk("sym:e0", "e0", "src/e0.rs", "fn e0()", true),
+            mk("sym:e1", "e1", "src/e1.rs", "fn e1()", true),
+            mk("sym:e2", "e2", "src/e2.rs", "fn e2()", true),
+            mk("sym:e3", "e3", "src/e3.rs", "fn e\u{0}3()", true),
+        ] {
+            store.insert_symbol(&s).unwrap();
+        }
+        for src in ["sym:e0", "sym:e1", "sym:e2", "sym:e3"] {
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: src.to_string(),
+                    target_uid: "sym:target".to_string(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+        let impact = detect_changes_impact_bounded(
+            &store,
+            &["src/target.rs".to_string()],
+            10,
+            None,
+            far_deadline(),
+            3,
+        )
+        .expect("impact");
+        assert!(impact.work_budget_exceeded);
+        assert!(!impact.budget_only_incomplete);
+        assert_eq!(impact.status, AnalysisStatus::Degraded);
+        assert!(
+            impact
+                .notifications
+                .iter()
+                .any(|n| n.descriptor == "store.list-symbols-incomplete"),
+            "{:?}",
+            impact.notifications
+        );
+        assert_eq!(impact.gate_state, GateState::DegradedUnknown);
     }
 
     /// nw-698: the 60-second read deadline is not a work-budget overrun; the
@@ -1881,6 +2023,9 @@ mod tests {
         assert!(impact.deadline_exceeded);
         assert_eq!(impact.gate_state, GateState::DegradedUnknown);
         assert!(!impact.budget_only_incomplete);
+        assert!(
+            impact.dependent_symbol_count.is_none() || impact.dependent_symbol_count_lower_bound
+        );
     }
 
     /// nw-698: any non-budget incompleteness (unreadable rows, resolver
@@ -1916,6 +2061,14 @@ mod tests {
             let mut impact = base.clone();
             impact.status = status;
             impact.budget_only_incomplete = false;
+            adopt_blast_verdict(&mut impact, &verdict);
+            assert_eq!(impact.gate_state, GateState::DegradedUnknown, "{status:?}");
+        }
+        // The flag must not launder a Degraded or Failed leg.
+        for status in [AnalysisStatus::Degraded, AnalysisStatus::Failed] {
+            let mut impact = base.clone();
+            impact.status = status;
+            impact.budget_only_incomplete = true;
             adopt_blast_verdict(&mut impact, &verdict);
             assert_eq!(impact.gate_state, GateState::DegradedUnknown, "{status:?}");
         }

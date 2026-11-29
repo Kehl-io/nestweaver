@@ -4661,6 +4661,27 @@ fn render_investigate_hydrate_text(payload: &serde_json::Value) -> String {
 /// every run of a fresh install; printing them as warnings trained readers to
 /// skip the block. They are still disclosed — as a count with the flag that
 /// reveals them — so text never says less than JSON about what exists.
+/// nw-698: the `detect-changes` count line. Names the changed-symbol and
+/// process counts and, separately, the transitive-dependent count. The
+/// dependent count is never borrowed from another field: a payload without
+/// `dependent_symbol_count` (an older daemon, a restricted caller, a failed
+/// run) renders it as unavailable, and a `gte` relation renders a floor.
+fn detect_changes_count_line(payload: &serde_json::Value) -> String {
+    let changed = payload["changed_symbol_count"]
+        .as_u64()
+        .or_else(|| payload["affected_symbol_count"].as_u64())
+        .unwrap_or(0);
+    let processes = payload["affected_process_count"].as_u64().unwrap_or(0);
+    let dependents = match payload["dependent_symbol_count"].as_u64() {
+        None => "transitive dependents unavailable".to_string(),
+        Some(n) if payload["dependent_symbol_count_relation"].as_str() == Some("gte") => {
+            format!("at least {n} transitive dependents")
+        }
+        Some(n) => format!("{n} transitive dependents"),
+    };
+    format!("Changed: {changed} symbols, {processes} processes; {dependents}")
+}
+
 fn print_change_notifications(payload: &serde_json::Value, indent: &str, show_notes: bool) {
     let mut folded = 0usize;
     for note in payload
@@ -4902,6 +4923,67 @@ fn brain_impact_org_tier(payload: &serde_json::Value) -> Option<&serde_json::Val
         return None;
     }
     payload.get("org_wide_impact")
+}
+
+#[cfg(test)]
+mod detect_changes_count_line_tests {
+    use super::detect_changes_count_line;
+    use serde_json::json;
+
+    #[test]
+    fn detect_changes_count_line_names_an_exact_dependent_count() {
+        let payload = json!({
+            "changed_symbol_count": 1,
+            "affected_process_count": 2,
+            "dependent_symbol_count": 5,
+            "dependent_symbol_count_relation": "eq",
+        });
+        assert_eq!(
+            detect_changes_count_line(&payload),
+            "Changed: 1 symbols, 2 processes; 5 transitive dependents"
+        );
+    }
+
+    #[test]
+    fn detect_changes_count_line_marks_a_lower_bound() {
+        let payload = json!({
+            "changed_symbol_count": 1,
+            "affected_process_count": 2,
+            "dependent_symbol_count": 5,
+            "dependent_symbol_count_relation": "gte",
+        });
+        assert_eq!(
+            detect_changes_count_line(&payload),
+            "Changed: 1 symbols, 2 processes; at least 5 transitive dependents"
+        );
+    }
+
+    #[test]
+    fn detect_changes_count_line_never_borrows_another_field_for_dependents() {
+        let payload = json!({
+            "affected_symbol_count": 3,
+            "blast_radius": 4,
+            "affected_process_count": 1,
+        });
+        assert_eq!(
+            detect_changes_count_line(&payload),
+            "Changed: 3 symbols, 1 processes; transitive dependents unavailable"
+        );
+    }
+
+    #[test]
+    fn detect_changes_count_line_reports_a_null_dependent_count_as_unavailable() {
+        let payload = json!({
+            "changed_symbol_count": 2,
+            "affected_process_count": 0,
+            "dependent_symbol_count": null,
+            "dependent_symbol_count_relation": null,
+        });
+        assert_eq!(
+            detect_changes_count_line(&payload),
+            "Changed: 2 symbols, 0 processes; transitive dependents unavailable"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -23289,17 +23371,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     payload["status"].as_str().unwrap_or("unknown"),
                     payload["gate_state"].as_str().unwrap_or("unknown")
                 );
-                println!(
-                    "Changed: {} symbols, {} processes; {} transitive dependents",
-                    payload["changed_symbol_count"]
-                        .as_u64()
-                        .or_else(|| payload["affected_symbol_count"].as_u64())
-                        .unwrap_or(0),
-                    payload["affected_process_count"].as_u64().unwrap_or(0),
-                    payload["dependent_symbol_count"]
-                        .as_u64()
-                        .map_or_else(|| "unavailable".to_string(), |n| n.to_string())
-                );
+                println!("{}", detect_changes_count_line(&payload));
                 // nw-544: real levels via the blast-radius renderer; notes
                 // (now contributed by blast radius) fold unless --verbose.
                 print_change_notifications(&payload, "", out.verbose);
