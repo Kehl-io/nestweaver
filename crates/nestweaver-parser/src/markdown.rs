@@ -236,7 +236,14 @@ pub fn parse_markdown(rel_path: &str, source: &str) -> Result<ParsedNote, Markdo
     if !sections.is_empty() {
         wikilinks.extend(extract_frontmatter_wikilinks(&frontmatter_json, 0));
     }
-    let mut tags = extract_inline_tags(&masked_sections);
+    // Tags are never taken from wikilink text (`[[T#??? #Child]]`).
+    let tag_body = blank_wikilinks(&masked_body);
+    let tag_lines: Vec<&str> = tag_body.lines().collect();
+    let mut tag_sections = sections.clone();
+    for section in &mut tag_sections {
+        section.text = slice_lines(&tag_lines, section.start_line, section.end_line);
+    }
+    let mut tags = extract_inline_tags(&tag_sections);
     tags.extend(extract_frontmatter_tags(&frontmatter_json));
 
     // 9. Aliases from frontmatter `aliases:`.
@@ -313,9 +320,9 @@ fn extract_headings(body: &str) -> Vec<RawHeading> {
     let arena = Arena::new();
     let root = parse_document(&arena, body, &Options::default());
 
-    let mut headings = Vec::new();
-    let mut slug_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-
+    // First pass: collect every heading's text and base slug, so the dedupe
+    // below can avoid a generated suffix that is another heading's own slug.
+    let mut found: Vec<(u8, String, String, u32, u32)> = Vec::new();
     for node in root.descendants() {
         let data = node.data.borrow();
         if let NodeValue::Heading(h) = &data.value {
@@ -324,28 +331,47 @@ fn extract_headings(body: &str) -> Vec<RawHeading> {
                 continue;
             }
             let base_slug = slugify(&text);
-            // Deduplicate: GitHub-style — "heading", "heading-1", "heading-2".
-            let slug = match slug_counts.get(&base_slug).copied() {
-                None => {
-                    slug_counts.insert(base_slug.clone(), 0);
-                    base_slug
-                }
-                Some(n) => {
-                    let next = n + 1;
-                    slug_counts.insert(base_slug.clone(), next);
-                    format!("{base_slug}-{next}")
-                }
-            };
-            let start_line = data.sourcepos.start.line as u32;
-            let end_line = data.sourcepos.end.line as u32;
-            headings.push(RawHeading {
-                level: h.level,
+            found.push((
+                h.level,
                 text,
-                slug,
-                start_line,
-                end_line,
-            });
+                base_slug,
+                data.sourcepos.start.line as u32,
+                data.sourcepos.end.line as u32,
+            ));
         }
+    }
+    let mut used: std::collections::HashSet<String> = found
+        .iter()
+        .filter(|(_, _, base, _, _)| !base.is_empty())
+        .map(|(_, _, base, _, _)| base.clone())
+        .collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_suffix: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+
+    let mut headings = Vec::new();
+    for (level, text, base_slug, start_line, end_line) in found {
+        // A punctuation-only heading has no slug and is never a link target.
+        // Otherwise the first heading keeps the base slug; a repeat takes the
+        // lowest `base-N` that no heading already owns.
+        let slug = if base_slug.is_empty() || seen.insert(base_slug.clone()) {
+            base_slug
+        } else {
+            let counter = next_suffix.entry(base_slug.clone()).or_insert(0);
+            loop {
+                *counter += 1;
+                let candidate = format!("{base_slug}-{counter}");
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
+        };
+        headings.push(RawHeading {
+            level,
+            text,
+            slug,
+            start_line,
+            end_line,
+        });
     }
 
     headings
@@ -789,6 +815,37 @@ fn find_close(bytes: &[u8], from: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Blank every single-line `[[...]]` span (and a leading `!` of an embed) with
+/// spaces, keeping byte offsets, UTF-8 validity and newlines. Used only for the
+/// inline-tag scan, so tag-like text inside a wikilink is not a tag.
+fn blank_wikilinks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("[[") {
+        let after = &rest[open + 2..];
+        let line_end = after.find('\n').unwrap_or(after.len());
+        match after[..line_end].find("]]") {
+            Some(close) => {
+                let mut head = &rest[..open];
+                let embed = head.ends_with('!');
+                if embed {
+                    head = &head[..head.len() - 1];
+                }
+                out.push_str(head);
+                let span = open + 2 + close + 2 - head.len();
+                out.extend(std::iter::repeat_n(' ', span));
+                rest = &rest[open + 2 + close + 2..];
+            }
+            None => {
+                out.push_str(&rest[..open + 2]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Mask code blocks, code spans, HTML comments and dollar math while retaining
@@ -2063,6 +2120,37 @@ top 2 body
         assert_eq!(note.headings.len(), 2);
         assert_eq!(note.headings[0].slug, "notes");
         assert_eq!(note.headings[1].slug, "notes-1");
+    }
+
+    /// nw-957: a generated suffix must never equal another heading's own slug.
+    #[test]
+    fn colliding_generated_suffix_gets_distinct_slugs() {
+        let src = "# Notes\n\n# Notes\n\n# Notes 1\n\n# Notes\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        let slugs: Vec<&str> = note.headings.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(slugs, ["notes", "notes-2", "notes-1", "notes-3"]);
+        let unique: std::collections::HashSet<_> = slugs.iter().collect();
+        assert_eq!(unique.len(), slugs.len());
+    }
+
+    /// nw-957: a punctuation-only heading keeps no lookup slug and does not
+    /// disturb the numbering of real headings.
+    #[test]
+    fn punctuation_only_heading_has_empty_slug() {
+        let src = "# A\n\n## !!!\n\n## ???\n\n# A\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        let slugs: Vec<&str> = note.headings.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(slugs, ["a", "", "", "a-1"]);
+    }
+
+    /// nw-957: tag-like text inside wikilink text is not a tag; prose is.
+    #[test]
+    fn tags_are_not_taken_from_wikilink_text() {
+        let src = "# T\n\nSee [[T#??? #Child]] and ![[Img#x #Embed]] and [[Plain]] #prose é\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        let names: Vec<&str> = note.tags.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["prose"]);
+        assert_eq!(note.wikilinks.len(), 3);
     }
 
     #[test]

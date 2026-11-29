@@ -4082,6 +4082,12 @@ fn note_context_from_candidate(candidate: &ParsedCandidate) -> NoteContext {
             .iter()
             .map(|heading| heading.slug.clone())
             .collect(),
+        heading_levels: candidate
+            .parsed
+            .headings
+            .iter()
+            .map(|heading| heading.level)
+            .collect(),
         section_uids,
         wikilinks: candidate.parsed.wikilinks.clone(),
         tags: candidate.parsed.tags.clone(),
@@ -4142,6 +4148,7 @@ fn note_context_from_stored(note: &Note, headings: Vec<Heading>) -> NoteContext 
             .iter()
             .map(|heading| heading.slug.clone())
             .collect(),
+        heading_levels: headings.iter().map(|heading| heading.level).collect(),
         section_uids: Vec::new(),
         wikilinks: Vec::new(),
         tags: Vec::new(),
@@ -4823,6 +4830,7 @@ where
             aliases: parsed.aliases.clone(),
             heading_uids,
             heading_slugs: parsed.headings.iter().map(|h| h.slug.clone()).collect(),
+            heading_levels: parsed.headings.iter().map(|h| h.level).collect(),
             section_uids,
             wikilinks: parsed.wikilinks.clone(),
             tags: parsed.tags.clone(),
@@ -5345,6 +5353,8 @@ struct NoteContext {
     aliases: Vec<String>,
     heading_uids: Vec<String>,
     heading_slugs: Vec<String>,
+    /// Heading levels (1-6), parallel to `heading_uids` and `heading_slugs`.
+    heading_levels: Vec<u8>,
     section_uids: Vec<String>,
     wikilinks: Vec<RawWikilink>,
     tags: Vec<RawTag>,
@@ -5444,6 +5454,7 @@ pub fn resolve_note_wikilink(
                     .iter()
                     .map(|heading| heading.slug.clone())
                     .collect(),
+                heading_levels: local_headings.iter().map(|heading| heading.level).collect(),
                 section_uids: Vec::new(),
                 wikilinks: Vec::new(),
                 tags: Vec::new(),
@@ -5745,8 +5756,9 @@ struct WikilinkLookup<'a> {
     by_stem: HashMap<String, Vec<&'a str>>,
     /// note_uid → folder (relative, forward-slash). For same-folder priority.
     folder_by_note: HashMap<&'a str, &'a str>,
-    /// note_uid → heading slug → heading_uid. For anchor resolution.
-    headings_by_note: HashMap<&'a str, HashMap<&'a str, &'a str>>,
+    /// note_uid → headings in document order as `(level, slug, heading_uid)`.
+    /// For anchor resolution; headings without a slug are left out.
+    headings_by_note: HashMap<&'a str, Vec<(u8, &'a str, &'a str)>>,
     /// note_uid → its block ids, when known. For `[[Note#^block]]` links.
     blocks_by_note: HashMap<&'a str, &'a HashSet<String>>,
     /// (folder, lowercased filename stem) → note_uids in that folder.
@@ -5769,7 +5781,7 @@ impl<'a> WikilinkLookup<'a> {
         let mut by_alias: HashMap<String, Vec<&'a str>> = HashMap::new();
         let mut by_stem: HashMap<String, Vec<&'a str>> = HashMap::new();
         let mut folder_by_note: HashMap<&'a str, &'a str> = HashMap::new();
-        let mut headings_by_note: HashMap<&'a str, HashMap<&'a str, &'a str>> = HashMap::new();
+        let mut headings_by_note: HashMap<&'a str, Vec<(u8, &'a str, &'a str)>> = HashMap::new();
         let mut blocks_by_note: HashMap<&'a str, &'a HashSet<String>> = HashMap::new();
         let mut by_folder_stem: HashMap<(String, String), Vec<&'a str>> = HashMap::new();
         let mut known_uids: HashSet<&'a str> = HashSet::new();
@@ -5826,11 +5838,17 @@ impl<'a> WikilinkLookup<'a> {
                     .push(note.note_uid.as_str());
             }
 
-            let mut heading_map: HashMap<&'a str, &'a str> = HashMap::new();
-            for (slug, h_uid) in note.heading_slugs.iter().zip(note.heading_uids.iter()) {
-                heading_map.insert(slug.as_str(), h_uid.as_str());
-            }
-            headings_by_note.insert(note.note_uid.as_str(), heading_map);
+            // A heading with an empty slug (punctuation-only text) is never a
+            // link target, so it is not registered.
+            let heading_list: Vec<(u8, &'a str, &'a str)> = note
+                .heading_slugs
+                .iter()
+                .zip(note.heading_uids.iter())
+                .zip(note.heading_levels.iter())
+                .filter(|((slug, _), _)| !slug.is_empty())
+                .map(|((slug, h_uid), level)| (*level, slug.as_str(), h_uid.as_str()))
+                .collect();
+            headings_by_note.insert(note.note_uid.as_str(), heading_list);
             if let Some(blocks) = &note.block_ids {
                 blocks_by_note.insert(note.note_uid.as_str(), blocks);
             }
@@ -6277,9 +6295,12 @@ impl<'a> WikilinkLookup<'a> {
                     resolved.unresolved = true;
                 }
             } else if let Some(anchor) = &link.heading_anchor {
-                if let Some(heading) =
-                    self.find_heading(&candidate.note_uid, &slugify_anchor(anchor))
-                {
+                if anchor.trim().is_empty() {
+                    // A bare `[[Note#]]` names the note itself.
+                    resolved
+                        .targets
+                        .push((candidate.note_uid, confidence, false));
+                } else if let Some(heading) = self.find_heading(&candidate.note_uid, anchor) {
                     resolved.targets.push((heading, confidence, true));
                 } else {
                     resolved.unresolved = true;
@@ -6293,9 +6314,48 @@ impl<'a> WikilinkLookup<'a> {
         resolved
     }
 
-    fn find_heading(&self, note_uid: &str, slug: &str) -> Option<String> {
+    /// Resolve a heading anchor such as `Setup` or the path `Guide#Setup`.
+    ///
+    /// The anchor is split on `#` and each segment slugified. Any empty
+    /// segment makes the anchor unresolved. The last segment must be a
+    /// heading of the note whose ancestor headings (nearest strictly
+    /// shallower preceding headings) include the earlier segments in order.
+    fn find_heading(&self, note_uid: &str, anchor: &str) -> Option<String> {
         let headings = self.headings_by_note.get(note_uid)?;
-        headings.get(slug).map(|s| s.to_string())
+        let segments: Vec<String> = anchor.split('#').map(slugify_anchor).collect();
+        if segments.iter().any(String::is_empty) {
+            return None;
+        }
+        let (target, path) = segments.split_last()?;
+        for (idx, (level, slug, uid)) in headings.iter().enumerate() {
+            if *slug != target.as_str() {
+                continue;
+            }
+            if path.is_empty() {
+                return Some((*uid).to_string());
+            }
+            // Ancestors, nearest first, then compared outermost first.
+            let mut ancestors: Vec<&str> = Vec::new();
+            let mut current = *level;
+            for (prev_level, prev_slug, _) in headings[..idx].iter().rev() {
+                if *prev_level < current {
+                    ancestors.push(prev_slug);
+                    current = *prev_level;
+                }
+            }
+            ancestors.reverse();
+            let mut wanted = path.iter();
+            let mut next = wanted.next();
+            for ancestor in &ancestors {
+                if next.is_some_and(|segment| segment.as_str() == *ancestor) {
+                    next = wanted.next();
+                }
+            }
+            if next.is_none() {
+                return Some((*uid).to_string());
+            }
+        }
+        None
     }
 
     /// Resolve a single frontmatter reference (a note UID, a title, or a path)
@@ -6467,7 +6527,7 @@ fn frontmatter_list(frontmatter: &serde_json::Value, key: &str) -> Vec<String> {
 /// Slugify a wikilink anchor using the same algorithm the parser uses for
 /// heading slugs. Reuses the parser's logic to avoid drift.
 fn slugify_anchor(anchor: &str) -> String {
-    nestweaver_parser::markdown::slugify(anchor)
+    nestweaver_parser::markdown::slugify(anchor.trim())
 }
 
 /// Render a `SystemTime` as RFC 3339-ish UTC string. Falls back to None on
@@ -9671,6 +9731,104 @@ sub b body
         // Verify the wikilink went to the Heading variant.
         let count = store.count_wikilink_edges().unwrap();
         assert_eq!(count, 1);
+    }
+
+    /// nw-957: heading-path anchors follow the heading hierarchy, a
+    /// punctuation-only or empty heading is never a link target, and a
+    /// generated duplicate slug does not capture a real "Notes 1" heading.
+    #[test]
+    fn heading_path_anchors_empty_slugs_and_duplicate_slugs() {
+        let (_dir, root) = make_vault(&[
+            (
+                "Anchors.md",
+                "# Anchors\n\n## A\n\n### B\n\n## !!!\n\n# Notes\n\n# Notes\n\n# Notes 1\n",
+            ),
+            (
+                "Links.md",
+                "# Links\n\n[[Anchors#A#B]]\n\n[[Anchors#B#A]]\n\n[[Anchors#!!!]]\n\n[[Anchors#]]\n\n[[Anchors#Notes 1]]\n\n[[Anchors#Anchors#A#B]]\n",
+            ),
+        ]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let notes = store.list_notes(None).unwrap();
+        let anchors_uid = notes
+            .iter()
+            .find(|note| note.file_path == "Anchors.md")
+            .unwrap()
+            .uid
+            .clone();
+        let headings = store.list_headings_by_vault(&vault.uid).unwrap();
+        let heading_text = |uid: &str| {
+            headings
+                .iter()
+                .find(|heading| heading.uid == uid)
+                .map(|heading| heading.text.clone())
+        };
+
+        let heading_edges: HashMap<String, String> = store
+            .wikilink_edges_for_vault(&vault.uid, "WIKILINK_TO_HEADING", "dst:Heading")
+            .unwrap()
+            .into_iter()
+            .map(|edge| (edge.4, edge.1))
+            .collect();
+        assert_eq!(heading_edges.len(), 3, "{heading_edges:?}");
+        assert_eq!(
+            heading_text(&heading_edges["Anchors#A#B"]).as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            heading_text(&heading_edges["Anchors#Anchors#A#B"]).as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            heading_text(&heading_edges["Anchors#Notes 1"]).as_deref(),
+            Some("Notes 1")
+        );
+
+        let note_edges: Vec<_> = store
+            .wikilink_edges_for_vault(&vault.uid, "WIKILINK_TO_NOTE", "dst:Note")
+            .unwrap();
+        assert_eq!(note_edges.len(), 1, "{note_edges:?}");
+        assert_eq!(note_edges[0].4, "Anchors#");
+        assert_eq!(note_edges[0].1, anchors_uid);
+
+        let unresolved: HashSet<_> = store
+            .all_unresolved_wikilinks()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.4)
+            .collect();
+        assert_eq!(
+            unresolved,
+            HashSet::from(["Anchors#B#A".into(), "Anchors#!!!".into()])
+        );
+        let broken = crate::brain_docgraph::broken_links(&store, 3).unwrap();
+        let broken_text: HashSet<_> = broken
+            .iter()
+            .map(|link| link.wikilink_text.as_str())
+            .collect();
+        assert_eq!(broken_text, HashSet::from(["Anchors#B#A", "Anchors#!!!"]));
+    }
+
+    /// nw-957: a path anchor matches only a heading nested under the named
+    /// ancestors, not the same slug under a different parent.
+    #[test]
+    fn heading_path_requires_the_ancestor_chain() {
+        let (_dir, root) = make_vault(&[
+            ("T.md", "# T\n\n## P1\n\n### Setup\n\n## P2\n\n### Other\n"),
+            (
+                "Links.md",
+                "# Links\n\n[[T#P1#Setup]]\n\n[[T#P2#Setup]]\n\n[[T#T#P1#Setup]]\n",
+            ),
+        ]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let unresolved: HashSet<_> = store
+            .all_unresolved_wikilinks()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.4)
+            .collect();
+        assert_eq!(unresolved, HashSet::from(["T#P2#Setup".into()]));
     }
 
     /// QA vault: `[[Beta#^blk1]]` names an Obsidian block id, not a heading.
