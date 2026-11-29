@@ -6134,12 +6134,7 @@ fn try_read_symbols_from_bare(
             remaining_budget = Some(budget.saturating_sub(used));
         }
 
-        merged.symbols.extend(partial.symbols);
-        merged.not_found.extend(partial.not_found);
-        merged.ambiguous.extend(partial.ambiguous);
-        merged.dropped.extend(partial.dropped);
-        merged.qualifier_ignored.extend(partial.qualifier_ignored);
-        merged.truncated = merged.truncated || partial.truncated;
+        merged.absorb(partial);
     }
     nestweaver_engine::read_symbols::attach_not_found_suggestions(store, &mut merged);
 
@@ -24844,6 +24839,162 @@ mod server_mode_tests {
         assert_eq!(
             content, "v1",
             "read_symbols must read source at indexed_sha (v1), not bare HEAD (v2)"
+        );
+    }
+
+    /// Restores the server-mode flag and db path a bare-read test sets.
+    struct ServerBareGuard(bool, Option<std::path::PathBuf>);
+
+    impl Drop for ServerBareGuard {
+        fn drop(&mut self) {
+            set_server_mode(self.0);
+            CURRENT_DB_PATH.with(|cell| *cell.borrow_mut() = self.1.take());
+        }
+    }
+
+    /// nw-938: a git repo named `name` holding `file` = `body`, bare-cloned
+    /// into `workspace` at the URL-hashed path the server reader resolves, and
+    /// indexed through the bare reader into `store`.
+    fn index_bare_fixture(
+        root: &std::path::Path,
+        workspace: &std::path::Path,
+        store: &GraphStore,
+        name: &str,
+        file: &str,
+        body: &str,
+    ) {
+        use std::process::Command;
+        let src = root.join(name);
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&src, &["init", "-q"]);
+        git(&src, &["config", "user.email", "fixture@example.invalid"]);
+        git(&src, &["config", "user.name", "fixture"]);
+        std::fs::write(src.join(file), body).unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "fixture"]);
+        let url = format!("file://{}", src.display());
+        std::fs::create_dir_all(workspace).unwrap();
+        let clone_dir = nestweaver_engine::pull::clone_dir_name_from_url(&url);
+        let bare = workspace.join(format!("{clone_dir}.git"));
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &src.display().to_string(),
+                &bare.display().to_string(),
+            ],
+        );
+        let reader = nestweaver_engine::content_reader::GitBareReader::from_head_with_limits(
+            &bare,
+            Default::default(),
+        )
+        .unwrap();
+        nestweaver_engine::index::index_with_reader(&reader, store, "fixture", &url, "local", None)
+            .unwrap();
+    }
+
+    fn bare_read_symbols(store: &GraphStore, targets: &[&str], budget: Option<u64>) -> Value {
+        let mut args = json!({ "targets": targets });
+        if let Some(budget) = budget {
+            args["token_budget"] = json!(budget);
+        }
+        let response = match dispatch(store, None, "read_symbols", args, None) {
+            Ok(value) => wrap_tool_result(value),
+            Err(error) => wrap_tool_failure("read_symbols", &error),
+        };
+        assert_eq!(response["isError"], false, "{response}");
+        response["structuredContent"].clone()
+    }
+
+    fn server_bare_setup(tmp: &tempfile::TempDir) -> (ServerBareGuard, std::path::PathBuf) {
+        let guard = ServerBareGuard(
+            is_server_mode(),
+            CURRENT_DB_PATH.with(|cell| cell.borrow().clone()),
+        );
+        set_server_mode(true);
+        let db_path = tmp.path().join("brain.lbug");
+        set_current_db_path(db_path.clone());
+        let workspace = nestweaver_engine::bare_clone::effective_clone_root(&db_path);
+        (guard, workspace)
+    }
+
+    const FIRST_FN: &str = "function greet(name) {\n  return hello(name);\n}\n";
+    const SECOND_FN: &str = "function hello(n) {\n  return n;\n}\n";
+
+    // nw-938: the server-mode bare merge copied every field but the first-
+    // symbol overrun, so a budget of 0 or 1 returned a body that blew the
+    // budget with no disclosure, unlike the filesystem path.
+    #[test]
+    fn bare_repo_read_symbols_discloses_first_symbol_overrun() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_guard, workspace) = server_bare_setup(&tmp);
+        let store = GraphStore::in_memory().unwrap();
+        index_bare_fixture(
+            tmp.path(),
+            &workspace,
+            &store,
+            "one",
+            "main.js",
+            &format!("{FIRST_FN}{SECOND_FN}"),
+        );
+
+        let omitted = bare_read_symbols(&store, &["greet", "hello"], None);
+        assert_eq!(omitted["symbols"].as_array().unwrap().len(), 2, "{omitted}");
+        assert!(omitted.get("budget_exceeded_by_first_symbol").is_none());
+
+        let zero = bare_read_symbols(&store, &["greet", "hello"], Some(0));
+        assert_eq!(zero["symbols"].as_array().unwrap().len(), 1, "{zero}");
+        assert_eq!(zero["symbols"][0]["body"], FIRST_FN.trim_end());
+        let overrun = &zero["budget_exceeded_by_first_symbol"];
+        assert_eq!(overrun["requested_tokens"], 0, "{zero}");
+        assert!(overrun["returned_tokens"].as_u64().unwrap() > 0);
+        assert!(overrun["note"].as_str().unwrap().contains("EXCEEDS"));
+
+        let one = bare_read_symbols(&store, &["greet", "hello"], Some(1));
+        assert_eq!(one["symbols"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(one["symbols"][0]["body_truncated"], true);
+        let overrun = &one["budget_exceeded_by_first_symbol"];
+        assert_eq!(overrun["requested_tokens"], 1, "{one}");
+        assert!(overrun["returned_tokens"].as_u64().unwrap() > 0);
+        assert!(overrun["note"].as_str().unwrap().contains("EXCEEDS"));
+
+        let fitting = bare_read_symbols(&store, &["greet", "hello"], Some(16_000));
+        assert!(fitting.get("budget_exceeded_by_first_symbol").is_none());
+    }
+
+    // nw-938: across two bare repos only the overall first returned symbol is
+    // exempt, so at most one overrun is reported and it describes that row.
+    #[test]
+    fn bare_repo_read_symbols_reports_one_overrun_across_repos() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_guard, workspace) = server_bare_setup(&tmp);
+        let store = GraphStore::in_memory().unwrap();
+        index_bare_fixture(tmp.path(), &workspace, &store, "one", "a.js", FIRST_FN);
+        index_bare_fixture(tmp.path(), &workspace, &store, "two", "b.js", SECOND_FN);
+
+        let zero = bare_read_symbols(&store, &["greet", "hello"], Some(0));
+        let symbols = zero["symbols"].as_array().unwrap();
+        assert_eq!(symbols.len(), 1, "{zero}");
+        assert_eq!(symbols[0]["body"], FIRST_FN.trim_end());
+        assert_eq!(zero["dropped"].as_array().unwrap().len(), 1, "{zero}");
+        let overrun = &zero["budget_exceeded_by_first_symbol"];
+        assert_eq!(overrun["requested_tokens"], 0, "{zero}");
+        let first_cost = symbols[0]["body"].as_str().unwrap().len() / 4 + 16;
+        assert_eq!(
+            overrun["returned_tokens"].as_u64().unwrap() as usize,
+            first_cost
         );
     }
 

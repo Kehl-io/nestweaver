@@ -148,6 +148,25 @@ pub struct ReadSymbolsResult {
     pub did_you_mean_by_target: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+impl ReadSymbolsResult {
+    /// Fold one per-repo `partial` into this result. The single merge used by
+    /// every multi-repo read (filesystem roots and server-mode bare clones),
+    /// so a field added to the result cannot be dropped by one of them
+    /// (nw-938). The first overrun wins: only the overall first returned
+    /// symbol is exempt from the budget.
+    pub fn absorb(&mut self, partial: ReadSymbolsResult) {
+        self.symbols.extend(partial.symbols);
+        self.not_found.extend(partial.not_found);
+        self.ambiguous.extend(partial.ambiguous);
+        self.qualifier_ignored.extend(partial.qualifier_ignored);
+        self.dropped.extend(partial.dropped);
+        self.truncated = self.truncated || partial.truncated;
+        if self.budget_exceeded_by_first_symbol.is_none() {
+            self.budget_exceeded_by_first_symbol = partial.budget_exceeded_by_first_symbol;
+        }
+    }
+}
+
 /// How far the mandatory first symbol overran the requested budget.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BudgetOverrun {
@@ -1133,15 +1152,7 @@ pub fn read_symbols_from_repo_roots(
             let used: usize = partial.symbols.iter().map(|s| s.body.len() / 4 + 16).sum();
             remaining_budget = Some(budget.saturating_sub(used));
         }
-        merged.symbols.extend(partial.symbols);
-        merged.not_found.extend(partial.not_found);
-        merged.ambiguous.extend(partial.ambiguous);
-        merged.qualifier_ignored.extend(partial.qualifier_ignored);
-        merged.dropped.extend(partial.dropped);
-        merged.truncated = merged.truncated || partial.truncated;
-        if merged.budget_exceeded_by_first_symbol.is_none() {
-            merged.budget_exceeded_by_first_symbol = partial.budget_exceeded_by_first_symbol;
-        }
+        merged.absorb(partial);
     }
     attach_not_found_suggestions(store, &mut merged);
     merged
@@ -1249,6 +1260,48 @@ mod tests {
         let (_r, store) =
             index_directory_in_memory(&src, "test", "https://example.com/repo", "abc123").unwrap();
         (dir, src, store)
+    }
+
+    #[test]
+    fn absorb_carries_first_symbol_overrun() {
+        let overrun = |requested: usize| BudgetOverrun {
+            requested_tokens: requested,
+            returned_tokens: 99,
+            note: "EXCEEDS".to_string(),
+        };
+        let mut merged = ReadSymbolsResult::default();
+        merged.absorb(ReadSymbolsResult {
+            budget_exceeded_by_first_symbol: Some(overrun(1)),
+            dropped: vec!["a".into()],
+            truncated: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            merged
+                .budget_exceeded_by_first_symbol
+                .as_ref()
+                .map(|o| o.requested_tokens),
+            Some(1)
+        );
+        merged.absorb(ReadSymbolsResult {
+            budget_exceeded_by_first_symbol: Some(overrun(2)),
+            dropped: vec!["b".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            merged
+                .budget_exceeded_by_first_symbol
+                .as_ref()
+                .map(|o| o.requested_tokens),
+            Some(1),
+            "a later partial must not overwrite the first overrun"
+        );
+        assert_eq!(merged.dropped, vec!["a".to_string(), "b".to_string()]);
+        assert!(merged.truncated);
+
+        let mut clean = ReadSymbolsResult::default();
+        clean.absorb(ReadSymbolsResult::default());
+        assert!(clean.budget_exceeded_by_first_symbol.is_none());
     }
 
     #[test]
