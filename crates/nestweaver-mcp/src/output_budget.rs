@@ -659,6 +659,12 @@ fn refusal(result: Value) -> Value {
         "targets":targets,"truncated":true,
         "message":"Required identity or metadata cannot fit the MCP output budget. Narrow the query or request a specific UID/section; this is not an empty complete answer."});
     payload["refused"] = json!(true);
+    // A mutation's commit outcome is a few bytes and must survive any
+    // shortening: a client that sees a refusal cannot otherwise tell a
+    // committed removal from one that never happened (nw-860).
+    if let Some(removed) = original.get("removed").and_then(Value::as_bool) {
+        payload["removed"] = json!(removed);
+    }
     let mut assessment = serde_json::Map::new();
     let mut metadata_omissions = Vec::new();
     let mut budget = 3000usize;
@@ -754,6 +760,18 @@ mod tests {
     }
 
     use super::*;
+
+    /// nw-860: whatever shortens or refuses a mutation response must still say
+    /// whether the mutation committed.
+    #[test]
+    fn a_refused_mutation_response_still_carries_its_commit_outcome() {
+        let result = finalize(json!({"content":[],"isError":false,"structuredContent":{
+            "uid":"U".repeat(200_000),"key":"team","removed":true,"status":"removed"
+        }}));
+        assert!(escaped_size(&result) <= RESULT_BYTES);
+        let payload = &result["structuredContent"];
+        assert_eq!(payload["removed"], true, "{payload}");
+    }
     fn quality_wrapped(payload: Value) -> Value {
         let result = crate::tools::wrap_tool_result(payload);
         assert!(escaped_size(&result) <= RESULT_BYTES);

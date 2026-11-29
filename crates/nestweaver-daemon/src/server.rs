@@ -11461,13 +11461,11 @@ impl NestWeaverDaemon for DaemonService {
                 "tool unset_extension failed: invalid JSON in args_json: {e}"
             ))
         })?;
-        let uid = args
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                Status::invalid_argument("tool unset_extension failed: 'uid' must be a string")
-            })?
-            .to_string();
+        // Exactly one of `uid` and `uid_digest` addresses the entry.
+        let target =
+            nestweaver_engine::extensions::UnsetTarget::from_args(&args).map_err(|problem| {
+                Status::invalid_argument(format!("tool unset_extension failed: {problem}"))
+            })?;
         let key = args
             .get("key")
             .and_then(|v| v.as_str())
@@ -11482,19 +11480,21 @@ impl NestWeaverDaemon for DaemonService {
         })?;
 
         self.run_metadata_mutation("unset_extension", move || {
-            let (uid, key) = (uid.as_str(), key.as_str());
-            let removed = nestweaver_engine::remove_extension_key_durable(&db_path, uid, key)
-                .map_err(|e| Status::internal(format!("tool unset_extension failed: {e:#}")))?;
-
-            let result_json = serde_json::json!({
-                "uid": uid,
-                "key": key,
-                // `removed: false` is a legitimate outcome, not an error: the
-                // property was already absent. The CLI distinguishes the two.
-                "removed": removed,
-                "status": if removed { "removed" } else { "absent" },
-            })
-            .to_string();
+            let result_json =
+                nestweaver_engine::extensions::unset_extension_durable(&db_path, &target, &key)
+                    .map_err(|e| match e {
+                        nestweaver_engine::extensions::UnsetExtensionError::Ambiguous => {
+                            Status::failed_precondition(format!("tool unset_extension failed: {e}"))
+                        }
+                        nestweaver_engine::extensions::UnsetExtensionError::Storage(_) => {
+                            Status::internal(format!("tool unset_extension failed: {e}"))
+                        }
+                    })?
+                    .to_string();
+            // The response is bounded (an over-limit uid is acknowledged by
+            // digest, not echoed) so a committed removal cannot be reported as
+            // a failure because its own echo overflowed the output budget.
+            // `removed: false` is a legitimate outcome, not an error.
             Ok::<_, Status>(JsonResponse { result_json })
         })
         .await
@@ -34620,6 +34620,202 @@ external_model = "unavailable-test-model"
         );
         assert_eq!(answer["results"][0]["uid"], "sym:y");
         assert_eq!(answer["oversized_entries_omitted"], 1);
+    }
+
+    /// nw-860: a committed removal of a legacy oversized uid must be reported
+    /// as success with a bounded body, never echoed whole (which the MCP
+    /// output budget then turned into a refusal of a removal that happened).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unset_extension_of_a_legacy_oversized_uid_reports_removed_within_budget() {
+        let state = test_state_with_writer();
+        let service = DaemonService::new(state.clone());
+        let huge = "L".repeat(100_000);
+        let mut store = nestweaver_engine::extensions::load_extensions(&state.db_path);
+        nestweaver_engine::extensions::set_property(
+            &mut store,
+            &huge,
+            "team",
+            serde_json::json!("core"),
+        );
+        nestweaver_engine::extensions::set_property(
+            &mut store,
+            "sym:y",
+            "team",
+            serde_json::json!("core"),
+        );
+        nestweaver_engine::extensions::save_extensions(&state.db_path, &store).unwrap();
+
+        let body = service
+            .unset_extension(admin_json_request(
+                serde_json::json!({ "uid": huge, "key": "team" }),
+            ))
+            .await
+            .expect("an oversized legacy uid stays removable")
+            .into_inner()
+            .result_json;
+        assert!(
+            body.len() < 2_048,
+            "response must be bounded, was {} bytes",
+            body.len()
+        );
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["status"], "removed");
+        assert_eq!(body["removed"], true);
+        assert!(body.get("uid").is_none(), "{body}");
+        let after = nestweaver_engine::extensions::load_extensions(&state.db_path);
+        assert!(
+            !after.contains_key(&huge),
+            "the sidecar must no longer hold the entry"
+        );
+        assert!(after.contains_key("sym:y"));
+
+        // An ordinary uid is unchanged: echoed, removed true.
+        let ordinary: serde_json::Value = serde_json::from_str(
+            &service
+                .unset_extension(admin_json_request(
+                    serde_json::json!({ "uid": "sym:y", "key": "team" }),
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .result_json,
+        )
+        .unwrap();
+        assert_eq!(ordinary["uid"], "sym:y");
+        assert_eq!(ordinary["status"], "removed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unset_extension_by_uid_digest_removes_exactly_one_oversized_entry() {
+        let state = test_state_with_writer();
+        let service = DaemonService::new(state.clone());
+        let shared = "P".repeat(64);
+        let first = format!("{shared}{}", "a".repeat(3_000));
+        let second = format!("{shared}{}", "b".repeat(3_000));
+        let mut store = nestweaver_engine::extensions::load_extensions(&state.db_path);
+        for uid in [&first, &second] {
+            nestweaver_engine::extensions::set_property(
+                &mut store,
+                uid,
+                "team",
+                serde_json::json!("core"),
+            );
+        }
+        nestweaver_engine::extensions::set_property(
+            &mut store,
+            "sym:ok",
+            "team",
+            serde_json::json!("core"),
+        );
+        nestweaver_engine::extensions::save_extensions(&state.db_path, &store).unwrap();
+        let load = || nestweaver_engine::extensions::load_extensions(&state.db_path);
+        let digest_of = |uid: &str| nestweaver_engine::hash::blake3_hex(uid);
+
+        // The handle comes from query_extensions, not from knowing the uid.
+        let listing: serde_json::Value = serde_json::from_str(
+            &service
+                .query_extensions(Request::new(JsonRequest {
+                    args_json: serde_json::json!({ "key": "team", "value": "core" }).to_string(),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .result_json,
+        )
+        .unwrap();
+        let listed: Vec<String> = listing["oversized_entries"]
+            .as_array()
+            .expect("oversized_entries")
+            .iter()
+            .map(|entry| entry["uid_digest"].as_str().unwrap().to_string())
+            .collect();
+        assert!(listed.contains(&digest_of(&first)) && listed.contains(&digest_of(&second)));
+
+        // Forged and ordinary-uid digests delete nothing.
+        for forged in ["0".repeat(64), digest_of("sym:ok")] {
+            let body: serde_json::Value = serde_json::from_str(
+                &service
+                    .unset_extension(admin_json_request(
+                        serde_json::json!({ "uid_digest": forged, "key": "team" }),
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .result_json,
+            )
+            .unwrap();
+            assert_eq!(body["status"], "absent", "{body}");
+            assert_eq!(body["removed"], false);
+            assert_eq!(load().len(), 3);
+        }
+        // Malformed or ambiguous addressing is refused.
+        for bad in [
+            serde_json::json!({ "uid_digest": "abc", "key": "team" }),
+            serde_json::json!({ "uid": "sym:ok", "uid_digest": digest_of(&first), "key": "team" }),
+            serde_json::json!({ "key": "team" }),
+        ] {
+            let status = service
+                .unset_extension(admin_json_request(bad))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+            assert_eq!(load().len(), 3);
+        }
+        // Controls: reserved key and non-admin are still refused.
+        let reserved = service
+            .unset_extension(admin_json_request(
+                serde_json::json!({ "uid_digest": digest_of(&first), "key": "last_indexed_at" }),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(reserved.code(), tonic::Code::InvalidArgument);
+        let mut non_admin = Request::new(JsonRequest {
+            args_json: serde_json::json!({ "uid_digest": digest_of(&first), "key": "team" })
+                .to_string(),
+        });
+        non_admin
+            .extensions_mut()
+            .insert(crate::auth::IsAdmin(false));
+        assert_eq!(
+            service.unset_extension(non_admin).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(load().len(), 3);
+
+        let body: serde_json::Value = serde_json::from_str(
+            &service
+                .unset_extension(admin_json_request(
+                    serde_json::json!({ "uid_digest": digest_of(&first), "key": "team" }),
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .result_json,
+        )
+        .unwrap();
+        assert_eq!(body["status"], "removed", "{body}");
+        let after = load();
+        assert!(!after.contains_key(&first));
+        assert!(
+            after.contains_key(&second),
+            "the same-prefix entry survives"
+        );
+        assert!(after.contains_key("sym:ok"));
+
+        // A stale handle (already removed) deletes nothing.
+        let stale: serde_json::Value = serde_json::from_str(
+            &service
+                .unset_extension(admin_json_request(
+                    serde_json::json!({ "uid_digest": digest_of(&first), "key": "team" }),
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .result_json,
+        )
+        .unwrap();
+        assert_eq!(stale["status"], "absent");
+        assert_eq!(load().len(), 2);
     }
 
     /// QA: an error echoing a long input (a 2 MB `flow_trace` name) overflowed

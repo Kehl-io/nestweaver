@@ -295,6 +295,20 @@ the same daemon mutation gate as MCP `set_extension`. For a string value, pass
 JSON quotes, for example `nestweaver extensions set sym:example owner '"team-a"'`.
 There is no direct sidecar-write fallback when the daemon is unavailable.
 
+MCP `unset_extension` reports the commit outcome in `removed` and `status`
+(`removed` or `absent`) on every route, and its response is bounded: a `uid`
+over 1024 bytes is not echoed; the response carries `uid_bytes`, `uid_digest`
+and `uid_echo_omitted: true` instead, so a committed removal is never reported
+as an output-budget refusal. `query_extensions` (key and value mode) lists each
+legacy entry whose uid is over 1024 bytes under `oversized_entries` (at most 20,
+each with `uid_digest`, `uid_bytes`, a 64-character `uid_prefix` and up to 8
+`keys`). Remove one with `unset_extension {uid_digest, key}`: exactly one of
+`uid` and `uid_digest` is required, the digest is the lowercase 64-hex BLAKE3 of
+the uid, and it only ever addresses an over-limit uid. A digest that matches
+nothing (stale, forged, or the digest of an ordinary uid) removes nothing and
+reports `absent`; a digest matching more than one entry is refused and removes
+nothing.
+
 Crash recurrence diagnostics qualify the exact NestWeaver CLI process name,
 reported package version, a valid report date within the last 30 UTC calendar
 days, and engine frames on the faulting thread. Operator/test termination

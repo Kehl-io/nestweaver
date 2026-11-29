@@ -1223,6 +1223,23 @@ fn conflicting_alias_error(name: &str, args: &Value) -> Option<String> {
                 "conflicting arguments: 'name' and 'symbol' are aliases — pass only one, or the same value in both".to_string(),
             )
         }
+        // nw-860: `uid` and `uid_digest` are two ways to name the same entry:
+        // exactly one is required. Enforced here, not as `anyOf`/`pattern` in
+        // the schema, to keep the catalogue inside its wire budget.
+        "unset_extension" => match (args.get("uid"), args.get("uid_digest")) {
+            (Some(_), Some(_)) => {
+                Some("conflicting arguments: pass only one of 'uid' or 'uid_digest'".to_string())
+            }
+            (None, None) => Some("provide either 'uid' or 'uid_digest'".to_string()),
+            (None, Some(digest))
+                if !digest
+                    .as_str()
+                    .is_some_and(nestweaver_engine::extensions::is_uid_digest) =>
+            {
+                Some("'uid_digest' must be 64 lowercase hex characters".to_string())
+            }
+            _ => None,
+        },
         _ => generic(),
     }
 }
@@ -1722,7 +1739,7 @@ fn compact_tool_description(name: &str) -> &'static str {
             "Attach a custom JSON property (uid, key, value) to any node, stored in a sidecar outside the graph; overwrites an existing value. Read back with query_extensions."
         }
         "unset_extension" => {
-            "Remove one custom property (uid, key) set by set_extension. Removing an absent key reports removed: false; the old value is not kept."
+            "Remove one custom property (uid or uid_digest, key). Absent key reports removed: false; old value not kept."
         }
         "query_extensions" => {
             "Read custom properties: all of one node's (uid), or every node whose key exactly equals value (key + value). Sidecar only, not core graph fields."
@@ -1869,7 +1886,6 @@ pub fn tool_list_page(lite: bool, cursor: Option<&str>) -> Result<Value, String>
                         ("brain_guide", "format") => "markdown/agent format",
                         ("blast_radius", "format") => "json or sarif",
                         ("query_extensions", "key") => "Property name filter",
-                        ("unset_extension", "key") => "Property to remove",
                         ("query_extensions", "value") => "Exact/member JSON match",
                         ("cross_repo_contracts", "symbol") => "name alias",
                         (_, argument) => match argument {
@@ -2259,7 +2275,7 @@ mod tool_schema_validation_tests {
             ),
             (
                 "unset_extension",
-                "Remove one custom property (uid, key) set by set_extension. Removing an absent key reports removed: false; the old value is not kept.",
+                "Remove one custom property (uid or uid_digest, key). Absent key reports removed: false; old value not kept.",
             ),
             (
                 "query_extensions",
@@ -2422,7 +2438,8 @@ mod tool_schema_validation_tests {
             }
         }
         // 235: count_patterns gained a documented `max_millis` budget.
-        assert_eq!(documented_arguments, 235);
+        // 236: unset_extension gained a documented `uid_digest` (nw-860).
+        assert_eq!(documented_arguments, 236);
         assert!(crate::output_budget::escaped_size(&page) <= crate::output_budget::CATALOGUE_BYTES);
         let envelope = json!({"jsonrpc":"2.0", "id":2, "result":page});
         assert!(crate::output_budget::escaped_size(&envelope) < 40_960);
@@ -2893,6 +2910,29 @@ mod tool_schema_validation_tests {
         // ...and a branch that needs two keys is not satisfied by one of them.
         let error = assert_invalid("query_extensions", json!({ "key": "team" }));
         assert!(error.contains("value"), "{error}");
+    }
+
+    /// nw-860: `unset_extension` addresses an entry by `uid` OR by the
+    /// `uid_digest` `query_extensions` lists for a legacy oversized uid;
+    /// never both, never neither.
+    #[test]
+    fn unset_extension_schema_takes_exactly_one_of_uid_and_uid_digest() {
+        let digest = "a".repeat(64);
+        assert_valid("unset_extension", json!({ "uid": "sym:x", "key": "k" }));
+        assert_valid(
+            "unset_extension",
+            json!({ "uid_digest": digest, "key": "k" }),
+        );
+        assert_invalid(
+            "unset_extension",
+            json!({ "uid": "sym:x", "uid_digest": digest, "key": "k" }),
+        );
+        assert_invalid("unset_extension", json!({ "key": "k" }));
+        assert_invalid(
+            "unset_extension",
+            json!({ "uid_digest": "ABC", "key": "k" }),
+        );
+        assert_invalid("unset_extension", json!({ "uid": "sym:x" }));
     }
 
     /// nw-630: schema-level (not handler-level) coverage for the `symbol`
@@ -19032,21 +19072,25 @@ fn tool_schema_set_extension() -> Value {
 fn tool_schema_unset_extension() -> Value {
     json!({
         "name": "unset_extension",
-        "description": "Remove one custom property from one node, from the JSON sidecar alongside the database.\n\nGuidelines:\n- The counterpart of set_extension; removes exactly the one (uid, key) named\n- Removing an absent key is not an error — it reports removed:false\n- To see what is set, use query_extensions\n\nLimitations:\n- Removes a single key; it is not a bulk clear\n- Cannot be undone from here — the previous value is not retained",
+        "description": "Remove one custom property from one node, from the JSON sidecar alongside the database.\n\nGuidelines:\n- The counterpart of set_extension; removes exactly the one (uid, key) named\n- Removing an absent key is not an error — it reports removed:false\n- To see what is set, use query_extensions; legacy over-long UIDs it lists under oversized_entries are removed with uid_digest instead of uid\n- The response always carries removed/status; an over-long uid is acknowledged by uid_digest, not echoed\n\nLimitations:\n- Removes a single key; it is not a bulk clear\n- Cannot be undone from here — the previous value is not retained",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "uid": {
                     "type": "string",
-                    "description": "Node UID whose property should be removed."
+                    "description": "Node UID whose property should be removed. Give exactly one of uid and uid_digest."
+                },
+                "uid_digest": {
+                    "type": "string",
+                    "description": "Long-UID handle. From query_extensions oversized_entries."
                 },
                 "key": {
                     "type": "string",
                     "description": "Property name to remove (e.g. \"team_owner\")."
                 }
             },
-            "required": ["uid", "key"]
+            "required": ["key"]
         }
     })
 }
@@ -19086,23 +19130,21 @@ fn tool_unset_extension(args: Value) -> Result<Value, anyhow::Error> {
     // and needs no cross-process gate. Mirrors `tool_set_extension`.
     #[cfg(not(feature = "daemon"))]
     {
-        let uid = args
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("'uid' must be a string"))?;
+        let target = nestweaver_engine::extensions::UnsetTarget::from_args(&args)
+            .map_err(|problem| anyhow!(problem))?;
         let key = args
             .get("key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("'key' must be a string"))?;
         nestweaver_engine::extensions::refuse_reserved_extension_key(key)
             .map_err(|problem| anyhow!(problem))?;
-        let removed = nestweaver_engine::remove_extension_key_durable(&db_path, uid, key)?;
-        Ok(json!({
-            "uid": uid,
-            "key": key,
-            "removed": removed,
-            "status": if removed { "removed" } else { "absent" },
-        }))
+        // Bounded response: an over-limit uid is acknowledged by digest, so a
+        // committed removal is never reported as an output-budget refusal.
+        Ok(nestweaver_engine::extensions::unset_extension_durable(
+            std::path::Path::new(&db_path),
+            &target,
+            key,
+        )?)
     }
 }
 
