@@ -1225,7 +1225,8 @@ fn conflicting_alias_error(name: &str, args: &Value) -> Option<String> {
         }
         // nw-860: `uid` and `uid_digest` are two ways to name the same entry:
         // exactly one is required. Enforced here, not as `anyOf`/`pattern` in
-        // the schema, to keep the catalogue inside its wire budget.
+        // the schema, to keep the catalogue inside its wire budget (nw-860
+        // fix round: an `anyOf` costs 62 bytes the budget cannot spare).
         "unset_extension" => match (args.get("uid"), args.get("uid_digest")) {
             (Some(_), Some(_)) => {
                 Some("conflicting arguments: pass only one of 'uid' or 'uid_digest'".to_string())
