@@ -350,10 +350,11 @@ fn extract_headings(body: &str) -> Vec<RawHeading> {
 
     let mut headings = Vec::new();
     for (level, text, base_slug, start_line, end_line) in found {
-        // A punctuation-only heading has no slug and is never a link target.
+        // A heading with an empty base slug keeps the legacy numbering for
+        // identity (`""`, `-1`, `-2`); the resolver never links to it.
         // Otherwise the first heading keeps the base slug; a repeat takes the
         // lowest `base-N` that no heading already owns.
-        let slug = if base_slug.is_empty() || seen.insert(base_slug.clone()) {
+        let slug = if seen.insert(base_slug.clone()) {
             base_slug
         } else {
             let counter = next_suffix.entry(base_slug.clone()).or_insert(0);
@@ -819,7 +820,9 @@ fn find_close(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// Blank every single-line `[[...]]` span (and a leading `!` of an embed) with
 /// spaces, keeping byte offsets, UTF-8 validity and newlines. Used only for the
-/// inline-tag scan, so tag-like text inside a wikilink is not a tag.
+/// inline-tag scan, so tag-like text inside a wikilink is not a tag. The final
+/// byte of a blanked span stays `]`: `]` is not a tag boundary, so `[[Note]]#tag`
+/// must stay a non-tag.
 fn blank_wikilinks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -835,7 +838,8 @@ fn blank_wikilinks(text: &str) -> String {
                 }
                 out.push_str(head);
                 let span = open + 2 + close + 2 - head.len();
-                out.extend(std::iter::repeat_n(' ', span));
+                out.extend(std::iter::repeat_n(' ', span - 1));
+                out.push(']');
                 rest = &rest[open + 2 + close + 2..];
             }
             None => {
@@ -2136,11 +2140,11 @@ top 2 body
     /// nw-957: a punctuation-only heading keeps no lookup slug and does not
     /// disturb the numbering of real headings.
     #[test]
-    fn punctuation_only_heading_has_empty_slug() {
-        let src = "# A\n\n## !!!\n\n## ???\n\n# A\n";
+    fn empty_base_slug_headings_keep_legacy_numbering() {
+        let src = "# A\n\n## !!!\n\n## ???\n\n# A\n\n## \u{1F389}\n";
         let note = parse_markdown("x.md", src).unwrap();
         let slugs: Vec<&str> = note.headings.iter().map(|h| h.slug.as_str()).collect();
-        assert_eq!(slugs, ["a", "", "", "a-1"]);
+        assert_eq!(slugs, ["a", "", "-1", "a-1", "-2"]);
     }
 
     /// nw-957: tag-like text inside wikilink text is not a tag; prose is.
@@ -2151,6 +2155,18 @@ top 2 body
         let names: Vec<&str> = note.tags.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["prose"]);
         assert_eq!(note.wikilinks.len(), 3);
+    }
+
+    /// nw-957: blanking a wikilink must not create a tag boundary, so a `#tag`
+    /// glued to the closing brackets stays a non-tag.
+    #[test]
+    fn tag_after_wikilink_without_space_is_not_a_tag() {
+        let src =
+            "# T\n\n[[Note]]#a\n\nword[[Note]]#b\n\n![[Img]]#c\n\n#d [[Note]]\n\n[[Note]] #e\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        let mut names: Vec<&str> = note.tags.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["d", "e"]);
     }
 
     #[test]

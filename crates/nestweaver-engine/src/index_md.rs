@@ -4088,6 +4088,12 @@ fn note_context_from_candidate(candidate: &ParsedCandidate) -> NoteContext {
             .iter()
             .map(|heading| heading.level)
             .collect(),
+        heading_texts: candidate
+            .parsed
+            .headings
+            .iter()
+            .map(|heading| heading.text.clone())
+            .collect(),
         section_uids,
         wikilinks: candidate.parsed.wikilinks.clone(),
         tags: candidate.parsed.tags.clone(),
@@ -4107,7 +4113,10 @@ fn note_context_from_candidate(candidate: &ParsedCandidate) -> NoteContext {
     }
 }
 
-fn note_context_from_stored(note: &Note, headings: Vec<Heading>) -> NoteContext {
+fn note_context_from_stored(note: &Note, mut headings: Vec<Heading>) -> NoteContext {
+    // The store returns headings in scan order; the ancestor walk needs
+    // document order.
+    headings.sort_by(|a, b| (a.start_line, &a.uid).cmp(&(b.start_line, &b.uid)));
     let frontmatter = note
         .frontmatter
         .as_deref()
@@ -4149,6 +4158,10 @@ fn note_context_from_stored(note: &Note, headings: Vec<Heading>) -> NoteContext 
             .map(|heading| heading.slug.clone())
             .collect(),
         heading_levels: headings.iter().map(|heading| heading.level).collect(),
+        heading_texts: headings
+            .iter()
+            .map(|heading| heading.text.clone())
+            .collect(),
         section_uids: Vec::new(),
         wikilinks: Vec::new(),
         tags: Vec::new(),
@@ -4831,6 +4844,7 @@ where
             heading_uids,
             heading_slugs: parsed.headings.iter().map(|h| h.slug.clone()).collect(),
             heading_levels: parsed.headings.iter().map(|h| h.level).collect(),
+            heading_texts: parsed.headings.iter().map(|h| h.text.clone()).collect(),
             section_uids,
             wikilinks: parsed.wikilinks.clone(),
             tags: parsed.tags.clone(),
@@ -5355,6 +5369,8 @@ struct NoteContext {
     heading_slugs: Vec<String>,
     /// Heading levels (1-6), parallel to `heading_uids` and `heading_slugs`.
     heading_levels: Vec<u8>,
+    /// Heading text, parallel to `heading_uids`; anchors match by its slug.
+    heading_texts: Vec<String>,
     section_uids: Vec<String>,
     wikilinks: Vec<RawWikilink>,
     tags: Vec<RawTag>,
@@ -5403,6 +5419,10 @@ pub fn resolve_note_wikilink(
             .entry(heading.note_uid.as_str())
             .or_default()
             .push(heading);
+    }
+    // Stored headings come back in scan order; anchors need document order.
+    for local in headings_by_note.values_mut() {
+        local.sort_by(|a, b| (a.start_line, &a.uid).cmp(&(b.start_line, &b.uid)));
     }
     let contexts: Vec<NoteContext> = notes
         .iter()
@@ -5455,6 +5475,10 @@ pub fn resolve_note_wikilink(
                     .map(|heading| heading.slug.clone())
                     .collect(),
                 heading_levels: local_headings.iter().map(|heading| heading.level).collect(),
+                heading_texts: local_headings
+                    .iter()
+                    .map(|heading| heading.text.clone())
+                    .collect(),
                 section_uids: Vec::new(),
                 wikilinks: Vec::new(),
                 tags: Vec::new(),
@@ -5510,7 +5534,11 @@ pub fn resolve_note_wikilink(
             "wikilink_unresolved"
         });
     }
-    let heading_uid = anchor.map(|_| resolved.targets[0].0.clone());
+    let heading_uid = resolved
+        .targets
+        .first()
+        .filter(|target| target.2)
+        .map(|target| target.0.clone());
     let heading_slug = heading_uid
         .as_ref()
         .and_then(|uid| headings.iter().find(|heading| &heading.uid == uid))
@@ -5741,6 +5769,19 @@ struct ResolvedWikilink {
     unresolved: bool,
 }
 
+/// One heading of a note as the anchor resolver sees it.
+struct LookupHeading<'a> {
+    level: u8,
+    /// Stored, de-duplicated slug.
+    slug: &'a str,
+    /// Slug of the heading text alone, before de-duplication. Empty when the
+    /// text has no slug; such a heading is never a link target.
+    base: String,
+    /// The heading text itself contains `#`.
+    has_hash: bool,
+    uid: &'a str,
+}
+
 struct WikilinkLookup<'a> {
     /// Path key → note_uid. Path keys are lowercased, with optional ".md"
     /// stripped, normalised to forward slashes.
@@ -5756,9 +5797,10 @@ struct WikilinkLookup<'a> {
     by_stem: HashMap<String, Vec<&'a str>>,
     /// note_uid → folder (relative, forward-slash). For same-folder priority.
     folder_by_note: HashMap<&'a str, &'a str>,
-    /// note_uid → headings in document order as `(level, slug, heading_uid)`.
-    /// For anchor resolution; headings without a slug are left out.
-    headings_by_note: HashMap<&'a str, Vec<(u8, &'a str, &'a str)>>,
+    /// note_uid → every heading in document order. For anchor resolution;
+    /// headings whose text has no slug stay in the list (they are real
+    /// ancestors) but are never matched.
+    headings_by_note: HashMap<&'a str, Vec<LookupHeading<'a>>>,
     /// note_uid → its block ids, when known. For `[[Note#^block]]` links.
     blocks_by_note: HashMap<&'a str, &'a HashSet<String>>,
     /// (folder, lowercased filename stem) → note_uids in that folder.
@@ -5781,7 +5823,7 @@ impl<'a> WikilinkLookup<'a> {
         let mut by_alias: HashMap<String, Vec<&'a str>> = HashMap::new();
         let mut by_stem: HashMap<String, Vec<&'a str>> = HashMap::new();
         let mut folder_by_note: HashMap<&'a str, &'a str> = HashMap::new();
-        let mut headings_by_note: HashMap<&'a str, Vec<(u8, &'a str, &'a str)>> = HashMap::new();
+        let mut headings_by_note: HashMap<&'a str, Vec<LookupHeading<'a>>> = HashMap::new();
         let mut blocks_by_note: HashMap<&'a str, &'a HashSet<String>> = HashMap::new();
         let mut by_folder_stem: HashMap<(String, String), Vec<&'a str>> = HashMap::new();
         let mut known_uids: HashSet<&'a str> = HashSet::new();
@@ -5838,15 +5880,19 @@ impl<'a> WikilinkLookup<'a> {
                     .push(note.note_uid.as_str());
             }
 
-            // A heading with an empty slug (punctuation-only text) is never a
-            // link target, so it is not registered.
-            let heading_list: Vec<(u8, &'a str, &'a str)> = note
+            let heading_list: Vec<LookupHeading<'a>> = note
                 .heading_slugs
                 .iter()
                 .zip(note.heading_uids.iter())
                 .zip(note.heading_levels.iter())
-                .filter(|((slug, _), _)| !slug.is_empty())
-                .map(|((slug, h_uid), level)| (*level, slug.as_str(), h_uid.as_str()))
+                .zip(note.heading_texts.iter())
+                .map(|(((slug, uid), level), text)| LookupHeading {
+                    level: *level,
+                    slug: slug.as_str(),
+                    base: slugify_anchor(text),
+                    has_hash: text.contains('#'),
+                    uid: uid.as_str(),
+                })
                 .collect();
             headings_by_note.insert(note.note_uid.as_str(), heading_list);
             if let Some(blocks) = &note.block_ids {
@@ -6316,46 +6362,80 @@ impl<'a> WikilinkLookup<'a> {
 
     /// Resolve a heading anchor such as `Setup` or the path `Guide#Setup`.
     ///
-    /// The anchor is split on `#` and each segment slugified. Any empty
-    /// segment makes the anchor unresolved. The last segment must be a
-    /// heading of the note whose ancestor headings (nearest strictly
-    /// shallower preceding headings) include the earlier segments in order.
+    /// A heading is eligible only when its text has a slug. A segment names an
+    /// eligible heading when it equals the heading's text slug or its stored
+    /// (de-duplicated) slug.
+    ///
+    /// - R1: the anchor is split on `#` and each segment trimmed; a segment
+    ///   that starts with `^` is a block reference and the anchor is
+    ///   unresolved.
+    /// - R2: each segment is slugified.
+    /// - R3: a single non-empty segment binds to the first eligible heading
+    ///   whose stored slug equals it, else to the first heading it names.
+    /// - R4: with several non-empty segments, the last names the target and
+    ///   the earlier ones must name its ancestors (nearest strictly shallower
+    ///   preceding headings, counting every heading) in order, not
+    ///   necessarily adjacent.
+    /// - R5: only when the anchor contains `#` and R4 found nothing (an empty
+    ///   segment included), the whole anchor may match a heading whose own
+    ///   text contains `#` and whose text slug equals the slugified anchor.
+    ///   A path always beats this whole-anchor match.
     fn find_heading(&self, note_uid: &str, anchor: &str) -> Option<String> {
         let headings = self.headings_by_note.get(note_uid)?;
-        let segments: Vec<String> = anchor.split('#').map(slugify_anchor).collect();
-        if segments.iter().any(String::is_empty) {
+        let raw: Vec<&str> = anchor.split('#').map(str::trim).collect();
+        if raw.iter().any(|segment| segment.starts_with('^')) {
             return None;
         }
-        let (target, path) = segments.split_last()?;
-        for (idx, (level, slug, uid)) in headings.iter().enumerate() {
-            if *slug != target.as_str() {
-                continue;
+        let segments: Vec<String> = raw.iter().map(|s| slugify_anchor(s)).collect();
+        let names = |heading: &LookupHeading<'_>, segment: &str| {
+            !heading.base.is_empty() && (heading.base == segment || heading.slug == segment)
+        };
+        if let [segment] = segments.as_slice() {
+            if segment.is_empty() {
+                return None;
             }
-            if path.is_empty() {
-                return Some((*uid).to_string());
-            }
-            // Ancestors, nearest first, then compared outermost first.
-            let mut ancestors: Vec<&str> = Vec::new();
-            let mut current = *level;
-            for (prev_level, prev_slug, _) in headings[..idx].iter().rev() {
-                if *prev_level < current {
-                    ancestors.push(prev_slug);
-                    current = *prev_level;
+            return headings
+                .iter()
+                .find(|h| !h.base.is_empty() && h.slug == segment.as_str())
+                .or_else(|| headings.iter().find(|h| names(h, segment)))
+                .map(|h| h.uid.to_string());
+        }
+        if segments.iter().all(|segment| !segment.is_empty()) {
+            let (target, path) = segments.split_last()?;
+            for (idx, heading) in headings.iter().enumerate() {
+                if !names(heading, target) {
+                    continue;
                 }
-            }
-            ancestors.reverse();
-            let mut wanted = path.iter();
-            let mut next = wanted.next();
-            for ancestor in &ancestors {
-                if next.is_some_and(|segment| segment.as_str() == *ancestor) {
-                    next = wanted.next();
+                // Ancestors, nearest first, then compared outermost first.
+                let mut ancestors: Vec<&LookupHeading<'_>> = Vec::new();
+                let mut current = heading.level;
+                for previous in headings[..idx].iter().rev() {
+                    if previous.level < current {
+                        ancestors.push(previous);
+                        current = previous.level;
+                    }
                 }
-            }
-            if next.is_none() {
-                return Some((*uid).to_string());
+                ancestors.reverse();
+                let mut wanted = path.iter();
+                let mut next = wanted.next();
+                for ancestor in &ancestors {
+                    if next.is_some_and(|segment| names(ancestor, segment)) {
+                        next = wanted.next();
+                    }
+                }
+                if next.is_none() {
+                    return Some(heading.uid.to_string());
+                }
             }
         }
-        None
+        let whole = slugify_anchor(anchor);
+        if whole.is_empty() {
+            return None;
+        }
+        headings
+            .iter()
+            .find(|h| h.has_hash && h.base == whole)
+            .map(|h| h.uid.to_string())
     }
 
     /// Resolve a single frontmatter reference (a note UID, a title, or a path)
@@ -9829,6 +9909,173 @@ sub b body
             .map(|record| record.4)
             .collect();
         assert_eq!(unresolved, HashSet::from(["T#P2#Setup".into()]));
+    }
+
+    /// Index `files`; return each resolved heading link as
+    /// `link text -> (heading text, start line)` and the unresolved link texts.
+    fn heading_link_outcomes(
+        files: &[(&str, &str)],
+    ) -> (HashMap<String, (String, u32)>, HashSet<String>) {
+        let (_dir, root) = make_vault(files);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let headings = store.list_headings_by_vault(&vault.uid).unwrap();
+        let resolved = store
+            .wikilink_edges_for_vault(&vault.uid, "WIKILINK_TO_HEADING", "dst:Heading")
+            .unwrap()
+            .into_iter()
+            .filter_map(|edge| {
+                let heading = headings.iter().find(|heading| heading.uid == edge.1)?;
+                Some((edge.4, (heading.text.clone(), heading.start_line)))
+            })
+            .collect();
+        let unresolved = store
+            .all_unresolved_wikilinks()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.4)
+            .collect();
+        (resolved, unresolved)
+    }
+
+    /// nw-957: a path may skip a level (`# A` then `### B`).
+    #[test]
+    fn heading_path_allows_a_skipped_level() {
+        let (resolved, unresolved) =
+            heading_link_outcomes(&[("T.md", "# A\n\n### B\n"), ("L.md", "# L\n\n[[T#A#B]]\n")]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#A#B"].0, "B");
+    }
+
+    /// nw-957: a punctuation-only heading in between is the real ancestor, so
+    /// it cannot be skipped to reach the heading above it.
+    #[test]
+    fn ineligible_heading_stays_in_the_ancestor_chain() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "## P\n\n# !!!\n\n### Q\n"),
+            ("L.md", "# L\n\n[[T#P#Q]]\n\n[[T#Q]]\n"),
+        ]);
+        assert_eq!(unresolved, HashSet::from(["T#P#Q".to_string()]));
+        assert_eq!(resolved["T#Q"].0, "Q");
+    }
+
+    /// nw-957 review: headings whose own text contains `#` still resolve by
+    /// their full text; a path never binds to a fused heading such as `AB`.
+    #[test]
+    fn headings_containing_a_hash_resolve_by_full_text() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            (
+                "T.md",
+                "# T\n\n## C# basics\n\n## Issue #12\n\n## F#\n\n## #todo\n\n## AB\n\n## A\n",
+            ),
+            (
+                "L.md",
+                "# L\n\n[[T#C# basics]]\n\n[[T#Issue #12]]\n\n[[T#F#]]\n\n[[T##todo]]\n\n[[T#A#B]]\n\n[[T#A#]]\n",
+            ),
+        ]);
+        assert_eq!(resolved["T#C# basics"].0, "C# basics");
+        assert_eq!(resolved["T#Issue #12"].0, "Issue #12");
+        assert_eq!(resolved["T#F#"].0, "F#");
+        assert_eq!(resolved["T##todo"].0, "#todo");
+        assert_eq!(
+            unresolved,
+            HashSet::from(["T#A#B".to_string(), "T#A#".to_string()])
+        );
+    }
+
+    /// nw-957: when a path and a whole-anchor match both exist, the path wins.
+    #[test]
+    fn heading_path_beats_the_whole_anchor_match() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "## C\n\n### basics\n\n## C# basics\n"),
+            ("L.md", "# L\n\n[[T#C# basics]]\n"),
+        ]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#C# basics"].0, "basics");
+    }
+
+    /// nw-957: a block reference inside a heading path is unresolved.
+    #[test]
+    fn block_segment_inside_a_heading_path_is_unresolved() {
+        let (_, unresolved) = heading_link_outcomes(&[
+            ("T.md", "## A\n\n### blk\n"),
+            ("L.md", "# L\n\n[[T#A#^blk]]\n"),
+        ]);
+        assert_eq!(unresolved, HashSet::from(["T#A#^blk".to_string()]));
+    }
+
+    /// nw-957: a repeated child name under different parents resolves to the
+    /// child under the named parent (the second one has the slug `setup-1`).
+    #[test]
+    fn heading_path_picks_the_duplicate_under_the_named_parent() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "## P1\n\n### Setup\n\n## P2\n\n### Setup\n"),
+            ("L.md", "# L\n\n[[T#P2#Setup]]\n\n[[T#P1#Setup]]\n"),
+        ]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#P1#Setup"], ("Setup".to_string(), 3));
+        assert_eq!(resolved["T#P2#Setup"], ("Setup".to_string(), 7));
+    }
+
+    /// nw-957: a same-note anchor still resolves.
+    #[test]
+    fn same_note_heading_anchor_still_resolves() {
+        let (_, unresolved) = heading_link_outcomes(&[("T.md", "# A\n\n[[#A]]\n")]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+    }
+
+    /// nw-957 review: the web resolver gets stored headings in no particular
+    /// order; it must sort them before walking ancestors, and report a heading
+    /// uid only for a heading target.
+    #[test]
+    fn web_resolver_orders_headings_and_reports_heading_uid_only_for_headings() {
+        let (_dir, root) = make_vault(&[("T.md", "# T\n\n## A\n\n### B\n\n## C\n\n### B\n")]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let notes = store.list_notes(None).unwrap();
+        let source = &notes[0];
+        let mut headings = store.list_headings_by_vault(&vault.uid).unwrap();
+        headings.sort_by_key(|heading| heading.start_line);
+        let b_uids: Vec<String> = headings
+            .iter()
+            .filter(|heading| heading.text == "B")
+            .map(|heading| heading.uid.clone())
+            .collect();
+        assert_eq!(b_uids.len(), 2);
+        headings.reverse();
+
+        let resolve =
+            |target: &str| resolve_note_wikilink(source, &notes, &headings, target, &root);
+        assert_eq!(
+            resolve("T#C#B").unwrap().heading_uid.as_deref(),
+            Some(b_uids[1].as_str())
+        );
+        assert_eq!(
+            resolve("T#A#B").unwrap().heading_uid.as_deref(),
+            Some(b_uids[0].as_str())
+        );
+        let bare = resolve("T#").unwrap();
+        assert_eq!(bare.heading_uid, None);
+        assert_eq!(bare.note_uid, source.uid);
+        match resolve("T#^nope") {
+            Ok(destination) => assert_eq!(destination.heading_uid, None),
+            Err(_) => {}
+        }
+    }
+
+    /// nw-957 review: stored headings are sorted into document order.
+    #[test]
+    fn stored_note_context_orders_headings_by_line() {
+        let (_dir, root) = make_vault(&[("T.md", "# T\n\n## A\n\n### B\n\n## C\n")]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let note = store.list_notes(None).unwrap().remove(0);
+        let mut headings = store.list_headings_by_vault(&vault.uid).unwrap();
+        headings.sort_by_key(|heading| std::cmp::Reverse(heading.start_line));
+        let context = note_context_from_stored(&note, headings);
+        assert_eq!(context.heading_slugs, ["t", "a", "b", "c"]);
+        assert_eq!(context.heading_levels, [1, 2, 3, 2]);
+        assert_eq!(context.heading_texts, ["T", "A", "B", "C"]);
     }
 
     /// QA vault: `[[Beta#^blk1]]` names an Obsidian block id, not a heading.
