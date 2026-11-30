@@ -13368,14 +13368,13 @@ export function readIt() { return value(); }
                 vec![homonym.clone()],
                 "{edges:#?}"
             );
-            for caller in ["qualifiedBuiltin"] {
-                assert!(
-                    call_targets(&files, &edges, "case.php", caller)
-                        .iter()
-                        .all(|target| target != &homonym),
-                    "{caller}: {edges:#?}"
-                );
-            }
+            let caller = "qualifiedBuiltin";
+            assert!(
+                call_targets(&files, &edges, "case.php", caller)
+                    .iter()
+                    .all(|target| target != &homonym),
+                "{caller}: {edges:#?}"
+            );
         }
     }
 

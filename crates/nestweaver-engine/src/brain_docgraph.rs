@@ -1523,9 +1523,9 @@ mod tests {
             for a in 0..15 {
                 for b in 0..15 {
                     state = state.wrapping_mul(6364136223846793005).wrapping_add(11);
-                    if a != b && (state >> 40) % 3 == 0 {
+                    if a != b && (state >> 40).is_multiple_of(3) {
                         edges.push((uid(g * 15 + a), uid(g * 15 + b)));
-                        if (state >> 20) % 4 == 0 {
+                        if (state >> 20).is_multiple_of(4) {
                             // duplicate section link
                             edges.push((uid(g * 15 + a), uid(g * 15 + b)));
                         }
@@ -1559,7 +1559,8 @@ mod tests {
             "ids run (size desc, lowest uid asc)"
         );
 
-        let mut orders: Vec<(Vec<NoteLite>, Vec<(String, String)>)> = vec![(
+        type Order = (Vec<NoteLite>, Vec<(String, String)>);
+        let mut orders: Vec<Order> = vec![(
             notes.iter().rev().cloned().collect(),
             edges.iter().rev().cloned().collect(),
         )];
@@ -1657,7 +1658,8 @@ mod tests {
             .collect();
         let base_edges = base_store.note_wikilink_edges().unwrap();
 
-        let mut orders: Vec<(Vec<NoteLite>, Vec<(String, String)>)> = vec![(
+        type Order = (Vec<NoteLite>, Vec<(String, String)>);
+        let mut orders: Vec<Order> = vec![(
             notes.iter().rev().cloned().collect(),
             edges.iter().rev().cloned().collect(),
         )];

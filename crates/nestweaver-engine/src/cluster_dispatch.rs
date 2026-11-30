@@ -1157,10 +1157,10 @@ mod tests {
                     for b in 0..16 {
                         state = state.wrapping_mul(6364136223846793005).wrapping_add(13);
                         let same_group = a / 4 == b / 4;
-                        if a != b && same_group && (state >> 40) % 2 == 0 {
+                        if a != b && same_group && (state >> 40).is_multiple_of(2) {
                             let conf = 0.5 + ((state >> 20) % 6) as f32 * 0.1;
                             edges.push(make_edge_of(&uid(r, a), &uid(r, b), EdgeType::Calls, conf));
-                            if (state >> 10) % 3 == 0 {
+                            if (state >> 10).is_multiple_of(3) {
                                 edges.push(make_edge_of(
                                     &uid(r, a),
                                     &uid(r, b),

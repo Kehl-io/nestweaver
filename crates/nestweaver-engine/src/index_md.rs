@@ -10178,9 +10178,8 @@ sub b body
         let bare = resolve("T#").unwrap();
         assert_eq!(bare.heading_uid, None);
         assert_eq!(bare.note_uid, source.uid);
-        match resolve("T#^nope") {
-            Ok(destination) => assert_eq!(destination.heading_uid, None),
-            Err(_) => {}
+        if let Ok(destination) = resolve("T#^nope") {
+            assert_eq!(destination.heading_uid, None)
         }
     }
 
@@ -11130,7 +11129,7 @@ sub b body
         // One check per parsed note plus the write-headroom reserve, all
         // before the gate.
         assert!(
-            acquired >= note_count + 1,
+            acquired > note_count,
             "parse checks and the write-headroom reserve must happen before the gate: {events:?}"
         );
         assert_eq!(
