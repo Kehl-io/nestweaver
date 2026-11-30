@@ -40,6 +40,17 @@ impl ApiError {
         }
     }
 
+    /// 403 with a coded body, for a request this daemon will never accept
+    /// (a permanent condition, not a transient one the client should retry).
+    pub fn forbidden_with_body(msg: impl Into<String>, body: serde_json::Value) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: msg.into(),
+            body: Some(body),
+            retry_after: None,
+        }
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,

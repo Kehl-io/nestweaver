@@ -5309,6 +5309,7 @@ impl DaemonService {
 
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
+            nestweaver_mcp::tools::set_replica_read_only(state.read_only);
             nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
             nestweaver_mcp::tools::set_server_mode(state.server_mode);
 
@@ -5570,6 +5571,7 @@ impl DaemonService {
             crash_if_test_seam_names(&tool_name);
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
+            nestweaver_mcp::tools::set_replica_read_only(state.read_only);
             nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
             nestweaver_mcp::tools::set_server_mode(state.server_mode);
 

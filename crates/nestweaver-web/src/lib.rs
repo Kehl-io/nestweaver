@@ -161,6 +161,75 @@ async fn note_http_activity(
     next.run(request).await
 }
 
+/// POST routes that only READ (the verb carries a body, nothing is stored).
+/// Everything else that is not GET/HEAD/OPTIONS is a write and is refused on a
+/// read-only snapshot replica. Segments in braces match any single segment.
+pub const REPLICA_READ_ONLY_POST_PATHS: &[&str] = &[
+    "/api/v1/context",
+    "/api/v1/brain/context",
+    "/api/v1/brain/wikilink",
+    "/api/v1/llm/query",
+    "/api/v1/export/svg",
+    "/api/v1/export/png",
+    "/api/v1/export/html",
+    "/api/v1/presentations/{id}/export",
+];
+
+/// Whether `path` is one of [`REPLICA_READ_ONLY_POST_PATHS`].
+pub fn replica_post_is_read(path: &str) -> bool {
+    REPLICA_READ_ONLY_POST_PATHS.iter().any(|pattern| {
+        let mut want = pattern.split('/');
+        let mut have = path.trim_end_matches('/').split('/');
+        loop {
+            match (want.next(), have.next()) {
+                (None, None) => return true,
+                (Some(w), Some(h)) if (w.starts_with('{') && !h.is_empty()) || w == h => {}
+                _ => return false,
+            }
+        }
+    })
+}
+
+/// The single write choke point of the UI router (nw-888). On a read-only
+/// snapshot replica every request that is not GET, HEAD or OPTIONS is refused
+/// with the coded 403 unless it is a listed read-only POST, so a route added
+/// later is refused by default instead of needing its own check.
+async fn refuse_writes_on_read_only_replica(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = request.method();
+    let is_write = !matches!(
+        *method,
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+    );
+    let path = request.uri().path();
+    if is_write
+        && state.is_read_only_replica()
+        && !(*method == http::Method::POST && replica_post_is_read(path))
+    {
+        let noun = if path.contains("/perspectives") {
+            "perspective"
+        } else if path.contains("/canvases") {
+            "canvas"
+        } else if path.contains("/presentations") {
+            "presentation"
+        } else {
+            "UI"
+        };
+        let message = format!(
+            "this daemon serves a read-only snapshot replica; {noun} writes are not available"
+        );
+        return crate::error::ApiError::forbidden_with_body(
+            message.clone(),
+            serde_json::json!({"error": "read_only_replica", "message": message}),
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+
 pub fn create_router(state: Arc<AppState>) -> Router {
     // Touch all lazy metric statics so the /metrics endpoint always reports
     // the full set of metric names, even before any events occur.
@@ -289,6 +358,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Events (SSE)
         .route("/api/v1/events", get(routes::events::events))
         .fallback(get(spa_fallback))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            refuse_writes_on_read_only_replica,
+        ))
         .layer(axum::middleware::from_fn(json_api_errors))
         // nw-749. Outermost on the UI router so every request, including
         // static assets and API polls, resets the daemon idle timer. The

@@ -1497,7 +1497,12 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), anyhow::E
     }
 }
 
-pub fn tool_list(lite: bool) -> Value {
+/// The catalogue for one surface. `read_only` is the surface-level attestation
+/// that the serving daemon is a read-only snapshot replica (the HTTP/MCP
+/// `McpHttpState.read_only`); a direct read-only stdio host reaches the same
+/// filter through the thread-local. Both drop every `MUTATING_TOOLS` name, so
+/// `tools/list` never advertises a tool the call-time gate refuses.
+pub fn tool_list(lite: bool, read_only: bool) -> Value {
     let mut tools = all_tool_schemas();
     if lite {
         tools.retain(|t| LITE_TOOLS.contains(&t["name"].as_str().unwrap_or("")));
@@ -1511,7 +1516,7 @@ pub fn tool_list(lite: bool) -> Value {
                 .is_some_and(|n| names.iter().any(|a| a == n))
         });
     }
-    if is_direct_read_only() {
+    if read_only || is_direct_read_only() {
         tools.retain(|tool| {
             tool["name"]
                 .as_str()
@@ -1848,9 +1853,9 @@ fn compact_wire_tool(mut tool: Value) -> Value {
     tool
 }
 
-pub fn tool_list_page(lite: bool, cursor: Option<&str>) -> Result<Value, String> {
+pub fn tool_list_page(lite: bool, read_only: bool, cursor: Option<&str>) -> Result<Value, String> {
     use std::hash::{Hash, Hasher};
-    let catalogue = tool_list(lite);
+    let catalogue = tool_list(lite, read_only);
     let mut tools: Vec<_> = catalogue["tools"]
         .as_array()
         .expect("catalogue tools")
@@ -2111,8 +2116,8 @@ mod tool_schema_validation_tests {
 
     #[test]
     fn review_discovery_first_page_contains_complete_visible_catalogue() {
-        let full = tool_list(false);
-        let page = tool_list_page(false, None).unwrap();
+        let full = tool_list(false, false);
+        let page = tool_list_page(false, false, None).unwrap();
         let full_names: BTreeSet<_> = full["tools"]
             .as_array()
             .unwrap()
@@ -2135,7 +2140,7 @@ mod tool_schema_validation_tests {
 
     #[test]
     fn brain_search_query_schema_and_validation_bound_raw_unicode_input() {
-        let catalogue = tool_list_page(false, None).unwrap();
+        let catalogue = tool_list_page(false, false, None).unwrap();
         let search = catalogue["tools"]
             .as_array()
             .unwrap()
@@ -2392,8 +2397,8 @@ mod tool_schema_validation_tests {
         ];
         set_direct_read_only(false);
         ALLOWED_TOOLS.with(|slot| *slot.borrow_mut() = None);
-        let full = tool_list(false);
-        let page = tool_list_page(false, None).unwrap();
+        let full = tool_list(false, false);
+        let page = tool_list_page(false, false, None).unwrap();
         let tools = page["tools"].as_array().unwrap();
         assert_eq!(expected.len(), 43);
         assert_eq!(all_tool_schemas().len(), expected.len());
@@ -2533,10 +2538,12 @@ mod tool_schema_validation_tests {
             }
         }
         let _reset = Reset;
-        for (lite, readonly, allowed) in [
-            (true, false, None),
-            (false, true, None),
+        for (lite, readonly, replica, allowed) in [
+            (true, false, false, None),
+            (false, true, false, None),
+            (false, false, true, None),
             (
+                false,
                 false,
                 false,
                 Some(vec!["brain_search".into(), "flow_trace".into()]),
@@ -2544,17 +2551,25 @@ mod tool_schema_validation_tests {
         ] {
             set_direct_read_only(readonly);
             ALLOWED_TOOLS.with(|slot| *slot.borrow_mut() = allowed);
-            let expected: Vec<_> = tool_list(lite)["tools"]
+            let expected: Vec<_> = tool_list(lite, replica)["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .cloned()
                 .map(compact_wire_tool)
                 .collect();
+            if replica {
+                // The parameter, not the thread-local, drives the replica row.
+                assert!(!is_direct_read_only());
+                assert!(expected.iter().all(|tool| {
+                    !crate::http::MUTATING_TOOLS.contains(&tool["name"].as_str().unwrap())
+                }));
+                assert!(expected.len() < tool_list(lite, false)["tools"].as_array().unwrap().len());
+            }
             let mut actual = Vec::new();
             let mut cursor = None;
             for _ in 0..100 {
-                let page = tool_list_page(lite, cursor.as_deref()).unwrap();
+                let page = tool_list_page(lite, replica, cursor.as_deref()).unwrap();
                 assert!(
                     crate::output_budget::escaped_size(&page)
                         <= crate::output_budget::CATALOGUE_BYTES
@@ -2575,11 +2590,11 @@ mod tool_schema_validation_tests {
             assert_eq!(actual, expected);
         }
         ALLOWED_TOOLS.with(|slot| *slot.borrow_mut() = None);
-        let page = tool_list_page(false, None).unwrap();
+        let page = tool_list_page(false, false, None).unwrap();
         assert!(page.get("nextCursor").is_none());
         let cursor = "nw-tools-v1:invalid-profile:1";
         set_direct_read_only(true);
-        assert!(tool_list_page(false, Some(cursor)).is_err());
+        assert!(tool_list_page(false, false, Some(cursor)).is_err());
     }
 
     fn assert_valid(name: &str, args: Value) {
@@ -3408,7 +3423,7 @@ mod tool_schema_validation_tests {
             "openWorldHint",
         ];
 
-        let payload = tool_list(false);
+        let payload = tool_list(false, false);
         let tools = payload["tools"]
             .as_array()
             .expect("tool_list returns a tools array");
@@ -3467,7 +3482,7 @@ mod tool_schema_validation_tests {
     /// table rather than a second hand-list.
     #[test]
     fn mutating_tool_hints_come_from_the_canonical_classification() {
-        let payload = tool_list(false);
+        let payload = tool_list(false, false);
         let tools = payload["tools"].as_array().unwrap();
 
         for tool in tools {
@@ -3735,7 +3750,7 @@ mod tool_schema_validation_tests {
         set_lite_mode(false);
 
         set_direct_read_only(true);
-        let listed = tool_list(false);
+        let listed = tool_list(false, false);
         let names = listed["tools"]
             .as_array()
             .unwrap()
@@ -4338,7 +4353,7 @@ pub fn tool_doc_entries() -> Vec<(String, String, String, Vec<String>)> {
 
     let cat_map: std::collections::HashMap<&str, &str> = categories.iter().copied().collect();
 
-    let tools_json = tool_list(false);
+    let tools_json = tool_list(false, false);
     let tools = tools_json["tools"].as_array().unwrap();
 
     tools
@@ -7546,10 +7561,10 @@ mod output_budget_tests {
     use super::*;
     #[test]
     fn review2_discovery_retains_argument_guidance() {
-        let page = tool_list_page(false, None).unwrap();
+        let page = tool_list_page(false, false, None).unwrap();
         assert_eq!(
             page["tools"].as_array().unwrap().len(),
-            tool_list(false)["tools"].as_array().unwrap().len()
+            tool_list(false, false)["tools"].as_array().unwrap().len()
         );
         assert!(crate::output_budget::escaped_size(&page) <= crate::output_budget::CATALOGUE_BYTES);
         for (name, argument, needle) in [
@@ -7570,7 +7585,7 @@ mod output_budget_tests {
                     .contains(needle)
             );
         }
-        for original in tool_list(false)["tools"].as_array().unwrap() {
+        for original in tool_list(false, false)["tools"].as_array().unwrap() {
             let wire = page["tools"]
                 .as_array()
                 .unwrap()
@@ -18790,7 +18805,8 @@ fn tool_clusters(
     // MUTATING_TOOLS, so this runs under the daemon's read guard — but it
     // only writes derived cache data to a fixed sidecar path, never graph
     // state, and degrades to warn-only (e.g. on a read-only filesystem).
-    if let Ok(db_path) = current_db_path(store)
+    if !is_replica_read_only()
+        && let Ok(db_path) = current_db_path(store)
         && let Err(e) =
             nestweaver_engine::save_clusters(&db_path, &output, store.graph_generation())
     {
@@ -22164,6 +22180,7 @@ fn tool_get_summary(store: &GraphStore, args: Value) -> Result<Value, anyhow::Er
     // what the generator dropped, so the next reader can say it.
     if !from_cache
         && !explicit_cluster_cap
+        && !is_replica_read_only()
         && let Some(ref db) = db_path
     {
         merge_and_save_summaries(db, store.graph_generation(), level, &summaries, cap_dropped);
@@ -22399,6 +22416,9 @@ thread_local! {
     static TRACK_INTERACTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SERVER_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DIRECT_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The serving daemon is a read-only snapshot replica: a read tool must not
+    // persist its best-effort derived sidecar (nw-888). Set per dispatch.
+    static REPLICA_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Explicit host attestation that the CURRENT synchronous dispatch runs
     // while the daemon/direct caller still holds its authoritative writer
     // lease. Default-deny is deliberate: an in-process HTTP/MCP route that
@@ -22859,6 +22879,19 @@ pub fn set_lite_mode(lite: bool) {
 
 pub fn set_direct_read_only(direct: bool) {
     DIRECT_READ_ONLY.with(|value| value.set(direct));
+}
+
+/// Mark the current dispatch thread as serving a read-only snapshot replica.
+/// A read tool whose only write is a best-effort derived sidecar (the
+/// clusters partition, the summary cache) skips that write and still answers.
+/// Hosts set this on every dispatch, true or false, because blocking worker
+/// threads are reused.
+pub fn set_replica_read_only(replica: bool) {
+    REPLICA_READ_ONLY.with(|value| value.set(replica));
+}
+
+pub fn is_replica_read_only() -> bool {
+    REPLICA_READ_ONLY.with(|value| value.get())
 }
 
 pub fn is_direct_read_only() -> bool {
@@ -27610,6 +27643,55 @@ mod cache_dispatch_tests {
         assert_eq!(CACHE_HITS.with(|c| c.get()), 0);
     }
 
+    /// nw-888: on a read-only replica a read tool whose only write is a
+    /// best-effort derived sidecar must still answer, but must not persist it.
+    #[test]
+    fn replica_read_tools_answer_without_persisting_their_sidecars() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_replica_read_only(false);
+            }
+        }
+        let _reset = Reset;
+        let names = |dir: &std::path::Path| -> std::collections::BTreeSet<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        for replica in [true, false] {
+            reset_session();
+            let (dir, db_path) = index_on_disk();
+            set_current_db_path(db_path.clone());
+            let store = GraphStore::open(&db_path).unwrap();
+            set_replica_read_only(replica);
+            let before = names(dir.path());
+            for (tool, args) in [
+                ("clusters", json!({})),
+                ("get_summary", json!({ "level": "file" })),
+                ("get_summary", json!({ "level": "cluster" })),
+            ] {
+                let answer = dispatch(&store, None, tool, args, None).unwrap_or_else(|error| {
+                    panic!("{tool} must answer (replica={replica}): {error}")
+                });
+                assert!(answer.is_object(), "{tool}: {answer}");
+            }
+            let created: Vec<_> = names(dir.path()).difference(&before).cloned().collect();
+            if replica {
+                assert!(
+                    created.is_empty(),
+                    "a replica persisted sidecars: {created:?}"
+                );
+            } else {
+                assert!(
+                    created.iter().any(|name| name.contains("cluster")),
+                    "control: a writable daemon persists the clusters sidecar: {created:?}"
+                );
+            }
+        }
+    }
+
     /// The missing-clusters remediation names the MCP tool on the MCP
     /// profile, not a CLI command an agent cannot run.
     #[test]
@@ -31484,7 +31566,7 @@ mod tool_doc_tests {
     #[test]
     fn all_tools_have_doc_categories() {
         let entries = tool_doc_entries();
-        let tool_count = tool_list(false)["tools"].as_array().unwrap().len();
+        let tool_count = tool_list(false, false)["tools"].as_array().unwrap().len();
         assert_eq!(
             entries.len(),
             tool_count,
@@ -36119,7 +36201,7 @@ mod repo_visibility_coverage_tests {
 
     #[test]
     fn the_visibility_table_covers_every_tool() {
-        let declared: std::collections::BTreeSet<String> = tool_list(false)["tools"]
+        let declared: std::collections::BTreeSet<String> = tool_list(false, false)["tools"]
             .as_array()
             .expect("tool list")
             .iter()

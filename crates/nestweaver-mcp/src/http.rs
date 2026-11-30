@@ -1269,7 +1269,7 @@ async fn handle_mcp(
                 .as_ref()
                 .and_then(|params| params.get("cursor"))
                 .and_then(Value::as_str);
-            match tools::tool_list_page(state.lite, cursor) {
+            match tools::tool_list_page(state.lite, state.read_only, cursor) {
                 Ok(page) => json!({"jsonrpc":"2.0","id":id,"result":page}),
                 Err(message) => {
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":error_code::INVALID_PARAMS,"message":message}})
@@ -1383,6 +1383,7 @@ async fn handle_mcp(
             let db_path = state.db_path.clone();
             let instance_cfg = state.instance_cfg.clone();
             let lite = state.lite;
+            let read_only_replica = state.read_only;
             let server_mode = state.server_mode;
             #[cfg(feature = "daemon")]
             let federation = state.federation.clone();
@@ -1532,6 +1533,10 @@ async fn handle_mcp(
                     );
                     tools::set_current_db_path(db_path);
                     tools::set_lite_mode(lite);
+                    // nw-888: a replica's read tools answer without persisting
+                    // their best-effort derived sidecars. Set every dispatch:
+                    // blocking workers are reused.
+                    tools::set_replica_read_only(read_only_replica);
                     tools::set_current_instance_config(instance_cfg);
                     // Match the gRPC handler: server-only code paths (read_symbols
                     // via git, brain_status) key off this thread-local. Without it,
@@ -2247,7 +2252,10 @@ mod tests {
     #[tokio::test]
     async fn tools_list_returns_tools_in_bounded_intact_pages() {
         let app = test_app();
-        let expected = tools::tool_list(false)["tools"].as_array().unwrap().clone();
+        let expected = tools::tool_list(false, false)["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
         let mut actual = Vec::new();
         let mut cursor = None;
         for id in 2..100 {
@@ -2721,6 +2729,82 @@ mod tests {
                 "mutating tool {tool} must not reach dispatch on a read-only replica: {json}"
             );
         }
+    }
+
+    /// nw-888: `tools/list` on a replica advertises exactly the tools the
+    /// call-time gate will accept: the full catalogue minus `MUTATING_TOOLS`,
+    /// across every page, and the cursor from a filtered page round-trips.
+    #[tokio::test]
+    async fn read_only_replica_tools_list_omits_exactly_the_mutating_tools() {
+        async fn listed_names(read_only: bool) -> (Vec<String>, usize) {
+            let store = Arc::new(GraphStore::in_memory().unwrap());
+            let mut state = McpHttpState::with_auth(
+                false,
+                store,
+                None,
+                PathBuf::from("/tmp/test.lbug"),
+                None,
+                true,
+                "query-token".to_string(),
+                Some("admin-token".to_string()),
+            );
+            state.read_only = read_only;
+            let app = router(Arc::new(state));
+            let mut names = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0;
+            for id in 2..100 {
+                let params = cursor.as_ref().map_or(json!({}), |c| json!({"cursor": c}));
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer query-token")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":params})
+                            .to_string(),
+                    ))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(parsed.get("error").is_none(), "{parsed}");
+                pages += 1;
+                names.extend(
+                    parsed["result"]["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|tool| tool["name"].as_str().unwrap().to_string()),
+                );
+                cursor = parsed["result"]
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            (names, pages)
+        }
+
+        let (full, _) = listed_names(false).await;
+        let (replica, _) = listed_names(true).await;
+        for tool in MUTATING_TOOLS {
+            assert!(full.iter().any(|name| name == tool), "control lists {tool}");
+            assert!(
+                !replica.iter().any(|name| name == tool),
+                "a replica must not advertise {tool}"
+            );
+        }
+        let expected: Vec<&String> = full
+            .iter()
+            .filter(|name| !MUTATING_TOOLS.contains(&name.as_str()))
+            .collect();
+        assert_eq!(replica.iter().collect::<Vec<_>>(), expected);
+        assert!(replica.iter().any(|name| name == "brain_search"));
     }
 
     #[tokio::test]

@@ -39,6 +39,8 @@ nestweaver daemon --db ./brain.lbug run \
 | `--acme-production` | Use the Let's Encrypt **production** directory. The default is **staging** (untrusted certs, high rate limits), so issuance can be debugged without a rate-limit ban. Pass this only once the staging flow works end to end |
 | `--port-file <path>` | Write the actual bound port to this file — the way to read an ephemeral `--bind …:0` port programmatically |
 
+A replica refuses every UI write (saved perspectives, canvases and presentations) with HTTP 403 and the body `{"error":"read_only_replica"}`, does not list the mutating MCP tools in `tools/list`, and answers read tools such as `clusters` and `get_summary` without persisting their derived sidecars.
+
 For a snapshot replica, keep using the original `--db` path for `daemon status`,
 `daemon stop` and `ui`. The daemon manages its private materialized copy; its
 endpoint identity remains bound to the selected path.

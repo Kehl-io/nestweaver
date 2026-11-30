@@ -289,6 +289,14 @@ pub struct VaultDerivationHttp {
 }
 
 impl AppState {
+    /// Whether this daemon serves a read-only snapshot replica. The same
+    /// signal the capabilities route reports as `read_only`.
+    pub fn is_read_only_replica(&self) -> bool {
+        self.vault_derivation
+            .get()
+            .is_some_and(|config| config.read_only)
+    }
+
     pub fn admit_vault_derivation(&self) -> Result<(), crate::error::ApiError> {
         let Some(config) = self.vault_derivation.get() else {
             return Ok(());

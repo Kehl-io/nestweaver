@@ -427,7 +427,7 @@ fn dispatch_method_daemon_cancellable(
                 .as_ref()
                 .and_then(|params| params.get("cursor"))
                 .and_then(Value::as_str);
-            match tools::tool_list_page(lite, cursor) {
+            match tools::tool_list_page(lite, false, cursor) {
                 Ok(page) => Frame::Success(success(id, page)),
                 Err(message) => Frame::Error(error(id, error_code::INVALID_PARAMS, message)),
             }
@@ -709,7 +709,7 @@ fn dispatch_method_cancellable(
                 .as_ref()
                 .and_then(|params| params.get("cursor"))
                 .and_then(Value::as_str);
-            match tools::tool_list_page(lite, cursor) {
+            match tools::tool_list_page(lite, false, cursor) {
                 Ok(page) => Frame::Success(success(id, page)),
                 Err(message) => Frame::Error(error(id, error_code::INVALID_PARAMS, message)),
             }
@@ -998,7 +998,7 @@ mod tests {
         for needle in ["code_context", "stale_check and follow its remedy"] {
             assert!(SERVER_INSTRUCTIONS.contains(needle), "{needle}");
         }
-        let listed = tools::tool_list(false);
+        let listed = tools::tool_list(false, false);
         let schema = |name: &str| {
             listed["tools"]
                 .as_array()
@@ -1055,7 +1055,10 @@ mod tests {
     #[test]
     fn tools_list_returns_all_tools_in_bounded_intact_pages() {
         let store = GraphStore::in_memory().unwrap();
-        let expected = tools::tool_list(false)["tools"].as_array().unwrap().clone();
+        let expected = tools::tool_list(false, false)["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
         let mut actual = Vec::new();
         let mut cursor = None;
         let mut cursors = std::collections::BTreeSet::new();
