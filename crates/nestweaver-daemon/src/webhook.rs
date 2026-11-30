@@ -52,8 +52,11 @@ pub struct WebhookState {
 ///
 /// 1. Verifies the HMAC-SHA256 signature against configured secret(s).
 /// 2. Extracts the repo URL from the JSON payload.
-/// 3. Enqueues a job with webhook priority (the worker discovers HEAD itself).
-/// 4. Returns 200 immediately.
+/// 3. Enqueues a job with webhook priority (the worker discovers HEAD itself),
+///    but only for a push worth a reindex: non-push events, tag pushes, branch
+///    deletions and pushes to a branch other than the configured one are
+///    answered `200 ignored` and queue nothing (see `classify_webhook_event`).
+/// 4. Returns 200 immediately (`accepted` or `ignored`).
 pub async fn handle_webhook(
     State(state): State<Arc<WebhookState>>,
     headers: HeaderMap,
@@ -181,9 +184,12 @@ pub async fn handle_webhook(
 /// - Otherwise `X-Gitea-Event`, `X-Gogs-Event`, then `X-GitHub-Event` (Gitea
 ///   sends both its own and GitHub's) must equal `push`, case-insensitively.
 /// - Tag refs and branch deletions (`deleted: true`, an all-zero `after`, or a
-///   null `checkout_sha`) are ignored for every forge.
-/// - A `refs/heads/<name>` ref is ignored when a branch is configured and
-///   differs from `<name>`.
+///   null `checkout_sha` when `after` is absent or all zeros) are ignored for
+///   every forge. A null `checkout_sha` next to a real `after` is a push.
+/// - When a branch is configured, a present `ref` that is not under
+///   `refs/heads/` (notes, changes, pull refs) is ignored, and a
+///   `refs/heads/<name>` ref is ignored when `<name>` differs. With no
+///   configured branch, refs are not compared (fail open).
 fn classify_webhook_event(
     headers: &HeaderMap,
     payload: &serde_json::Value,
@@ -218,18 +224,20 @@ fn classify_webhook_event(
         return Err("tag push");
     }
     let all_zero = |sha: &str| !sha.is_empty() && sha.bytes().all(|b| b == b'0');
+    let after = payload["after"].as_str();
+    let null_checkout = payload.get("checkout_sha").is_some_and(|v| v.is_null());
     if payload["deleted"].as_bool() == Some(true)
-        || payload["after"].as_str().is_some_and(all_zero)
-        || payload.get("checkout_sha").is_some_and(|v| v.is_null())
+        || after.is_some_and(all_zero)
+        || (null_checkout && after.is_none())
     {
         return Err("branch deletion");
     }
-    if let (Some(pushed), Some(configured)) = (
-        git_ref.and_then(|r| r.strip_prefix("refs/heads/")),
-        configured_branch,
-    ) && pushed != configured
-    {
-        return Err("untracked branch");
+    if let (Some(git_ref), Some(configured)) = (git_ref, configured_branch) {
+        match git_ref.strip_prefix("refs/heads/") {
+            Some(pushed) if pushed != configured => return Err("untracked branch"),
+            Some(_) => {}
+            None => return Err("untracked ref"),
+        }
     }
     Ok(())
 }
@@ -910,6 +918,83 @@ mod tests {
             .await
             .into_response();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"invalid signature");
+    }
+
+    /// nw-920: a bad GitLab token is rejected before a Tag Push Hook is
+    /// classified.
+    #[tokio::test]
+    async fn webhook_bad_gitlab_token_still_401_for_tag_push_hook() {
+        use axum::response::IntoResponse;
+        let url = "https://github.com/Org/repo.git";
+        let (state, _tmp) = state_with_configured("s", &[(url, Some("main"))]);
+        let body = serde_json::json!({
+            "repository": {"clone_url": url},
+            "object_kind": "tag_push",
+            "ref": "refs/tags/v1"
+        })
+        .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-gitlab-token", "wrong".parse().unwrap());
+        headers.insert("x-gitlab-event", "Tag Push Hook".parse().unwrap());
+        let resp = handle_webhook(State(state.clone()), headers, Bytes::from(body))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"invalid token");
+        assert_eq!(pending_jobs(&state), 0);
+    }
+
+    /// nw-920: a ping carrying an internal repo URL is still rejected 400 by
+    /// the SSRF gate, proving classification runs after it.
+    #[tokio::test]
+    async fn webhook_bad_repo_url_with_ping_still_400() {
+        let (state, _tmp) = state_with_configured("s", &[]);
+        let (status, text) = post_event(
+            &state,
+            "s",
+            "http://169.254.169.254/latest/meta-data",
+            &[("x-github-event", "ping")],
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(text, "rejected repo URL");
+        assert_eq!(pending_jobs(&state), 0);
+    }
+
+    /// nw-920: branch matching is exact: slash branches match, a case
+    /// difference and a `main/x` prefix do not match `main`.
+    #[tokio::test]
+    async fn webhook_branch_match_is_exact() {
+        let url = "https://github.com/Org/repo.git";
+        let cases: Vec<(&str, &str, &str, &str)> = vec![
+            ("slash branch", "rel/1", "refs/heads/rel/1", "accepted"),
+            ("case mismatch", "main", "refs/heads/Main", "ignored"),
+            ("prefix trap", "main", "refs/heads/main/x", "ignored"),
+            ("notes ref", "main", "refs/notes/commits", "ignored"),
+        ];
+        for (name, branch, git_ref, expected) in cases {
+            let (state, _tmp) = state_with_configured("s", &[(url, Some(branch))]);
+            let (status, text) = post_event(
+                &state,
+                "s",
+                url,
+                &[("x-github-event", "push")],
+                serde_json::json!({"ref": git_ref}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(text, expected, "{name}");
+            let jobs = if expected == "accepted" { 1 } else { 0 };
+            assert_eq!(pending_jobs(&state), jobs, "{name}");
+        }
     }
 
     /// nw-920: table test of the pure classifier, one row per forge shape.
@@ -993,6 +1078,31 @@ mod tests {
                 false,
             ),
             (
+                "null checkout_sha with real after",
+                vec![],
+                serde_json::json!({"after": "abc123", "checkout_sha": null}),
+                None,
+                true,
+            ),
+            (
+                "gitlab push with checkout_sha",
+                vec![("x-gitlab-event", "Push Hook")],
+                serde_json::json!({
+                    "object_kind": "push",
+                    "after": "abc123",
+                    "checkout_sha": "abc123"
+                }),
+                None,
+                true,
+            ),
+            (
+                "null checkout_sha with zero after",
+                vec![],
+                serde_json::json!({"after": ZERO_SHA, "checkout_sha": null}),
+                None,
+                false,
+            ),
+            (
                 "gitlab push hook",
                 vec![("x-gitlab-event", "Push Hook")],
                 serde_json::json!({}),
@@ -1072,6 +1182,48 @@ mod tests {
                 serde_json::json!({"ref": "refs/heads/dev"}),
                 None,
                 true,
+            ),
+            (
+                "notes ref with configured branch",
+                vec![],
+                serde_json::json!({"ref": "refs/notes/commits"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "changes ref with configured branch",
+                vec![],
+                serde_json::json!({"ref": "refs/changes/12/1"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "pull ref with configured branch",
+                vec![],
+                serde_json::json!({"ref": "refs/pull/3/head"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "notes ref without configured branch",
+                vec![],
+                serde_json::json!({"ref": "refs/notes/commits"}),
+                None,
+                true,
+            ),
+            (
+                "branch case differs",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/Main"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "branch prefix trap",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/main/x"}),
+                Some("main"),
+                false,
             ),
             (
                 "branch with slash",

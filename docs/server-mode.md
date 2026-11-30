@@ -790,12 +790,12 @@ A webhook is matched to a configured repo by its normalized `host/path` across s
 
 After the signature (or token) check and the repo match, the server answers `200 ignored` and queues nothing for:
 
-- **Non-push events**: GitHub `ping`, `issues`, `pull_request`, `create`, `delete`, `release` and the like; GitLab `object_kind` other than `push` (for example `tag_push`, `merge_request`); Gitea and Gogs non-push events. Gitea sends `X-Gitea-Event` and `X-GitHub-Event`; the Gitea/Gogs header is checked first. Event names compare case-insensitively.
+- **Non-push events**: GitHub `ping`, `issues`, `pull_request`, `create`, `delete`, `release` and the like; GitLab `object_kind` (or `event_name`) other than `push` (for example `tag_push`, `merge_request`); Gitea and Gogs non-push events. The payload kind wins over the header: `X-Gitlab-Event` (`Push Hook` is a push, `Tag Push Hook` is not) is consulted only when the payload carries neither `object_kind` nor `event_name`. Gitea sends `X-Gitea-Event` and `X-GitHub-Event`; the Gitea/Gogs header is checked first. Event names compare case-insensitively.
 - **Tag pushes** (`ref` starting `refs/tags/`).
-- **Branch deletions** (`deleted: true`, an all-zero `after`, or a null `checkout_sha`).
-- **Pushes to another branch**: a `refs/heads/<name>` push is ignored when the repo has a configured branch and `<name>` differs.
+- **Branch deletions** (`deleted: true`, an all-zero `after`, or a null `checkout_sha` when `after` is absent or all zeros; a null `checkout_sha` next to a real `after` is a push).
+- **Pushes to another branch**: a `refs/heads/<name>` push is ignored when the repo has a configured branch and `<name>` differs, and so is any other present ref (`refs/notes/*`, `refs/changes/*`, `refs/pull/*`) when a branch is configured. Branch names compare exactly (case-sensitive).
 
-A repo with no configured branch cannot be branch-filtered (the server does not know its default branch), so a push to any branch still reindexes it; set the branch in the repo config to filter. Requests that carry no event header, or no `ref`, are treated as pushes, so older or custom senders keep working. A GitLab `System Hook` is judged by its payload.
+A repo with no configured branch cannot be branch-filtered (the server does not know its default branch), so a push to any branch still reindexes it; set the branch in the repo config to filter. Requests that carry no event header, or no `ref`, are not rejected for lacking them, so older or custom senders keep working; the tag, deletion and branch rules above still apply to them. A GitLab `System Hook` is judged by its payload.
 
 ### Webhook configuration
 
