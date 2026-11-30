@@ -3924,6 +3924,19 @@ impl ClusterStaleDisclosure {
     }
 }
 
+/// The graph generation persisted for `db`, read from the plain-decimal
+/// `<selected db>.generation` file without opening the store (so a live
+/// daemon's write lock cannot block it). `None` when the file is absent or
+/// unparseable: callers then make no staleness claim.
+fn read_current_graph_generation(db: &std::path::Path) -> Option<u64> {
+    let selected = selected_db_path(db).ok()?;
+    std::fs::read_to_string(nestweaver_engine::sidecar_path(&selected, ".generation"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Read the sidecar the `cluster <id>` command resolves ids against, with a
 /// staleness verdict when the current generation is known. Never recomputes.
 fn read_cluster_sidecar(
@@ -23436,34 +23449,20 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // resolution can never reinterpret this answer out from under the
             // caller the way the unkeyed sidecar could.
             // nw-662: the current generation lets a stale sidecar be
-            // disclosed. Staleness never triggers a recompute, because that
-            // would renumber the ids this command exists to resolve. If the
-            // store cannot be opened the sidecar is still served, with a note
-            // that it could not be checked.
-            // The store is leaked deliberately, as in `clusters`: LadybugDB's
-            // Drop can panic during checkpoint and the process exits soon.
-            let cluster_store = match open_store(Some(&db_path)) {
-                Ok(store) => Some(std::mem::ManuallyDrop::new(store)),
-                Err(error) => {
-                    eprintln!(
-                        "Note: could not check whether the clusters sidecar is current: {error}"
-                    );
-                    None
-                }
-            };
-            let current_generation = cluster_store.as_ref().map(|s| s.graph_generation());
+            // disclosed. It comes from the plain-decimal generation file, NOT
+            // from opening the store, so a live daemon never blocks this read.
+            // When the file cannot be read the sidecar is served with no
+            // staleness claim and no note. Staleness never triggers a
+            // recompute, because that would renumber the ids this command
+            // exists to resolve. The store is opened only to compute a
+            // missing sidecar.
+            let current_generation = read_current_graph_generation(&db_path);
             let (output, cluster_stale) =
                 match read_cluster_sidecar(&db_path, resolution, current_generation)? {
                     Some(found) => found,
                     None => {
-                        let fallback_store;
-                        let store = match &cluster_store {
-                            Some(store) => &**store,
-                            None => {
-                                fallback_store = open_store(Some(&db_path))?;
-                                &fallback_store
-                            }
-                        };
+                        let store = open_store(Some(&db_path))?;
+                        let store = &store;
                         let computed = if let Some(pinned) = resolution {
                             out.status(&format!(
                                 "No cached clusters at resolution={pinned}; computing..."

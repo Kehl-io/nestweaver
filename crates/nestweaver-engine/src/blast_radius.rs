@@ -1097,8 +1097,11 @@ pub fn analyze_blast_radius(
                     let sidecar = stale
                         .sidecar_generation
                         .map_or_else(|| "unknown".to_string(), |g| g.to_string());
+                    // Informational on purpose: the graph generation moves on
+                    // every watcher batch, so on a live repository this holds
+                    // on most calls and a warning would be noise.
                     notifications.push(Notification {
-                        level: NotificationLevel::Warning,
+                        level: NotificationLevel::Note,
                         message: format!(
                             "cluster data is stale (sidecar generation {sidecar}, graph \
                              generation {}) — cluster-based risk may be out of date; run \
@@ -4337,7 +4340,7 @@ mod tests {
     }
 
     /// nw-662: a clusters sidecar computed at an older graph generation is
-    /// still used, but the run says so with a `clusters-stale` warning that
+    /// still used, but the run says so with a `clusters-stale` note that
     /// does not touch status or gate_state. A fresh sidecar adds no such note.
     #[test]
     fn stale_clusters_sidecar_is_disclosed_without_changing_status() {
@@ -4428,7 +4431,7 @@ mod tests {
             .iter()
             .find(|n| n.descriptor == "clusters-stale")
             .expect("a stale sidecar must be disclosed");
-        assert_eq!(note.level, NotificationLevel::Warning);
+        assert_eq!(note.level, NotificationLevel::Note);
         assert!(
             note.message.contains("nestweaver clusters"),
             "{}",
@@ -4445,6 +4448,26 @@ mod tests {
             vec![41],
             "stale data is still used, with its stored ids"
         );
+
+        // A legacy sidecar (no generation marker) is stale too, reported as
+        // an unknown sidecar generation.
+        std::fs::write(
+            crate::cluster_dispatch::sidecar_path(&db_path),
+            serde_json::to_string_pretty(&clustering).unwrap(),
+        )
+        .unwrap();
+        let legacy = run();
+        let legacy_note = legacy
+            .notifications
+            .iter()
+            .find(|n| n.descriptor == "clusters-stale")
+            .expect("a legacy sidecar must be disclosed as stale");
+        assert!(
+            legacy_note.message.contains("sidecar generation unknown"),
+            "{}",
+            legacy_note.message
+        );
+        assert_eq!(legacy.status, fresh.status);
     }
 
     // ── silent-empty degradation is loud (not-indexed surfacing) ─────────

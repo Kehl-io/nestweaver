@@ -2027,6 +2027,7 @@ fn standalone_suggest_links_reads_canonical_manifest_sidecar() {
                 package_name: Some("app-package".to_string()),
                 dependencies: vec!["dependency-package".to_string()],
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         ),
         (
@@ -2035,6 +2036,7 @@ fn standalone_suggest_links_reads_canonical_manifest_sidecar() {
                 package_name: Some("dependency-package".to_string()),
                 dependencies: Vec::new(),
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         ),
     ]);
@@ -10317,6 +10319,125 @@ fn clusters_cache_is_gated_on_graph_generation_not_just_resolution() {
         .unwrap()
         .unwrap();
     assert_eq!(saved_generation, Some(6));
+}
+
+/// nw-662. A two-repo graph whose clusters sidecar was saved at
+/// `sidecar_generation` while the database's `.generation` file says
+/// `graph_generation`. The sidecar holds one community with the stored id 7.
+fn nw662_cluster_sidecar_fixture(
+    sidecar_generation: u64,
+    graph_generation: u64,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("scratch.lbug");
+    write_two_repo_cluster_fixture(&db_path);
+    let stored = nestweaver_engine::ClusteringOutput {
+        resolution: 1.0,
+        modularity: 0.5,
+        communities: vec![nestweaver_engine::CommunityInfo {
+            id: 7,
+            name: "stored-community".to_string(),
+            cohesion: 0.9,
+            member_count: 2,
+            members: vec![],
+            key_files: vec![],
+        }],
+    };
+    nestweaver_engine::save_clusters(&db_path, &stored, sidecar_generation).unwrap();
+    std::fs::write(
+        nestweaver_engine::sidecar_path(&db_path, ".generation"),
+        graph_generation.to_string(),
+    )
+    .unwrap();
+    (dir, db_path)
+}
+
+fn nw662_json(args: &[&str], db_path: &std::path::Path) -> serde_json::Value {
+    let output = nestweaver_cmd()
+        .args(args)
+        .arg("--db")
+        .arg(db_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// nw-662. `hubs --json` and `bridges --json` disclose a clusters sidecar
+/// computed at another graph generation, and stay silent when it is current.
+#[test]
+fn hubs_and_bridges_json_disclose_a_stale_clusters_sidecar() {
+    let (_stale_dir, stale_db) = nw662_cluster_sidecar_fixture(5, 6);
+    let (_fresh_dir, fresh_db) = nw662_cluster_sidecar_fixture(6, 6);
+    for command in ["hubs", "bridges"] {
+        let stale = nw662_json(&[command, "--json"], &stale_db);
+        assert_eq!(
+            stale["clusters_stale"],
+            serde_json::json!(true),
+            "{command}: {stale}"
+        );
+        assert_eq!(
+            stale["clusters_sidecar_generation"],
+            serde_json::json!(5),
+            "{command}: {stale}"
+        );
+        let fresh = nw662_json(&[command, "--json"], &fresh_db);
+        assert!(fresh.get("clusters_stale").is_none(), "{command}: {fresh}");
+        assert!(
+            fresh.get("clusters_sidecar_generation").is_none(),
+            "{command}: {fresh}"
+        );
+    }
+}
+
+/// nw-662. `cluster <id> --json` serves the STORED id from a stale sidecar and
+/// says so; a current sidecar carries no `stale` key. A sidecar newer than the
+/// graph is stale too.
+#[test]
+fn cluster_id_json_discloses_a_stale_sidecar_without_renumbering() {
+    let (_stale_dir, stale_db) = nw662_cluster_sidecar_fixture(5, 6);
+    let stale = nw662_json(&["cluster", "7", "--json"], &stale_db);
+    assert_eq!(stale["id"], serde_json::json!(7), "{stale}");
+    assert_eq!(stale["name"], serde_json::json!("stored-community"));
+    assert_eq!(stale["stale"], serde_json::json!(true), "{stale}");
+    assert_eq!(stale["sidecar_generation"], serde_json::json!(5), "{stale}");
+
+    let (_newer_dir, newer_db) = nw662_cluster_sidecar_fixture(9, 6);
+    let newer = nw662_json(&["cluster", "7", "--json"], &newer_db);
+    assert_eq!(newer["stale"], serde_json::json!(true), "{newer}");
+    assert_eq!(newer["sidecar_generation"], serde_json::json!(9), "{newer}");
+
+    let (_fresh_dir, fresh_db) = nw662_cluster_sidecar_fixture(6, 6);
+    let fresh = nw662_json(&["cluster", "7", "--json"], &fresh_db);
+    assert_eq!(fresh["id"], serde_json::json!(7), "{fresh}");
+    assert!(fresh.get("stale").is_none(), "{fresh}");
+}
+
+/// nw-662. With no readable generation file `cluster <id>` still serves the
+/// sidecar and makes no staleness claim, with nothing on stderr.
+#[test]
+fn cluster_id_makes_no_staleness_claim_without_a_generation_file() {
+    let (_dir, db_path) = nw662_cluster_sidecar_fixture(5, 6);
+    std::fs::remove_file(nestweaver_engine::sidecar_path(&db_path, ".generation")).unwrap();
+    let output = nestweaver_cmd()
+        .args(["cluster", "7", "--json", "--db"])
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["id"], serde_json::json!(7), "{payload}");
+    assert!(payload.get("stale").is_none(), "{payload}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("Note:"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn write_two_repo_cluster_fixture(db_path: &std::path::Path) {

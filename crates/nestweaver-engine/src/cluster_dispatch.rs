@@ -1057,6 +1057,16 @@ mod tests {
             })
         );
 
+        // A sidecar NEWER than the graph (a restored database) is stale too.
+        let (_, newer) = load_clusters_checked(&db_path, 6).unwrap().unwrap();
+        assert_eq!(
+            newer,
+            Some(ClusterStaleness {
+                sidecar_generation: Some(7),
+                current_generation: 6
+            })
+        );
+
         let (_, keyed_fresh) = load_clusters_for_resolution_checked(&db_path, 0.5, 7)
             .unwrap()
             .unwrap();

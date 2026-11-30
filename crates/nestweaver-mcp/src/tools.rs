@@ -21431,14 +21431,30 @@ fn tool_schema_blast_radius() -> Value {
 /// computes and persists the same sidecar. Rewrite the remediation for the
 /// MCP delivery profile only, keeping the descriptor stable.
 fn mcp_cluster_remediation(notifications: &mut [nestweaver_engine::blast_radius::Notification]) {
-    for notification in notifications
-        .iter_mut()
-        .filter(|n| n.descriptor == "clusters-not-computed")
-    {
-        notification.message = "no cluster data for this graph — cluster-based risk is not \
-                                 included; call the `clusters` tool (no `repos` filter) to \
-                                 compute it, then re-run blast_radius"
-            .to_string();
+    for notification in notifications.iter_mut() {
+        match notification.descriptor.as_str() {
+            "clusters-not-computed" => {
+                notification.message = "no cluster data for this graph — cluster-based risk is \
+                                         not included; call the `clusters` tool (no `repos` \
+                                         filter) to compute it, then re-run blast_radius"
+                    .to_string();
+            }
+            "clusters-stale" => {
+                // Keep the generation figures the engine wrote; swap only the
+                // CLI remediation for the tool an MCP caller can call.
+                let detail = notification
+                    .message
+                    .split(" — ")
+                    .next()
+                    .unwrap_or("cluster data is stale")
+                    .to_string();
+                notification.message = format!(
+                    "{detail} — cluster-based risk may be out of date; call the `clusters` \
+                     tool (no `repos` filter) to refresh it, then re-run blast_radius"
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -27612,6 +27628,25 @@ mod cache_dispatch_tests {
         assert!(!notes[0].message.contains("nestweaver clusters"));
     }
 
+    /// QA G2: the stale-sidecar remediation names the MCP tool too, and keeps
+    /// the generation figures.
+    #[test]
+    fn stale_cluster_remediation_names_the_mcp_tool() {
+        let mut notes = vec![nestweaver_engine::blast_radius::Notification {
+            level: nestweaver_engine::blast_radius::NotificationLevel::Note,
+            message: "cluster data is stale (sidecar generation 5, graph generation 6) \
+                      — cluster-based risk may be out of date; run `nestweaver clusters` \
+                      to refresh it"
+                .to_string(),
+            descriptor: "clusters-stale".to_string(),
+        }];
+        mcp_cluster_remediation(&mut notes);
+        let message = &notes[0].message;
+        assert!(message.contains("`clusters` tool"), "{message}");
+        assert!(!message.contains("nestweaver clusters"), "{message}");
+        assert!(message.contains("sidecar generation 5, graph generation 6"));
+    }
+
     #[test]
     fn dirty_publication_bypasses_response_cache() {
         reset_session();
@@ -31599,6 +31634,20 @@ mod arg_alias_tests {
             assert_eq!(resp["clusters_stale"], json!(true), "{resp}");
             assert_eq!(resp["clusters_sidecar_generation"], Value::Null);
         }
+
+        // A missing sidecar makes no claim at all.
+        std::fs::remove_file(nestweaver_engine::cluster_dispatch::sidecar_path(&db_path)).unwrap();
+        for resp in [
+            tool_hub_nodes(&store, json!({}), None).unwrap(),
+            tool_bridge_nodes(&store, json!({}), None).unwrap(),
+        ] {
+            assert!(resp.get("clusters_stale").is_none(), "{resp}");
+            assert!(resp.get("clusters_sidecar_generation").is_none(), "{resp}");
+        }
+        assert_eq!(
+            tool_hub_nodes(&store, json!({}), None).unwrap()["clustering_available"],
+            json!(false)
+        );
     }
 
     /// nw-468. An unknown repo name must ERROR on both new surfaces, exactly as
