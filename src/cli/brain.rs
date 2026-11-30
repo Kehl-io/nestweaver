@@ -1990,11 +1990,7 @@ pub(crate) fn run_brain(
                     if json {
                         print_brain_json(&brain_remove_payload(&BrainRemoveOutcome {
                             status: "registration_forgotten",
-                            vault: &path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("vault")
-                                .to_string(),
+                            vault: path.file_name().and_then(|s| s.to_str()).unwrap_or("vault"),
                             path: &canon_str,
                             rows_cleaned: 0,
                             notes_dropped: 0,

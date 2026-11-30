@@ -730,7 +730,7 @@ fn direct_mcp_fails_closed_on_config_and_exposes_only_read_tools() {
     assert_eq!(page["id"], 1);
     assert_eq!(page["jsonrpc"], "2.0");
     assert!(page.get("error").is_none(), "{page}");
-    let full = nestweaver_mcp::tools::tool_list(false);
+    let full = nestweaver_mcp::tools::tool_list(false, false);
     assert_eq!(
         full["tools"].as_array().unwrap().len(),
         43,

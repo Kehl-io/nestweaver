@@ -4023,6 +4023,8 @@ fn read_cluster_sidecar(
         .map(|(output, staleness)| (output, ClusterStaleDisclosure::from_staleness(staleness))))
 }
 
+// One argument per disclosure channel of the ranking envelope.
+#[allow(clippy::too_many_arguments)]
 fn print_ranking_json<T: serde::Serialize>(
     key: &str,
     rows: &T,

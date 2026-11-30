@@ -371,13 +371,6 @@ fn index_timeout_from_env() -> std::time::Duration {
 /// a future they fire by hand so ordering never depends on a clock.
 type IndexExpiry = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// Cooperative cancellation for an otherwise uncancelable `spawn_blocking`
-/// index (IndexRepo and IndexVault, nw-977). A watchdog trips the returned flag
-/// when `expiry` resolves OR when the requesting client disconnects; the engine
-/// observes it at the pre-write boundary and aborts without a partial write.
-/// The returned `done` sender lets the watchdog tear down as soon as the index
-/// finishes: dropping it releases the watchdog's extra stream sender, which
-/// would otherwise keep the client's response stream open forever.
 #[cfg(test)]
 thread_local! {
     /// nw-977 test probe: the flag of the watchdog most recently spawned on
@@ -391,6 +384,13 @@ thread_local! {
 /// full progress stream before it sets the cancel flag regardless.
 const INDEX_ANNOUNCEMENT_SEND_BOUND: Duration = Duration::from_secs(1);
 
+/// Cooperative cancellation for an otherwise uncancelable `spawn_blocking`
+/// index (IndexRepo and IndexVault, nw-977). A watchdog trips the returned flag
+/// when `expiry` resolves OR when the requesting client disconnects; the engine
+/// observes it at the pre-write boundary and aborts without a partial write.
+/// The returned `done` sender lets the watchdog tear down as soon as the index
+/// finishes: dropping it releases the watchdog's extra stream sender, which
+/// would otherwise keep the client's response stream open forever.
 fn spawn_index_cancel_watchdog(
     tx: &tokio::sync::mpsc::Sender<Result<IndexProgress, Status>>,
     index_timeout: std::time::Duration,

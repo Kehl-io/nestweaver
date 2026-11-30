@@ -1711,7 +1711,7 @@ fn discover_package_json_entry_files(
         if path.file_name().and_then(|n| n.to_str()) != Some("package.json") {
             continue;
         }
-        let Ok(content) = reader.read_file(&path) else {
+        let Ok(content) = reader.read_file(path) else {
             continue;
         };
         let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {

@@ -965,7 +965,7 @@ async fn server_mcp_http_tools_list() {
     assert_eq!(body["id"], 2);
     assert_eq!(body["jsonrpc"], "2.0");
     assert!(body.get("error").is_none(), "{body}");
-    let full = nestweaver_mcp::tools::tool_list(false);
+    let full = nestweaver_mcp::tools::tool_list(false, false);
     let expected = full["tools"].as_array().unwrap();
     assert_eq!(expected.len(), 43, "complete default HTTP profile");
     catalogue_contract::assert_complete_catalogue_page(&body["result"], expected);

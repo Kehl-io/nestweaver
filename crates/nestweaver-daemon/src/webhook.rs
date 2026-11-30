@@ -743,7 +743,8 @@ mod tests {
     #[tokio::test]
     async fn webhook_ignores_non_reindexable_events() {
         let url = "https://github.com/Org/repo.git";
-        let cases: Vec<(&str, Vec<(&str, &str)>, serde_json::Value)> = vec![
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, serde_json::Value);
+        let cases: Vec<Case> = vec![
             (
                 "ping",
                 vec![("x-github-event", "ping")],
@@ -811,7 +812,13 @@ mod tests {
     #[tokio::test]
     async fn webhook_accepts_tracked_push_and_legacy_payloads() {
         let url = "https://github.com/Org/repo.git";
-        let cases: Vec<(&str, Option<&str>, Vec<(&str, &str)>, serde_json::Value)> = vec![
+        type Case<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Vec<(&'a str, &'a str)>,
+            serde_json::Value,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "tracked push",
                 Some("main"),
@@ -1000,13 +1007,14 @@ mod tests {
     /// nw-920: table test of the pure classifier, one row per forge shape.
     #[test]
     fn classify_webhook_event_table() {
-        let cases: Vec<(
-            &str,
-            Vec<(&str, &str)>,
+        type Case<'a> = (
+            &'a str,
+            Vec<(&'a str, &'a str)>,
             serde_json::Value,
-            Option<&str>,
+            Option<&'a str>,
             bool,
-        )> = vec![
+        );
+        let cases: Vec<Case> = vec![
             (
                 "github push",
                 vec![("x-github-event", "push")],
