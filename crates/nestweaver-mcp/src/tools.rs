@@ -1183,9 +1183,9 @@ pub fn canonicalize_tool_arguments(name: &str, mut args: Value) -> Value {
 }
 
 /// nw-860: `uid` and `uid_digest` are two ways to name the same entry:
-/// exactly one is required. Enforced in code, not as `anyOf`/`pattern` in the
-/// schema, to keep the catalogue inside its wire budget (an `anyOf` costs 62
-/// bytes the budget cannot spare). It runs only AFTER schema validation has
+/// exactly one is required. The schema's `anyOf` requires at least one of them;
+/// this post-schema check refuses both at once and a malformed digest
+/// (`pattern` would cost catalogue bytes). It runs only AFTER schema validation has
 /// passed, so a schema error (an empty `key`, a non-string `uid`) is reported
 /// first and names its path, as for every other tool.
 fn unset_extension_target_error(args: &Value) -> Option<String> {
@@ -1284,14 +1284,14 @@ fn quoted_property_list(names: &[String]) -> String {
 /// Render an `anyOf` failure whose branches are pure `required` groups as the
 /// either/or prose it actually means.
 ///
-/// nw-410. The eight either/or tools now declare
+/// nw-410. The nine either/or tools now declare
 /// `anyOf: [{required:["uid"]},{required:["title"]}]`, so `tools/list`,
 /// `brain_guide` and the validator read ONE source. Left unrendered, that
 /// costs the caller the message the hand-coded `missing_alias_requirement`
 /// used to produce: bare `anyOf` reports `/` and a keyword and names nothing.
 ///
 /// The phrasing is "provide either 'a' or 'b'" because that is the wording
-/// five of the eight HANDLERS already use for the same requirement
+/// five of the nine HANDLERS already use for the same requirement
 /// (`note_get`, `backlinks`, `cross_repo_contracts`, `affected_tests`,
 /// `query_extensions`). Those handler errors are now shadowed on the MCP route
 /// — validation runs first — so the message a caller sees must not change
@@ -1838,8 +1838,10 @@ fn compact_tool_description(name: &str) -> &'static str {
     }
 }
 
-// Keep the common provenance disclosure short enough for one complete page.
-const COMPACT_PROVENANCE_DESCRIPTION: &str = " _meta.stale_repos=federation lag. See stale_check.";
+// The shared provenance disclosure on every wire description. The pointer to
+// stale_check lives once in SERVER_INSTRUCTIONS and in the full description
+// (STALE_REPOS_DESCRIPTION), not 43 times here.
+const COMPACT_PROVENANCE_DESCRIPTION: &str = " _meta.stale_repos=federation lag.";
 
 fn compact_wire_tool(mut tool: Value) -> Value {
     if let Some(schema) = tool.get_mut("inputSchema") {
@@ -2859,7 +2861,7 @@ mod tool_schema_validation_tests {
         assert!(error.starts_with("unknown tool: "));
     }
 
-    /// nw-410. All EIGHT either/or tools, not the three that were hand-coded,
+    /// nw-410. All NINE either/or tools, not the three that were hand-coded,
     /// and the requirement is asserted in the two places that used to
     /// disagree: the validation error AND `brain_guide`'s key-parameter cell.
     #[test]
@@ -2891,7 +2893,7 @@ mod tool_schema_validation_tests {
         }
     }
 
-    /// The eight tools whose requirement is an either/or, with the spellings
+    /// The nine tools whose requirement is an either/or, with the spellings
     /// each accepts. `query_extensions` needs `key` AND `value` together in
     /// its second mode, which is why the table holds three names for it.
     const EITHER_OR_TOOLS: &[(&str, &[&str])] = &[
@@ -2903,6 +2905,7 @@ mod tool_schema_validation_tests {
         ("cross_repo_contracts", &["uid", "name", "symbol"]),
         ("affected_tests", &["changed_files", "base_ref"]),
         ("query_extensions", &["uid", "key", "value"]),
+        ("unset_extension", &["uid", "uid_digest"]),
     ];
 
     /// COUNTERWEIGHT to `missing_alias_pairs_name_every_accepted_field`:
@@ -2910,7 +2913,7 @@ mod tool_schema_validation_tests {
     ///
     /// The failure this guards against is the obvious mis-encoding — writing
     /// the alternatives into `required` — which would turn every one of these
-    /// eight tools into a call that can no longer be made at all.
+    /// nine tools into a call that can no longer be made at all.
     #[test]
     fn either_or_requirements_are_satisfied_by_either_side_alone() {
         for (name, args) in [
@@ -2933,6 +2936,11 @@ mod tool_schema_validation_tests {
             (
                 "query_extensions",
                 json!({ "key": "team", "value": "core" }),
+            ),
+            ("unset_extension", json!({ "uid": "sym:x", "key": "k" })),
+            (
+                "unset_extension",
+                json!({ "uid_digest": "a".repeat(64), "key": "k" }),
             ),
         ] {
             assert_valid(name, args);
@@ -2976,7 +2984,6 @@ mod tool_schema_validation_tests {
     fn unset_extension_reports_schema_errors_before_the_either_or_rule() {
         let digest = "a".repeat(64);
         for (args, path) in [
-            (json!({ "key": "" }), "/key"),
             (json!({ "uid": "x", "key": "" }), "/key"),
             (json!({ "uid": "", "key": "k" }), "/uid"),
         ] {
@@ -7559,6 +7566,40 @@ fn consolidate_apply_failed(value: &Value) -> bool {
 #[cfg(test)]
 mod output_budget_tests {
     use super::*;
+
+    /// The exact wire size of the complete `tools/list` catalogue. Any change
+    /// to a tool's wire text or schema changes it; update this number in the
+    /// same commit so the cost and the remaining headroom are visible in
+    /// review. `CATALOGUE_BYTES` stays the hard ceiling.
+    const CATALOGUE_WIRE_BYTES: usize = 39_315;
+
+    #[test]
+    fn catalogue_wire_size_is_recorded_exactly() {
+        let page = tool_list_page(false, false, None).unwrap();
+        let size = crate::output_budget::escaped_size(&page);
+        let mut per_tool: Vec<(usize, String)> = page["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                (
+                    crate::output_budget::escaped_size(tool),
+                    tool["name"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        per_tool.sort_unstable_by(|a, b| b.cmp(a));
+        per_tool.truncate(10);
+        assert_eq!(
+            size,
+            CATALOGUE_WIRE_BYTES,
+            "tools/list is {size} bytes (recorded {CATALOGUE_WIRE_BYTES}; ceiling {}; \
+             headroom {}). Update CATALOGUE_WIRE_BYTES in this commit. Largest tools: {per_tool:?}",
+            crate::output_budget::CATALOGUE_BYTES,
+            crate::output_budget::CATALOGUE_BYTES.saturating_sub(size),
+        );
+    }
+
     #[test]
     fn review2_discovery_retains_argument_guidance() {
         let page = tool_list_page(false, false, None).unwrap();
@@ -19205,7 +19246,8 @@ fn tool_schema_unset_extension() -> Value {
                     "description": "Property name to remove (e.g. \"team_owner\")."
                 }
             },
-            "required": ["key"]
+            "required": ["key"],
+            "anyOf": [{"required": ["uid"]}, {"required": ["uid_digest"]}]
         }
     })
 }

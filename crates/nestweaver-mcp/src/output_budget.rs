@@ -9,6 +9,9 @@ pub const RESULT_BYTES: usize = 40_000;
 /// 12.1.1 raised it from 32,000 so each of the 43 tools can carry a real
 /// description (what it does, its key arguments, and the lookup, owner, miss
 /// and cut behaviour that applies): agents choose tools from these alone.
+/// The exact current size is pinned by `catalogue_wire_size_is_recorded_exactly`
+/// (tools.rs); growth is a reviewed edit of that number, and this ceiling only
+/// moves by an explicit decision.
 pub const CATALOGUE_BYTES: usize = 40_000;
 
 #[derive(Default)]
