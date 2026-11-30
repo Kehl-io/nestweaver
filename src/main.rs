@@ -15133,7 +15133,7 @@ fn process_argv(pid: i32) -> Option<Vec<String>> {
 /// pidfile flock cross-checked against the socket peer — so a LEGACY
 /// fork-based macOS daemon whose socket is missing can no longer be identified
 /// by cmdline, and `daemon stop` will refuse it where it once acted. The
-/// launchd path (`launchd::stop_and_uninstall`) runs first and is unaffected,
+/// launchd path (`launchd::stop_and_uninstall_observed`) runs first and is unaffected,
 /// as are the pidfile-PID and socket-peer paths whenever a socket exists.
 /// `sysctl KERN_PROCARGS2` would restore it; I could not write or verify that
 /// on Linux, so I am surfacing the trade rather than guessing at it.
@@ -29971,7 +29971,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // retry loop, whose own result was thrown away — so a
                     // wedged launchd job that never actually went away still
                     // made `daemon stop` print "Daemon stopped." and exit 0.
-                    // `stop_and_uninstall` now performs this exact bounded
+                    // `stop_and_uninstall_observed` now performs this exact bounded
                     // wait itself and returns `Err` when it cannot confirm
                     // absence, so `?` is the only signal this arm needs:
                     // reaching `true` below is now proof, not an assumption.

@@ -934,17 +934,44 @@ pub enum StopOutcome {
     Draining { writer: String, seconds: i64 },
     /// Bound reached and the daemon did not answer status.
     UnreachableNotAbsent,
+    /// `bootout` itself failed and the job is still loaded: the daemon was
+    /// never asked to stop, so neither the drain nor the wedged wording
+    /// applies.
+    StopRequestFailed { error: String },
+}
+
+/// Interprets a finished `launchctl bootout`. A job that was already gone
+/// ("No such process", "Could not find service") counts as success, the same
+/// tolerance `install_and_start` applies; anything else is the error text.
+fn bootout_result(success: bool, stderr: &str) -> Result<(), String> {
+    if success || stderr.contains("No such process") || stderr.contains("Could not find service") {
+        return Ok(());
+    }
+    let text = stderr.trim();
+    Err(if text.is_empty() {
+        "launchctl bootout failed".to_string()
+    } else {
+        text.to_string()
+    })
 }
 
 /// Pure decision for the stop wait. `waited` is time since `bootout`.
+/// `bootout_error` is the failure `bootout` reported, if any; it only matters
+/// while the job is still present.
 pub fn classify_stop_outcome(
     absent: bool,
     drain: &DrainState,
     waited: std::time::Duration,
     deadline: std::time::Duration,
+    bootout_error: Option<&str>,
 ) -> StopOutcome {
     if absent {
         return StopOutcome::Stopped;
+    }
+    if let Some(error) = bootout_error {
+        return StopOutcome::StopRequestFailed {
+            error: error.to_string(),
+        };
     }
     if waited < deadline {
         return StopOutcome::KeepWaiting;
@@ -972,7 +999,8 @@ pub struct StopTarget {
 /// Side effects and clocks of the stop wait, injected so tests never sleep
 /// and never touch launchd.
 pub struct StopProbes<'a> {
-    pub bootout: &'a mut dyn FnMut(),
+    /// `Err` carries launchd's refusal; "already gone" is `Ok`.
+    pub bootout: &'a mut dyn FnMut() -> Result<(), String>,
     pub is_present: &'a mut dyn FnMut() -> bool,
     pub drain_state: &'a mut dyn FnMut() -> DrainState,
     /// Monotonic time since an arbitrary origin.
@@ -1024,6 +1052,10 @@ fn render_stop_failure(
         rerun_hint,
     } = target;
     match outcome {
+        StopOutcome::StopRequestFailed { error } => format!(
+            "launchd refused the stop request: {error}; the daemon was not asked to stop. Check \
+             `launchctl print {launchctl_target}` and retry."
+        ),
         StopOutcome::Draining { writer, seconds } if !writer.is_empty() => format!(
             "still draining: {} and launchd has not confirmed {label} stopped within {secs}s of \
              `bootout`. The daemon is still answering status. Re-run `{rerun_hint}` to keep \
@@ -1058,12 +1090,19 @@ pub fn stop_and_uninstall_with(
 ) -> Result<()> {
     // Read the daemon BEFORE bootout: this is the last moment it is certain to
     // be serving, and tells the operator up front what the stop is waiting on.
-    let mut drain = (probes.drain_state)();
+    // Only when launchd still has the job: otherwise no wait follows.
+    let loaded = (probes.is_present)();
+    let mut drain = if loaded {
+        (probes.drain_state)()
+    } else {
+        DrainState::Unreachable
+    };
     let mut last_writer: Option<(String, i64)> = None;
-    if let DrainState::Reachable {
-        write_holder,
-        holder_seconds,
-    } = &drain
+    if loaded
+        && let DrainState::Reachable {
+            write_holder,
+            holder_seconds,
+        } = &drain
         && !write_holder.is_empty()
     {
         last_writer = Some((write_holder.clone(), *holder_seconds));
@@ -1074,7 +1113,7 @@ pub fn stop_and_uninstall_with(
         ));
     }
 
-    (probes.bootout)();
+    let bootout_error = (probes.bootout)().err();
     let start = (probes.now)();
     let mut last_progress = std::time::Duration::ZERO;
 
@@ -1099,7 +1138,8 @@ pub fn stop_and_uninstall_with(
         {
             last_writer = Some((write_holder.clone(), *holder_seconds));
         }
-        let outcome = classify_stop_outcome(false, &drain, waited, deadline);
+        let outcome =
+            classify_stop_outcome(false, &drain, waited, deadline, bootout_error.as_deref());
         if outcome != StopOutcome::KeepWaiting {
             break outcome;
         }
@@ -1149,10 +1189,15 @@ pub fn stop_and_uninstall_observed(
     // teardown request, not that the job is gone (an immediate `launchctl
     // print` returns exit 0, `state = SIGTERMed`). The wait below, in the
     // product, means every caller observes a genuinely absent job.
-    let mut bootout = || {
-        let _ = Command::new("launchctl")
-            .args(["bootout", &launchctl_target])
-            .output();
+    let mut bootout = || match Command::new("launchctl")
+        .args(["bootout", &launchctl_target])
+        .output()
+    {
+        Ok(output) => bootout_result(
+            output.status.success(),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(error) => Err(format!("failed to run launchctl bootout: {error}")),
     };
     let mut is_present = || is_running(instance_id);
     let origin = std::time::Instant::now();
@@ -1345,21 +1390,46 @@ mod tests {
         let within = Duration::from_secs(7);
         // Confirmed absence wins over everything else.
         assert_eq!(
-            classify_stop_outcome(true, &DrainState::Unreachable, past, deadline),
+            classify_stop_outcome(true, &DrainState::Unreachable, past, deadline, None),
             StopOutcome::Stopped
+        );
+        // Already absent stays success even when bootout complained.
+        assert_eq!(
+            classify_stop_outcome(
+                true,
+                &DrainState::Unreachable,
+                within,
+                deadline,
+                Some("boom")
+            ),
+            StopOutcome::Stopped
+        );
+        // A refused stop request, job still loaded: its own outcome at once,
+        // never the drain or wedged wording.
+        assert_eq!(
+            classify_stop_outcome(
+                false,
+                &draining("index_repo", 40),
+                Duration::ZERO,
+                deadline,
+                Some("Operation not permitted")
+            ),
+            StopOutcome::StopRequestFailed {
+                error: "Operation not permitted".to_string()
+            }
         );
         // Present inside the bound: keep waiting, whatever the daemon says.
         assert_eq!(
-            classify_stop_outcome(false, &DrainState::Unreachable, within, deadline),
+            classify_stop_outcome(false, &DrainState::Unreachable, within, deadline, None),
             StopOutcome::KeepWaiting
         );
         assert_eq!(
-            classify_stop_outcome(false, &draining("index_repo", 40), within, deadline),
+            classify_stop_outcome(false, &draining("index_repo", 40), within, deadline, None),
             StopOutcome::KeepWaiting
         );
         // Past the bound and still answering: draining, naming the writer.
         assert_eq!(
-            classify_stop_outcome(false, &draining("index_repo", 40), past, deadline),
+            classify_stop_outcome(false, &draining("index_repo", 40), past, deadline, None),
             StopOutcome::Draining {
                 writer: "index_repo".to_string(),
                 seconds: 40
@@ -1367,7 +1437,7 @@ mod tests {
         );
         // Reachable with no write holder is busy-but-unconfirmed, not wedged.
         assert_eq!(
-            classify_stop_outcome(false, &draining("", 0), past, deadline),
+            classify_stop_outcome(false, &draining("", 0), past, deadline, None),
             StopOutcome::Draining {
                 writer: String::new(),
                 seconds: 0
@@ -1375,7 +1445,7 @@ mod tests {
         );
         // Past the bound and silent: the only wedged arm.
         assert_eq!(
-            classify_stop_outcome(false, &DrainState::Unreachable, past, deadline),
+            classify_stop_outcome(false, &DrainState::Unreachable, past, deadline, None),
             StopOutcome::UnreachableNotAbsent
         );
     }
@@ -1389,6 +1459,7 @@ mod tests {
         lines: RefCell<Vec<String>>,
         booted_out: Cell<bool>,
         cleaned: Cell<bool>,
+        bootout_error: Option<String>,
     }
 
     impl Fake {
@@ -1400,7 +1471,13 @@ mod tests {
                 lines: RefCell::new(Vec::new()),
                 booted_out: Cell::new(false),
                 cleaned: Cell::new(false),
+                bootout_error: None,
             }
+        }
+
+        fn with_bootout_error(mut self, error: &str) -> Self {
+            self.bootout_error = Some(error.to_string());
+            self
         }
 
         fn run(&self) -> Result<()> {
@@ -1409,7 +1486,13 @@ mod tests {
                 launchctl_target: "gui/501/io.example.nw.test".to_string(),
                 rerun_hint: "nestweaver daemon --db <db> stop".to_string(),
             };
-            let mut bootout = || self.booted_out.set(true);
+            let mut bootout = || {
+                self.booted_out.set(true);
+                match &self.bootout_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                }
+            };
             let mut is_present = || match self.present_until {
                 Some(until) => self.clock.get() < until,
                 None => true,
@@ -1446,8 +1529,91 @@ mod tests {
         fake.run().expect("absence at 7s is success");
         assert!(fake.booted_out.get());
         assert!(fake.cleaned.get());
-        let lines = fake.lines.borrow().join("\n");
-        assert!(lines.contains("index_repo"), "{lines}");
+        let lines = fake.lines.borrow();
+        // The pre-bootout line alone must not satisfy this: a progress line
+        // emitted by the wait loop has to name the writer too.
+        let loop_lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.starts_with("Waiting for the daemon to drain"))
+            .collect();
+        assert!(
+            !loop_lines.is_empty() && loop_lines.iter().all(|l| l.contains("index_repo")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn busy_line_is_printed_only_when_the_job_is_loaded() {
+        // Loaded and a writer: the up-front line promises a wait.
+        let loaded = Fake::new(Some(Duration::from_secs(1)), draining("index_repo", 30));
+        loaded.run().expect("absent at 1s");
+        assert!(
+            loaded
+                .lines
+                .borrow()
+                .iter()
+                .any(|l| l.starts_with("Daemon is busy") && l.contains("index_repo")),
+            "{:?}",
+            loaded.lines.borrow()
+        );
+        // No job loaded: nothing to wait for, so no promise of a wait.
+        let absent = Fake::new(Some(Duration::ZERO), draining("index_repo", 30));
+        absent.run().expect("already absent is success");
+        assert!(
+            absent.lines.borrow().is_empty(),
+            "{:?}",
+            absent.lines.borrow()
+        );
+    }
+
+    #[test]
+    fn a_refused_stop_request_is_its_own_failure_and_does_not_wait() {
+        let fake =
+            Fake::new(None, draining("index_repo", 75)).with_bootout_error("Input/output error");
+        let err = fake
+            .run()
+            .expect_err("refused stop is an error")
+            .to_string();
+        assert!(
+            err.contains("launchd refused the stop request: Input/output error"),
+            "{err}"
+        );
+        assert!(err.contains("the daemon was not asked to stop"), "{err}");
+        let lower = err.to_lowercase();
+        assert!(
+            !lower.contains("wedged") && !lower.contains("draining"),
+            "{err}"
+        );
+        assert!(fake.cleaned.get(), "plist cleanup still runs");
+        assert!(
+            fake.clock.get() < LAUNCHD_DRAIN_WAIT,
+            "a refused request must not wait out the bound"
+        );
+    }
+
+    #[test]
+    fn a_failed_bootout_on_an_already_absent_job_is_success() {
+        let fake = Fake::new(Some(Duration::ZERO), DrainState::Unreachable)
+            .with_bootout_error("No such process");
+        fake.run().expect("absent job is a successful stop");
+    }
+
+    #[test]
+    fn bootout_result_tolerates_only_the_already_gone_messages() {
+        assert_eq!(bootout_result(true, ""), Ok(()));
+        assert_eq!(bootout_result(false, "No such process"), Ok(()));
+        assert_eq!(
+            bootout_result(false, "Could not find service \"x\" in domain"),
+            Ok(())
+        );
+        assert_eq!(
+            bootout_result(false, "Operation not permitted\n"),
+            Err("Operation not permitted".to_string())
+        );
+        assert_eq!(
+            bootout_result(false, "  "),
+            Err("launchctl bootout failed".to_string())
+        );
     }
 
     #[test]
