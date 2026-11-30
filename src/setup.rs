@@ -242,7 +242,9 @@ fn json_registration(name: &str, base: &Path) -> Result<Option<JsonRegistration>
         // holds agents, commands and plugins only.
         "opencode" => ("opencode.json", "mcp"),
         "trae" => (".trae/config.json", "mcpServers"),
-        "devin" => ("devin.json", "mcpServers"),
+        // Devin's project MCP file per docs.devin.ai/cli/extensibility/mcp/configuration;
+        // a project-root `devin.json` is never read.
+        "devin" => (".devin/mcp_config.json", "mcpServers"),
         "hermes" => (".hermes/config.json", "mcpServers"),
         "windsurf" => {
             let home = dirs::home_dir().context("cannot determine home dir")?;
@@ -334,7 +336,7 @@ fn detection_hint(name: &str) -> &'static str {
         "cline" => "no .cline/ directory",
         "opencode" => "no opencode.json, no .opencode/ directory and no `opencode` on PATH",
         "trae" => "no .trae/ directory",
-        "devin" => "no devin.json and no `devin` on PATH",
+        "devin" => "no .devin/ directory and no `devin` on PATH",
         "hermes" => "no .hermes/ directory and no `hermes` on PATH",
         _ => "not recognised",
     }
@@ -517,7 +519,7 @@ fn detect_tools(base: &Path) -> Vec<ToolSetup> {
         },
         ToolSetup {
             name: "devin",
-            detected: base.join("devin.json").exists() || which_exists("devin"),
+            detected: base.join(".devin").exists() || which_exists("devin"),
         },
         ToolSetup {
             name: "hermes",
@@ -3526,6 +3528,60 @@ mod integration_fix_tests {
         assert!(!tmp.path().join(".cline").exists());
         assert!(items[0].1.contains("Configure MCP Servers"), "{items:?}");
         assert!(items[0].1.contains("\"nestweaver\""), "{items:?}");
+    }
+
+    /// Devin reads project MCP servers from `.devin/mcp_config.json`; a
+    /// project-root `devin.json` is never read (nw-971).
+    #[test]
+    fn devin_registers_at_dot_devin_mcp_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("t.lbug");
+        let ctx = test_ctx(&db, tmp.path());
+        configure_tool("devin", &ctx, &mut Items::new()).unwrap();
+        assert!(
+            args_of(
+                &tmp.path().join(".devin/mcp_config.json"),
+                "/mcpServers/nestweaver/args"
+            )
+            .contains(&"--db".to_string())
+        );
+        assert!(!tmp.path().join("devin.json").exists());
+        assert!(configured_mcp_entry("devin", tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn devin_registration_preserves_unrelated_servers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("t.lbug");
+        let ctx = test_ctx(&db, tmp.path());
+        std::fs::create_dir_all(tmp.path().join(".devin")).unwrap();
+        std::fs::write(
+            tmp.path().join(".devin/mcp_config.json"),
+            r#"{"mcpServers":{"other":{"command":"x"}}}"#,
+        )
+        .unwrap();
+        configure_tool("devin", &ctx, &mut Items::new()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".devin/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["mcpServers"]["other"]["command"], "x", "{value}");
+        assert!(value["mcpServers"]["nestweaver"].is_object(), "{value}");
+    }
+
+    #[test]
+    fn devin_is_detected_by_dot_devin_dir_not_devin_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".devin")).unwrap();
+        let tools = detect_tools(tmp.path());
+        assert!(tools.iter().any(|t| t.name == "devin" && t.detected));
+
+        let stray = tempfile::tempdir().unwrap();
+        std::fs::write(stray.path().join("devin.json"), "{}").unwrap();
+        let tools = detect_tools(stray.path());
+        if !which_exists("devin") {
+            assert!(tools.iter().any(|t| t.name == "devin" && !t.detected));
+        }
     }
 
     /// A repository can ship `.continue -> <somewhere outside>`; following it

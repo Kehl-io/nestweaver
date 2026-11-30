@@ -5368,7 +5368,7 @@ fn index_does_not_write_setup_files_into_unrelated_cwd() {
         ".codex",
         ".github",
         ".cursor/mcp.json",
-        "devin.json",
+        ".devin/mcp_config.json",
     ] {
         assert!(
             !cwd.join(f).exists(),

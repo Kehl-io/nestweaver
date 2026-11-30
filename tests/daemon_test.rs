@@ -3515,7 +3515,7 @@ fn daemon_index_reaches_auto_setup_gate() {
         ".codex",
         ".github",
         ".cursor/mcp.json",
-        "devin.json",
+        ".devin/mcp_config.json",
     ] {
         assert!(
             !cwd.join(f).exists(),
