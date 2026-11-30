@@ -18549,6 +18549,43 @@ fn diagnostic_width() -> Option<usize> {
         .filter(|width| *width > 0)
 }
 
+/// Long names of every hidden argument in the command tree that is not also
+/// visible somewhere (nw-975).
+fn hidden_long_args(root: &clap::Command) -> std::collections::HashSet<String> {
+    let mut hidden = std::collections::HashSet::new();
+    let mut visible = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(command) = stack.pop() {
+        for arg in command.get_arguments() {
+            let Some(long) = arg.get_long() else { continue };
+            if arg.is_hide_set() {
+                hidden.insert(long.to_string());
+            } else {
+                visible.insert(long.to_string());
+            }
+        }
+        stack.extend(command.get_subcommands());
+    }
+    hidden.retain(|long| !visible.contains(long));
+    hidden
+}
+
+/// Drop clap's "similar argument exists" suggestion when it names a hidden
+/// flag, so unknown-argument errors do not advertise CI-only options (nw-975).
+fn strip_hidden_arg_suggestion(error: &mut clap::Error) {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if error.kind() != ErrorKind::UnknownArgument {
+        return;
+    }
+    let Some(ContextValue::String(suggested)) = error.get(ContextKind::SuggestedArg) else {
+        return;
+    };
+    let long = suggested.trim_start_matches('-').to_string();
+    if hidden_long_args(&Cli::command()).contains(&long) {
+        error.remove(ContextKind::SuggestedArg);
+    }
+}
+
 fn main() {
     // Install miette as the global error/panic report handler for rich
     // diagnostics (colours, help text, error codes) on supported terminals.
@@ -18576,7 +18613,8 @@ fn main() {
     // already prints them to stdout.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => {
+        Err(mut error) => {
+            strip_hidden_arg_suggestion(&mut error);
             let code = match error.kind() {
                 clap::error::ErrorKind::DisplayHelp
                 | clap::error::ErrorKind::DisplayVersion
@@ -32133,6 +32171,32 @@ mod cli_help_contract_tests {
             .expect("spawn CLI-tree thread")
             .join()
             .expect("CLI-tree thread panicked")
+    }
+
+    /// nw-975: clap suggests hidden long flags (`--no-daemon`) for typos.
+    #[test]
+    fn hidden_arg_suggestion_is_stripped_for_hidden_flags_only() {
+        on_big_stack(|| {
+            let hidden = hidden_long_args(&Cli::command());
+            assert!(hidden.contains("no-daemon"), "{hidden:?}");
+            assert!(!hidden.contains("verbose"), "{hidden:?}");
+
+            let mut error = Cli::try_parse_from(["nestweaver", "--no-daem"])
+                .err()
+                .expect("parse error");
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+            assert!(error.to_string().contains("no-daemon"), "precondition");
+            strip_hidden_arg_suggestion(&mut error);
+            assert!(!error.to_string().contains("no-daemon"), "{error}");
+
+            let mut visible = Cli::try_parse_from(["nestweaver", "--verbos"])
+                .err()
+                .expect("parse error");
+            let before = visible.to_string();
+            strip_hidden_arg_suggestion(&mut visible);
+            assert_eq!(before, visible.to_string());
+            assert!(before.contains("--verbose"), "{before}");
+        });
     }
 
     /// Walk the whole clap tree, returning (help gaps, commands seen, args seen).
