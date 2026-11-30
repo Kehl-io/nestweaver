@@ -771,58 +771,310 @@ pub fn install_and_start(instance_id: &str, plist_content: &str) -> Result<()> {
 /// cannot confirm absence within the bound, so every caller's `?` (or an
 /// explicit check) surfaces it instead of silently discarding it.
 pub fn stop_and_uninstall(instance_id: &str) -> Result<()> {
-    let plist_path = lifecycle::launchd_plist_path(instance_id);
-    let label = lifecycle::launchd_label(instance_id);
-    let uid = unsafe { libc::getuid() };
+    // No status client is reachable from this crate, so the default probe can
+    // only tell whether the supervised socket still accepts. Callers that can
+    // read the in-flight writer use `stop_and_uninstall_observed`.
+    let socket = lifecycle::launchd_socket_path(instance_id);
+    let mut drain_state = move || {
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            DrainState::Reachable {
+                write_holder: String::new(),
+                holder_seconds: 0,
+            }
+        } else {
+            DrainState::Unreachable
+        }
+    };
+    stop_and_uninstall_observed(
+        instance_id,
+        "nestweaver daemon --db <db> stop",
+        &mut drain_state,
+    )
+}
 
-    let _ = Command::new("launchctl")
-        .args(["bootout", &format!("gui/{uid}/{label}")])
-        .output();
+/// nw-659. Longest `daemon stop` and the reinstall path wait for launchd to
+/// confirm absence. A healthy daemon drains an in-flight write before it
+/// exits (such writes have run for minutes), so the old fixed five seconds
+/// reported an ordinary drain as a wedge.
+pub const LAUNCHD_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-    // nw-417. `bootout`'s subprocess exiting only means launchd ACCEPTED the
-    // teardown request, not that the job is gone: reproduced live, an
-    // immediate `launchctl print` on the SAME label right after `bootout`
-    // returns exit 0, `state = SIGTERMed` — the job is still tearing down. A
-    // poll confirmed it clears within about a second. `is_running` used to be
-    // a single, unretried `print`, so every caller of this function —
-    // including this one's own test — was asserting on kernel state the
-    // instant after releasing it, which is a race, not a flake. Waiting HERE,
-    // in the product, means every caller downstream (the plist removal right
-    // below, `daemon start`'s reinstall-over-an-incumbent path, `daemon
-    // stop`) observes a genuinely absent job instead of a launchd job mid-exit
-    // — fixing the teardown's correctness rather than adding a retry to each
-    // caller separately.
-    let confirmed_absent = wait_for_launchd_absence(instance_id, std::time::Duration::from_secs(5));
+/// How often the wait re-reads the daemon's status and prints a progress line.
+const DRAIN_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Delay between launchd absence probes.
+const DRAIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What the daemon's status RPC said when asked. `Unreachable` covers every
+/// failure to get an answer (no socket, timeout, malformed reply): it proves
+/// uncertainty, not a wedge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainState {
+    /// The daemon answered. `write_holder` is the RPC holding the write gate
+    /// (empty when none, which includes index work that bumps the indexing
+    /// counter instead of taking the gate).
+    Reachable {
+        write_holder: String,
+        holder_seconds: i64,
+    },
+    Unreachable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// launchd confirmed the job is gone.
+    Stopped,
+    /// Still inside the bound; keep polling.
+    KeepWaiting,
+    /// Bound reached, daemon still answering status: busy or draining.
+    /// `writer` is empty when it reported no write holder.
+    Draining { writer: String, seconds: i64 },
+    /// Bound reached and the daemon did not answer status.
+    UnreachableNotAbsent,
+}
+
+/// Pure decision for the stop wait. `waited` is time since `bootout`.
+pub fn classify_stop_outcome(
+    absent: bool,
+    drain: &DrainState,
+    waited: std::time::Duration,
+    deadline: std::time::Duration,
+) -> StopOutcome {
+    if absent {
+        return StopOutcome::Stopped;
+    }
+    if waited < deadline {
+        return StopOutcome::KeepWaiting;
+    }
+    match drain {
+        DrainState::Reachable {
+            write_holder,
+            holder_seconds,
+        } => StopOutcome::Draining {
+            writer: write_holder.clone(),
+            seconds: *holder_seconds,
+        },
+        DrainState::Unreachable => StopOutcome::UnreachableNotAbsent,
+    }
+}
+
+/// Names the job for messages. `rerun_hint` is the command to re-run to keep
+/// waiting (it names the database, which this crate does not know).
+pub struct StopTarget {
+    pub label: String,
+    pub launchctl_target: String,
+    pub rerun_hint: String,
+}
+
+/// Side effects and clocks of the stop wait, injected so tests never sleep
+/// and never touch launchd.
+pub struct StopProbes<'a> {
+    pub bootout: &'a mut dyn FnMut(),
+    pub is_present: &'a mut dyn FnMut() -> bool,
+    pub drain_state: &'a mut dyn FnMut() -> DrainState,
+    /// Monotonic time since an arbitrary origin.
+    pub now: &'a mut dyn FnMut() -> std::time::Duration,
+    pub sleep: &'a mut dyn FnMut(std::time::Duration),
+    pub progress: &'a mut dyn FnMut(&str),
+    /// Best-effort plist removal; runs whether or not absence was confirmed.
+    pub cleanup: &'a mut dyn FnMut(),
+}
+
+fn held_phrase(writer: &str, seconds: i64) -> String {
+    format!("`{writer}` has held the write gate for {}s", seconds.max(0))
+}
+
+/// Progress line for one poll.
+fn progress_line(
+    drain: &DrainState,
+    waited: std::time::Duration,
+    deadline: std::time::Duration,
+) -> String {
+    let clock = format!("{}s of {}s", waited.as_secs(), deadline.as_secs());
+    match drain {
+        DrainState::Reachable {
+            write_holder,
+            holder_seconds,
+        } if !write_holder.is_empty() => format!(
+            "Waiting for the daemon to drain: {} ({clock})",
+            held_phrase(write_holder, *holder_seconds)
+        ),
+        DrainState::Reachable { .. } => format!(
+            "Waiting for the daemon to stop: still answering status, no write holder reported ({clock})"
+        ),
+        DrainState::Unreachable => format!(
+            "Waiting for launchd to confirm stop: the daemon is not answering status ({clock})"
+        ),
+    }
+}
+
+fn render_stop_failure(
+    outcome: &StopOutcome,
+    target: &StopTarget,
+    deadline: std::time::Duration,
+    last_writer: Option<(&str, i64)>,
+) -> String {
+    let secs = deadline.as_secs();
+    let StopTarget {
+        label,
+        launchctl_target,
+        rerun_hint,
+    } = target;
+    match outcome {
+        StopOutcome::Draining { writer, seconds } if !writer.is_empty() => format!(
+            "still draining: {} and launchd has not confirmed {label} stopped within {secs}s of \
+             `bootout`. The daemon is still answering status. Re-run `{rerun_hint}` to keep \
+             waiting, or check `launchctl print {launchctl_target}`.",
+            held_phrase(writer, *seconds)
+        ),
+        StopOutcome::Draining { .. } => format!(
+            "still draining or busy: launchd has not confirmed {label} stopped within {secs}s of \
+             `bootout`. The daemon is still answering status but reports no write holder (it may \
+             be finishing index work). Re-run `{rerun_hint}` to keep waiting, or check \
+             `launchctl print {launchctl_target}`."
+        ),
+        _ => {
+            let seen = last_writer
+                .map(|(w, s)| format!(" Last write holder seen: {}.", held_phrase(w, s)))
+                .unwrap_or_default();
+            format!(
+                "launchd did not confirm {label} stopped within {secs}s of `bootout`, and the \
+                 daemon did not answer status — it may be genuinely wedged.{seen} Do not treat it \
+                 as stopped: check with `launchctl print {launchctl_target}` before retrying."
+            )
+        }
+    }
+}
+
+/// The wait itself, over injected probes. Returns `Ok` only when `is_present`
+/// reports the job gone.
+pub fn stop_and_uninstall_with(
+    target: &StopTarget,
+    deadline: std::time::Duration,
+    probes: &mut StopProbes<'_>,
+) -> Result<()> {
+    // Read the daemon BEFORE bootout: this is the last moment it is certain to
+    // be serving, and tells the operator up front what the stop is waiting on.
+    let mut drain = (probes.drain_state)();
+    let mut last_writer: Option<(String, i64)> = None;
+    if let DrainState::Reachable {
+        write_holder,
+        holder_seconds,
+    } = &drain
+        && !write_holder.is_empty()
+    {
+        last_writer = Some((write_holder.clone(), *holder_seconds));
+        (probes.progress)(&format!(
+            "Daemon is busy: {}; stop will wait up to {}s for it to drain.",
+            held_phrase(write_holder, *holder_seconds),
+            deadline.as_secs()
+        ));
+    }
+
+    (probes.bootout)();
+    let start = (probes.now)();
+    let mut last_progress = std::time::Duration::ZERO;
+
+    let outcome = loop {
+        let waited = (probes.now)().saturating_sub(start);
+        let absent = !(probes.is_present)();
+        if absent {
+            break StopOutcome::Stopped;
+        }
+        if waited >= deadline {
+            drain = (probes.drain_state)();
+        } else if waited.saturating_sub(last_progress) >= DRAIN_PROGRESS_INTERVAL {
+            drain = (probes.drain_state)();
+            last_progress = waited;
+            (probes.progress)(&progress_line(&drain, waited, deadline));
+        }
+        if let DrainState::Reachable {
+            write_holder,
+            holder_seconds,
+        } = &drain
+            && !write_holder.is_empty()
+        {
+            last_writer = Some((write_holder.clone(), *holder_seconds));
+        }
+        let outcome = classify_stop_outcome(false, &drain, waited, deadline);
+        if outcome != StopOutcome::KeepWaiting {
+            break outcome;
+        }
+        (probes.sleep)(DRAIN_POLL_INTERVAL);
+    };
 
     // Best-effort regardless of confirmation: a stale plist left behind is
     // its own hazard (it would make a later `install_and_start` think an
-    // update needs bootstrapping over a job that never existed), and
-    // removing it does not itself claim the JOB is gone — that claim is the
-    // `anyhow::ensure!` below, which fires independently of this cleanup.
-    let _ = std::fs::remove_file(&plist_path);
+    // update needs bootstrapping over a job that never existed), and removing
+    // it does not itself claim the JOB is gone.
+    (probes.cleanup)();
 
-    anyhow::ensure!(
-        confirmed_absent,
-        "launchd did not confirm {label} stopped within 5s of `bootout` — it may still be \
-         tearing down, or genuinely wedged. Do not treat it as stopped: check with \
-         `launchctl print gui/{uid}/{label}` before retrying."
-    );
-    Ok(())
+    match outcome {
+        StopOutcome::Stopped => Ok(()),
+        other => anyhow::bail!(
+            "{}",
+            render_stop_failure(
+                &other,
+                target,
+                deadline,
+                last_writer.as_ref().map(|(w, s)| (w.as_str(), *s))
+            )
+        ),
+    }
 }
 
-/// Bounded poll for `is_running(instance_id)` to report the job truly gone.
-///
-/// Returns `true` once absence is confirmed, `false` if `timeout` elapsed
-/// with the job still reporting present — never blocks past the bound
-/// either way. The caller decides what a timeout means; this function only
-/// answers the yes/no question honestly instead of returning early as if it
-/// had.
-fn wait_for_launchd_absence(instance_id: &str, timeout: std::time::Duration) -> bool {
-    wait_for_absence_with_probe(timeout, || !is_running(instance_id))
+/// [`stop_and_uninstall`] with a caller-supplied status probe, so the root
+/// binary can read the in-flight writer through the client crate (which this
+/// crate cannot depend on). `rerun_hint` is the command named in the
+/// "still draining" error.
+pub fn stop_and_uninstall_observed(
+    instance_id: &str,
+    rerun_hint: &str,
+    drain_state: &mut dyn FnMut() -> DrainState,
+) -> Result<()> {
+    let plist_path = lifecycle::launchd_plist_path(instance_id);
+    let label = lifecycle::launchd_label(instance_id);
+    let uid = unsafe { libc::getuid() };
+    let launchctl_target = format!("gui/{uid}/{label}");
+    let target = StopTarget {
+        label,
+        launchctl_target: launchctl_target.clone(),
+        rerun_hint: rerun_hint.to_string(),
+    };
+
+    // nw-417. `bootout`'s subprocess exiting only means launchd ACCEPTED the
+    // teardown request, not that the job is gone (an immediate `launchctl
+    // print` returns exit 0, `state = SIGTERMed`). The wait below, in the
+    // product, means every caller observes a genuinely absent job.
+    let mut bootout = || {
+        let _ = Command::new("launchctl")
+            .args(["bootout", &launchctl_target])
+            .output();
+    };
+    let mut is_present = || is_running(instance_id);
+    let origin = std::time::Instant::now();
+    let mut now = move || origin.elapsed();
+    let mut sleep = |d: std::time::Duration| std::thread::sleep(d);
+    let mut progress = |line: &str| eprintln!("{line}");
+    let mut cleanup = || {
+        let _ = std::fs::remove_file(&plist_path);
+    };
+    stop_and_uninstall_with(
+        &target,
+        LAUNCHD_DRAIN_WAIT,
+        &mut StopProbes {
+            bootout: &mut bootout,
+            is_present: &mut is_present,
+            drain_state,
+            now: &mut now,
+            sleep: &mut sleep,
+            progress: &mut progress,
+            cleanup: &mut cleanup,
+        },
+    )
 }
 
-/// The bounded-poll core of [`wait_for_launchd_absence`], parameterized over
-/// the presence probe so a test can drive the TIMEOUT path deterministically.
+/// Wall-clock bounded poll over an injected presence probe (nw-417). Superseded
+/// in the product by [`stop_and_uninstall_with`]; kept for its tests.
 ///
 /// A real launchd job wedged for the whole bound is not something a test can
 /// safely manufacture — this repo's own shared launchd domain holds ~15-20
@@ -830,6 +1082,7 @@ fn wait_for_launchd_absence(instance_id: &str, timeout: std::time::Duration) -> 
 /// is the wrong kind of risk for a unit test. A fake probe closure exercises
 /// the identical bounded-loop logic (poll, check deadline, sleep) with zero
 /// real launchd interaction and zero timing flakiness.
+#[cfg(test)]
 fn wait_for_absence_with_probe(
     timeout: std::time::Duration,
     mut probe: impl FnMut() -> bool,
@@ -967,6 +1220,200 @@ mod tests {
         });
         assert!(result);
         assert_eq!(calls.get(), 3);
+    }
+
+    // ── nw-659: bounded drain wait and honest classification ──────────────
+
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    fn draining(writer: &str, seconds: i64) -> DrainState {
+        DrainState::Reachable {
+            write_holder: writer.to_string(),
+            holder_seconds: seconds,
+        }
+    }
+
+    #[test]
+    fn classify_stop_outcome_covers_every_arm() {
+        let deadline = Duration::from_secs(60);
+        let past = Duration::from_secs(60);
+        let within = Duration::from_secs(7);
+        // Confirmed absence wins over everything else.
+        assert_eq!(
+            classify_stop_outcome(true, &DrainState::Unreachable, past, deadline),
+            StopOutcome::Stopped
+        );
+        // Present inside the bound: keep waiting, whatever the daemon says.
+        assert_eq!(
+            classify_stop_outcome(false, &DrainState::Unreachable, within, deadline),
+            StopOutcome::KeepWaiting
+        );
+        assert_eq!(
+            classify_stop_outcome(false, &draining("index_repo", 40), within, deadline),
+            StopOutcome::KeepWaiting
+        );
+        // Past the bound and still answering: draining, naming the writer.
+        assert_eq!(
+            classify_stop_outcome(false, &draining("index_repo", 40), past, deadline),
+            StopOutcome::Draining {
+                writer: "index_repo".to_string(),
+                seconds: 40
+            }
+        );
+        // Reachable with no write holder is busy-but-unconfirmed, not wedged.
+        assert_eq!(
+            classify_stop_outcome(false, &draining("", 0), past, deadline),
+            StopOutcome::Draining {
+                writer: String::new(),
+                seconds: 0
+            }
+        );
+        // Past the bound and silent: the only wedged arm.
+        assert_eq!(
+            classify_stop_outcome(false, &DrainState::Unreachable, past, deadline),
+            StopOutcome::UnreachableNotAbsent
+        );
+    }
+
+    /// Scripted probes over a fake clock: `present_until` is when launchd
+    /// stops reporting the job, `drain` is what the status probe answers.
+    struct Fake {
+        clock: Cell<Duration>,
+        present_until: Option<Duration>,
+        drain: DrainState,
+        lines: RefCell<Vec<String>>,
+        booted_out: Cell<bool>,
+        cleaned: Cell<bool>,
+    }
+
+    impl Fake {
+        fn new(present_until: Option<Duration>, drain: DrainState) -> Self {
+            Self {
+                clock: Cell::new(Duration::ZERO),
+                present_until,
+                drain,
+                lines: RefCell::new(Vec::new()),
+                booted_out: Cell::new(false),
+                cleaned: Cell::new(false),
+            }
+        }
+
+        fn run(&self) -> Result<()> {
+            let target = StopTarget {
+                label: "io.example.nw.test".to_string(),
+                launchctl_target: "gui/501/io.example.nw.test".to_string(),
+                rerun_hint: "nestweaver daemon --db <db> stop".to_string(),
+            };
+            let mut bootout = || self.booted_out.set(true);
+            let mut is_present = || match self.present_until {
+                Some(until) => self.clock.get() < until,
+                None => true,
+            };
+            let mut drain_state = || self.drain.clone();
+            let mut now = || self.clock.get();
+            let mut sleep = |d: Duration| self.clock.set(self.clock.get() + d);
+            let mut progress = |line: &str| self.lines.borrow_mut().push(line.to_string());
+            let mut cleanup = || self.cleaned.set(true);
+            stop_and_uninstall_with(
+                &target,
+                LAUNCHD_DRAIN_WAIT,
+                &mut StopProbes {
+                    bootout: &mut bootout,
+                    is_present: &mut is_present,
+                    drain_state: &mut drain_state,
+                    now: &mut now,
+                    sleep: &mut sleep,
+                    progress: &mut progress,
+                    cleanup: &mut cleanup,
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn drain_bound_is_sixty_seconds() {
+        assert_eq!(LAUNCHD_DRAIN_WAIT, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_seven_second_drain_is_waited_out_not_reported_as_wedged() {
+        let fake = Fake::new(Some(Duration::from_secs(7)), draining("index_repo", 30));
+        fake.run().expect("absence at 7s is success");
+        assert!(fake.booted_out.get());
+        assert!(fake.cleaned.get());
+        let lines = fake.lines.borrow().join("\n");
+        assert!(lines.contains("index_repo"), "{lines}");
+    }
+
+    #[test]
+    fn idle_stop_prints_no_progress() {
+        let fake = Fake::new(Some(Duration::from_secs(1)), draining("", 0));
+        fake.run().expect("idle stop succeeds");
+        assert!(fake.lines.borrow().is_empty(), "{:?}", fake.lines.borrow());
+    }
+
+    #[test]
+    fn never_absent_with_a_writer_says_draining_never_wedged() {
+        let fake = Fake::new(None, draining("index_repo", 75));
+        let err = fake
+            .run()
+            .expect_err("never absent is an error")
+            .to_string();
+        assert!(err.contains("still draining"), "{err}");
+        assert!(err.contains("`index_repo`") && err.contains("75s"), "{err}");
+        assert!(err.contains("nestweaver daemon --db <db> stop"), "{err}");
+        assert!(!err.to_lowercase().contains("wedged"), "{err}");
+        assert!(
+            !err.contains("--force") && !err.to_lowercase().contains("kill"),
+            "{err}"
+        );
+        assert!(
+            fake.cleaned.get(),
+            "plist cleanup is best-effort and still runs"
+        );
+        assert!(fake.clock.get() >= LAUNCHD_DRAIN_WAIT);
+    }
+
+    #[test]
+    fn never_absent_and_reachable_without_a_writer_is_unconfirmed_not_wedged() {
+        let fake = Fake::new(None, draining("", 0));
+        let err = fake
+            .run()
+            .expect_err("never absent is an error")
+            .to_string();
+        assert!(err.contains("still draining"), "{err}");
+        assert!(err.contains("no write holder"), "{err}");
+        assert!(!err.to_lowercase().contains("wedged"), "{err}");
+    }
+
+    #[test]
+    fn never_absent_and_silent_is_the_only_wedged_report() {
+        let fake = Fake::new(None, DrainState::Unreachable);
+        let err = fake
+            .run()
+            .expect_err("never absent is an error")
+            .to_string();
+        assert!(err.contains("wedged"), "{err}");
+        assert!(err.contains("did not answer status"), "{err}");
+        assert!(
+            err.contains("launchctl print gui/501/io.example.nw.test"),
+            "{err}"
+        );
+        assert!(!err.contains("still draining"), "{err}");
+    }
+
+    #[test]
+    fn progress_lines_arrive_about_every_five_seconds() {
+        let fake = Fake::new(Some(Duration::from_secs(23)), draining("embed", 9));
+        fake.run().expect("absent at 23s");
+        let count = fake
+            .lines
+            .borrow()
+            .iter()
+            .filter(|l| l.contains("embed"))
+            .count();
+        assert!((3..=5).contains(&count), "{:?}", fake.lines.borrow());
     }
 
     /// nw-729. The decision to attach, refuse, or reinstall is a pure function

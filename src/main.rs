@@ -15142,6 +15142,34 @@ fn process_argv(_pid: i32) -> Option<Vec<String>> {
     None
 }
 
+/// nw-659. Ask the daemon for its in-flight writer through the status RPC,
+/// with a short bound. Any failure to get an answer is `Unreachable`, which
+/// proves uncertainty, not a wedge. `fn run` is synchronous, so a private
+/// runtime is safe here.
+#[cfg(target_os = "macos")]
+fn launchd_drain_state(db_path: &std::path::Path) -> nestweaver_daemon::launchd::DrainState {
+    use nestweaver_daemon::launchd::DrainState;
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return DrainState::Unreachable;
+    };
+    let answer = rt.block_on(tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        async {
+            match nestweaver_client::DaemonClient::connect_existing(db_path).await {
+                Ok(mut client) => client.brain_runtime_status().await,
+                Err(error) => Err(error),
+            }
+        },
+    ));
+    match answer {
+        Ok(Ok(status)) => DrainState::Reachable {
+            write_holder: status.write_holder,
+            holder_seconds: status.write_holder_seconds,
+        },
+        _ => DrainState::Unreachable,
+    }
+}
+
 /// Return the argv of `pid` when it is verifiably a nestweaver daemon serving
 /// `db_path`, else `None`. A stale pidfile PID may have been recycled by an
 /// unrelated process — callers must NOT signal the PID when this returns
@@ -29052,20 +29080,22 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             // overlaying a second registration on a job that
                             // may still be alive.
                             if agent_plan == LaunchAgentPlan::Install {
-                                nestweaver_daemon::launchd::stop_and_uninstall(&instance_id)
-                                    .with_context(|| {
-                                        format!(
-                                            "cannot install a new launchd agent for {} while the \
+                                nestweaver_daemon::launchd::stop_and_uninstall_observed(
+                                    &instance_id,
+                                    &format!("nestweaver daemon --db {} stop", db_path.display()),
+                                    &mut || launchd_drain_state(&db_path),
+                                )
+                                .with_context(|| {
+                                    format!(
+                                        "cannot install a new launchd agent for {} while the \
                                          previous registration has not confirmed it stopped — \
                                          verify with `launchctl print gui/{}/{}`, then retry \
                                          `daemon start`",
-                                            db_path.display(),
-                                            unsafe { libc::getuid() },
-                                            nestweaver_daemon::lifecycle::launchd_label(
-                                                &instance_id
-                                            ),
-                                        )
-                                    })?;
+                                        db_path.display(),
+                                        unsafe { libc::getuid() },
+                                        nestweaver_daemon::lifecycle::launchd_label(&instance_id),
+                                    )
+                                })?;
                             }
 
                             // nw-359 leg (1). Nothing above this point proved
@@ -29752,7 +29782,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     #[cfg(target_os = "macos")]
                     let launchd_stopped = if nestweaver_daemon::launchd::is_running(&instance_id) {
                         eprintln!("Stopping daemon via launchd...");
-                        nestweaver_daemon::launchd::stop_and_uninstall(&instance_id)?;
+                        nestweaver_daemon::launchd::stop_and_uninstall_observed(
+                            &instance_id,
+                            &format!("nestweaver daemon --db {} stop", db_path.display()),
+                            &mut || launchd_drain_state(&db_path),
+                        )?;
                         true
                     } else {
                         false
