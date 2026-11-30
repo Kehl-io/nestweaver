@@ -5309,7 +5309,6 @@ impl DaemonService {
 
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
-            nestweaver_mcp::tools::set_replica_read_only(state.read_only);
             nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
             nestweaver_mcp::tools::set_server_mode(state.server_mode);
 
@@ -5571,7 +5570,6 @@ impl DaemonService {
             crash_if_test_seam_names(&tool_name);
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
-            nestweaver_mcp::tools::set_replica_read_only(state.read_only);
             nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
             nestweaver_mcp::tools::set_server_mode(state.server_mode);
 
@@ -8906,6 +8904,14 @@ impl NestWeaverDaemon for DaemonService {
         }
         let req = request.into_inner();
         let state = self.state.clone();
+        // A replica cannot index: a code watcher against its read-only backing
+        // store could only fail every batch (nw-888). Serving the UI itself
+        // stays allowed.
+        if state.read_only && req.watch {
+            return Err(Status::failed_precondition(
+                "this daemon serves a read-only snapshot replica; ServeUi watch is not available",
+            ));
+        }
         let requested_watch = if req.watch && !req.watch_repo_path.is_empty() {
             let repo_path =
                 PathBuf::from(&req.watch_repo_path)
@@ -9139,7 +9145,12 @@ impl NestWeaverDaemon for DaemonService {
         .flatten();
         let manifest_runtime = Arc::clone(&state.manifest_recovery);
         let mut web_router = nestweaver_web::create_router(app_state);
-        if let Some(admin_state) = state.admin_state.get() {
+        // A replica mounts no admin router. `admin_state` is only ever set on a
+        // writable daemon, and this nested router sits outside the UI write
+        // gate, so the condition is repeated here as hardening (nw-888).
+        if !state.read_only
+            && let Some(admin_state) = state.admin_state.get()
+        {
             let device_router = nestweaver_web::create_device_flow_router(admin_state.clone());
             web_router = web_router.nest("/auth", device_router);
             let admin_router = nestweaver_web::create_admin_router(admin_state.clone());
@@ -29828,6 +29839,133 @@ repos = ["alpha"]
                 .all(|task| task.id != watcher_id),
             "StopUI must await and remove its retained watcher task"
         );
+    }
+
+    /// nw-888: a daemon state over an indexed on-disk store, either a
+    /// read-only snapshot replica (read-only handle, `read_only = true`) or
+    /// the writable control.
+    fn indexed_state_over(replica: bool) -> (tempfile::TempDir, Arc<DaemonState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("repo");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("main.js"),
+            "function greet(n){return hello(n);}\nfunction hello(n){return n;}\n",
+        )
+        .unwrap();
+        let db_path = dir.path().join("graph.lbug");
+        let repo_url = format!("file://{}", src.display());
+        nestweaver_engine::index_directory(&src, &db_path, "test", &repo_url, "local").unwrap();
+        let store = Arc::new(if replica {
+            GraphStore::open_read_only_without_migration(&db_path).unwrap()
+        } else {
+            GraphStore::open_or_create(&db_path).unwrap()
+        });
+        let mut state = test_state_with_writer();
+        let state_mut = Arc::get_mut(&mut state).expect("sole test-state owner");
+        state_mut.store = store;
+        state_mut.selected_db_path = db_path.clone();
+        state_mut.db_path = db_path;
+        state_mut.read_only = replica;
+        (dir, state)
+    }
+
+    /// nw-888: on a read-only replica `ServeUi` with `watch` is refused, so
+    /// no code watcher is registered; `ServeUi` without `watch` still starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_ui_watch_is_refused_on_a_read_only_replica() {
+        let (_dir, state) = indexed_state_over(true);
+        let service = DaemonService::new(state.clone());
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("seed.rs"), "fn seed() {}\n").unwrap();
+        let mut request = Request::new(ServeUiRequest {
+            port: u32::from(free_port()),
+            open_browser: false,
+            watch: true,
+            watch_repo_path: repo.path().to_string_lossy().into_owned(),
+            watch_instance_id: String::new(),
+        });
+        request.extensions_mut().insert(crate::auth::IsAdmin(true));
+        let error = service.serve_ui(request).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("read-only"), "{error}");
+        assert!(
+            state.watcher_tasks.lock().unwrap().is_empty(),
+            "no watcher may be registered on a replica"
+        );
+        assert!(state.ui_server.lock().unwrap().is_none());
+
+        let ok = service
+            .serve_ui(admin_serve_ui_request(free_port()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ok.ok, "ServeUi without watch stays allowed: {}", ok.message);
+        let mut stop = Request::new(StopUiRequest {});
+        stop.extensions_mut().insert(crate::auth::IsAdmin(true));
+        assert!(service.stop_ui(stop).await.unwrap().into_inner().ok);
+    }
+
+    /// nw-888: `clusters` and `get_summary` through the daemon answer on a
+    /// read-only replica and create no derived sidecar; the writable control
+    /// still persists both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replica_clusters_and_summary_answer_without_creating_sidecars() {
+        let names = |dir: &std::path::Path| -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        for replica in [true, false] {
+            let (dir, state) = indexed_state_over(replica);
+            let service = DaemonService::new(state);
+            let before = names(dir.path());
+            let clusters = service
+                .clusters(Request::new(JsonRequest {
+                    args_json: "{}".to_string(),
+                }))
+                .await
+                .unwrap_or_else(|error| panic!("clusters (replica={replica}): {error}"));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&clusters.into_inner().result_json)
+                    .is_ok()
+            );
+            let summary = service
+                .get_summary(Request::new(JsonRequest {
+                    args_json: r#"{"level":"file"}"#.to_string(),
+                }))
+                .await
+                .unwrap_or_else(|error| panic!("get_summary (replica={replica}): {error}"));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&summary.into_inner().result_json)
+                    .is_ok()
+            );
+            let dispatched = service
+                .dispatch_tool_json(
+                    "get_summary",
+                    serde_json::json!({"level": "file"}),
+                    &tonic::Extensions::new(),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("dispatch get_summary (replica={replica}): {error}")
+                });
+            assert!(dispatched.is_object());
+            let created: Vec<String> = names(dir.path()).difference(&before).cloned().collect();
+            if replica {
+                assert!(created.is_empty(), "a replica created files: {created:?}");
+            } else {
+                assert!(
+                    created.iter().any(|name| name.contains("clusters")),
+                    "control: the clusters sidecar is written: {created:?}"
+                );
+                assert!(
+                    created.iter().any(|name| name.contains("summar")),
+                    "control: the summary sidecar is written: {created:?}"
+                );
+            }
+        }
     }
 
     /// nw-258(a). The daemon writes this sidecar and never reloaded it, so

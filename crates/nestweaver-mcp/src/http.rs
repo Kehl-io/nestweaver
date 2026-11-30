@@ -1383,7 +1383,6 @@ async fn handle_mcp(
             let db_path = state.db_path.clone();
             let instance_cfg = state.instance_cfg.clone();
             let lite = state.lite;
-            let read_only_replica = state.read_only;
             let server_mode = state.server_mode;
             #[cfg(feature = "daemon")]
             let federation = state.federation.clone();
@@ -1533,10 +1532,6 @@ async fn handle_mcp(
                     );
                     tools::set_current_db_path(db_path);
                     tools::set_lite_mode(lite);
-                    // nw-888: a replica's read tools answer without persisting
-                    // their best-effort derived sidecars. Set every dispatch:
-                    // blocking workers are reused.
-                    tools::set_replica_read_only(read_only_replica);
                     tools::set_current_instance_config(instance_cfg);
                     // Match the gRPC handler: server-only code paths (read_symbols
                     // via git, brain_status) key off this thread-local. Without it,

@@ -85,8 +85,8 @@ fn declared_write_routes() -> Vec<(String, Vec<&'static str>)> {
             continue;
         };
         let path = chunk[start + 1..start + 1 + len].to_string();
-        let end = chunk.find("\n        .route(").unwrap_or(chunk.len());
-        let handlers = &chunk[start + 1 + len..end];
+        // Splitting on `.route(` already ends each chunk at the next route.
+        let handlers = &chunk[start + 1 + len..];
         let methods: Vec<&'static str> = [
             ("post(", "POST"),
             ("put(", "PUT"),
@@ -146,6 +146,47 @@ async fn replica_refuses_every_declared_write_route_unless_it_is_a_listed_read()
                 assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
                 assert_eq!(json["error"], "read_only_replica", "{method} {uri}");
             }
+        }
+    }
+}
+
+/// The read-only POST allowlist is pinned exactly: adding an entry means a
+/// route that must be proven to write nothing, so it has to change this list
+/// on purpose and come with its own no-write test.
+#[test]
+fn replica_read_only_post_allowlist_is_pinned_exactly() {
+    assert_eq!(
+        nestweaver_web::REPLICA_READ_ONLY_POST_PATHS,
+        &[
+            "/api/v1/context",
+            "/api/v1/brain/context",
+            "/api/v1/brain/wikilink",
+            "/api/v1/llm/query",
+            "/api/v1/export/svg",
+            "/api/v1/export/png",
+            "/api/v1/export/html",
+            "/api/v1/presentations/{id}/export",
+        ]
+    );
+}
+
+/// Default deny: every write method sent to a path no route declares is still
+/// refused with the coded 403 on a replica, so a route added later cannot
+/// slip through without the allowlist being edited.
+#[tokio::test]
+async fn replica_refuses_every_write_method_on_an_unknown_path() {
+    let (replica, _dir, _db) = app(true);
+    for uri in ["/api/v1/zz-new", "/api/v1/zz-new/x1", "/zz-new"] {
+        for method in ["POST", "PUT", "PATCH", "DELETE", "PROPFIND"] {
+            let (status, json) = send(
+                &replica,
+                method.parse().unwrap(),
+                uri,
+                Some(json!({"name": "x"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(json["error"], "read_only_replica", "{method} {uri}");
         }
     }
 }

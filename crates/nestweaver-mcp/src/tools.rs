@@ -18805,7 +18805,9 @@ fn tool_clusters(
     // MUTATING_TOOLS, so this runs under the daemon's read guard — but it
     // only writes derived cache data to a fixed sidecar path, never graph
     // state, and degrades to warn-only (e.g. on a read-only filesystem).
-    if !is_replica_read_only()
+    // nw-888: a store that is not read-write (a snapshot replica) writes no
+    // derived sidecar; the tool still answers.
+    if store.is_read_write()
         && let Ok(db_path) = current_db_path(store)
         && let Err(e) =
             nestweaver_engine::save_clusters(&db_path, &output, store.graph_generation())
@@ -22180,7 +22182,7 @@ fn tool_get_summary(store: &GraphStore, args: Value) -> Result<Value, anyhow::Er
     // what the generator dropped, so the next reader can say it.
     if !from_cache
         && !explicit_cluster_cap
-        && !is_replica_read_only()
+        && store.is_read_write()
         && let Some(ref db) = db_path
     {
         merge_and_save_summaries(db, store.graph_generation(), level, &summaries, cap_dropped);
@@ -22416,9 +22418,6 @@ thread_local! {
     static TRACK_INTERACTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SERVER_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DIRECT_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // The serving daemon is a read-only snapshot replica: a read tool must not
-    // persist its best-effort derived sidecar (nw-888). Set per dispatch.
-    static REPLICA_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Explicit host attestation that the CURRENT synchronous dispatch runs
     // while the daemon/direct caller still holds its authoritative writer
     // lease. Default-deny is deliberate: an in-process HTTP/MCP route that
@@ -22879,19 +22878,6 @@ pub fn set_lite_mode(lite: bool) {
 
 pub fn set_direct_read_only(direct: bool) {
     DIRECT_READ_ONLY.with(|value| value.set(direct));
-}
-
-/// Mark the current dispatch thread as serving a read-only snapshot replica.
-/// A read tool whose only write is a best-effort derived sidecar (the
-/// clusters partition, the summary cache) skips that write and still answers.
-/// Hosts set this on every dispatch, true or false, because blocking worker
-/// threads are reused.
-pub fn set_replica_read_only(replica: bool) {
-    REPLICA_READ_ONLY.with(|value| value.set(replica));
-}
-
-pub fn is_replica_read_only() -> bool {
-    REPLICA_READ_ONLY.with(|value| value.get())
 }
 
 pub fn is_direct_read_only() -> bool {
@@ -27647,13 +27633,6 @@ mod cache_dispatch_tests {
     /// best-effort derived sidecar must still answer, but must not persist it.
     #[test]
     fn replica_read_tools_answer_without_persisting_their_sidecars() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                set_replica_read_only(false);
-            }
-        }
-        let _reset = Reset;
         let names = |dir: &std::path::Path| -> std::collections::BTreeSet<String> {
             fs::read_dir(dir)
                 .unwrap()
@@ -27664,8 +27643,12 @@ mod cache_dispatch_tests {
             reset_session();
             let (dir, db_path) = index_on_disk();
             set_current_db_path(db_path.clone());
-            let store = GraphStore::open(&db_path).unwrap();
-            set_replica_read_only(replica);
+            let store = if replica {
+                GraphStore::open_read_only(&db_path).unwrap()
+            } else {
+                GraphStore::open(&db_path).unwrap()
+            };
+            assert_eq!(store.is_read_write(), !replica);
             let before = names(dir.path());
             for (tool, args) in [
                 ("clusters", json!({})),
