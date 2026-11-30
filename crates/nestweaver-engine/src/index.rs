@@ -2921,6 +2921,16 @@ pub(crate) const SYMLINK_ROW_PREFIX: &str = "symlink to a ";
 pub(crate) const VAULT_PRUNED_DIR_ROW_PREFIX: &str =
     "directory pruned by vault indexing's default skip-dir policy";
 
+/// Starts of the reasons on rows for paths a configured `[[repos]] exclude`
+/// glob pruned (nw-959: the vault coverage predicate matches them, so the
+/// producer and the predicate share one spelling).
+pub(crate) const CONFIGURED_DIR_EXCLUDE_ROW_PREFIX: &str =
+    "directory pruned before enumeration by a configured";
+pub(crate) const CONFIGURED_FILE_EXCLUDE_PATTERN_ROW_PREFIX: &str =
+    "file pruned during enumeration by the configured";
+pub(crate) const CONFIGURED_FILE_EXCLUDE_ROW_PREFIX: &str =
+    "file pruned during enumeration by a configured";
+
 /// A symlink the walk did not follow. Only a VAULT discloses it, and only
 /// when it could hold a note: a link to a directory, or a Markdown-named link
 /// to a file. A code repo keeps its long-standing silent skip (links there are
@@ -3078,9 +3088,10 @@ pub(crate) fn disclose_pruned_dir(
                 .map_or(".", |(parent, _)| parent)
         )
     } else if pruned.reason == crate::content_reader::CONFIGURED_EXCLUDE_REASON {
-        "directory pruned before enumeration by a configured `[[repos]] exclude` \
-         glob; drop or narrow that pattern to index it"
-            .to_string()
+        format!(
+            "{CONFIGURED_DIR_EXCLUDE_ROW_PREFIX} `[[repos]] exclude` \
+             glob; drop or narrow that pattern to index it"
+        )
     } else if pruned.reason == crate::content_reader::CONFIGURED_FILE_EXCLUDE_REASON {
         // nw-437. Same remedy as the directory case above (drop or narrow the
         // pattern) but named at FILE granularity, and — unlike the directory
@@ -3090,12 +3101,13 @@ pub(crate) fn disclose_pruned_dir(
         // back to the generic wording rather than fail if it is ever absent.
         match pruned.matched_pattern {
             Some(pattern) => format!(
-                "file pruned during enumeration by the configured `[[repos]] exclude` \
+                "{CONFIGURED_FILE_EXCLUDE_PATTERN_ROW_PREFIX} `[[repos]] exclude` \
                  glob `{pattern}`; drop or narrow that pattern to index it"
             ),
-            None => "file pruned during enumeration by a configured `[[repos]] exclude` \
-                      glob; drop or narrow that pattern to index it"
-                .to_string(),
+            None => format!(
+                "{CONFIGURED_FILE_EXCLUDE_ROW_PREFIX} `[[repos]] exclude` \
+                 glob; drop or narrow that pattern to index it"
+            ),
         }
     } else {
         match caller {

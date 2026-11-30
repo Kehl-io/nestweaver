@@ -107,13 +107,16 @@ pub fn skip_excluded_by_request(reason_code: SkipReasonCode, reason: &str) -> bo
 /// Exempt (nothing the operator wanted indexed was lost; the rows are still
 /// listed and counted, as "Excluded by request" or "Not indexed by policy"):
 /// - `Ignored`: a `.brainignore` match, a directory pruned by the default
-///   skip-dir policy, an ignore file the walk could not apply (everything was
-///   read; the rule was dropped), or a configured exclude.
+///   skip-dir policy, or a configured exclude.
 /// - `Unsupported` rows that start with [`crate::index::SYMLINK_ROW_PREFIX`]
 ///   (a symlink the walk does not follow).
 ///
-/// Every other code and every other `Ignored` or `Unsupported` reason (for
-/// example a git-tracked file dropped by `.gitignore`) degrades coverage:
+/// Every other code and every other `Ignored` or `Unsupported` reason degrades
+/// coverage. That includes the "ignore file could not be applied" row
+/// ([`crate::index::IGNORE_FILE_ROW_PREFIX`]): its rule was dropped, so paths
+/// it meant to exclude may have been indexed (over-inclusion), which the
+/// operator must hear about. Also a git-tracked file dropped by `.gitignore`,
+/// and:
 /// `Oversized`, `Binary`, `ReadError` (including an unreadable directory),
 /// `ParseError`, `Cancelled`, `Other` (including pending watcher
 /// reconciliation). `markdown_derivation::is_coverage_gap` answers a different
@@ -124,10 +127,9 @@ pub fn skip_degrades_coverage(reason_code: SkipReasonCode, reason: &str) -> bool
         SkipReasonCode::Ignored => {
             !(reason == BRAINIGNORE_SKIP_REASON
                 || reason.starts_with(crate::index::VAULT_PRUNED_DIR_ROW_PREFIX)
-                || reason.starts_with(crate::index::IGNORE_FILE_ROW_PREFIX)
-                || reason.starts_with("directory pruned before enumeration by a configured")
-                || reason.starts_with("file pruned during enumeration by the configured")
-                || reason.starts_with("file pruned during enumeration by a configured"))
+                || reason.starts_with(crate::index::CONFIGURED_DIR_EXCLUDE_ROW_PREFIX)
+                || reason.starts_with(crate::index::CONFIGURED_FILE_EXCLUDE_PATTERN_ROW_PREFIX)
+                || reason.starts_with(crate::index::CONFIGURED_FILE_EXCLUDE_ROW_PREFIX))
         }
         SkipReasonCode::Unsupported => !reason.starts_with(crate::index::SYMLINK_ROW_PREFIX),
         _ => true,
@@ -142,6 +144,14 @@ pub fn vault_coverage_degraded(skipped: &[SkippedFile]) -> bool {
     skipped
         .iter()
         .any(|row| skip_degrades_coverage(row.reason_code, &row.reason))
+}
+
+/// [`skip_degrades_coverage`] for a skip row as it crosses the daemon wire. An
+/// unknown code (a newer or older peer) degrades: coverage is never reported
+/// cleaner than the evidence supports.
+pub fn skip_wire_degrades_coverage(reason_code: &str, reason: &str) -> bool {
+    serde_json::from_value::<SkipReasonCode>(serde_json::Value::String(reason_code.to_string()))
+        .map_or(true, |code| skip_degrades_coverage(code, reason))
 }
 
 /// [`skip_excluded_by_request`] for a skip row as it crosses the daemon wire
@@ -6901,13 +6911,21 @@ mod tests {
             crate::index::SYMLINK_ROW_PREFIX
         );
         let ignore_file = format!(
-            "{}.brainignore` could not be applied",
+            "{}.gitignore` could not be applied",
             crate::index::IGNORE_FILE_ROW_PREFIX
         );
+        let configured = [
+            crate::index::CONFIGURED_DIR_EXCLUDE_ROW_PREFIX,
+            crate::index::CONFIGURED_FILE_EXCLUDE_PATTERN_ROW_PREFIX,
+            crate::index::CONFIGURED_FILE_EXCLUDE_ROW_PREFIX,
+        ]
+        .map(|prefix| format!("{prefix} `[[repos]] exclude` glob"));
+        for reason in &configured {
+            assert!(!skip_degrades_coverage(C::Ignored, reason), "{reason}");
+        }
         let exempt = [
             (C::Ignored, BRAINIGNORE_SKIP_REASON),
             (C::Ignored, pruned.as_str()),
-            (C::Ignored, ignore_file.as_str()),
             (C::Unsupported, symlink.as_str()),
         ];
         for (code, reason) in exempt {
@@ -6915,6 +6933,7 @@ mod tests {
         }
         let degrading = [
             (C::Ignored, "tracked by git but dropped by the indexer"),
+            (C::Ignored, ignore_file.as_str()),
             (C::Unsupported, "unsupported file type"),
             (C::Oversized, "too large"),
             (C::Binary, "binary"),
@@ -6930,6 +6949,15 @@ mod tests {
             assert!(skip_degrades_coverage(code, reason), "{code:?} {reason}");
         }
         assert!(!vault_coverage_degraded(&[]));
+        assert!(vault_coverage_degraded(&[SkippedFile::new(
+            ".gitignore",
+            C::Ignored,
+            ignore_file.clone()
+        )]));
+        // The wire form agrees, and an unknown code degrades.
+        assert!(!skip_wire_degrades_coverage("unsupported", &symlink));
+        assert!(skip_wire_degrades_coverage("ignored", &ignore_file));
+        assert!(skip_wire_degrades_coverage("not-a-code", &symlink));
     }
 
     use super::*;
@@ -10402,6 +10430,39 @@ sub b body
             mixed.contains("Coverage DEGRADED: 1 note file(s) skipped.")
                 && mixed.contains("Not indexed by policy: 2 path(s)."),
             "{mixed}"
+        );
+    }
+
+    #[test]
+    fn ignore_file_not_applied_row_degrades_coverage_and_is_not_policy() {
+        // nw-959 judge ruling 2: an ignore file the walk could not apply means
+        // the paths it meant to exclude may have been indexed, so the row is
+        // a DEGRADED loss and never "Not indexed by policy".
+        let (_dir, root) = make_vault(&[("keep.md", "# Keep\n")]);
+        let db = root.join("scratch.lbug");
+        let mut result = index_markdown_directory_with_ignore_and_deletion_count(
+            &root,
+            &db,
+            "default",
+            "v",
+            &[],
+        )
+        .unwrap();
+        assert!(result.index.skipped.is_empty());
+        result.index.skipped.push(SkippedFile::new(
+            ".gitignore",
+            SkipReasonCode::Ignored,
+            format!(
+                "{}.gitignore` could not be applied (bad glob); the rule it carries is dropped",
+                crate::index::IGNORE_FILE_ROW_PREFIX
+            ),
+        ));
+        assert!(vault_coverage_degraded(&result.index.skipped));
+        let summary = format_markdown_refresh_summary(&result);
+        assert!(
+            summary.contains("Coverage DEGRADED: 1 note file(s) skipped.")
+                && !summary.contains("Not indexed by policy"),
+            "{summary}"
         );
     }
 

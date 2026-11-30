@@ -23788,6 +23788,59 @@ mod daemon_index_progress_tests {
         );
     }
 
+    /// nw-959: a vault whose only skip is a symlinked directory reports
+    /// `coverage_status` `complete` from the engine's own skip rows, with the
+    /// skipped row still listed. The terminal's coverage is computed the way
+    /// the daemon computes it (`vault_coverage_degraded` on the engine rows).
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn brain_add_source_payload_reports_complete_for_a_symlink_only_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("keep.md"), "# Keep\n").unwrap();
+        std::fs::write(root.join("real/inner.md"), "# Inner\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked-dir")).unwrap();
+        let db = dir.path().join("scratch.lbug");
+        let result = nestweaver_engine::index_markdown_directory_with_note_limits(
+            &root,
+            &db,
+            "default",
+            "v",
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(result.skipped.len(), 1, "{:?}", result.skipped);
+        let degraded = nestweaver_engine::index_md::vault_coverage_degraded(&result.skipped);
+        let terminal = IndexProgress {
+            phase: Phase::Done as i32,
+            coverage_status: if degraded {
+                nestweaver_proto::CoverageStatus::Degraded as i32
+            } else {
+                nestweaver_proto::CoverageStatus::Complete as i32
+            },
+            skipped_count: result.skipped.len() as u64,
+            skipped_files: result
+                .skipped
+                .iter()
+                .map(|file| nestweaver_proto::IndexSkipDetail {
+                    path: file.path.clone(),
+                    reason_code: "unsupported".to_string(),
+                    detail: file.reason.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let payload = vault_add_source_payload("/v", "done".to_string(), Some(&terminal));
+        assert_eq!(payload["coverage_status"], serde_json::json!("complete"));
+        assert_eq!(payload["skipped_count"], serde_json::json!(1));
+        assert_eq!(
+            payload["skipped_files"][0]["path"],
+            serde_json::json!("linked-dir")
+        );
+    }
+
     #[tokio::test]
     async fn repo_and_vault_accept_only_a_done_terminated_stream() {
         for source in [DaemonIndexSource::Repo, DaemonIndexSource::Vault] {

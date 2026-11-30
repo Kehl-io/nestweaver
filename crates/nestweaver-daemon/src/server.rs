@@ -21291,6 +21291,37 @@ repos = ["alpha"]
         vault_derivation::admit_tool(&state, "backlinks").unwrap();
     }
 
+    /// nw-959: a symlink-only vault and a default-prune-only vault stream a
+    /// terminal `Complete` coverage with their rows still listed; an
+    /// oversized-looking real loss is covered by the engine tests.
+    #[tokio::test]
+    async fn index_vault_reports_complete_coverage_for_symlink_and_pruned_dir_skips() {
+        let state = test_state_with_writer();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("A.md"), "# A\n").unwrap();
+        std::fs::write(root.join("real/inner.md"), "# Inner\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked-dir")).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("node_modules/pkg.md"), "# Pkg\n").unwrap();
+
+        let progress = index_vault_via_rpc(&state, &root).await;
+        let last = progress.last().expect("IndexVault streamed progress");
+        assert_eq!(last.phase, Phase::Done as i32, "{}", last.message);
+        assert_eq!(last.skipped_count, 2, "{last:?}");
+        assert_eq!(
+            last.coverage_status,
+            CoverageStatus::Complete as i32,
+            "{last:?}"
+        );
+        let paths: Vec<&str> = last.skipped_files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            paths.contains(&"linked-dir") && paths.contains(&"node_modules"),
+            "{paths:?}"
+        );
+    }
+
     #[tokio::test]
     async fn snapshot_derivation_round_trip_admits_only_verified_immutable_rpc_reads() {
         use nestweaver_engine::snapshot::{Manifest, Stamp};

@@ -3385,6 +3385,11 @@ pub(crate) struct RefreshSkipRow {
     observed_bytes: Option<u64>,
     limit_bytes: Option<u64>,
     excluded_by_request: bool,
+    /// nw-959: whether this row is a coverage loss, from the engine's one
+    /// predicate (`skip_degrades_coverage`). Drives `coverage_status` and
+    /// `--fail-on-skip`, so this route cannot disagree with the summary, MCP
+    /// and daemon.
+    degrades_coverage: bool,
 }
 
 impl RefreshSkipRow {
@@ -3396,6 +3401,12 @@ impl RefreshSkipRow {
             observed_bytes: row.observed_bytes,
             limit_bytes: row.limit_bytes,
             excluded_by_request: nestweaver_engine::index_md::skip_wire_excluded_by_request(
+                &row.reason_code,
+                &row.detail,
+            ),
+            // The wire row carries the code and the reason, so the flag is
+            // computed here from them; a missing or unknown code degrades.
+            degrades_coverage: nestweaver_engine::index_md::skip_wire_degrades_coverage(
                 &row.reason_code,
                 &row.detail,
             ),
@@ -3413,6 +3424,10 @@ impl RefreshSkipRow {
             observed_bytes: row.observed_bytes,
             limit_bytes: row.limit_bytes,
             excluded_by_request: nestweaver_engine::index_md::skip_excluded_by_request(
+                row.reason_code,
+                &row.reason,
+            ),
+            degrades_coverage: nestweaver_engine::index_md::skip_degrades_coverage(
                 row.reason_code,
                 &row.reason,
             ),
@@ -3781,8 +3796,10 @@ mod stale_check_tests {
 /// code (nw-196). The text summary is printed by each route as before.
 ///
 /// `--fail-on-skip` mirrors `index --fail-on-skip` (exit 1), except that a row
-/// excluded by request (`.brainignore`) never fails the run: the same shared
-/// predicate that fills `excluded_by_request` decides it.
+/// that is not a coverage loss (`.brainignore`, symlink, default-pruned
+/// directory, configured exclude) never fails the run: the engine's
+/// `skip_degrades_coverage` predicate decides it (nw-959), the same one the
+/// summary, MCP and daemon use. `excluded_by_request` keeps its own meaning.
 pub(crate) fn finish_vault_refresh(
     json: bool,
     fail_on_skip: bool,
@@ -3792,10 +3809,8 @@ pub(crate) fn finish_vault_refresh(
     skipped: &[RefreshSkipRow],
     frontmatter_unparsed: &[RefreshSkipRow],
 ) -> anyhow::Result<(i32, Option<String>)> {
-    let unrequested = skipped
-        .iter()
-        .filter(|row| !row.excluded_by_request)
-        .count();
+    let unrequested = skipped.iter().filter(|row| row.degrades_coverage).count();
+    let excluded_by_request = skipped.iter().filter(|row| row.excluded_by_request).count();
     if json {
         println!(
             "{}",
@@ -3804,7 +3819,7 @@ pub(crate) fn finish_vault_refresh(
                 "mode": if incremental { "since" } else { "full" },
                 "coverage_status": if unrequested > 0 { "degraded" } else { "complete" },
                 "skipped_count": skipped.len(),
-                "excluded_by_request_count": skipped.len() - unrequested,
+                "excluded_by_request_count": excluded_by_request,
                 "skipped_files": skipped.iter().map(|row| row.to_json(true)).collect::<Vec<_>>(),
                 "frontmatter_unparsed": frontmatter_unparsed
                     .iter()
@@ -3822,6 +3837,89 @@ pub(crate) fn finish_vault_refresh(
         },
         None,
     ))
+}
+
+#[cfg(test)]
+mod refresh_coverage_tests {
+    use super::{EXIT_ERROR, EXIT_SUCCESS, RefreshSkipRow, finish_vault_refresh};
+    use nestweaver_engine::index_md::{SkipReasonCode, SkippedFile};
+
+    fn engine_row(code: SkipReasonCode, reason: &str) -> RefreshSkipRow {
+        RefreshSkipRow::from_engine(&SkippedFile::new("p", code, reason))
+    }
+
+    fn wire_row(code: &str, detail: &str) -> RefreshSkipRow {
+        RefreshSkipRow::from_wire(&nestweaver_proto::IndexSkipDetail {
+            path: "p".to_string(),
+            reason_code: code.to_string(),
+            detail: detail.to_string(),
+            ..Default::default()
+        })
+    }
+
+    /// `(json status line is not printed here)`: the exit code and the row
+    /// flags are what `coverage_status` and `--fail-on-skip` derive from.
+    fn exit_for(rows: &[RefreshSkipRow]) -> (i32, bool) {
+        let degraded = rows.iter().any(|row| row.degrades_coverage);
+        let (code, _) = finish_vault_refresh(false, true, "v", false, "m", rows, &[]).unwrap();
+        (code, degraded)
+    }
+
+    const SYMLINK: &str =
+        "symlink to a directory is not followed, so nothing through it is indexed";
+    const IGNORE_FILE: &str = "ignore file `.gitignore` could not be applied (bad glob)";
+
+    #[test]
+    fn symlink_only_skips_are_complete_and_pass_fail_on_skip() {
+        for rows in [
+            vec![engine_row(SkipReasonCode::Unsupported, SYMLINK)],
+            vec![wire_row("unsupported", SYMLINK)],
+        ] {
+            assert_eq!(exit_for(&rows), (EXIT_SUCCESS, false));
+            assert!(!rows[0].excluded_by_request);
+        }
+    }
+
+    #[test]
+    fn oversized_row_degrades_and_fails_on_skip() {
+        for rows in [
+            vec![
+                engine_row(SkipReasonCode::Unsupported, SYMLINK),
+                engine_row(SkipReasonCode::Oversized, "too large"),
+            ],
+            vec![wire_row("oversized", "too large")],
+        ] {
+            assert_eq!(exit_for(&rows), (EXIT_ERROR, true));
+        }
+    }
+
+    #[test]
+    fn ignore_file_not_applied_row_degrades() {
+        for row in [
+            engine_row(SkipReasonCode::Ignored, IGNORE_FILE),
+            wire_row("ignored", IGNORE_FILE),
+        ] {
+            assert_eq!(exit_for(&[row]), (EXIT_ERROR, true));
+        }
+    }
+
+    #[test]
+    fn wire_row_with_a_missing_or_unknown_code_degrades() {
+        // An older or newer peer's row never reads cleaner than it is.
+        for code in ["", "not-a-code"] {
+            assert_eq!(exit_for(&[wire_row(code, SYMLINK)]), (EXIT_ERROR, true));
+        }
+    }
+
+    #[test]
+    fn brainignore_row_keeps_excluded_by_request_and_stays_complete() {
+        let row = engine_row(
+            SkipReasonCode::Ignored,
+            nestweaver_engine::index_md::BRAINIGNORE_SKIP_REASON,
+        );
+        assert!(row.excluded_by_request);
+        assert_eq!(exit_for(&[row]), (EXIT_SUCCESS, false));
+    }
 }
 
 /// 12.1.1 review: the daemon's manifest-recovery state (D3) and its last
