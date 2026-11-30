@@ -2392,7 +2392,7 @@ pub fn daemon_gc_roots() -> DaemonGcRoots {
 }
 
 /// Outcome of a [`gc_orphaned_daemon_dirs`] pass.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DaemonGcReport {
     /// Instance directories deleted (database gone or under a temp dir), as
     /// (root, instance) pairs — an instance reclaimed from two roots appears
@@ -3220,16 +3220,224 @@ fn gc_orphaned_daemon_dirs_in(roots: &DaemonGcRoots) -> std::io::Result<DaemonGc
     gc_orphaned_daemon_dirs_filtered(roots, None)
 }
 
-fn gc_orphaned_daemon_dirs_filtered(
+/// What the sweep decided for one instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonGcDisposition {
+    /// Every directory of the instance would be deleted.
+    Remove,
+    /// The database is still present; nothing is touched.
+    Keep,
+    /// Something still owns the instance; nothing is touched.
+    Spare,
+    /// No metadata file or log names a database; nothing is touched.
+    Unidentified,
+}
+
+impl DaemonGcDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::Keep => "keep",
+            Self::Spare => "spare",
+            Self::Unidentified => "unidentified",
+        }
+    }
+}
+
+/// One instance in a [`DaemonGcPlan`].
+#[derive(Debug, Clone)]
+pub struct DaemonGcItem {
+    pub instance: String,
+    pub disposition: DaemonGcDisposition,
+    /// The sentence the dry run prints for this instance.
+    pub reason: String,
+    /// Every directory the instance occupies, in deletion order (the runtime
+    /// directory last).
+    pub locations: Vec<(GcRoot, PathBuf)>,
+    /// The database the instance was identified with, when it was.
+    pub db_path: Option<PathBuf>,
+    /// Bytes under `locations` when the plan was made.
+    pub bytes: u64,
+    runtime: PathBuf,
+    ownership: Option<StateDirOwnership>,
+}
+
+/// What a `daemon gc` directory sweep would do, decided without doing any of
+/// it. [`apply_daemon_gc_plan`] executes it; `daemon gc --dry-run` only prints
+/// it, so the preview cannot decide differently from the real run.
+///
+/// Planning reads and probes only: it never takes the spawn handshake lock
+/// (which creates the runtime directory and `daemon.spawnlock`), so it creates
+/// nothing. The one fact it cannot see is a spawn handshake that is active, or
+/// starts, before the sweep runs; apply re-checks that, and ownership, for
+/// every instance it is about to delete. That is the only way a real run may
+/// differ from the plan.
+#[derive(Debug, Clone, Default)]
+pub struct DaemonGcPlan {
+    pub items: Vec<DaemonGcItem>,
+    /// The socket-fallback root was skipped because it is not a real directory
+    /// owned by this user.
+    pub socket_fallback_root_untrusted: bool,
+}
+
+/// The one decision function for an identified instance, used for the plan and
+/// again by apply immediately before deleting. Metadata only ever identified
+/// the database; it never reaches here as a reason.
+fn decide_identified_instance(
+    db_path: &Path,
+    ownership: StateDirOwnership,
+) -> (DaemonGcDisposition, String) {
+    if ownership.is_owned() {
+        let mut facts = Vec::new();
+        match ownership.database {
+            DbWriteLock::Held { pid: Some(pid) } => {
+                facts.push(format!("database write lock held by PID {pid}"))
+            }
+            DbWriteLock::Held { pid: None } => facts.push("database write lock held".to_string()),
+            DbWriteLock::Unknown => {
+                facts.push("database lock state unreadable (spared conservatively)".to_string())
+            }
+            DbWriteLock::Free => {}
+        }
+        if ownership.pidfile_lock_held {
+            facts.push("pidfile lock held".to_string());
+        }
+        if !database_present(db_path) {
+            facts.push("daemon alive but its database is gone".to_string());
+        }
+        return (DaemonGcDisposition::Spare, facts.join("; "));
+    }
+    if is_recorded_temp_db_path(db_path) {
+        return (
+            DaemonGcDisposition::Remove,
+            "database is under a temp directory and nothing holds the instance".to_string(),
+        );
+    }
+    if database_present(db_path) {
+        return (
+            DaemonGcDisposition::Keep,
+            "database still present".to_string(),
+        );
+    }
+    (
+        DaemonGcDisposition::Remove,
+        "database is gone and nothing holds the instance".to_string(),
+    )
+}
+
+/// Record the facts behind a spared instance, one list per fact.
+fn record_daemon_gc_spare(
+    report: &mut DaemonGcReport,
+    name: &str,
+    db_path: &Path,
+    ownership: StateDirOwnership,
+) {
+    // Record every fact that is true, not just the first one found.
+    match ownership.database {
+        DbWriteLock::Held { pid } => {
+            tracing::info!(
+                instance = name,
+                db = %db_path.display(),
+                holder = ?pid,
+                "sparing an instance whose database is still held"
+            );
+            report
+                .spared_database_write_lock
+                .push((name.to_string(), pid));
+        }
+        DbWriteLock::Unknown => {
+            tracing::info!(
+                instance = name,
+                db = %db_path.display(),
+                "sparing an instance whose database lock state could not be read"
+            );
+            report.spared_database_unreadable.push(name.to_string());
+        }
+        DbWriteLock::Free => {}
+    }
+    if ownership.pidfile_lock_held {
+        report.spared_pidfile_lock.push(name.to_string());
+    }
+    // nw-088 leg (1). A live daemon is being spared exactly as designed — this
+    // sweep never signals a process — but if its database is gone, sparing it
+    // FOREVER with no indication anything is wrong is the defect: gc inspects
+    // launchd agents and directory ownership, never whether `--db` still
+    // exists. Name the gap and the remedy, in addition to (not instead of) the
+    // ownership facts already recorded above.
+    if !database_present(db_path) {
+        tracing::info!(
+            instance = name,
+            db = %db_path.display(),
+            "sparing a live daemon whose database no longer exists — \
+             `daemon stop` can still reclaim it"
+        );
+        report
+            .spared_daemon_database_gone
+            .push((name.to_string(), db_path.to_path_buf()));
+    }
+    report.spared.push(name.to_string());
+}
+
+fn finish_daemon_gc_report(report: &mut DaemonGcReport) {
+    report.removed.sort();
+    report.kept.sort();
+    report.kept.dedup();
+    report.spared.sort();
+    report.spared_database_write_lock.sort();
+    report.spared_database_unreadable.sort();
+    report.spared_pidfile_lock.sort();
+    report.spared_spawnlock.sort();
+    report.spared_daemon_database_gone.sort();
+    report.unidentified.sort();
+}
+
+impl DaemonGcPlan {
+    /// The report a run would produce if nothing changed between planning and
+    /// applying: the same recording code as [`apply_daemon_gc_plan`], with the
+    /// planned removals taken as done.
+    pub fn predicted_report(&self) -> DaemonGcReport {
+        let mut report = DaemonGcReport {
+            socket_fallback_root_untrusted: self.socket_fallback_root_untrusted,
+            ..Default::default()
+        };
+        for item in &self.items {
+            match item.disposition {
+                DaemonGcDisposition::Remove => {
+                    for (root, _) in &item.locations {
+                        report.removed.push((*root, item.instance.clone()));
+                    }
+                    report.reclaimed_bytes += item.bytes;
+                }
+                _ => record_planned_non_removal(&mut report, item),
+            }
+        }
+        finish_daemon_gc_report(&mut report);
+        report
+    }
+}
+
+fn record_planned_non_removal(report: &mut DaemonGcReport, item: &DaemonGcItem) {
+    match (item.disposition, item.ownership, item.db_path.as_deref()) {
+        (DaemonGcDisposition::Spare, Some(ownership), Some(db_path)) => {
+            record_daemon_gc_spare(report, &item.instance, db_path, ownership)
+        }
+        (DaemonGcDisposition::Unidentified, ..) => report.unidentified.push(item.instance.clone()),
+        _ => report.kept.push(item.instance.clone()),
+    }
+}
+
+/// Decide, without changing anything, what a sweep of `roots` would do —
+/// optionally for one database's instance only.
+pub fn plan_orphaned_daemon_dirs(
     roots: &DaemonGcRoots,
     only_db: Option<&Path>,
-) -> std::io::Result<DaemonGcReport> {
+) -> std::io::Result<DaemonGcPlan> {
     let only_instance = only_db.map(instance_id_from_db_path);
-    let mut report = DaemonGcReport::default();
+    let mut plan = DaemonGcPlan::default();
 
-    // Phase 1: gather candidates from every root BEFORE any deletion, keyed
-    // by instance id, so one identification + one ownership test governs all
-    // of an instance's directories at once.
+    // Gather candidates from every root BEFORE deciding anything, keyed by
+    // instance id, so one identification + one ownership test governs all of
+    // an instance's directories at once.
     let mut candidates: std::collections::BTreeMap<String, Vec<(GcRoot, PathBuf)>> =
         Default::default();
     collect_gc_candidates(GcRoot::PersistentState, &roots.state, &mut candidates)?;
@@ -3243,7 +3451,7 @@ fn gc_orphaned_daemon_dirs_filtered(
             unsafe { libc::geteuid() },
             &mut candidates,
         )?;
-        report.socket_fallback_root_untrusted = !trusted;
+        plan.socket_fallback_root_untrusted = !trusted;
     }
     #[cfg(not(unix))]
     collect_gc_candidates(
@@ -3252,108 +3460,118 @@ fn gc_orphaned_daemon_dirs_filtered(
         &mut candidates,
     )?;
 
-    // Phase 2: identify, test ownership, then reap from every root at once.
-    for (name, locations) in candidates {
+    for (name, mut locations) in candidates {
         if let Some(want) = only_instance.as_deref()
             && name != want
         {
             // Scoped `--db` must not touch other instances, even orphans.
             continue;
         }
+        let runtime = roots.pidfile_root().join(&name);
         // The boot line lives in the state root's log directory, wherever the
-        // candidate itself was found — in `daemon.log` for a launchd-started
-        // daemon, or in `daemon.log.<date>` for any other.
+        // candidate itself was found. The metadata file, when valid, answers
+        // first; it identifies an instance and is never a reason to remove or
+        // to spare one.
         let Some(db_path) = db_path_from_log_dir(&roots.state.join(&name)) else {
-            report.unidentified.push(name);
+            plan.items.push(DaemonGcItem {
+                instance: name,
+                disposition: DaemonGcDisposition::Unidentified,
+                reason: "database could not be identified from the metadata file or log"
+                    .to_string(),
+                locations,
+                db_path: None,
+                bytes: 0,
+                runtime,
+                ownership: None,
+            });
             continue;
         };
+        let ownership = state_dir_ownership(&runtime.join("daemon.pid"), &db_path);
+        let (disposition, reason) = decide_identified_instance(&db_path, ownership);
+        locations.sort_by_key(|(_, path)| path == &runtime);
+        let bytes = locations
+            .iter()
+            .map(|(_, path)| directory_size_bytes(path))
+            .sum();
+        plan.items.push(DaemonGcItem {
+            instance: name,
+            disposition,
+            reason,
+            locations,
+            db_path: Some(db_path),
+            bytes,
+            runtime,
+            ownership: Some(ownership),
+        });
+    }
+    Ok(plan)
+}
 
-        let runtime = roots.pidfile_root().join(&name);
+/// [`plan_orphaned_daemon_dirs`] against this process's own roots.
+pub fn plan_daemon_gc(only_db: Option<&Path>) -> std::io::Result<DaemonGcPlan> {
+    plan_orphaned_daemon_dirs(&daemon_gc_roots(), only_db)
+}
+
+/// Execute `plan`. Only instances the plan would remove are touched, and each
+/// is judged again — spawn handshake admission, then ownership — immediately
+/// before its directories are deleted. Everything else is recorded as planned.
+pub fn apply_daemon_gc_plan(plan: &DaemonGcPlan) -> std::io::Result<DaemonGcReport> {
+    let mut report = DaemonGcReport {
+        socket_fallback_root_untrusted: plan.socket_fallback_root_untrusted,
+        ..Default::default()
+    };
+    for item in &plan.items {
+        if item.disposition != DaemonGcDisposition::Remove {
+            record_planned_non_removal(&mut report, item);
+            continue;
+        }
+        let (Some(db_path), name) = (item.db_path.as_deref(), item.instance.as_str()) else {
+            report.kept.push(item.instance.clone());
+            continue;
+        };
+        let runtime = &item.runtime;
         #[cfg(unix)]
-        let _spawn_admission = match gc_spawn_admission(&runtime) {
+        let _spawn_admission = match gc_spawn_admission(runtime) {
             Ok(Some(file)) => file,
             Ok(None) => {
-                report.spared_spawnlock.push(name.clone());
-                report.spared.push(name);
+                report.spared_spawnlock.push(name.to_string());
+                report.spared.push(name.to_string());
                 continue;
             }
             Err(error) => {
                 tracing::warn!(instance = name, %error, "cannot establish GC spawn admission; keeping instance");
-                report.kept.push(name);
+                report.kept.push(name.to_string());
                 continue;
             }
         };
-        let pidfile = roots.pidfile_root().join(&name).join("daemon.pid");
-        let ownership = state_dir_ownership(&pidfile, &db_path);
-        if ownership.is_owned() {
-            // Record every fact that is true, not just the first one found.
-            match ownership.database {
-                DbWriteLock::Held { pid } => {
-                    tracing::info!(
-                        instance = name.as_str(),
-                        db = %db_path.display(),
-                        holder = ?pid,
-                        "sparing an instance whose database is still held"
-                    );
-                    report.spared_database_write_lock.push((name.clone(), pid));
-                }
-                DbWriteLock::Unknown => {
-                    tracing::info!(
-                        instance = name.as_str(),
-                        db = %db_path.display(),
-                        "sparing an instance whose database lock state could not be read"
-                    );
-                    report.spared_database_unreadable.push(name.clone());
-                }
-                DbWriteLock::Free => {}
+        let ownership = state_dir_ownership(&runtime.join("daemon.pid"), db_path);
+        match decide_identified_instance(db_path, ownership).0 {
+            DaemonGcDisposition::Spare => {
+                record_daemon_gc_spare(&mut report, name, db_path, ownership);
+                continue;
             }
-            if ownership.pidfile_lock_held {
-                report.spared_pidfile_lock.push(name.clone());
+            DaemonGcDisposition::Remove => {}
+            _ => {
+                report.kept.push(name.to_string());
+                continue;
             }
-            // nw-088 leg (1). A live daemon is being spared exactly as
-            // designed — this sweep never signals a process — but if its
-            // database is gone, sparing it FOREVER with no indication
-            // anything is wrong is the defect: gc inspects launchd agents
-            // and directory ownership, never whether `--db` still exists.
-            // Name the gap and the remedy, in addition to (not instead of)
-            // the ownership facts already recorded above.
-            if !database_present(&db_path) {
-                tracing::info!(
-                    instance = name.as_str(),
-                    db = %db_path.display(),
-                    "sparing a live daemon whose database no longer exists — \
-                     `daemon stop` can still reclaim it"
-                );
-                report
-                    .spared_daemon_database_gone
-                    .push((name.clone(), db_path.clone()));
-            }
-            report.spared.push(name);
-            continue;
         }
 
-        if !is_recorded_temp_db_path(&db_path) && database_present(&db_path) {
-            report.kept.push(name);
-            continue;
-        }
-
-        let mut locations = locations;
-        locations.sort_by_key(|(_, path)| path == &runtime);
-        let runtime_was_candidate = locations.iter().any(|(_, path)| path == &runtime);
-        for (root_kind, path) in locations {
-            let size = directory_size_bytes(&path);
+        let runtime_was_candidate = item.locations.iter().any(|(_, path)| path == runtime);
+        for (root_kind, path) in &item.locations {
+            let size = directory_size_bytes(path);
             #[cfg(unix)]
             let deletion = if path == runtime {
-                retire_gc_runtime(&path)
+                retire_gc_runtime(path)
             } else {
-                std::fs::remove_dir_all(&path)
+                std::fs::remove_dir_all(path)
             };
             #[cfg(not(unix))]
-            let deletion = std::fs::remove_dir_all(&path);
+            let deletion = std::fs::remove_dir_all(path);
             match deletion {
                 Ok(()) => {
                     report.reclaimed_bytes += size;
-                    report.removed.push((root_kind, name.clone()));
+                    report.removed.push((*root_kind, name.to_string()));
                 }
                 // A directory that vanished under us needs no reporting; anything
                 // else stays visible as still present rather than silently counted.
@@ -3363,28 +3581,27 @@ fn gc_orphaned_daemon_dirs_filtered(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     tracing::warn!(instance = name, path = %path.display(), %error, "GC could not finish directory cleanup");
-                    report.kept.push(name.clone());
+                    report.kept.push(name.to_string());
                 }
             }
         }
         // Admission may have created an otherwise absent runtime directory.
         #[cfg(unix)]
-        if !runtime_was_candidate && retire_gc_runtime(&runtime).is_err() {
-            report.kept.push(name.clone());
+        if !runtime_was_candidate && retire_gc_runtime(runtime).is_err() {
+            report.kept.push(name.to_string());
         }
+        #[cfg(not(unix))]
+        let _ = runtime_was_candidate;
     }
-
-    report.removed.sort();
-    report.kept.sort();
-    report.kept.dedup();
-    report.spared.sort();
-    report.spared_database_write_lock.sort();
-    report.spared_database_unreadable.sort();
-    report.spared_pidfile_lock.sort();
-    report.spared_spawnlock.sort();
-    report.spared_daemon_database_gone.sort();
-    report.unidentified.sort();
+    finish_daemon_gc_report(&mut report);
     Ok(report)
+}
+
+fn gc_orphaned_daemon_dirs_filtered(
+    roots: &DaemonGcRoots,
+    only_db: Option<&Path>,
+) -> std::io::Result<DaemonGcReport> {
+    apply_daemon_gc_plan(&plan_orphaned_daemon_dirs(roots, only_db)?)
 }
 
 /// Launchd service label for the given instance.
@@ -5736,6 +5953,203 @@ mod tests {
                     unknown_dir.display()
                 );
             }
+        });
+    }
+
+    /// Every file (with its bytes) and directory under `roots`, by relative
+    /// path, so a test can prove a sweep preview changed nothing at all —
+    /// including by creating a directory or a lock file.
+    fn snapshot_tree(roots: &[&Path]) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            out: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let key = root.join(path.strip_prefix(root).unwrap());
+                if entry.file_type().unwrap().is_dir() {
+                    out.insert(key, None);
+                    walk(root, &path, out);
+                } else {
+                    out.insert(key, Some(std::fs::read(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::<PathBuf, Option<Vec<u8>>>::new();
+        for root in roots {
+            out.insert(root.to_path_buf(), None);
+            walk(root, root, &mut out);
+        }
+        out
+    }
+
+    /// nw-785. The dry run and the real run share one decision: on one
+    /// fixture holding every disposition, the plan's predicted report equals
+    /// the report of the sweep that then really deletes, item for item — and
+    /// planning leaves the roots byte-identical (no directory, no lock file).
+    #[cfg(unix)]
+    #[test]
+    fn gc_plan_predicts_the_real_sweep_exactly_and_changes_nothing() {
+        use std::os::unix::io::AsRawFd;
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            // Remove: database gone, every root present.
+            seed_state_dir("aaaaaaaa", "/nonexistent-root-98765/brain.lbug");
+            seed_runtime_dir("aaaaaaaa");
+            seed_fallback_dir(fallback.path(), "aaaaaaaa");
+            // Remove: temp database; state directory only, no runtime
+            // directory. A real run's admission would create that directory;
+            // the plan must not.
+            seed_state_dir("bbbbbbbb", "/tmp/ephemeral-54321/test.lbug");
+            // Keep: database present at a non-temp path.
+            let live_db = stable_non_temp_path();
+            seed_state_dir("cccccccc", live_db.to_str().unwrap());
+            seed_runtime_dir("cccccccc");
+            // Unidentified: no boot line.
+            let unknown = log_dir("dddddddd");
+            std::fs::create_dir_all(&unknown).unwrap();
+            std::fs::write(unknown.join("daemon.log"), "rotated away\n").unwrap();
+            seed_runtime_dir("dddddddd");
+            // Spare: a live daemon holds the pidfile lock, database gone.
+            seed_state_dir("eeeeeeee", "/nonexistent-root-24680/brain.lbug");
+            let pidfile = pidfile_path("eeeeeeee");
+            std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
+            std::fs::write(&pidfile, "12345\n").unwrap();
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pidfile)
+                .unwrap();
+            assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+            let roots = scratch_gc_roots(state.path(), runtime.path(), fallback.path());
+            let tree = [state.path(), runtime.path(), fallback.path()];
+            let before = snapshot_tree(&tree);
+
+            let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+            let predicted = plan.predicted_report();
+            assert_eq!(
+                snapshot_tree(&tree),
+                before,
+                "planning must not create, modify or delete anything"
+            );
+            let by_instance = |id: &str| {
+                plan.items
+                    .iter()
+                    .find(|item| item.instance == id)
+                    .unwrap_or_else(|| panic!("{id} missing from plan"))
+            };
+            assert_eq!(
+                by_instance("aaaaaaaa").disposition,
+                DaemonGcDisposition::Remove
+            );
+            assert_eq!(by_instance("aaaaaaaa").locations.len(), 3);
+            assert_eq!(
+                by_instance("bbbbbbbb").disposition,
+                DaemonGcDisposition::Remove
+            );
+            assert_eq!(
+                by_instance("cccccccc").disposition,
+                DaemonGcDisposition::Keep
+            );
+            assert_eq!(
+                by_instance("dddddddd").disposition,
+                DaemonGcDisposition::Unidentified
+            );
+            assert_eq!(
+                by_instance("eeeeeeee").disposition,
+                DaemonGcDisposition::Spare
+            );
+            assert!(
+                by_instance("eeeeeeee").reason.contains("pidfile lock held"),
+                "{}",
+                by_instance("eeeeeeee").reason
+            );
+
+            // The real sweep, from a fresh plan of the same unchanged fixture.
+            let real = gc_orphaned_daemon_dirs_filtered(&roots, None).unwrap();
+            assert_eq!(
+                real, predicted,
+                "the real run must do exactly what the dry run predicted"
+            );
+            assert!(!log_dir("aaaaaaaa").exists());
+            assert!(!log_dir("bbbbbbbb").exists());
+            assert!(
+                !runtime_dir("bbbbbbbb").exists(),
+                "admission debris retired"
+            );
+            assert!(log_dir("cccccccc").exists());
+            assert!(log_dir("dddddddd").exists());
+            assert!(log_dir("eeeeeeee").exists());
+
+            unsafe {
+                libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+            }
+        });
+    }
+
+    /// nw-785. A plan grants no authority to delete: if a daemon takes the
+    /// instance between planning and applying, apply spares it and says why.
+    #[cfg(unix)]
+    #[test]
+    fn gc_apply_spares_an_instance_whose_ownership_changed_after_planning() {
+        use std::os::unix::io::AsRawFd;
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            seed_state_dir("aaaaaaaa", "/nonexistent-root-98765/brain.lbug");
+            let rt = seed_runtime_dir("aaaaaaaa");
+            let roots = scratch_gc_roots(state.path(), runtime.path(), fallback.path());
+            let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+            assert_eq!(plan.items[0].disposition, DaemonGcDisposition::Remove);
+
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(rt.join("daemon.pid"))
+                .unwrap();
+            assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+            let report = apply_daemon_gc_plan(&plan).unwrap();
+            assert!(report.removed.is_empty(), "{report:?}");
+            assert_eq!(report.spared, vec!["aaaaaaaa".to_string()]);
+            assert_eq!(report.spared_pidfile_lock, vec!["aaaaaaaa".to_string()]);
+            assert!(log_dir("aaaaaaaa").exists());
+            assert!(rt.exists());
+            unsafe {
+                libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+            }
+        });
+    }
+
+    /// nw-785. `--db` scope applies to the plan exactly as to the sweep.
+    #[test]
+    fn gc_plan_for_one_db_lists_only_that_instance() {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            let db_a = Path::new("/nonexistent-root-1/a.lbug");
+            let db_b = Path::new("/nonexistent-root-1/b.lbug");
+            let id_a = instance_id_from_db_path(db_a);
+            let id_b = instance_id_from_db_path(db_b);
+            seed_state_dir(&id_a, db_a.to_str().unwrap());
+            seed_state_dir(&id_b, db_b.to_str().unwrap());
+            let roots = scratch_gc_roots(state.path(), runtime.path(), fallback.path());
+            let plan = plan_orphaned_daemon_dirs(&roots, Some(db_a)).unwrap();
+            let listed: Vec<_> = plan
+                .items
+                .iter()
+                .map(|item| item.instance.clone())
+                .collect();
+            assert_eq!(listed, vec![id_a]);
         });
     }
 

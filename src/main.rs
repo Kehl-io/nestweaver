@@ -10167,8 +10167,9 @@ enum DaemonAction {
     /// With `--db`, only that database's records are pruned and legacy
     /// records are left alone. A registry that cannot be swept is a warning.
     Gc {
-        /// Report what the authority-registry sweep would remove, and change
-        /// nothing. Skips the launch-agent and directory sweeps.
+        /// Report what every sweep (launch agents, daemon directories and the
+        /// authority registry) would remove, keep, spare or leave
+        /// unidentified, and change nothing.
         #[arg(long)]
         dry_run: bool,
         /// Sweep this registry directory instead of the account's (scratch
@@ -19034,6 +19035,257 @@ fn no_daemon_allowed() -> bool {
 /// `--track-interactions --no-track-interactions` to whichever came last, so
 /// "both set" is last-wins rather than an error. The explicit-off branch is
 /// still checked first so that ordering can never resolve to on-by-accident.
+/// Append one formatted line to `out`.
+macro_rules! push_line {
+    ($out:expr, $($arg:tt)*) => {{
+        $out.push_str(&format!($($arg)*));
+        $out.push('\n');
+    }};
+}
+
+/// The directory-sweep summary of `daemon gc`, shared by the real run (from
+/// what it did) and `--dry-run` (from what it would do), so the two cannot
+/// word the same facts differently. `dry_run` only changes the verbs.
+fn render_daemon_gc_report(
+    report: &nestweaver_daemon::lifecycle::DaemonGcReport,
+    dry_run: bool,
+) -> String {
+    let mut out = String::new();
+    let count_in = |root: nestweaver_daemon::lifecycle::GcRoot| {
+        report.removed.iter().filter(|(r, _)| *r == root).count()
+    };
+    if report.removed.is_empty() {
+        push_line!(
+            out,
+            "No orphaned daemon directories found ({} kept, {} spared, {} unidentified).",
+            report.kept.len(),
+            report.spared.len(),
+            report.unidentified.len()
+        );
+    } else {
+        push_line!(
+            out,
+            "{} {} orphaned daemon director(ies), reclaiming {} \
+             ({} state, {} runtime, {} socket-fallback); \
+             kept {}, spared {}, {} unidentified.",
+            if dry_run { "Would remove" } else { "Removed" },
+            report.removed.len(),
+            format_bytes(report.reclaimed_bytes),
+            count_in(nestweaver_daemon::lifecycle::GcRoot::PersistentState),
+            count_in(nestweaver_daemon::lifecycle::GcRoot::RuntimeDir),
+            count_in(nestweaver_daemon::lifecycle::GcRoot::SocketFallback),
+            report.kept.len(),
+            report.spared.len(),
+            report.unidentified.len()
+        );
+    }
+    // A squatted fallback root is skipped, never swept — say so
+    // rather than letting "clean" imply it was checked.
+    if report.socket_fallback_root_untrusted {
+        push_line!(
+            out,
+            "  skipped: the /tmp socket fallback root is not a directory owned \
+             by this user (possible squat) — left for its owner or root."
+        );
+    }
+    // Report each proof as its own fact. They are not exclusive
+    // — a healthy daemon holds BOTH its database write lock and
+    // its pidfile flock — so no line may be computed by
+    // subtracting one list from another, and an empty list says
+    // nothing at all rather than printing a zero.
+    if !report.spared_database_write_lock.is_empty() {
+        push_line!(
+            out,
+            "  spared (database write lock held): {}",
+            report.spared_database_write_lock.len()
+        );
+        for (instance, pid) in &report.spared_database_write_lock {
+            match pid {
+                Some(pid) => push_line!(out, "    {instance}: held by PID {pid}"),
+                None => {
+                    push_line!(out, "    {instance}: held, but the kernel named no holder")
+                }
+            }
+        }
+    }
+    if !report.spared_spawnlock.is_empty() {
+        push_line!(
+            out,
+            "  spared (spawn handshake active): {}",
+            report.spared_spawnlock.len()
+        );
+    }
+    if !report.spared_pidfile_lock.is_empty() {
+        push_line!(
+            out,
+            "  spared (pidfile lock held): {}",
+            report.spared_pidfile_lock.len()
+        );
+    }
+    // nw-088 leg (1). These are ALREADY counted in `spared` and, usually,
+    // `spared_pidfile_lock` above — this line adds the one fact those could
+    // not state: the process gc is correctly declining to touch is serving a
+    // database that no longer exists, so sparing it is not "healthy daemon,
+    // leave it alone" but "leaked daemon, and here is how to reclaim it".
+    if !report.spared_daemon_database_gone.is_empty() {
+        push_line!(
+            out,
+            "  spared (daemon alive, but its database is gone): {}",
+            report.spared_daemon_database_gone.len()
+        );
+        for (instance, db_path) in &report.spared_daemon_database_gone {
+            push_line!(
+                out,
+                "    {instance}: {} no longer exists — reclaim with `nestweaver daemon --db {} stop`",
+                db_path.display(),
+                db_path.display()
+            );
+        }
+    }
+    // NOT evidence of ownership — evidence that we could not
+    // tell. Kept on its own line so it can never be read as
+    // "something holds this".
+    if !report.spared_database_unreadable.is_empty() {
+        push_line!(
+            out,
+            "  spared (database lock state unreadable — spared conservatively): {}",
+            report.spared_database_unreadable.len()
+        );
+    }
+    // Surfaced rather than folded into "kept": these are
+    // instances the sweep could not identify, so they will
+    // never be reclaimed until something can name their
+    // database. Silence here would be the same dishonesty this
+    // item exists to fix.
+    if !report.unidentified.is_empty() {
+        push_line!(
+            out,
+            "  left alone (database not identifiable from its metadata file or log): {}",
+            report.unidentified.len()
+        );
+    }
+    out
+}
+
+/// The launch-agent summary of `daemon gc`, shared by the real run and
+/// `--dry-run` for the same reason as [`render_daemon_gc_report`].
+#[cfg(target_os = "macos")]
+fn render_agent_gc_report(report: &nestweaver_daemon::launchd::GcReport, dry_run: bool) -> String {
+    let mut out = String::new();
+    if report.removed.is_empty() {
+        push_line!(
+            out,
+            "No orphaned launch agents found ({} kept, {} spared).",
+            report.kept.len(),
+            report.spared.len()
+        );
+    } else {
+        push_line!(
+            out,
+            "{} {} orphaned launch agent(s); kept {} live, spared {}.",
+            if dry_run { "Would remove" } else { "Removed" },
+            report.removed.len(),
+            report.kept.len(),
+            report.spared.len()
+        );
+        for label in &report.removed {
+            push_line!(
+                out,
+                "  {}: {label}",
+                if dry_run { "would remove" } else { "removed" }
+            );
+        }
+    }
+    // A live daemon still holds the pidfile lock even though its
+    // DB path is currently missing (e.g. an unmounted volume) —
+    // reaping it would kill a healthy daemon, so it was spared.
+    for label in &report.spared {
+        push_line!(out, "  spared (live daemon, DB path missing): {label}");
+    }
+    out
+}
+
+/// One line per launch agent the sweep looked at, with its reason. Dry run
+/// only: the real run reports the same decisions through the summary above.
+#[cfg(target_os = "macos")]
+fn render_agent_gc_items(plan: &nestweaver_daemon::launchd::AgentGcPlan) -> String {
+    use nestweaver_daemon::launchd::GcVerdict;
+    let mut out = String::new();
+    for entry in &plan.entries {
+        let verb = match entry.verdict {
+            GcVerdict::Reap => "would remove",
+            GcVerdict::Keep => "keep",
+            GcVerdict::Spare => "spare",
+        };
+        push_line!(out, "    {verb}: {} ({})", entry.label, entry.reason);
+    }
+    out
+}
+
+/// One line per daemon instance the sweep looked at, with its reason and the
+/// directories involved. Dry run only: the real run reports the same
+/// decisions through [`render_daemon_gc_report`].
+fn render_daemon_gc_items(plan: &nestweaver_daemon::lifecycle::DaemonGcPlan) -> String {
+    use nestweaver_daemon::lifecycle::{DaemonGcDisposition, GcRoot};
+    let mut out = String::new();
+    for item in &plan.items {
+        let verb = match item.disposition {
+            DaemonGcDisposition::Remove => "would remove",
+            DaemonGcDisposition::Keep => "keep",
+            DaemonGcDisposition::Spare => "spare",
+            DaemonGcDisposition::Unidentified => "unidentified",
+        };
+        push_line!(out, "    {verb}: {} ({})", item.instance, item.reason);
+        if item.disposition == DaemonGcDisposition::Remove {
+            for (root, path) in &item.locations {
+                let root = match root {
+                    GcRoot::PersistentState => "state",
+                    GcRoot::RuntimeDir => "runtime",
+                    GcRoot::SocketFallback => "socket-fallback",
+                };
+                push_line!(out, "      {root}: {}", path.display());
+            }
+        }
+    }
+    out
+}
+
+/// Everything `daemon gc --dry-run` prints for the launch-agent and
+/// daemon-directory sweeps. Plans only: nothing is removed, booted out,
+/// created or modified.
+fn render_daemon_gc_dry_run(db: Option<&Path>) -> Result<String, anyhow::Error> {
+    let mut out = String::new();
+    push_line!(
+        out,
+        "Dry run: nothing is removed, booted out, created or modified; \
+         each line below is what a real `daemon gc` would do."
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let plan = nestweaver_daemon::launchd::plan_orphaned_agents_for(db);
+        out.push_str(&render_agent_gc_report(&plan.predicted_report(), true));
+        out.push_str(&render_agent_gc_items(&plan));
+    }
+    #[cfg(not(target_os = "macos"))]
+    push_line!(out, "No launch agents to sweep (launchd is macOS-only).");
+    let plan = nestweaver_daemon::lifecycle::plan_daemon_gc(db)
+        .context("plan orphaned daemon directories")?;
+    out.push_str(&render_daemon_gc_plan_preview(&plan));
+    Ok(out)
+}
+
+/// The directory-sweep half of the dry run, from a plan.
+fn render_daemon_gc_plan_preview(plan: &nestweaver_daemon::lifecycle::DaemonGcPlan) -> String {
+    let mut out = render_daemon_gc_report(&plan.predicted_report(), true);
+    out.push_str(&render_daemon_gc_items(plan));
+    push_line!(
+        out,
+        "  not predicted: a spawn handshake that is active or starts before the real run; \
+         the real run re-checks it, and ownership, before deleting each instance."
+    );
+    out
+}
+
 /// `daemon gc` — sweep orphaned daemon runtime state.
 ///
 /// With `--db PATH`, only that database's instance is considered. Omitting
@@ -19044,39 +19296,25 @@ fn run_daemon_gc(
     dry_run: bool,
     authority_registry: Option<&Path>,
 ) -> Result<(i32, Option<String>), anyhow::Error> {
-    if dry_run || authority_registry.is_some() {
+    if authority_registry.is_some() {
         if dry_run {
-            println!("Dry run: launch-agent and daemon-directory sweeps skipped.");
+            println!(
+                "Dry run: a --authority-registry run previews that registry only; the \
+                 launch-agent and daemon-directory sweeps are not part of it."
+            );
         }
         print_authority_gc(db.as_deref(), dry_run, authority_registry)?;
+        return Ok((EXIT_SUCCESS, None));
+    }
+    if dry_run {
+        print!("{}", render_daemon_gc_dry_run(db.as_deref())?);
+        print_authority_gc(db.as_deref(), true, None)?;
         return Ok((EXIT_SUCCESS, None));
     }
     #[cfg(target_os = "macos")]
     {
         let report = nestweaver_daemon::launchd::gc_orphaned_agents_for(db.as_deref())?;
-        if report.removed.is_empty() {
-            println!(
-                "No orphaned launch agents found ({} kept, {} spared).",
-                report.kept.len(),
-                report.spared.len()
-            );
-        } else {
-            println!(
-                "Removed {} orphaned launch agent(s); kept {} live, spared {}.",
-                report.removed.len(),
-                report.kept.len(),
-                report.spared.len()
-            );
-            for label in &report.removed {
-                println!("  removed: {label}");
-            }
-        }
-        // A live daemon still holds the pidfile lock even though its
-        // DB path is currently missing (e.g. an unmounted volume) —
-        // reaping it would kill a healthy daemon, so it was spared.
-        for label in &report.spared {
-            println!("  spared (live daemon, DB path missing): {label}");
-        }
+        print!("{}", render_agent_gc_report(&report, false));
     }
     #[cfg(not(target_os = "macos"))]
     println!("No launch agents to sweep (launchd is macOS-only).");
@@ -19092,108 +19330,7 @@ fn run_daemon_gc(
         None => nestweaver_daemon::lifecycle::gc_orphaned_daemon_dirs(),
     }
     .context("sweep orphaned daemon directories")?;
-    let count_in = |root: nestweaver_daemon::lifecycle::GcRoot| {
-        report.removed.iter().filter(|(r, _)| *r == root).count()
-    };
-    if report.removed.is_empty() {
-        println!(
-            "No orphaned daemon directories found ({} kept, {} spared, {} unidentified).",
-            report.kept.len(),
-            report.spared.len(),
-            report.unidentified.len()
-        );
-    } else {
-        println!(
-            "Removed {} orphaned daemon director(ies), reclaiming {} \
-             ({} state, {} runtime, {} socket-fallback); \
-             kept {}, spared {}, {} unidentified.",
-            report.removed.len(),
-            format_bytes(report.reclaimed_bytes),
-            count_in(nestweaver_daemon::lifecycle::GcRoot::PersistentState),
-            count_in(nestweaver_daemon::lifecycle::GcRoot::RuntimeDir),
-            count_in(nestweaver_daemon::lifecycle::GcRoot::SocketFallback),
-            report.kept.len(),
-            report.spared.len(),
-            report.unidentified.len()
-        );
-    }
-    // A squatted fallback root is skipped, never swept — say so
-    // rather than letting "clean" imply it was checked.
-    if report.socket_fallback_root_untrusted {
-        println!(
-            "  skipped: the /tmp socket fallback root is not a directory owned \
-             by this user (possible squat) — left for its owner or root."
-        );
-    }
-    // Report each proof as its own fact. They are not exclusive
-    // — a healthy daemon holds BOTH its database write lock and
-    // its pidfile flock — so no line may be computed by
-    // subtracting one list from another, and an empty list says
-    // nothing at all rather than printing a zero.
-    if !report.spared_database_write_lock.is_empty() {
-        println!(
-            "  spared (database write lock held): {}",
-            report.spared_database_write_lock.len()
-        );
-        for (instance, pid) in &report.spared_database_write_lock {
-            match pid {
-                Some(pid) => println!("    {instance}: held by PID {pid}"),
-                None => {
-                    println!("    {instance}: held, but the kernel named no holder")
-                }
-            }
-        }
-    }
-    if !report.spared_spawnlock.is_empty() {
-        println!(
-            "  spared (spawn handshake active): {}",
-            report.spared_spawnlock.len()
-        );
-    }
-    if !report.spared_pidfile_lock.is_empty() {
-        println!(
-            "  spared (pidfile lock held): {}",
-            report.spared_pidfile_lock.len()
-        );
-    }
-    // nw-088 leg (1). These are ALREADY counted in `spared` and, usually,
-    // `spared_pidfile_lock` above — this line adds the one fact those could
-    // not state: the process gc is correctly declining to touch is serving a
-    // database that no longer exists, so sparing it is not "healthy daemon,
-    // leave it alone" but "leaked daemon, and here is how to reclaim it".
-    if !report.spared_daemon_database_gone.is_empty() {
-        println!(
-            "  spared (daemon alive, but its database is gone): {}",
-            report.spared_daemon_database_gone.len()
-        );
-        for (instance, db_path) in &report.spared_daemon_database_gone {
-            println!(
-                "    {instance}: {} no longer exists — reclaim with `nestweaver daemon --db {} stop`",
-                db_path.display(),
-                db_path.display()
-            );
-        }
-    }
-    // NOT evidence of ownership — evidence that we could not
-    // tell. Kept on its own line so it can never be read as
-    // "something holds this".
-    if !report.spared_database_unreadable.is_empty() {
-        println!(
-            "  spared (database lock state unreadable — spared conservatively): {}",
-            report.spared_database_unreadable.len()
-        );
-    }
-    // Surfaced rather than folded into "kept": these are
-    // instances the sweep could not identify, so they will
-    // never be reclaimed until something can name their
-    // database. Silence here would be the same dishonesty this
-    // item exists to fix.
-    if !report.unidentified.is_empty() {
-        println!(
-            "  left alone (database not identifiable from daemon.log): {}",
-            report.unidentified.len()
-        );
-    }
+    print!("{}", render_daemon_gc_report(&report, false));
     if let Some(warning) = authority_gc_warning(db.as_deref(), None) {
         eprintln!("warning: {warning}");
     }
@@ -19240,6 +19377,64 @@ fn print_authority_gc(
         prune.errors,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod daemon_gc_preview_tests {
+    use super::*;
+    use nestweaver_daemon::lifecycle::{DaemonGcRoots, plan_orphaned_daemon_dirs};
+
+    /// nw-785. The dry-run text for the directory sweep names what a real run
+    /// would remove, keep and leave unidentified, with reasons, and no longer
+    /// claims the sweeps were skipped. Explicit scratch roots: no environment
+    /// is touched.
+    #[test]
+    fn daemon_gc_dry_run_previews_the_directory_sweep() {
+        let scratch = tempfile::tempdir().unwrap();
+        let roots = DaemonGcRoots {
+            state: scratch.path().join("state"),
+            runtime: Some(scratch.path().join("runtime")),
+            socket_fallback: scratch.path().join("fallback"),
+        };
+        let write_state = |id: &str, boot: Option<&str>| {
+            let dir = roots.state.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(db) = boot {
+                std::fs::write(
+                    dir.join("daemon.log"),
+                    format!("[daemon] starting for {db} (instance label-{id})\n"),
+                )
+                .unwrap();
+            }
+        };
+        write_state("aaaaaaaa", Some("/nonexistent-root-31337/brain.lbug"));
+        write_state("bbbbbbbb", Some("/bin/sh"));
+        write_state("cccccccc", None);
+
+        let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+        let text = render_daemon_gc_plan_preview(&plan);
+
+        assert!(
+            text.contains("Would remove 1 orphaned daemon director(ies)"),
+            "{text}"
+        );
+        assert!(text.contains("would remove: aaaaaaaa ("), "{text}");
+        assert!(
+            text.contains("keep: bbbbbbbb (database still present)"),
+            "{text}"
+        );
+        assert!(text.contains("unidentified: cccccccc ("), "{text}");
+        assert!(
+            text.contains("not identifiable from its metadata file or log"),
+            "{text}"
+        );
+        assert!(!text.contains("daemon.log)"), "{text}");
+        assert!(!text.contains("sweeps skipped"), "{text}");
+        assert!(
+            roots.state.join("aaaaaaaa").exists(),
+            "a dry run removes nothing"
+        );
+    }
 }
 
 #[cfg(test)]

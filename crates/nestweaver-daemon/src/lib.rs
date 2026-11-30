@@ -6,7 +6,9 @@ pub mod auth;
 // `pub(crate)` only — `server` is its sole external consumer (the
 // `embed`/`plan_embed` RPC handlers and `run_server`).
 mod embedding_repair;
-#[cfg(target_os = "macos")]
+// Compiled for tests on every platform so the gc plan is unit-testable off
+// macOS; the launchctl-calling code paths are only exercised on a Mac.
+#[cfg(any(target_os = "macos", test))]
 pub mod launchd;
 pub mod lifecycle;
 pub mod safeguards;
