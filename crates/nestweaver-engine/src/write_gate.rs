@@ -369,6 +369,89 @@ mod tests {
         );
     }
 
+    /// nw-977: the grant-then-cancel branch. The flag is set and the holder
+    /// released back to back, so the parked waiter is granted the gate with
+    /// the flag already set (the waiter may instead see the flag first on its
+    /// periodic wake; both outcomes must be identical): it gets no lease,
+    /// leaves no count, never shows as holder, and the gate is immediately
+    /// free.
+    #[test]
+    fn a_waiter_granted_the_gate_after_its_cancel_hands_it_back_unstamped() {
+        for _ in 0..20 {
+            let gate = WriteGate::new();
+            let held = gate.blocking_lock("holder");
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waiter = {
+                let (gate, cancel) = (gate.clone(), Arc::clone(&cancel));
+                std::thread::spawn(move || {
+                    gate.blocking_lock_cancellable("waiter", &cancel).is_some()
+                })
+            };
+            wait_for_waiters(&gate, 1);
+            cancel.store(true, Ordering::Release);
+            drop(held);
+            assert!(!waiter.join().unwrap(), "a cancelled grant yields no lease");
+            assert_eq!(gate.waiting(), 0);
+            assert!(
+                gate.holder_snapshot().is_none(),
+                "the cancelled caller was never stamped as holder"
+            );
+            let lease = Arc::clone(&gate.mutex())
+                .try_lock_owned()
+                .expect("the handed-back gate is free at once");
+            drop(lease);
+        }
+    }
+
+    /// nw-977: a middle waiter cancelling must not lose the wake-up or the
+    /// order of the waiters queued behind it.
+    #[test]
+    fn a_cancelled_middle_waiter_wakes_its_successors_in_order() {
+        let gate = WriteGate::new();
+        let held = gate.blocking_lock("holder");
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let middle = {
+            let (gate, cancel) = (gate.clone(), Arc::clone(&cancel));
+            std::thread::spawn(move || gate.blocking_lock_cancellable("w1", &cancel).is_some())
+        };
+        wait_for_waiters(&gate, 1);
+        let second = {
+            let (gate, order) = (gate.clone(), Arc::clone(&order));
+            std::thread::spawn(move || {
+                let _lease = gate.blocking_lock("w2");
+                order.lock().unwrap().push("w2");
+            })
+        };
+        wait_for_waiters(&gate, 2);
+        let third = {
+            let (gate, order) = (gate.clone(), Arc::clone(&order));
+            std::thread::spawn(move || {
+                let _lease = gate.blocking_lock("w3");
+                order.lock().unwrap().push("w3");
+            })
+        };
+        wait_for_waiters(&gate, 3);
+
+        cancel.store(true, Ordering::Release);
+        assert!(
+            !middle.join().unwrap(),
+            "the cancelled waiter gets no lease"
+        );
+        wait_for_waiters(&gate, 2);
+        assert_eq!(
+            gate.holder_snapshot().map(|(what, _)| what),
+            Some("holder".to_string()),
+            "the cancel did not hand the gate to anyone"
+        );
+        drop(held);
+        second.join().unwrap();
+        third.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["w2", "w3"], "FIFO is kept");
+        assert_eq!(gate.waiting(), 0, "no stuck waiter count");
+        assert!(gate.holder_snapshot().is_none());
+    }
+
     /// nw-977: a flag set before the call never takes even a free gate, and a
     /// free gate with the flag unset is taken immediately.
     #[test]

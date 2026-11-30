@@ -378,12 +378,23 @@ type IndexExpiry = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send
 /// The returned `done` sender lets the watchdog tear down as soon as the index
 /// finishes: dropping it releases the watchdog's extra stream sender, which
 /// would otherwise keep the client's response stream open forever.
+#[cfg(test)]
+thread_local! {
+    /// nw-977 test probe: the flag of the watchdog most recently spawned on
+    /// this thread, so a test can observe the flag without reading it from
+    /// the request thread.
+    static LAST_INDEX_CANCEL_FLAG: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn spawn_index_cancel_watchdog(
     tx: &tokio::sync::mpsc::Sender<Result<IndexProgress, Status>>,
     index_timeout: std::time::Duration,
     expiry: IndexExpiry,
 ) -> (Arc<AtomicBool>, tokio::sync::oneshot::Sender<()>) {
     let cancel = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    LAST_INDEX_CANCEL_FLAG.with(|slot| *slot.borrow_mut() = Some(cancel.clone()));
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     {
         let cancel = cancel.clone();
@@ -392,7 +403,6 @@ fn spawn_index_cancel_watchdog(
             tokio::select! {
                 _ = expiry => {
                     tracing::warn!(?index_timeout, "index exceeded timeout; cancelling");
-                    cancel.store(true, Ordering::Relaxed);
                     // nw-127: previously the watchdog set the flag and said
                     // nothing, so the client's stream simply ended and it
                     // reported "index progress stream ended before
@@ -421,6 +431,12 @@ fn spawn_index_cancel_watchdog(
                             ..Default::default()
                         }))
                         .await;
+                    // Queue the announcement BEFORE tripping the flag: the
+                    // request can only act on the flag once it is set, so its
+                    // cancel-caused terminal event can never overtake the
+                    // announcement (which the client would reject as an event
+                    // after a terminal one).
+                    cancel.store(true, Ordering::Relaxed);
                 }
                 _ = watch_tx.closed() => {
                     // Client dropped the progress stream — stop wasting CPU.
@@ -4879,6 +4895,16 @@ impl DaemonService {
                         nestweaver_engine::index_md::format_markdown_refresh_summary(&result);
                     if stamp == vault_derivation::IndexStamp::WithheldForCoverageGap {
                         message.push_str(&derivation_withheld_note(&result.index.skipped));
+                    }
+                    // nw-977: the run holds the gate, so a cancel that arrived
+                    // meanwhile was ignored and the index committed; say so, as
+                    // IndexRepo does. The flag is read here only after the
+                    // write, so it cannot change what was written.
+                    if cancel.load(Ordering::Acquire) {
+                        message.push_str(
+                            " Cancellation was requested but the vault index had already taken \
+                             the write gate and COMMITTED.",
+                        );
                     }
                     let _ = tx.blocking_send(Ok(IndexProgress {
                         frontmatter_unparsed: frontmatter_unparsed.clone(),
@@ -20234,10 +20260,10 @@ credential_method = "gh"
         );
     }
 
-    /// nw-977: the expiry trips the flag and announces it before anything
-    /// else, and a finished request is never cancelled afterwards.
+    /// nw-977: the expiry announces the timeout and trips the flag, and a
+    /// finished request is never cancelled afterwards.
     #[tokio::test]
-    async fn index_watchdog_announces_the_timeout_after_tripping_the_flag() {
+    async fn index_watchdog_announces_the_timeout_and_trips_the_flag() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
         let (fire, fired) = tokio::sync::oneshot::channel::<()>();
         let (flag, _done) = spawn_index_cancel_watchdog(
@@ -20251,8 +20277,8 @@ credential_method = "gh"
         let event = rx.recv().await.unwrap().unwrap();
         assert!(event.message.contains("exceeded the 1800s timeout"));
         assert!(
-            flag.load(Ordering::Acquire),
-            "the announcement is sent after the flag is set"
+            eventually(|| flag.load(Ordering::Acquire)).await,
+            "the flag is set right after the announcement is queued"
         );
 
         let (tx, _rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
@@ -20264,6 +20290,43 @@ credential_method = "gh"
         drop(done);
         tokio::task::yield_now().await;
         assert!(!flag.load(Ordering::Acquire), "finishing is not cancelling");
+    }
+
+    /// nw-977: the announcement is queued BEFORE the flag is set, so the
+    /// request can never send a cancel-caused terminal event ahead of it.
+    /// The channel is full, so the watchdog's send blocks; the flag must stay
+    /// unset until that send has completed.
+    #[tokio::test]
+    async fn index_watchdog_queues_the_announcement_before_setting_the_flag() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(1);
+        tx.send(Ok(IndexProgress {
+            message: "filler".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let (flag, _done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(async move {
+                let _ = fired.await;
+            }),
+        );
+        fire.send(()).unwrap();
+        // Current-thread runtime: these yields run the watchdog until its
+        // send is parked on the full channel.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "the flag must not be set while the announcement is still unqueued"
+        );
+        assert_eq!(rx.recv().await.unwrap().unwrap().message, "filler");
+        let event = rx.recv().await.unwrap().unwrap();
+        assert!(event.message.contains("exceeded the 1800s timeout"));
+        assert!(eventually(|| flag.load(Ordering::Acquire)).await);
     }
 
     /// nw-977 (a) + (c): a client that disconnects while its IndexVault waits
@@ -20372,6 +20435,9 @@ credential_method = "gh"
     /// lock, which the gate closure takes right after the gate; the test fires
     /// the expiry only once the request is observed holding the gate, and
     /// waits for the timeout announcement (sent after the flag is set).
+    // The global search-debt lock is held across awaits on purpose: it only
+    // parks the request thread at a known point after the gate is taken.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn index_vault_timeout_after_the_gate_is_held_completes_normally() {
         let state = test_state_with_writer();
@@ -20394,24 +20460,33 @@ credential_method = "gh"
             "the request must be holding the write gate"
         );
 
+        let flag = LAST_INDEX_CANCEL_FLAG
+            .with(|slot| slot.borrow().clone())
+            .expect("the request spawned its watchdog on this thread");
+        assert!(!flag.load(Ordering::Acquire));
         fire.send(()).unwrap();
+        // The announcement is queued before the flag is stored, so wait for
+        // the flag itself: it is set while the gate is held.
+        assert!(
+            eventually(|| flag.load(Ordering::Acquire)).await,
+            "the timeout must trip the flag while the gate is held"
+        );
+        assert!(
+            state
+                .write_gate
+                .holder_snapshot()
+                .is_some_and(|(what, _)| what == "index_vault"),
+            "the request still holds the gate when the flag is set"
+        );
         let mut events = Vec::new();
-        // The announcement is sent after the flag is stored, so once it is
-        // read the flag is certainly set while the gate is held.
-        while let Some(event) = rx.recv().await {
-            let event = event.unwrap();
+        loop {
+            let event = rx.recv().await.expect("the timeout announcement").unwrap();
             let announced = event.message.contains("exceeded the 1800s timeout");
             events.push(event);
             if announced {
                 break;
             }
         }
-        assert!(
-            events
-                .last()
-                .is_some_and(|event| event.message.contains("exceeded")),
-            "the timeout fired while the gate was held: {events:?}"
-        );
         drop(debt_lock); // let the held request continue into its write
 
         let tail = tokio::time::timeout(Duration::from_secs(20), async {
@@ -20430,6 +20505,15 @@ credential_method = "gh"
                 .iter()
                 .all(|event| event.phase != Phase::Error as i32),
             "and reports no error: {events:?}"
+        );
+        let done = events
+            .iter()
+            .find(|event| event.phase == Phase::Done as i32)
+            .expect("a Done event");
+        assert!(
+            done.message
+                .contains("Cancellation was requested but the vault index had already taken the write gate and COMMITTED"),
+            "Done says the run committed despite the cancel: {done:?}"
         );
         assert_eq!(state.store.count_notes().unwrap(), 1, "the write landed");
         assert!(
