@@ -3862,12 +3862,97 @@ fn decode_hybrid_regex_result(
 /// `clusters` already emits `resolution`; this is the same disclosure on the
 /// command that TAKES an id, which is the one where a silent switch actually
 /// misleads.
-fn single_cluster_payload(community: &serde_json::Value, resolution: f64) -> serde_json::Value {
+fn single_cluster_payload(
+    community: &serde_json::Value,
+    resolution: f64,
+    staleness: Option<&ClusterStaleDisclosure>,
+) -> serde_json::Value {
     let mut payload = community.clone();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("resolution".to_string(), serde_json::json!(resolution));
+        // nw-662: the id is the STORED id; `stale` only says the sidecar was
+        // computed from an older graph. Absent when fresh.
+        if let Some(stale) = staleness {
+            obj.insert("stale".to_string(), serde_json::json!(true));
+            obj.insert(
+                "sidecar_generation".to_string(),
+                serde_json::json!(stale.sidecar_generation),
+            );
+        }
     }
     payload
+}
+
+/// nw-662: a clusters sidecar that no longer matches the graph, as the CLI
+/// discloses it. Built from the engine's verdict on the direct route and from
+/// the `clusters_stale` key on the daemon route, so both render one shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClusterStaleDisclosure {
+    /// `None`: the sidecar predates the generation marker.
+    sidecar_generation: Option<u64>,
+}
+
+impl ClusterStaleDisclosure {
+    fn from_staleness(staleness: Option<nestweaver_engine::ClusterStaleness>) -> Option<Self> {
+        staleness.map(|s| Self {
+            sidecar_generation: s.sidecar_generation,
+        })
+    }
+
+    /// Present only when the tool said `clusters_stale: true`.
+    fn from_wire(value: &serde_json::Value) -> Option<Self> {
+        (value
+            .get("clusters_stale")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true))
+        .then(|| Self {
+            sidecar_generation: value
+                .get("clusters_sidecar_generation")
+                .and_then(serde_json::Value::as_u64),
+        })
+    }
+
+    fn text_note(&self) -> String {
+        let generation = self.sidecar_generation.map_or_else(
+            || "an unknown generation".to_string(),
+            |g| format!("generation {g}"),
+        );
+        format!(
+            "Note: the clusters sidecar was computed at {generation}, not the current graph; \
+             cluster ids are the stored ones. Run `nestweaver clusters` to refresh."
+        )
+    }
+}
+
+/// Read the sidecar the `cluster <id>` command resolves ids against, with a
+/// staleness verdict when the current generation is known. Never recomputes.
+fn read_cluster_sidecar(
+    db_path: &std::path::Path,
+    pinned: Option<f64>,
+    current_generation: Option<u64>,
+) -> anyhow::Result<
+    Option<(
+        nestweaver_engine::ClusteringOutput,
+        Option<ClusterStaleDisclosure>,
+    )>,
+> {
+    let Some(current) = current_generation else {
+        let plain = match pinned {
+            Some(resolution) => {
+                nestweaver_engine::load_clusters_for_resolution(db_path, resolution)?
+            }
+            None => load_clusters(db_path)?,
+        };
+        return Ok(plain.map(|output| (output, None)));
+    };
+    let checked = match pinned {
+        Some(resolution) => {
+            nestweaver_engine::load_clusters_for_resolution_checked(db_path, resolution, current)?
+        }
+        None => nestweaver_engine::load_clusters_checked(db_path, current)?,
+    };
+    Ok(checked
+        .map(|(output, staleness)| (output, ClusterStaleDisclosure::from_staleness(staleness))))
 }
 
 fn print_ranking_json<T: serde::Serialize>(
@@ -3878,8 +3963,13 @@ fn print_ranking_json<T: serde::Serialize>(
     bounds: &RankingBounds,
     publication_wire: Option<&serde_json::Value>,
     db_path: Option<&std::path::Path>,
+    clusters_stale: Option<&ClusterStaleDisclosure>,
 ) -> anyhow::Result<()> {
     let mut payload = ranking_json_payload(key, rows, staleness, daemon_meta, bounds);
+    if let Some(stale) = clusters_stale {
+        payload["clusters_stale"] = serde_json::json!(true);
+        payload["clusters_sidecar_generation"] = serde_json::json!(stale.sidecar_generation);
+    }
     apply_cli_publication_disclosure(&mut payload, publication_wire, db_path);
     print_json_payload(&payload)
 }
@@ -22299,6 +22389,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // rather than re-derived from `hubs`, because deriving it from
                     // an already-cut list can only ever produce `truncated: false`.
                     let bounds = RankingBounds::from_daemon_response(&value);
+                    // nw-662: the tool says when its cluster ids came from a
+                    // stale sidecar; carry that to both renderings.
+                    let clusters_stale = ClusterStaleDisclosure::from_wire(&value);
+                    if !json && let Some(stale) = &clusters_stale {
+                        eprintln!("{}", stale.text_note());
+                    }
                     if json {
                         // nw-308: the daemon route is the DEFAULT route, so the
                         // payload disclosure has to be here as well as on the
@@ -22311,6 +22407,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             &bounds,
                             Some(&value),
                             None,
+                            clusters_stale.as_ref(),
                         )?;
                     } else if hubs.is_empty() {
                         println!("No hub nodes found (graph may be empty).");
@@ -22397,9 +22494,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             let bounds = RankingBounds::from_hubs(&found);
             let mut hubs = found.hubs;
 
-            // Attach cluster IDs if clustering sidecar exists.
-            if let Ok(Some(clustering)) = load_clusters(&db_path) {
+            // Attach cluster IDs if clustering sidecar exists. nw-662: a
+            // sidecar from another graph generation still supplies its stored
+            // ids, and is disclosed rather than recomputed.
+            let mut clusters_stale = None;
+            if let Ok(Some((clustering, staleness))) =
+                nestweaver_engine::load_clusters_checked(&db_path, store.graph_generation())
+            {
                 attach_cluster_ids(&mut hubs, &clustering);
+                clusters_stale = ClusterStaleDisclosure::from_staleness(staleness);
+            }
+            if !json && let Some(stale) = &clusters_stale {
+                eprintln!("{}", stale.text_note());
             }
 
             // nw-124: hub ranking is precisely what nw-103's import fan-out
@@ -22421,6 +22527,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     &bounds,
                     None,
                     Some(&db_path),
+                    clusters_stale.as_ref(),
                 )?;
             } else if hubs.is_empty() {
                 println!("No hub nodes found (graph may be empty).");
@@ -22509,6 +22616,10 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // was not told" rather than a fabricated `false`.
                         let bounds = RankingBounds::from_daemon_response(&value);
                         let publication_wire = value.clone();
+                        let clusters_stale = ClusterStaleDisclosure::from_wire(&value);
+                        if !json && let Some(stale) = &clusters_stale {
+                            eprintln!("{}", stale.text_note());
+                        }
                         let bridges: Vec<nestweaver_engine::BridgeNode> =
                             match strip_hybrid_meta(value).get("bridges").cloned() {
                                 Some(serde_json::Value::Null) | None => Vec::new(),
@@ -22526,6 +22637,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 &bounds,
                                 Some(&publication_wire),
                                 None,
+                                clusters_stale.as_ref(),
                             )?;
                         } else if bridges.is_empty() {
                             println!("No bridge nodes found (graph may be empty).");
@@ -22625,8 +22737,16 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             warn_stale_resolver_rankings(&store);
 
             // Attach community connection info if clustering sidecar exists.
-            if let Ok(Some(clustering)) = load_clusters(&db_path) {
+            // nw-662: stale sidecars are disclosed, never recomputed.
+            let mut clusters_stale = None;
+            if let Ok(Some((clustering, staleness))) =
+                nestweaver_engine::load_clusters_checked(&db_path, store.graph_generation())
+            {
                 attach_communities(&mut bridges, &clustering, &store);
+                clusters_stale = ClusterStaleDisclosure::from_staleness(staleness);
+            }
+            if !json && let Some(stale) = &clusters_stale {
+                eprintln!("{}", stale.text_note());
             }
 
             if json {
@@ -22638,6 +22758,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     &bounds,
                     None,
                     Some(&db_path),
+                    clusters_stale.as_ref(),
                 )?;
             } else if bridges.is_empty() {
                 println!("No bridge nodes found (graph may be empty).");
@@ -23314,40 +23435,55 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // sidecar, so a later `clusters --resolution` at a DIFFERENT
             // resolution can never reinterpret this answer out from under the
             // caller the way the unkeyed sidecar could.
-            let output = if let Some(pinned) = resolution {
-                match nestweaver_engine::load_clusters_for_resolution(&db_path, pinned)? {
-                    Some(cached) => cached,
-                    None => {
-                        out.status(&format!(
-                            "No cached clusters at resolution={pinned}; computing..."
-                        ));
-                        let store = open_store(Some(&db_path))?;
-                        let computed = compute_clusters(&store, pinned)?;
-                        save_clusters(&db_path, &computed, store.graph_generation())?;
-                        computed
-                    }
-                }
-            } else {
-                // Load cached clusters from the canonical (unkeyed, last-writer-wins)
-                // sidecar. If none exist, compute them.
-                match load_clusters(&db_path)? {
-                    Some(cached) => cached,
-                    None => {
-                        out.status(
-                            "No cached clusters found; computing with default resolution...",
-                        );
-                        let store = open_store(Some(&db_path))?;
-                        // F-DC-7: the same single authority `clusters` uses. This
-                        // is the command that RESOLVES the IDs the others emit, so
-                        // a private copy of the rule here is the one that decides
-                        // whether their output is addressable at all.
-                        let default_res = nestweaver_engine::default_cluster_resolution(&store);
-                        let computed = compute_clusters(&store, default_res)?;
-                        save_clusters(&db_path, &computed, store.graph_generation())?;
-                        computed
-                    }
+            // nw-662: the current generation lets a stale sidecar be
+            // disclosed. Staleness never triggers a recompute, because that
+            // would renumber the ids this command exists to resolve. If the
+            // store cannot be opened the sidecar is still served, with a note
+            // that it could not be checked.
+            // The store is leaked deliberately, as in `clusters`: LadybugDB's
+            // Drop can panic during checkpoint and the process exits soon.
+            let cluster_store = match open_store(Some(&db_path)) {
+                Ok(store) => Some(std::mem::ManuallyDrop::new(store)),
+                Err(error) => {
+                    eprintln!(
+                        "Note: could not check whether the clusters sidecar is current: {error}"
+                    );
+                    None
                 }
             };
+            let current_generation = cluster_store.as_ref().map(|s| s.graph_generation());
+            let (output, cluster_stale) =
+                match read_cluster_sidecar(&db_path, resolution, current_generation)? {
+                    Some(found) => found,
+                    None => {
+                        let fallback_store;
+                        let store = match &cluster_store {
+                            Some(store) => &**store,
+                            None => {
+                                fallback_store = open_store(Some(&db_path))?;
+                                &fallback_store
+                            }
+                        };
+                        let computed = if let Some(pinned) = resolution {
+                            out.status(&format!(
+                                "No cached clusters at resolution={pinned}; computing..."
+                            ));
+                            compute_clusters(store, pinned)?
+                        } else {
+                            out.status(
+                                "No cached clusters found; computing with default resolution...",
+                            );
+                            // F-DC-7: the same single authority `clusters` uses. This
+                            // is the command that RESOLVES the IDs the others emit, so
+                            // a private copy of the rule here is the one that decides
+                            // whether their output is addressable at all.
+                            let default_res = nestweaver_engine::default_cluster_resolution(store);
+                            compute_clusters(store, default_res)?
+                        };
+                        save_clusters(&db_path, &computed, store.graph_generation())?;
+                        (computed, None)
+                    }
+                };
 
             // Find the matching community: try numeric ID first, then name prefix.
             let community = if let Ok(id) = id_or_name.parse::<u32>() {
@@ -23364,8 +23500,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 Some(c) => {
                     if json {
                         // nw-401: name the resolution this answer came from.
-                        let payload =
-                            single_cluster_payload(&serde_json::to_value(c)?, output.resolution);
+                        let payload = single_cluster_payload(
+                            &serde_json::to_value(c)?,
+                            output.resolution,
+                            cluster_stale.as_ref(),
+                        );
                         println!("{}", serde_json::to_string_pretty(&payload)?);
                     } else {
                         println!("Cluster [{}]: {}", c.id, c.name);
@@ -23373,6 +23512,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // Cluster IDs are not stable across resolutions, so the
                         // human surface has to say which one produced this id.
                         println!("  Resolution: {}", output.resolution);
+                        if let Some(stale) = &cluster_stale {
+                            println!("  {}", stale.text_note());
+                        }
                         println!();
                         println!("  Key files:");
                         for f in &c.key_files {
@@ -45724,7 +45866,7 @@ mod nw401_cluster_disclosure_tests {
             "members": [],
             "key_files": []
         });
-        let payload = super::single_cluster_payload(&community, 0.3);
+        let payload = super::single_cluster_payload(&community, 0.3, None);
         assert_eq!(
             payload["resolution"],
             serde_json::json!(0.3),
@@ -45733,6 +45875,104 @@ mod nw401_cluster_disclosure_tests {
         // The community's own fields survive alongside it.
         assert_eq!(payload["id"], serde_json::json!(0));
         assert_eq!(payload["name"], serde_json::json!("src"));
+    }
+
+    /// nw-662: `cluster <id>` against a sidecar from another graph generation
+    /// (or a legacy one) still returns the STORED community under its stored
+    /// id, flagged `stale`; a fresh sidecar carries no flag.
+    #[test]
+    fn cluster_lookup_discloses_a_stale_sidecar_without_renumbering() {
+        use nestweaver_engine::{ClusterMember, ClusteringOutput, CommunityInfo, save_clusters};
+
+        let output = ClusteringOutput {
+            resolution: 0.5,
+            modularity: 0.4,
+            communities: vec![CommunityInfo {
+                id: 41,
+                name: "stored".to_string(),
+                cohesion: 0.9,
+                member_count: 1,
+                members: vec![ClusterMember {
+                    uid: "a".to_string(),
+                    name: "a".to_string(),
+                    file_path: "src/a.rs".to_string(),
+                    kind: "Function".to_string(),
+                }],
+                key_files: vec![],
+            }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("graph.lbug");
+        save_clusters(&db_path, &output, 5).unwrap();
+
+        for pinned in [None, Some(0.5)] {
+            let (found, stale) = super::read_cluster_sidecar(&db_path, pinned, Some(5))
+                .unwrap()
+                .unwrap();
+            assert!(stale.is_none(), "fresh sidecar must not be flagged");
+            let community = serde_json::to_value(&found.communities[0]).unwrap();
+            let payload = super::single_cluster_payload(&community, found.resolution, None);
+            assert!(payload.get("stale").is_none(), "{payload}");
+
+            let (found, stale) = super::read_cluster_sidecar(&db_path, pinned, Some(6))
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.communities[0].id, 41, "ids are never renumbered");
+            let community = serde_json::to_value(&found.communities[0]).unwrap();
+            let payload =
+                super::single_cluster_payload(&community, found.resolution, stale.as_ref());
+            assert_eq!(payload["id"], serde_json::json!(41));
+            assert_eq!(payload["stale"], serde_json::json!(true));
+            assert_eq!(payload["sidecar_generation"], serde_json::json!(5));
+        }
+
+        // Legacy sidecar: no generation marker reads as stale.
+        std::fs::write(
+            nestweaver_engine::cluster_dispatch::sidecar_path(&db_path),
+            serde_json::to_string(&output).unwrap(),
+        )
+        .unwrap();
+        let (_, stale) = super::read_cluster_sidecar(&db_path, None, Some(5))
+            .unwrap()
+            .unwrap();
+        let community = serde_json::to_value(&output.communities[0]).unwrap();
+        let payload = super::single_cluster_payload(&community, 0.5, stale.as_ref());
+        assert_eq!(payload["stale"], serde_json::json!(true));
+        assert!(payload["sidecar_generation"].is_null());
+
+        // Unknown current generation: served, with no claim either way.
+        let (_, unchecked) = super::read_cluster_sidecar(&db_path, None, None)
+            .unwrap()
+            .unwrap();
+        assert!(unchecked.is_none());
+    }
+
+    /// nw-662: the CLI ranking payload carries the same keys as the MCP tool,
+    /// only when stale, on the daemon wire and on the direct route.
+    #[test]
+    fn cluster_stale_disclosure_round_trips_the_tool_keys() {
+        let fresh = serde_json::json!({ "hubs": [] });
+        assert!(super::ClusterStaleDisclosure::from_wire(&fresh).is_none());
+        let stale = serde_json::json!({
+            "clusters_stale": true,
+            "clusters_sidecar_generation": 3
+        });
+        assert_eq!(
+            super::ClusterStaleDisclosure::from_wire(&stale)
+                .unwrap()
+                .sidecar_generation,
+            Some(3)
+        );
+        let legacy = serde_json::json!({
+            "clusters_stale": true,
+            "clusters_sidecar_generation": null
+        });
+        assert_eq!(
+            super::ClusterStaleDisclosure::from_wire(&legacy)
+                .unwrap()
+                .sidecar_generation,
+            None
+        );
     }
 }
 

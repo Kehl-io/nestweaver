@@ -20,10 +20,10 @@ use nestweaver_engine::{
     expand_query_with_aliases, filter_by_target, generate_agents_md_with_rules,
     generate_claude_md_with_rules, generate_cursor_rule_with_rules, generate_guide_with_tools,
     generate_skill_with_tools, generate_summaries, get_all_properties, get_last_indexed_at,
-    investigate, investigate_expand, investigate_hydrate, load_alias_sidecar, load_clusters,
-    load_extensions, memory_consolidate_limited, memory_lint, memory_related, orphan_documents,
-    parse_iso8601_to_epoch, populate_inline_bodies, render_text, topic_clusters,
-    truncate_to_budget_keeping_first,
+    investigate, investigate_expand, investigate_hydrate, load_alias_sidecar,
+    load_clusters_checked, load_extensions, memory_consolidate_limited, memory_lint,
+    memory_related, orphan_documents, parse_iso8601_to_epoch, populate_inline_bodies, render_text,
+    topic_clusters, truncate_to_budget_keeping_first,
 };
 use nestweaver_schema::SymbolKind;
 use nestweaver_schema::limits::{BRAIN_SEARCH_MAX_QUERY_CHARS, validate_brain_search_query_length};
@@ -21106,9 +21106,11 @@ fn tool_hub_nodes(
 
     // Attach cluster IDs if clustering sidecar exists.
     let db_path = current_db_path(store).unwrap_or_default();
-    let clustering_available = match load_clusters(&db_path) {
-        Ok(Some(clustering)) => {
+    let mut cluster_staleness = None;
+    let clustering_available = match load_clusters_checked(&db_path, store.graph_generation()) {
+        Ok(Some((clustering, staleness))) => {
             attach_cluster_ids(&mut hubs, &clustering);
+            cluster_staleness = staleness;
             true
         }
         _ => false,
@@ -21157,8 +21159,22 @@ fn tool_hub_nodes(
             "cluster_id is null because clustering has not been computed. Run 'nestweaver cluster' to populate.".to_string(),
         );
     }
+    attach_cluster_staleness(&mut resp, cluster_staleness);
     attach_ranking_staleness(&mut resp, store);
     Ok(resp)
+}
+
+/// nw-662: say so when the ids a ranking carries came from a clusters sidecar
+/// computed at a different graph generation. The ids are still the stored
+/// ones; the keys are ABSENT when the sidecar is fresh or missing, so a
+/// consumer reads presence as the signal.
+fn attach_cluster_staleness(
+    resp: &mut Value,
+    staleness: Option<nestweaver_engine::ClusterStaleness>,
+) {
+    let Some(stale) = staleness else { return };
+    resp["clusters_stale"] = json!(true);
+    resp["clusters_sidecar_generation"] = json!(stale.sidecar_generation);
 }
 
 // ── 20. bridge_nodes ──────────────────────────────────────────────────────
@@ -21266,8 +21282,12 @@ fn tool_bridge_nodes(
 
     // Attach community connection info if clustering sidecar exists.
     let db_path = current_db_path(store).unwrap_or_default();
-    if let Ok(Some(clustering)) = load_clusters(&db_path) {
+    let mut cluster_staleness = None;
+    if let Ok(Some((clustering, staleness))) =
+        load_clusters_checked(&db_path, store.graph_generation())
+    {
         attach_communities(&mut bridges, &clustering, store);
+        cluster_staleness = staleness;
     }
 
     let nodes_json: Vec<Value> = bridges
@@ -21306,6 +21326,7 @@ fn tool_bridge_nodes(
         "candidate_scope": if repo_scope.is_some() { "selected_repositories" } else { "whole_code_graph" },
         "bridges": nodes_json,
     });
+    attach_cluster_staleness(&mut resp, cluster_staleness);
     attach_ranking_staleness(&mut resp, store);
     Ok(resp)
 }
@@ -31445,6 +31466,118 @@ mod arg_alias_tests {
         assert_eq!(via_limit["top_n"], json!(5));
         let via_alias = tool_bridge_nodes(&store, json!({ "top_n": 7 }), None).unwrap();
         assert_eq!(via_alias["top_n"], json!(7));
+    }
+
+    /// nw-662: hub_nodes / bridge_nodes disclose a clusters sidecar from an
+    /// older graph generation (or a legacy one with no generation) with
+    /// `clusters_stale`, keep the stored ids, and omit the keys when fresh.
+    #[test]
+    fn hub_and_bridge_nodes_disclose_a_stale_clusters_sidecar() {
+        use nestweaver_engine::cluster_dispatch::{
+            ClusterMember, ClusteringOutput, CommunityInfo, save_clusters,
+        };
+        use nestweaver_schema::{EdgeType, ResolvedEdge, Symbol, SymbolKind, Visibility};
+
+        let store = GraphStore::in_memory().unwrap();
+        let mk = |uid: &str| Symbol {
+            uid: uid.to_string(),
+            name: uid.to_string(),
+            kind: SymbolKind::Function,
+            repo_uid: "repo:1".to_string(),
+            file_path: format!("src/{uid}.rs"),
+            start_line: 1,
+            end_line: 1,
+            signature: format!("fn {uid}()"),
+            summary: None,
+            content_hash: format!("h_{uid}"),
+            embedding: None,
+            pagerank_score: None,
+            is_entry_point: false,
+            entry_point_kind: None,
+            visibility: Visibility::Inferred,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        for uid in ["a", "b", "c"] {
+            store.insert_symbol(&mk(uid)).unwrap();
+        }
+        for (src, dst) in [("a", "b"), ("b", "c")] {
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: src.to_string(),
+                    target_uid: dst.to_string(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+        let output = ClusteringOutput {
+            resolution: 1.0,
+            modularity: 0.5,
+            communities: vec![CommunityInfo {
+                id: 77,
+                name: "pinned".to_string(),
+                cohesion: 0.8,
+                member_count: 3,
+                members: ["a", "b", "c"]
+                    .iter()
+                    .map(|uid| ClusterMember {
+                        uid: uid.to_string(),
+                        name: uid.to_string(),
+                        file_path: format!("src/{uid}.rs"),
+                        kind: "Function".to_string(),
+                    })
+                    .collect(),
+                key_files: vec![],
+            }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("graph.lbug");
+        set_current_db_path(db_path.clone());
+        let saved_generation = store.graph_generation();
+        save_clusters(&db_path, &output, saved_generation).unwrap();
+
+        let hubs = tool_hub_nodes(&store, json!({}), None).unwrap();
+        let bridges = tool_bridge_nodes(&store, json!({}), None).unwrap();
+        for resp in [&hubs, &bridges] {
+            assert!(resp.get("clusters_stale").is_none(), "fresh: {resp}");
+            assert!(resp.get("clusters_sidecar_generation").is_none());
+        }
+
+        store.bump_graph_generation();
+        let hubs = tool_hub_nodes(&store, json!({}), None).unwrap();
+        let bridges = tool_bridge_nodes(&store, json!({}), None).unwrap();
+        for resp in [&hubs, &bridges] {
+            assert_eq!(resp["clusters_stale"], json!(true), "{resp}");
+            assert_eq!(resp["clusters_sidecar_generation"], json!(saved_generation));
+        }
+        assert_eq!(hubs["clustering_available"], json!(true));
+        assert!(
+            hubs["hubs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["cluster_id"] == json!(77)),
+            "stale ids are still attached unchanged: {hubs}"
+        );
+
+        // Legacy sidecar (no generation marker) reads stale as well.
+        let legacy = serde_json::to_string(&output).unwrap();
+        std::fs::write(
+            nestweaver_engine::cluster_dispatch::sidecar_path(&db_path),
+            legacy,
+        )
+        .unwrap();
+        for resp in [
+            tool_hub_nodes(&store, json!({}), None).unwrap(),
+            tool_bridge_nodes(&store, json!({}), None).unwrap(),
+        ] {
+            assert_eq!(resp["clusters_stale"], json!(true), "{resp}");
+            assert_eq!(resp["clusters_sidecar_generation"], Value::Null);
+        }
     }
 
     /// nw-468. An unknown repo name must ERROR on both new surfaces, exactly as

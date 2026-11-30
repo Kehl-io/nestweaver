@@ -659,6 +659,63 @@ pub fn load_clusters_for_resolution(
     Ok(load_clusters_from(&sidecar_path_for_resolution(db_path, resolution))?.map(|f| f.output))
 }
 
+/// A clusters sidecar that does not describe the current graph (nw-662).
+///
+/// The sidecar's ids are pinned: they are what `cluster <id>`, `hubs` and
+/// `bridges` hand out, and recomputing on a mismatch would renumber them. So
+/// a stale sidecar is still served; this value is how a reader says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterStaleness {
+    /// The generation the sidecar was computed at; `None` for a sidecar
+    /// written before the generation marker existed (unknown provenance).
+    pub sidecar_generation: Option<u64>,
+    /// The graph generation the reader compared against.
+    pub current_generation: u64,
+}
+
+/// Compare a sidecar's recorded generation with the current graph.
+///
+/// `None` means fresh. A missing recorded generation is stale, not fresh:
+/// unknown provenance is not evidence of freshness (nw-646).
+pub fn cluster_sidecar_staleness(
+    sidecar_generation: Option<u64>,
+    current_generation: u64,
+) -> Option<ClusterStaleness> {
+    (sidecar_generation != Some(current_generation)).then_some(ClusterStaleness {
+        sidecar_generation,
+        current_generation,
+    })
+}
+
+/// [`load_clusters`] plus a staleness verdict against `current_generation`.
+///
+/// The output is returned unchanged either way: staleness is disclosed, never
+/// repaired here, so ids stay what the sidecar stored.
+pub fn load_clusters_checked(
+    db_path: &Path,
+    current_generation: u64,
+) -> Result<Option<(ClusteringOutput, Option<ClusterStaleness>)>> {
+    Ok(load_clusters_from(&sidecar_path(db_path))?.map(|f| {
+        let staleness = cluster_sidecar_staleness(f.graph_generation, current_generation);
+        (f.output, staleness)
+    }))
+}
+
+/// [`load_clusters_for_resolution`] plus a staleness verdict, as
+/// [`load_clusters_checked`] does for the canonical sidecar.
+pub fn load_clusters_for_resolution_checked(
+    db_path: &Path,
+    resolution: f64,
+    current_generation: u64,
+) -> Result<Option<(ClusteringOutput, Option<ClusterStaleness>)>> {
+    Ok(
+        load_clusters_from(&sidecar_path_for_resolution(db_path, resolution))?.map(|f| {
+            let staleness = cluster_sidecar_staleness(f.graph_generation, current_generation);
+            (f.output, staleness)
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,6 +1025,72 @@ mod tests {
         // at all.
         let plain = load_clusters(&db_path).unwrap().unwrap();
         assert_eq!(plain.resolution, 0.5);
+    }
+
+    fn empty_output(resolution: f64) -> ClusteringOutput {
+        ClusteringOutput {
+            resolution,
+            modularity: 0.1,
+            communities: vec![],
+        }
+    }
+
+    /// nw-662: the checked loaders report fresh only on an exact generation
+    /// match, and hand back the stored output unchanged either way.
+    #[test]
+    fn checked_loaders_report_fresh_stale_and_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.lbug");
+        save_clusters(&db_path, &empty_output(0.5), 7).unwrap();
+
+        let (out, fresh) = load_clusters_checked(&db_path, 7).unwrap().unwrap();
+        assert_eq!(out.resolution, 0.5);
+        assert_eq!(fresh, None, "generation == current is fresh");
+
+        let (out, stale) = load_clusters_checked(&db_path, 8).unwrap().unwrap();
+        assert_eq!(out.resolution, 0.5, "stale data is still served");
+        assert_eq!(
+            stale,
+            Some(ClusterStaleness {
+                sidecar_generation: Some(7),
+                current_generation: 8
+            })
+        );
+
+        let (_, keyed_fresh) = load_clusters_for_resolution_checked(&db_path, 0.5, 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(keyed_fresh, None);
+        let (_, keyed_stale) = load_clusters_for_resolution_checked(&db_path, 0.5, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(keyed_stale.and_then(|s| s.sidecar_generation), Some(7));
+        assert!(
+            load_clusters_for_resolution_checked(&db_path, 2.5, 7)
+                .unwrap()
+                .is_none()
+        );
+
+        // A pre-nw-646 sidecar has no generation: stale, never fresh.
+        fs::write(
+            sidecar_path(&db_path),
+            serde_json::to_string_pretty(&empty_output(0.5)).unwrap(),
+        )
+        .unwrap();
+        let (_, legacy) = load_clusters_checked(&db_path, 7).unwrap().unwrap();
+        assert_eq!(
+            legacy,
+            Some(ClusterStaleness {
+                sidecar_generation: None,
+                current_generation: 7
+            })
+        );
+        let dir2 = tempfile::tempdir().unwrap();
+        assert!(
+            load_clusters_checked(&dir2.path().join("none.lbug"), 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     // ── Task 4.7b (nw-479): `clusters --repo` on the repo-induced subgraph ──
