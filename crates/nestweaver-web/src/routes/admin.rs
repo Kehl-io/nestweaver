@@ -1260,8 +1260,15 @@ async fn reload_config_owned(
     let write_gate = state.write_gate.clone();
     let (message, reloaded_cfg) = tokio::task::spawn_blocking(move || {
         let _guard = write_gate.as_ref().map(|gate| gate.blocking_lock("config_reload"));
-        match nestweaver_engine::InstanceConfig::from_file(&path) {
-            Ok(cfg) => {
+        match nestweaver_engine::InstanceConfig::from_file_validated(&path) {
+            Ok((cfg, warnings)) => {
+                for warning in &warnings {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %warning,
+                        "config reload: config validate rejects this; applied anyway"
+                    );
+                }
                 let next_runtime = nestweaver_engine::worker::runtime_repo_configs(&cfg);
                 let previous_runtime = std::mem::replace(
                     &mut *runtime_repos.write().unwrap_or_else(|e| e.into_inner()),
@@ -3220,6 +3227,42 @@ url = "https://example.com/org/kept"
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(!body.contains("new repos queued"), "{body}");
         assert!(body.contains("1 repos could NOT be queued"), "{body}");
+    }
+
+    /// nw-838: the operator reload shares the daemon's validator. A config the
+    /// validator refuses (here a url declared twice, next to a genuinely new
+    /// repo) takes the error arm and leaves the running config untouched.
+    #[tokio::test]
+    async fn reload_refuses_a_duplicate_repo_url_and_keeps_the_running_config() {
+        let url = "https://example.com/org/kept";
+        let fresh = "https://example.com/org/fresh";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        let keys = |state: &AdminState| {
+            let mut keys: Vec<String> = state
+                .runtime_repo_configs
+                .read()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        let before = keys(&state);
+        assert_eq!(before.len(), 1);
+        std::fs::write(
+            &config_path,
+            format!(
+                "{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\n[[repos]]\nurl = \"{fresh}\"\n\
+                 [[repos]]\nurl = \"{url}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("duplicate [[repos]] url"), "{body}");
+        assert_eq!(keys(&state), before, "the running config must not change");
     }
 
     /// nw-913: reload leaves a dead-lettered repo quarantined (status and

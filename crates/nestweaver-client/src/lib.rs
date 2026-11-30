@@ -373,6 +373,16 @@ fn validate_restart_config(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+/// nw-838: the replacement daemon refuses configs that break a runtime-refused
+/// semantic rule; check that here, while the incumbent is still alive.
+fn ensure_config_can_start(config: &RestartConfig) -> Result<()> {
+    if let RestartConfig::Configured(path) = config {
+        nestweaver_engine::InstanceConfig::from_file_validated(path)
+            .with_context(|| format!("invalid --config {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn select_restart_config(
     explicit_config: Option<&Path>,
     binding: impl FnOnce() -> Result<
@@ -750,6 +760,7 @@ fn prepare_restart_for(
             db_path.display()
         );
         let config = select_restart_config(explicit_config, || Ok(binding))?;
+        ensure_config_can_start(&config)?;
         Ok(PreparedRestart {
             config,
             daemon_pid: health.pid,
@@ -2326,6 +2337,57 @@ credential_method = "gh"
             format!("{error:#}").contains("invalid --config"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[test]
+    fn ensure_config_can_start_refuses_runtime_rules_and_allows_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = valid_config(&dir, "valid.toml");
+        let with_weights = |name: &str, weights: &str| {
+            let path = dir.path().join(name);
+            let mut text = fs::read_to_string(&valid).unwrap();
+            text.push_str(weights);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        // The same sequence `prepare_restart_for` runs, with the shutdown
+        // counted: a refusal must surface in PREPARE, with the old daemon
+        // untouched.
+        let prepare = |config: &Path| {
+            let selected = select_restart_config(Some(config), || unreachable!())?;
+            ensure_config_can_start(&selected)?;
+            Ok(selected)
+        };
+        let mut shutdown_calls = 0;
+
+        let ok = restart_prepare_result(Path::new("/tmp/brain.lbug"), prepare(&valid))
+            .map(|_| shutdown_calls += 1);
+        assert!(ok.is_ok());
+        assert_eq!(shutdown_calls, 1, "a valid config proceeds to shutdown");
+
+        let negative = with_weights(
+            "negative.toml",
+            "[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n",
+        );
+        let mut shutdown_calls = 0;
+        let refused = restart_prepare_result(Path::new("/tmp/brain.lbug"), prepare(&negative))
+            .map(|_| shutdown_calls += 1)
+            .unwrap_err();
+        let message = format!("{refused:#}");
+        assert_eq!(shutdown_calls, 0, "PREPARE failure must precede shutdown");
+        assert!(message.contains("invalid --config"), "{message}");
+        assert!(message.contains("non-negative"), "{message}");
+        assert!(
+            message.contains("daemon has not been shut down"),
+            "{message}"
+        );
+
+        let warn_only = with_weights(
+            "sum.toml",
+            "[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
+        );
+        assert!(prepare(&warn_only).is_ok());
+        assert!(ensure_config_can_start(&RestartConfig::CompiledDefaults).is_ok());
     }
 
     #[test]

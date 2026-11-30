@@ -2696,8 +2696,20 @@ fn load_daemon_instance_config(
     match config_path {
         None => Ok((None, EffectiveConfigProvenance::CompiledDefaults)),
         Some(path) => match nestweaver_engine::InstanceConfig::from_file_validated(path) {
-            Ok(config) => {
+            Ok((config, warnings)) => {
                 let provenance = configured_provenance(path)?;
+                for warning in &warnings {
+                    eprintln!(
+                        "[daemon] warning: --config {}: {warning} (`nestweaver config validate` \
+                         rejects this; the daemon starts anyway)",
+                        path.display()
+                    );
+                    tracing::warn!(
+                        config = %path.display(),
+                        %warning,
+                        "instance config breaks a validate-only rule"
+                    );
+                }
                 tracing::info!(
                     config = %path.display(),
                     "loaded instance config (ranking, response, features)"
@@ -2735,12 +2747,25 @@ fn current_repo_eligibility_config(
     match &state.effective_config {
         EffectiveConfigProvenance::CompiledDefaults => Ok(state.instance_cfg.clone()),
         EffectiveConfigProvenance::Configured(path) => {
-            // nw-838: the same semantic validation as start and `config
-            // validate`; a rejected reload leaves the running config in place.
-            let config = nestweaver_engine::InstanceConfig::from_file_validated(path)
-                .with_context(|| {
-                    format!("reload repository eligibility from {}", path.display())
-                })?;
+            // nw-838: only the duplicate-url rule applies on this path. It
+            // never reads the weights, so a weight edit must not block `index`
+            // or `watch`. A rejected reload leaves the running config in place.
+            let config = nestweaver_engine::InstanceConfig::from_file(path).with_context(|| {
+                format!("reload repository eligibility from {}", path.display())
+            })?;
+            let duplicates: Vec<String> = config
+                .semantic_problems()
+                .into_iter()
+                .filter(|problem| problem.rule == nestweaver_engine::SemanticRule::DuplicateRepoUrl)
+                .map(|problem| problem.message)
+                .collect();
+            if !duplicates.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "{}; the running daemon keeps its startup config until the file is fixed",
+                    duplicates.join("; ")
+                ))
+                .with_context(|| format!("reload repository eligibility from {}", path.display()));
+            }
             // Invalid patterns must fail before watcher registration can replace
             // a healthy incumbent, rather than failing in the spawned worker.
             for repo in &config.repos {
@@ -15691,6 +15716,9 @@ pub async fn run_server(
     }
     let requested_db_path = lifecycle::canonical_db_path(db_path);
     let base_db_path = nestweaver_engine::publication::instance_anchor_database(&requested_db_path);
+    // nw-838: refuse a FIFO, socket or device anchor before the publication
+    // root or its lock exist.
+    nestweaver_engine::publication::refuse_special_database_anchor(&base_db_path)?;
     let publication_root = nestweaver_engine::publication::default_publication_root(&base_db_path);
     // Serialize CURRENT resolution plus GraphStore open with rollback/prune/CAS.
     // Once the graph's write lock is held, a rollback owner can observe this
@@ -31291,26 +31319,61 @@ credential_method = "gh"
     const BAD_WEIGHTS: &str =
         "\n[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n";
 
-    /// nw-838: daemon start applies the same semantic validation as
-    /// `config validate`, so weights that validate rejects cannot start it.
+    const NEGATIVE_WEIGHTS: &str =
+        "\n[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n";
+    const DUPLICATE_URLS: &str = "\n[[repos]]\nurl = \"https://example.com/org/a\"\n[[repos]]\nurl = \"https://example.com/org/a\"\n";
+
+    /// The fixture's text with `extra` appended; a `[[repos]]` table cannot sit
+    /// next to the fixture's inline `repos = []`, so that line is dropped.
+    fn provenance_config_with(config_path: &Path, extra: &str) {
+        let text = std::fs::read_to_string(config_path)
+            .unwrap()
+            .replace("repos = []\n", "");
+        std::fs::write(config_path, format!("{text}{extra}")).unwrap();
+    }
+
+    /// nw-838: daemon start refuses a negative weight and a duplicate url,
+    /// while weights that only miss the 1.0 sum start with a warning.
     #[test]
-    fn load_daemon_instance_config_refuses_what_config_validate_refuses() {
+    fn load_daemon_instance_config_refuses_runtime_rules_and_warns_on_weight_sum() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("instance.toml");
         write_provenance_test_config(&config_path, dir.path());
         assert!(load_daemon_instance_config(Some(&config_path), false).is_ok());
 
-        let mut text = std::fs::read_to_string(&config_path).unwrap();
-        text.push_str(BAD_WEIGHTS);
-        std::fs::write(&config_path, text).unwrap();
+        provenance_config_with(&config_path, BAD_WEIGHTS);
+        assert!(
+            load_daemon_instance_config(Some(&config_path), false).is_ok(),
+            "a weight sum other than 1.0 only warns"
+        );
+
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(&config_path, NEGATIVE_WEIGHTS);
         let error = load_daemon_instance_config(Some(&config_path), false).unwrap_err();
         let message = format!("{error:#}");
-        assert!(message.contains("must sum to 1.0"), "{message}");
+        assert!(message.contains("non-negative"), "{message}");
         assert!(message.contains("--config"), "{message}");
+
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(&config_path, DUPLICATE_URLS);
+        let error = load_daemon_instance_config(Some(&config_path), false).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("duplicate [[repos]] url"), "{message}");
+        assert!(message.contains("--config"), "{message}");
+
+        // A duplicate name alone only warns.
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(
+            &config_path,
+            "\n[[repos]]\nurl = \"https://example.com/org/a\"\nname = \"same\"\n\
+             [[repos]]\nurl = \"https://example.com/org/b\"\nname = \"same\"\n",
+        );
+        assert!(load_daemon_instance_config(Some(&config_path), false).is_ok());
     }
 
-    /// nw-838: a reload that now fails semantic validation is rejected and the
-    /// running daemon keeps its startup config.
+    /// nw-838: an eligibility reload checks only the duplicate-url rule, so a
+    /// weight edit cannot block `index` or `watch`; a duplicate url is
+    /// rejected and the running daemon keeps its startup config.
     #[test]
     fn eligibility_reload_rejects_semantically_invalid_config_and_keeps_serving() {
         let Ok(mut state) = Arc::try_unwrap(test_state_with_writer()) else {
@@ -31324,14 +31387,21 @@ credential_method = "gh"
         state.effective_config = provenance;
         assert!(current_repo_eligibility_config(&state).unwrap().is_some());
 
-        let mut text = std::fs::read_to_string(&config_path).unwrap();
-        text.push_str(BAD_WEIGHTS);
-        std::fs::write(&config_path, text).unwrap();
-        let error = current_repo_eligibility_config(&state).unwrap_err();
+        provenance_config_with(&config_path, BAD_WEIGHTS);
         assert!(
-            format!("{error:#}").contains("must sum to 1.0"),
-            "{error:#}"
+            current_repo_eligibility_config(&state).is_ok(),
+            "this path never reads the weights"
         );
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(&config_path, NEGATIVE_WEIGHTS);
+        assert!(current_repo_eligibility_config(&state).is_ok());
+
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(&config_path, DUPLICATE_URLS);
+        let error = current_repo_eligibility_config(&state).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("duplicate [[repos]] url"), "{message}");
+        assert!(message.contains("keeps its startup config"), "{message}");
         assert_eq!(
             state.instance_cfg.as_ref().unwrap().instance_id,
             "provenance-test",

@@ -8,7 +8,7 @@ pub(crate) fn run_config(command: ConfigCommands) -> anyhow::Result<(i32, Option
     match command {
         ConfigCommands::Validate { path, json } => {
             let loaded = nestweaver_engine::InstanceConfig::from_file(&path).and_then(|config| {
-                let problems = config_validate_problems(&config, path.parent());
+                let problems = config_validate_problems(&config);
                 if problems.is_empty() {
                     Ok(config)
                 } else {
@@ -54,11 +54,8 @@ pub(crate) fn run_config(command: ConfigCommands) -> anyhow::Result<(i32, Option
 
 /// What `config validate` checks beyond "it parses": the engine's shared
 /// semantic validator, which daemon start and reload also apply (nw-838).
-fn config_validate_problems(
-    config: &nestweaver_engine::InstanceConfig,
-    config_dir: Option<&std::path::Path>,
-) -> Vec<String> {
-    config.validate_semantics(config_dir)
+fn config_validate_problems(config: &nestweaver_engine::InstanceConfig) -> Vec<String> {
+    config.validate_semantics()
 }
 
 /// nw-359 leg (3). Disclose that a daemon-only operation cannot honour a
@@ -494,7 +491,7 @@ credential_method = "ssh"
     fn problems(extra: &str) -> Vec<String> {
         let config =
             nestweaver_engine::InstanceConfig::from_toml_str(&format!("{BASE}{extra}")).unwrap();
-        config_validate_problems(&config, Some(std::path::Path::new("/cfg")))
+        config_validate_problems(&config)
     }
 
     /// QA: `config validate` accepted weights that do not sum to 1.0,
@@ -521,7 +518,14 @@ credential_method = "ssh"
             dup.iter().any(|p| p.contains("duplicate [[repos]] name")),
             "{dup:?}"
         );
-        let alias = problems("[[repos]]\nurl = \"/evil/\"\n[[repos]]\nurl = \"/x/../evil\"\n");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("evil")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("x")).unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let alias = problems(&format!(
+            "[[repos]]\nurl = \"{0}/evil/\"\n[[repos]]\nurl = \"{0}/x/../evil\"\n",
+            root.display()
+        ));
         assert!(
             alias.iter().any(|p| p.contains("duplicate [[repos]] url")),
             "{alias:?}"

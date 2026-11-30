@@ -1164,25 +1164,31 @@ pub fn resolve_selected_database_allowing_legacy_engine(
     resolve_selected_database_inner(base_db_path, true).map(|(path, _)| path)
 }
 
-fn resolve_selected_database_inner(
-    base_db_path: &Path,
-    allow_legacy_engine: bool,
-) -> anyhow::Result<(PathBuf, Option<nestweaver_store::PublicationIdentity>)> {
-    // nw-838: a FIFO, socket or device handed over as the database anchor would
-    // block (or misbehave) in the native store open. Refuse it here, before any
-    // open. This is metadata-before-open because the native open cannot take an
-    // fd, so a path swapped for a special file after this check is not caught;
-    // that residual TOCTOU is accepted. Directories stay valid anchors.
-    if let Ok(metadata) = std::fs::metadata(base_db_path)
+/// nw-838: refuse a FIFO, socket or device handed over as the database anchor,
+/// which would block (or misbehave) in the native store open. Callers run it
+/// before creating any publication root or lock. This is metadata-before-open
+/// because the native open cannot take an fd, so a path swapped for a special
+/// file after this check is not caught; that residual TOCTOU is accepted.
+/// Directories stay valid anchors.
+pub fn refuse_special_database_anchor(path: &Path) -> anyhow::Result<()> {
+    if let Ok(metadata) = std::fs::metadata(path)
         && !metadata.is_file()
         && !metadata.is_dir()
     {
         anyhow::bail!(
             "database path {} is not a regular file or directory (FIFO, socket or device); \
              refusing to open it",
-            base_db_path.display()
+            path.display()
         );
     }
+    Ok(())
+}
+
+fn resolve_selected_database_inner(
+    base_db_path: &Path,
+    allow_legacy_engine: bool,
+) -> anyhow::Result<(PathBuf, Option<nestweaver_store::PublicationIdentity>)> {
+    refuse_special_database_anchor(base_db_path)?;
     let publication_root = default_publication_root(base_db_path);
     let Some(pointer) = read_current(&publication_root)? else {
         return Ok((base_db_path.to_path_buf(), None));
@@ -1707,7 +1713,8 @@ use anyhow::Context;
 mod tests {
     use super::*;
 
-    /// nw-838: a FIFO database anchor is refused before any open.
+    /// nw-838: a FIFO database anchor is refused before any open; a directory
+    /// anchor stays valid.
     #[cfg(unix)]
     #[test]
     fn a_fifo_database_anchor_is_refused_promptly() {
@@ -1748,6 +1755,7 @@ mod tests {
         assert_eq!(resolve_selected_database(&file).unwrap(), file);
         let missing = dir.path().join("missing.lbug");
         assert_eq!(resolve_selected_database(&missing).unwrap(), missing);
+        assert!(refuse_special_database_anchor(dir.path()).is_ok());
     }
 
     /// nw-263, the CROSS-CRATE half — and the one no single reviewer could see,

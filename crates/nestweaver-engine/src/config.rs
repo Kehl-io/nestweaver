@@ -1395,33 +1395,71 @@ impl InstanceConfig {
         Ok(config)
     }
 
-    /// [`Self::from_file`] followed by [`Self::validate_semantics`]: the one
-    /// load every entry point that must agree on validity (`config validate`,
-    /// daemon start, daemon config reload) shares. Problems are joined with
-    /// `"; "` so each entry point reports the same text.
-    pub fn from_file_validated(path: &std::path::Path) -> Result<Self, anyhow::Error> {
+    /// [`Self::from_file`] followed by [`Self::semantic_problems`]: the one
+    /// load the daemon entry points (start, the restart pre-check, the web
+    /// config reload) share. A problem whose rule
+    /// [`SemanticRule::refuses_at_runtime`] fails the load, with the messages
+    /// joined by `"; "`. Every other problem is returned as a warning for the
+    /// caller to report. `config validate` does not use this: it refuses all
+    /// four rules through [`Self::validate_semantics`].
+    pub fn from_file_validated(
+        path: &std::path::Path,
+    ) -> Result<(Self, Vec<String>), anyhow::Error> {
         let config = Self::from_file(path)?;
-        let problems = config.validate_semantics(path.parent());
-        if problems.is_empty() {
-            Ok(config)
+        let (refusing, warnings): (Vec<_>, Vec<_>) = config
+            .semantic_problems()
+            .into_iter()
+            .partition(|problem| problem.rule.refuses_at_runtime());
+        if refusing.is_empty() {
+            Ok((
+                config,
+                warnings
+                    .into_iter()
+                    .map(|problem| problem.message)
+                    .collect(),
+            ))
         } else {
-            Err(anyhow::anyhow!("{}", problems.join("; ")))
+            let messages: Vec<String> = refusing.into_iter().map(|p| p.message).collect();
+            Err(anyhow::anyhow!("{}", messages.join("; ")))
         }
     }
 
-    /// Semantic rules beyond "it parses", shared by `config validate`, daemon
-    /// start and daemon config reload (nw-838). Not part of
+    /// Every message from [`Self::semantic_problems`], for `config validate`,
+    /// which refuses all of them.
+    pub fn validate_semantics(&self) -> Vec<String> {
+        self.semantic_problems()
+            .into_iter()
+            .map(|problem| problem.message)
+            .collect()
+    }
+
+    /// Semantic rules beyond "it parses" (nw-838). Not part of
     /// [`Self::from_toml_str`] on purpose: many readers load configs they do
     /// not enforce these rules on.
     ///
-    /// The runtime blends the three retrieval weights as given, without
-    /// normalising them, so the documented rule (non-negative, summing to 1.0)
-    /// is an error; and two `[[repos]]` entries with the same name or URL leave
-    /// every name selector ambiguous. Local repository paths are compared
-    /// after lexical normalisation (`.`/`..` resolved against `config_dir`,
-    /// trailing `/` dropped) so `/evil/` and `/x/../evil` collide; the
-    /// filesystem is never consulted. Remote URLs compare as written.
-    pub fn validate_semantics(&self, config_dir: Option<&std::path::Path>) -> Vec<String> {
+    /// The runtime ranks by the proportions of the three retrieval weights, so
+    /// a sum other than 1.0 only changes the absolute relevance number; that is
+    /// why [`SemanticRule::WeightSum`] only warns at runtime. A negative
+    /// weight inverts a ranking signal and a non-finite one poisons every
+    /// score, so [`SemanticRule::WeightValue`] refuses. Repository identity is
+    /// keyed by url, so a duplicate name is a warning while a duplicate url
+    /// claims one repository twice and refuses.
+    ///
+    /// Duplicate urls are compared in three key spaces that never meet:
+    /// - verbatim: a url with `://`, an scp-like `host:path` url or one that
+    ///   starts with `~` is compared as written (`~` is expanded on some
+    ///   runtime paths only);
+    /// - absolute: any other absolute path is compared by its canonical path
+    ///   when it exists (symlinks, `.` and `..` resolved by the filesystem),
+    ///   else by its lexical form;
+    /// - relative: any other url is compared by its lexical form only, never
+    ///   joined to the config or working directory.
+    ///
+    /// The lexical form drops `.` components and repeated or trailing
+    /// separators and keeps `..` as written. Missed duplicates (`a/../b`
+    /// against `b`, a relative path against its absolute spelling, case on
+    /// macOS, `.git` on local paths) are accepted; a false refusal is not.
+    pub fn semantic_problems(&self) -> Vec<SemanticProblem> {
         let mut problems = Vec::new();
         let embedding = &self.embedding;
         let weights = [
@@ -1431,73 +1469,126 @@ impl InstanceConfig {
         ];
         for (name, weight) in weights {
             if !weight.is_finite() || weight < 0.0 {
-                problems.push(format!(
-                    "[embedding] {name} = {weight} must be a non-negative number"
-                ));
+                problems.push(SemanticProblem {
+                    rule: SemanticRule::WeightValue,
+                    message: format!("[embedding] {name} = {weight} must be a non-negative number"),
+                });
             }
         }
         let sum: f64 = weights.iter().map(|(_, weight)| weight).sum();
         if sum.is_finite() && (sum - 1.0).abs() > 1e-6 {
-            problems.push(format!(
-                "[embedding] weight_ppr + weight_bm25 + weight_semantic = {sum}, but the weights \
-                 must sum to 1.0"
-            ));
+            problems.push(SemanticProblem {
+                rule: SemanticRule::WeightSum,
+                message: format!(
+                    "[embedding] weight_ppr + weight_bm25 + weight_semantic = {sum}, but the \
+                     weights must sum to 1.0"
+                ),
+            });
         }
         let mut names = std::collections::HashSet::new();
-        let mut urls = std::collections::HashSet::new();
+        let mut urls: std::collections::HashMap<RepoUrlKey, &str> =
+            std::collections::HashMap::new();
         for repo in &self.repos {
             if let Some(name) = repo.name.as_deref()
                 && !names.insert(name.to_lowercase())
             {
-                problems.push(format!("duplicate [[repos]] name {name:?}"));
+                problems.push(SemanticProblem {
+                    rule: SemanticRule::DuplicateRepoName,
+                    message: format!("duplicate [[repos]] name {name:?}"),
+                });
             }
-            let key = normalize_local_repo_path(&repo.url, config_dir)
-                .map_or_else(|| repo.url.clone(), |local| format!("local:{local}"));
-            if !urls.insert(key) {
-                problems.push(format!("duplicate [[repos]] url {:?}", repo.url));
+            match urls.entry(repo_url_duplicate_key(&repo.url)) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(repo.url.as_str());
+                }
+                std::collections::hash_map::Entry::Occupied(first) => {
+                    let message = if *first.get() == repo.url {
+                        format!("duplicate [[repos]] url {:?}", repo.url)
+                    } else {
+                        format!(
+                            "duplicate [[repos]] url {:?} (the same directory as {:?})",
+                            repo.url,
+                            first.get()
+                        )
+                    };
+                    problems.push(SemanticProblem {
+                        rule: SemanticRule::DuplicateRepoUrl,
+                        message,
+                    });
+                }
             }
         }
         problems
     }
 }
 
-/// Lexically normalise a `[[repos]]` url that is a plain local path, for
-/// duplicate detection only. `None` for anything with a scheme (`://`) or an
-/// scp-like `host:path` form, which compare as written. Never touches the
-/// filesystem.
-fn normalize_local_repo_path(url: &str, base: Option<&std::path::Path>) -> Option<String> {
+/// The semantic rules [`InstanceConfig::semantic_problems`] checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticRule {
+    WeightValue,
+    WeightSum,
+    DuplicateRepoName,
+    DuplicateRepoUrl,
+}
+
+impl SemanticRule {
+    /// Daemon start, the restart pre-check and the web reload refuse a config
+    /// that breaks this rule; otherwise they warn. `config validate` refuses all.
+    pub fn refuses_at_runtime(self) -> bool {
+        matches!(self, Self::WeightValue | Self::DuplicateRepoUrl)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticProblem {
+    pub rule: SemanticRule,
+    pub message: String,
+}
+
+/// A `[[repos]]` url reduced to a duplicate-detection key. Keys are only ever
+/// compared within one variant, so a key of one space never equals a key of
+/// another.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RepoUrlKey {
+    Verbatim(String),
+    Absolute(std::path::PathBuf),
+    Relative(std::path::PathBuf),
+}
+
+/// Map a url to its duplicate-detection key. See
+/// [`InstanceConfig::semantic_problems`] for the three key spaces. Reads the
+/// filesystem only through `canonicalize` (realpath), which never opens the
+/// target, and falls back to the lexical form when that fails.
+fn repo_url_duplicate_key(url: &str) -> RepoUrlKey {
     use std::path::Component;
-    if url.contains("://") {
-        return None;
+    if url.contains("://") || url.starts_with('~') {
+        return RepoUrlKey::Verbatim(url.to_string());
     }
     if let Some(colon) = url.find(':')
         && !url[..colon].contains('/')
     {
-        return None;
+        return RepoUrlKey::Verbatim(url.to_string());
     }
     let path = std::path::Path::new(url);
-    let joined = match base {
-        Some(base) if !path.is_absolute() => base.join(path),
-        _ => path.to_path_buf(),
-    };
-    let mut out = std::path::PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => out.push(".."),
-            },
-            other => out.push(other.as_os_str()),
+    if path.is_absolute()
+        && let Ok(canonical) = std::fs::canonicalize(path)
+    {
+        return RepoUrlKey::Absolute(canonical);
+    }
+    let mut lexical = std::path::PathBuf::new();
+    for component in path.components() {
+        if !matches!(component, Component::CurDir) {
+            lexical.push(component.as_os_str());
         }
     }
-    if out.as_os_str().is_empty() {
-        out.push(".");
+    if lexical.as_os_str().is_empty() {
+        lexical.push(".");
     }
-    Some(out.to_string_lossy().into_owned())
+    if path.is_absolute() {
+        RepoUrlKey::Absolute(lexical)
+    } else {
+        RepoUrlKey::Relative(lexical)
+    }
 }
 
 /// Largest instance config read, in bytes. A real config is a few KiB; the
@@ -1686,7 +1777,7 @@ pub fn adopt_expected_brain_uuid(
         Some(lock_config_path(path)?)
     };
     let adopted = parsed.to_string();
-    let source = std::fs::read_to_string(path)?;
+    let source = read_bounded_config(path)?;
     let mut document = source.parse::<toml_edit::DocumentMut>()?;
     let previous = document
         .get("expected_brain_uuid")
@@ -1745,7 +1836,7 @@ pub fn append_repo_to_config_file(
 ) -> Result<bool, anyhow::Error> {
     let _config_lock = lock_config_file_mutation();
     let _path_lock = lock_config_path(path)?;
-    let mut contents = std::fs::read_to_string(path)?;
+    let mut contents = read_bounded_config(path)?;
     let cfg = InstanceConfig::from_toml_str(&contents)?;
     let target = crate::jobs::canonical_repo_id(url);
     if cfg
@@ -1800,7 +1891,7 @@ pub fn remove_repo_from_config_file(
 ) -> Result<bool, anyhow::Error> {
     let _config_lock = lock_config_file_mutation();
     let _path_lock = lock_config_path(path)?;
-    let contents = std::fs::read_to_string(path)?;
+    let contents = read_bounded_config(path)?;
     let target = crate::jobs::canonical_repo_id(url);
     let lines: Vec<&str> = contents.lines().collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
@@ -3308,61 +3399,151 @@ path_deboost = []
         assert!(InstanceConfig::from_file(&link).is_ok());
     }
 
-    fn semantic_problems(extra: &str, base: Option<&str>) -> Vec<String> {
+    fn semantic_problems(extra: &str) -> Vec<SemanticProblem> {
         InstanceConfig::from_toml_str(&format!("{MINIMAL_TOML}{extra}"))
             .unwrap()
-            .validate_semantics(base.map(std::path::Path::new))
+            .semantic_problems()
     }
 
     #[test]
     fn semantic_validator_checks_weights() {
-        assert!(semantic_problems("", None).is_empty());
+        assert!(semantic_problems("").is_empty());
         let sum = semantic_problems(
             "[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
-            None,
         );
-        assert!(sum.iter().any(|p| p.contains("must sum to 1.0")), "{sum:?}");
+        assert_eq!(sum.len(), 1, "{sum:?}");
+        assert_eq!(sum[0].rule, SemanticRule::WeightSum);
+        assert!(!sum[0].rule.refuses_at_runtime());
+        assert!(sum[0].message.contains("must sum to 1.0"), "{sum:?}");
         let negative = semantic_problems(
             "[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n",
-            None,
         );
-        assert!(
-            negative.iter().any(|p| p.contains("non-negative")),
-            "{negative:?}"
-        );
+        let problem = negative
+            .iter()
+            .find(|p| p.rule == SemanticRule::WeightValue)
+            .unwrap_or_else(|| panic!("{negative:?}"));
+        assert!(problem.rule.refuses_at_runtime());
+        assert!(problem.message.contains("non-negative"), "{negative:?}");
+        let all = InstanceConfig::from_toml_str(&format!(
+            "{MINIMAL_TOML}[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n"
+        ))
+        .unwrap()
+        .validate_semantics();
+        assert!(all.iter().any(|m| m.contains("non-negative")));
     }
 
     #[test]
-    fn semantic_validator_normalises_local_duplicate_paths() {
+    fn semantic_rules_refuse_only_value_and_url() {
+        assert!(SemanticRule::WeightValue.refuses_at_runtime());
+        assert!(SemanticRule::DuplicateRepoUrl.refuses_at_runtime());
+        assert!(!SemanticRule::WeightSum.refuses_at_runtime());
+        assert!(!SemanticRule::DuplicateRepoName.refuses_at_runtime());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn semantic_validator_compares_local_paths_in_separate_key_spaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().canonicalize().unwrap();
+        let t = t.to_str().unwrap().to_string();
+        for dir in ["evil", "x", "x/evil", "other/evil", "other/dir"] {
+            std::fs::create_dir_all(format!("{t}/{dir}")).unwrap();
+        }
+        std::os::unix::fs::symlink(format!("{t}/other/dir"), format!("{t}/x/link")).unwrap();
         let repos =
             |a: &str, b: &str| format!("[[repos]]\nurl = \"{a}\"\n[[repos]]\nurl = \"{b}\"\n");
-        for (a, b) in [
-            ("/evil/", "/x/../evil"),
-            ("/evil", "/evil/./"),
-            ("./a/../evil", "evil"),
-            ("/cfg/evil", "evil"),
-        ] {
-            let problems = semantic_problems(&repos(a, b), Some("/cfg"));
-            assert!(
-                problems
-                    .iter()
-                    .any(|p| p.contains("duplicate [[repos]] url")),
-                "{a} vs {b}: {problems:?}"
-            );
+        let dup = |a: &str, b: &str| -> Vec<SemanticProblem> {
+            semantic_problems(&repos(a, b))
+                .into_iter()
+                .filter(|p| p.rule == SemanticRule::DuplicateRepoUrl)
+                .collect()
+        };
+        let duplicates = [
+            (format!("{t}/evil/"), format!("{t}/x/../evil")),
+            (format!("{t}/evil"), format!("{t}/evil/./")),
+            ("evil".to_string(), "./evil/".to_string()),
+            (
+                "/nw838-missing/a/".to_string(),
+                "/nw838-missing/a".to_string(),
+            ),
+            ("https://h/a".to_string(), "https://h/a".to_string()),
+        ];
+        for (a, b) in &duplicates {
+            assert_eq!(dup(a, b).len(), 1, "{a} vs {b}");
         }
-        // Distinct local paths, distinct remotes, and remote spellings that
-        // were never folded together stay valid.
-        for (a, b) in [
-            ("/evil", "/other"),
-            ("https://h/a", "https://h/b"),
-            ("https://h/a", "https://h/a.git"),
-            ("git@h:org/a", "git@h:org/b"),
-        ] {
-            let problems = semantic_problems(&repos(a, b), Some("/cfg"));
-            assert!(problems.is_empty(), "{a} vs {b}: {problems:?}");
+        let alias = dup(&duplicates[0].0, &duplicates[0].1);
+        assert!(
+            alias[0].message.contains("the same directory as"),
+            "{alias:?}"
+        );
+        let exact = dup("https://h/a", "https://h/a");
+        assert!(
+            !exact[0].message.contains("the same directory as"),
+            "{exact:?}"
+        );
+
+        let distinct = [
+            (format!("{t}/x/link/../evil"), format!("{t}/x/evil")),
+            ("local:/x".to_string(), "/x".to_string()),
+            ("~/x".to_string(), "~/y".to_string()),
+            ("~/../a".to_string(), "a".to_string()),
+            ("evil".to_string(), format!("{t}/evil")),
+            (
+                "/nw838-missing/x/../evil".to_string(),
+                "/nw838-missing/evil".to_string(),
+            ),
+            ("https://h/a".to_string(), "https://h/a.git".to_string()),
+            ("git@h:org/a".to_string(), "git@h:org/b".to_string()),
+        ];
+        for (a, b) in &distinct {
+            assert!(dup(a, b).is_empty(), "{a} vs {b}: {:?}", dup(a, b));
         }
-        let same_remote = semantic_problems(&repos("https://h/a", "https://h/a"), None);
-        assert!(!same_remote.is_empty());
+    }
+
+    #[test]
+    fn from_file_validated_warns_on_sum_and_refuses_negative_weight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{MINIMAL_TOML}[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n"
+            ),
+        )
+        .unwrap();
+        let (_, warnings) = InstanceConfig::from_file_validated(&path).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("must sum to 1.0"));
+        std::fs::write(
+            &path,
+            format!(
+                "{MINIMAL_TOML}[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n"
+            ),
+        )
+        .unwrap();
+        let error = InstanceConfig::from_file_validated(&path).unwrap_err();
+        assert!(error.to_string().contains("non-negative"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_repo_refuses_a_fifo_config_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("instance.toml");
+        make_fifo(&fifo);
+        let error = within_watchdog(move || {
+            append_repo_to_config_file(&fifo, "https://github.com/example/new", None).unwrap_err()
+        });
+        assert!(error.to_string().contains("regular file"), "{error:#}");
+    }
+
+    #[test]
+    fn an_oversized_regular_config_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance.toml");
+        std::fs::write(&path, vec![b'#'; MAX_INSTANCE_CONFIG_BYTES as usize + 1]).unwrap();
+        let error = InstanceConfig::from_file(&path).unwrap_err();
+        assert!(error.to_string().contains("larger than"), "{error:#}");
     }
 
     #[cfg(unix)]
