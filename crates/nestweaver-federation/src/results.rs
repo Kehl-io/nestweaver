@@ -3705,12 +3705,14 @@ pub fn cap_brain_search_results(value: &mut Value, limit: usize) {
     let mut counts = HashMap::<String, usize>::new();
     rows.retain(|row| {
         let kind = row.get("kind").and_then(Value::as_str).unwrap_or("unknown");
-        let kind = if kind.starts_with("Symbol/") {
-            "Symbol"
+        // The cap key is a case-folded logical kind (nw-940); the row's own
+        // `kind` label is never rewritten. `Symbol/*` folds first.
+        let key = if kind.starts_with("Symbol/") {
+            "symbol".to_string()
         } else {
-            kind
+            kind.to_ascii_lowercase()
         };
-        let count = counts.entry(kind.to_string()).or_default();
+        let count = counts.entry(key).or_default();
         *count += 1;
         *count <= limit
     });
@@ -3743,6 +3745,73 @@ mod hardening_cap_tests {
         assert_eq!(value["truncated"], true);
         assert_eq!(value["engine_warnings"].as_array().unwrap().len(), 2);
         assert!(value["total_matches"].as_u64().unwrap() >= 2);
+    }
+
+    fn cap_rows(kinds: &[(&str, &str)], limit: usize) -> Value {
+        let results: Vec<Value> = kinds
+            .iter()
+            .map(|(uid, kind)| serde_json::json!({"uid": uid, "kind": kind}))
+            .collect();
+        let mut value = serde_json::json!({"results": results, "truncated": false});
+        cap_brain_search_results(&mut value, limit);
+        value
+    }
+
+    fn kept(value: &Value) -> Vec<(String, String)> {
+        value["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["uid"].as_str().unwrap().to_string(),
+                    r["kind"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn caps_differently_cased_kinds_together_and_preserves_labels() {
+        let value = cap_rows(
+            &[
+                ("a", "Note"),
+                ("b", "note"),
+                ("c", "Tag"),
+                ("d", "tag"),
+                ("e", "Symbol/Function"),
+                ("f", "Symbol/Class"),
+            ],
+            1,
+        );
+        assert_eq!(
+            kept(&value),
+            vec![
+                ("a".to_string(), "Note".to_string()),
+                ("c".to_string(), "Tag".to_string()),
+                ("e".to_string(), "Symbol/Function".to_string()),
+            ]
+        );
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["returned_matches"], 3);
+        assert_eq!(value["limit_per_kind"], 1);
+    }
+
+    #[test]
+    fn symbol_subtypes_share_a_cap_with_a_bare_symbol_kind() {
+        let value = cap_rows(&[("a", "Symbol/Function"), ("b", "symbol")], 1);
+        assert_eq!(kept(&value).len(), 1);
+        assert_eq!(value["truncated"], true);
+    }
+
+    #[test]
+    fn cap_controls_limit_two_and_distinct_kinds() {
+        let value = cap_rows(&[("a", "Note"), ("b", "note"), ("c", "note")], 2);
+        assert_eq!(kept(&value).len(), 2);
+        assert_eq!(value["truncated"], true);
+        let value = cap_rows(&[("a", "note"), ("b", "tag")], 1);
+        assert_eq!(kept(&value).len(), 2);
+        assert_eq!(value["truncated"], false);
     }
 }
 
