@@ -356,6 +356,83 @@ fn arm_disconnect_cancel(cancel: Arc<AtomicBool>) -> tokio_util::sync::DropGuard
     token.drop_guard()
 }
 
+/// Overall timeout for an index RPC: `NESTWEAVER_INDEX_TIMEOUT_SECS`, default
+/// 1800 s. Shared by IndexRepo and IndexVault (nw-977).
+fn index_timeout_from_env() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        nestweaver_schema::env::env_parse::<u64>("NESTWEAVER_INDEX_TIMEOUT_SECS")
+            .filter(|s| *s > 0)
+            .unwrap_or(1800),
+    )
+}
+
+/// What ends an index RPC by timeout: resolves when the overall timeout has
+/// elapsed. The RPCs pass a sleep of `NESTWEAVER_INDEX_TIMEOUT_SECS`; tests pass
+/// a future they fire by hand so ordering never depends on a clock.
+type IndexExpiry = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Cooperative cancellation for an otherwise uncancelable `spawn_blocking`
+/// index (IndexRepo and IndexVault, nw-977). A watchdog trips the returned flag
+/// when `expiry` resolves OR when the requesting client disconnects; the engine
+/// observes it at the pre-write boundary and aborts without a partial write.
+/// The returned `done` sender lets the watchdog tear down as soon as the index
+/// finishes: dropping it releases the watchdog's extra stream sender, which
+/// would otherwise keep the client's response stream open forever.
+fn spawn_index_cancel_watchdog(
+    tx: &tokio::sync::mpsc::Sender<Result<IndexProgress, Status>>,
+    index_timeout: std::time::Duration,
+    expiry: IndexExpiry,
+) -> (Arc<AtomicBool>, tokio::sync::oneshot::Sender<()>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let cancel = cancel.clone();
+        let watch_tx = tx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = expiry => {
+                    tracing::warn!(?index_timeout, "index exceeded timeout; cancelling");
+                    cancel.store(true, Ordering::Relaxed);
+                    // nw-127: previously the watchdog set the flag and said
+                    // nothing, so the client's stream simply ended and it
+                    // reported "index progress stream ended before
+                    // completion" — indistinguishable from a crash, and
+                    // reported as a FAILURE for an index that (because
+                    // cancellation is cooperative and only observed at the
+                    // pre-write boundary) may still be running and may still
+                    // succeed. Send a NON-TERMINAL warning instead: the
+                    // progress tracker treats Done|Error as terminal, so a
+                    // terminal Error here would make the run's own late
+                    // Writing/Done events be rejected as AfterTerminal and
+                    // misreport a committed index as failed. The genuine
+                    // terminal event still follows and says whether the run
+                    // aborted before writing or committed anyway.
+                    let _ = watch_tx
+                        .send(Ok(IndexProgress {
+                            message: format!(
+                                "index exceeded the {}s timeout and cancellation was requested \
+                                 (raise NESTWEAVER_INDEX_TIMEOUT_SECS). Cancellation is \
+                                 cooperative and is only observed at the next pre-write \
+                                 boundary, so this run may still commit — the final stream \
+                                 event will say whether it aborted before writing or \
+                                 committed anyway.",
+                                index_timeout.as_secs()
+                            ),
+                            ..Default::default()
+                        }))
+                        .await;
+                }
+                _ = watch_tx.closed() => {
+                    // Client dropped the progress stream — stop wasting CPU.
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                _ = done_rx => { /* index finished on its own; nothing to cancel */ }
+            }
+        });
+    }
+    (cancel, done_tx)
+}
+
 fn list_contracts_impl(
     store: &GraphStore,
     repo_filter: Option<&str>,
@@ -1472,6 +1549,27 @@ fn acquire_search_mutation_gate(
     Ok(guard)
 }
 
+/// [`acquire_search_mutation_gate`] for a request that can be cancelled
+/// (nw-977): the wait for the gate ends when `cancel` is set, and a lease is
+/// never returned for a cancelled request. Cancellation is decided BEFORE the
+/// debt is renewed, so a cancelled request leaves the debt it already had.
+/// Once this returns a lease the request is committed to its write.
+fn acquire_search_mutation_gate_cancellable(
+    state: &DaemonState,
+    operation: &'static str,
+    admission: &mut SearchDebtAdmission,
+    cancel: &AtomicBool,
+) -> Result<WriteLease, anyhow::Error> {
+    let Some(guard) = state
+        .write_gate
+        .blocking_lock_cancellable(operation, cancel)
+    else {
+        return Err(nestweaver_engine::index_md::VaultIndexCancelled.into());
+    };
+    *admission = establish_search_reconciliation_debt_after(state, operation, Some(*admission))?;
+    Ok(guard)
+}
+
 /// A registration refusal happens before any graph write. Recording it as
 /// search debt would make the next read treat an unchanged corpus as diverged.
 /// Returns true when `error` is that kind of refusal and the fresh debt from
@@ -1486,6 +1584,10 @@ fn search_debt_after_prewrite_refusal(
         .is_some()
         || error
             .downcast_ref::<nestweaver_engine::vault_registration::DuplicateVaultName>()
+            .is_some()
+        // nw-977: cancelled before the write gate, so nothing was written.
+        || error
+            .downcast_ref::<nestweaver_engine::index_md::VaultIndexCancelled>()
             .is_some();
     if !refused {
         return false;
@@ -4511,6 +4613,316 @@ struct EmbedOnChangeState {
 }
 
 impl DaemonService {
+    /// `IndexVault` with an explicit watchdog. `expiry` resolves when the
+    /// overall timeout elapses (the RPC passes a sleep of `index_timeout`,
+    /// the `NESTWEAVER_INDEX_TIMEOUT_SECS` value; tests pass a future they
+    /// fire by hand so ordering never depends on a clock).
+    async fn index_vault_with_expiry(
+        &self,
+        request: Request<IndexVaultRequest>,
+        index_timeout: std::time::Duration,
+        expiry: IndexExpiry,
+    ) -> Result<Response<ProgressStream>, Status> {
+        if let Some(crate::auth::IsAdmin(false)) | None =
+            request.extensions().get::<crate::auth::IsAdmin>()
+        {
+            return Err(Status::permission_denied("admin token required"));
+        }
+        let req = request.into_inner();
+        let vault_path = PathBuf::from(&req.vault_path);
+        // The refusal `index_repo` applies: a vault is a specific folder,
+        // never a system root, a home directory or a pseudo-filesystem.
+        let resolved = vault_path
+            .canonicalize()
+            .unwrap_or_else(|_| vault_path.clone());
+        if is_unsafe_index_root(&resolved) {
+            return Err(Status::invalid_argument(format!(
+                "refusing to index vault '{}': system roots, home directories and \
+                 pseudo-filesystems are not sources; pass a specific folder",
+                resolved.display()
+            )));
+        }
+        // A defaulted name is resolved by the engine: a registered vault
+        // keeps its stored name, a new one takes its directory's.
+        let vault_name = if req.vault_name_defaulted {
+            String::new()
+        } else {
+            req.vault_name.clone()
+        };
+        validate_request_source_name(&vault_name)?;
+        let extra_patterns = req.extra_ignore_patterns.clone();
+        let instance_id = resolve_effective_instance_id(&req.instance_id, &self.state)?;
+        let note_limits = resolve_request_note_limits(req.max_note_bytes, &self.state)?;
+        let state = self.state.clone();
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
+
+        let guard = ConnectionGuard::write(&self.state)?;
+        let write_lock = self.state.write_gate.clone();
+        // nw-977: the IndexRepo watchdog. One flag per request, tripped on
+        // client disconnect or on the overall timeout. The engine honours it
+        // only before the write gate is taken (parse throttle waits, the
+        // write-headroom reserve, and the gate acquisition below); once the
+        // gate is held it is never read again.
+        let (cancel, done_tx) = spawn_index_cancel_watchdog(&tx, index_timeout, expiry);
+        tokio::task::spawn_blocking(move || {
+            // Admission spans scan and write; the engine owns the gate so it
+            // can yield to a watcher publication without an AB-BA deadlock.
+            let _connection_guard = guard;
+            // Dropped when the request ends, which releases the watchdog's
+            // stream sender so the response can terminate.
+            let _done = done_tx;
+            let _ = tx.blocking_send(Ok(IndexProgress {
+                phase: Phase::Discovering as i32,
+                message: format!("Scanning vault {}", vault_path.display()),
+                files_processed: 0,
+                files_total: 0,
+                symbols_found: 0,
+                ..Default::default()
+            }));
+
+            // nw-684 review: an unreadable or invalid `.brainignore` refuses
+            // the index by name BEFORE any sidecar is written — no search
+            // debt, no code-link debt for an index that never ran.
+            if let Err(error) = nestweaver_engine::load_brain_ignore(&vault_path, &extra_patterns) {
+                let _ = tx.blocking_send(Ok(IndexProgress {
+                    phase: Phase::Error as i32,
+                    message: format!("IndexVault refused: {error:#}"),
+                    ..Default::default()
+                }));
+                return;
+            }
+
+            let indexed_before = indexed_search_rows_before(&state);
+            let mut search_admission = match establish_search_reconciliation_debt(
+                &state,
+                "index_vault",
+            ) {
+                Ok(admission) => admission,
+                Err(error) => {
+                    let _ = tx.blocking_send(Ok(IndexProgress {
+                            phase: Phase::Error as i32,
+                            message: format!(
+                                "IndexVault refused before graph mutation because durable search-reconciliation debt could not be established: {error:#}"
+                            ),
+                            ..Default::default()
+                        }));
+                    return;
+                }
+            };
+
+            let index_result = run_full_vault_refresh_with_bridge_debt(
+                &state,
+                &format!("full index of vault {}", vault_path.display()),
+                || {
+                    nestweaver_engine::index_md::index_markdown_directory_with_store_and_write_gate_cancellable(
+                        &state.store,
+                        &vault_path,
+                        &state.db_path,
+                        &instance_id,
+                        &vault_name,
+                        &extra_patterns,
+                        note_limits,
+                        Some(cancel.as_ref()),
+                        || {
+                            acquire_search_mutation_gate_cancellable(
+                                &state,
+                                "index_vault",
+                                &mut search_admission,
+                                &cancel,
+                            )
+                        },
+                    )
+                },
+            );
+            // nw-977: a request cancelled before the write gate wrote nothing.
+            // It has no postflight to run and must not take the gate for one:
+            // settle the debt it recorded for the attempt and end.
+            if let Err(error) = &index_result
+                && error
+                    .downcast_ref::<nestweaver_engine::index_md::VaultIndexCancelled>()
+                    .is_some()
+            {
+                search_debt_after_prewrite_refusal(&state, error, search_admission);
+                let _ = tx.blocking_send(Ok(IndexProgress {
+                    phase: Phase::Error as i32,
+                    message: "IndexVault cancelled before the write gate (client disconnected or \
+                              the index timeout elapsed); nothing was written"
+                        .to_string(),
+                    ..Default::default()
+                }));
+                return;
+            }
+            let _postflight_gate = write_lock.blocking_lock("index_vault_postflight");
+
+            match index_result {
+                Ok(result) => {
+                    let skipped_files = index_skip_details(&result.index.skipped);
+                    // nw-585: indexed without frontmatter -- disclosed, but
+                    // not a skip and not a coverage gap.
+                    let frontmatter_unparsed =
+                        index_skip_details(&result.index.frontmatter_unparsed);
+                    let skipped_count = skipped_files.len();
+                    // nw-196 review (N2): `.brainignore`-only skips are
+                    // complete coverage, the rule `brain refresh --json` uses.
+                    let coverage_status = if nestweaver_engine::index_md::vault_coverage_degraded(
+                        &result.index.skipped,
+                    ) {
+                        CoverageStatus::Degraded as i32
+                    } else {
+                        CoverageStatus::Complete as i32
+                    };
+                    let _ = tx.blocking_send(Ok(IndexProgress {
+                        frontmatter_unparsed: frontmatter_unparsed.clone(),
+                        phase: Phase::Writing as i32,
+                        message: format!(
+                            "Indexed {} notes, {} headings, {} sections",
+                            result.index.notes_count,
+                            result.index.headings_count,
+                            result.index.sections_count
+                        ),
+                        files_processed: result.index.notes_count as u64,
+                        files_total: result.index.notes_count as u64,
+                        symbols_found: result.index.headings_count as u64,
+                        skipped_count: skipped_count as u64,
+                        skipped_files: skipped_files.clone(),
+                        coverage_status,
+                        trigram_refresh: None,
+                        exclusion_inventory: None,
+                    }));
+
+                    let mutation = indexed_search_mutation(
+                        indexed_before,
+                        &state.store,
+                        IndexedSearchMutationScope::MayIncludeVaultFiles,
+                    );
+                    if let Err(error) = finish_search_reconciliation(
+                        &state,
+                        mutation,
+                        "index_vault",
+                        search_admission,
+                    ) {
+                        tracing::error!(error = %error, "search reconciliation failed after vault indexing");
+                        let _ = tx.blocking_send(Ok(IndexProgress {
+                            phase: Phase::Error as i32,
+                            message: format!(
+                                "IndexVault committed graph changes but BM25 search reconciliation failed and remains durably pending: {error:#}"
+                            ),
+                            files_processed: result.index.notes_count as u64,
+                            files_total: result.index.notes_count as u64,
+                            symbols_found: result.index.headings_count as u64,
+                            ..Default::default()
+                        }));
+                        return;
+                    }
+
+                    if let Some(message) =
+                        degraded_graph_publication_message("IndexVault", &result.publication)
+                    {
+                        let _ = tx.blocking_send(Ok(IndexProgress {
+                            frontmatter_unparsed: frontmatter_unparsed.clone(),
+                            phase: Phase::Error as i32,
+                            message,
+                            files_processed: result.index.notes_count as u64,
+                            files_total: result.index.notes_count as u64,
+                            symbols_found: result.index.headings_count as u64,
+                            skipped_count: skipped_count as u64,
+                            skipped_files,
+                            coverage_status,
+                            trigram_refresh: None,
+                            exclusion_inventory: None,
+                        }));
+                        return;
+                    }
+
+                    let stamp = match vault_derivation::stamp_index_success(
+                        &state,
+                        &vault_path,
+                        &extra_patterns,
+                        note_limits.max_note_bytes(),
+                        &result,
+                    ) {
+                        Ok(stamp) => stamp,
+                        Err(error) => {
+                            let _ = tx.blocking_send(Ok(IndexProgress {
+                                frontmatter_unparsed: frontmatter_unparsed.clone(),
+                                phase: Phase::Error as i32,
+                                message: format!(
+                                    "IndexVault committed graph and search but could not persist Markdown derivation: {error:#}"
+                                ),
+                                files_processed: result.index.notes_count as u64,
+                                files_total: result.index.notes_count as u64,
+                                symbols_found: result.index.headings_count as u64,
+                                skipped_count: skipped_count as u64,
+                                skipped_files,
+                                coverage_status,
+                                trigram_refresh: None,
+                                exclusion_inventory: None,
+                            }));
+                            return;
+                        }
+                    };
+
+                    // `brain list` reads this as "Last indexed"; without it the
+                    // column falls back to the newest note mtime.
+                    if let Err(error) = nestweaver_engine::record_last_indexed_at(
+                        &state.db_path,
+                        &result.index.vault_uid,
+                    ) {
+                        tracing::warn!(%error, "failed to record vault index timestamp");
+                    }
+
+                    // DONE phase. nw-651: a coverage gap is disclosed (the
+                    // skip rows, degraded coverage), not a failure — say why
+                    // derivation was left un-Current instead of erroring.
+                    let mut message =
+                        nestweaver_engine::index_md::format_markdown_refresh_summary(&result);
+                    if stamp == vault_derivation::IndexStamp::WithheldForCoverageGap {
+                        message.push_str(&derivation_withheld_note(&result.index.skipped));
+                    }
+                    let _ = tx.blocking_send(Ok(IndexProgress {
+                        frontmatter_unparsed: frontmatter_unparsed.clone(),
+                        phase: Phase::Done as i32,
+                        message,
+                        files_processed: result.index.notes_count as u64,
+                        files_total: result.index.notes_count as u64,
+                        symbols_found: result.index.headings_count as u64,
+                        skipped_count: skipped_count as u64,
+                        skipped_files,
+                        coverage_status,
+                        trigram_refresh: None,
+                        exclusion_inventory: None,
+                    }));
+                }
+                Err(e) => {
+                    if !search_debt_after_prewrite_refusal(&state, &e, search_admission) {
+                        let error = anyhow::anyhow!("IndexVault graph mutation failed: {e:#}");
+                        if let Err(marker_error) =
+                            record_search_reconciliation_failure(&state, "index_vault", &error)
+                        {
+                            tracing::error!(
+                                error = %marker_error,
+                                "failed to update durable search debt after IndexVault error"
+                            );
+                        }
+                    }
+                    let _ = tx.blocking_send(Ok(IndexProgress {
+                        phase: Phase::Error as i32,
+                        message: format!("IndexVault failed: {e:#}"),
+                        files_processed: 0,
+                        files_total: 0,
+                        symbols_found: 0,
+                        ..Default::default()
+                    }));
+                }
+            }
+        });
+
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
+    }
+
     pub fn new(state: Arc<DaemonState>) -> Self {
         Self { state }
     }
@@ -6161,7 +6573,16 @@ fn run_full_vault_refresh_with_bridge_debt<T>(
     refresh: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let result = refresh();
-    nestweaver_engine::code_links::mark_code_links_pending(&state.db_path, reason);
+    // nw-977: a refresh cancelled before the write gate replaced nothing, so
+    // it owes no code-link rebuild.
+    let cancelled_before_write = result.as_ref().err().is_some_and(|error| {
+        error
+            .downcast_ref::<nestweaver_engine::index_md::VaultIndexCancelled>()
+            .is_some()
+    });
+    if !cancelled_before_write {
+        nestweaver_engine::code_links::mark_code_links_pending(&state.db_path, reason);
+    }
     result
 }
 
@@ -8920,65 +9341,13 @@ impl NestWeaverDaemon for DaemonService {
         let write_lock = self.state.write_gate.clone();
 
         // Cooperative cancellation for the otherwise-uncancelable spawn_blocking
-        // index. A watchdog trips this flag when the index exceeds an overall
-        // timeout OR when the requesting client disconnects; the engine observes
-        // it at the pre-write boundary and aborts without a partial write. The
-        // `done` oneshot lets the watchdog tear down as soon as the index
-        // finishes — otherwise its extra stream sender would keep the client's
-        // response stream open forever.
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let index_timeout = std::time::Duration::from_secs(
-            nestweaver_schema::env::env_parse::<u64>("NESTWEAVER_INDEX_TIMEOUT_SECS")
-                .filter(|s| *s > 0)
-                .unwrap_or(1800),
+        // index: see `spawn_index_cancel_watchdog`.
+        let index_timeout = index_timeout_from_env();
+        let (cancel_for_index, done_tx) = spawn_index_cancel_watchdog(
+            &tx,
+            index_timeout,
+            Box::pin(tokio::time::sleep(index_timeout)),
         );
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        {
-            let cancel = cancel.clone();
-            let watch_tx = tx.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(index_timeout) => {
-                        tracing::warn!(?index_timeout, "index exceeded timeout; cancelling");
-                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                        // nw-127: previously the watchdog set the flag and said
-                        // nothing, so the client's stream simply ended and it
-                        // reported "index progress stream ended before
-                        // completion" — indistinguishable from a crash, and
-                        // reported as a FAILURE for an index that (because
-                        // cancellation is cooperative and only observed at the
-                        // pre-write boundary) may still be running and may still
-                        // succeed. Send a NON-TERMINAL warning instead: the
-                        // progress tracker treats Done|Error as terminal, so a
-                        // terminal Error here would make the run's own late
-                        // Writing/Done events be rejected as AfterTerminal and
-                        // misreport a committed index as failed. The genuine
-                        // terminal event still follows and says whether the run
-                        // aborted before writing or committed anyway.
-                        let _ = watch_tx
-                            .send(Ok(IndexProgress {
-                                message: format!(
-                                    "index exceeded the {}s timeout and cancellation was requested \
-                                     (raise NESTWEAVER_INDEX_TIMEOUT_SECS). Cancellation is \
-                                     cooperative and is only observed at the next pre-write \
-                                     boundary, so this run may still commit — the final stream \
-                                     event will say whether it aborted before writing or \
-                                     committed anyway.",
-                                    index_timeout.as_secs()
-                                ),
-                                ..Default::default()
-                            }))
-                            .await;
-                    }
-                    _ = watch_tx.closed() => {
-                        // Client dropped the progress stream — stop wasting CPU.
-                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    _ = done_rx => { /* index finished on its own; nothing to cancel */ }
-                }
-            });
-        }
-        let cancel_for_index = cancel;
 
         tokio::task::spawn_blocking(move || {
             // Drain accounting stays on for the whole RPC. The write gate is
@@ -9372,275 +9741,13 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         request: Request<IndexVaultRequest>,
     ) -> Result<Response<Self::IndexVaultStream>, Status> {
-        if let Some(crate::auth::IsAdmin(false)) | None =
-            request.extensions().get::<crate::auth::IsAdmin>()
-        {
-            return Err(Status::permission_denied("admin token required"));
-        }
-        let req = request.into_inner();
-        let vault_path = PathBuf::from(&req.vault_path);
-        // The refusal `index_repo` applies: a vault is a specific folder,
-        // never a system root, a home directory or a pseudo-filesystem.
-        let resolved = vault_path
-            .canonicalize()
-            .unwrap_or_else(|_| vault_path.clone());
-        if is_unsafe_index_root(&resolved) {
-            return Err(Status::invalid_argument(format!(
-                "refusing to index vault '{}': system roots, home directories and \
-                 pseudo-filesystems are not sources; pass a specific folder",
-                resolved.display()
-            )));
-        }
-        // A defaulted name is resolved by the engine: a registered vault
-        // keeps its stored name, a new one takes its directory's.
-        let vault_name = if req.vault_name_defaulted {
-            String::new()
-        } else {
-            req.vault_name.clone()
-        };
-        validate_request_source_name(&vault_name)?;
-        let extra_patterns = req.extra_ignore_patterns.clone();
-        let instance_id = resolve_effective_instance_id(&req.instance_id, &self.state)?;
-        let note_limits = resolve_request_note_limits(req.max_note_bytes, &self.state)?;
-        let state = self.state.clone();
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
-
-        let guard = ConnectionGuard::write(&self.state)?;
-        let write_lock = self.state.write_gate.clone();
-        tokio::task::spawn_blocking(move || {
-            // Admission spans scan and write; the engine owns the gate so it
-            // can yield to a watcher publication without an AB-BA deadlock.
-            let _connection_guard = guard;
-            let _ = tx.blocking_send(Ok(IndexProgress {
-                phase: Phase::Discovering as i32,
-                message: format!("Scanning vault {}", vault_path.display()),
-                files_processed: 0,
-                files_total: 0,
-                symbols_found: 0,
-                ..Default::default()
-            }));
-
-            // nw-684 review: an unreadable or invalid `.brainignore` refuses
-            // the index by name BEFORE any sidecar is written — no search
-            // debt, no code-link debt for an index that never ran.
-            if let Err(error) = nestweaver_engine::load_brain_ignore(&vault_path, &extra_patterns) {
-                let _ = tx.blocking_send(Ok(IndexProgress {
-                    phase: Phase::Error as i32,
-                    message: format!("IndexVault refused: {error:#}"),
-                    ..Default::default()
-                }));
-                return;
-            }
-
-            let indexed_before = indexed_search_rows_before(&state);
-            let mut search_admission = match establish_search_reconciliation_debt(
-                &state,
-                "index_vault",
-            ) {
-                Ok(admission) => admission,
-                Err(error) => {
-                    let _ = tx.blocking_send(Ok(IndexProgress {
-                            phase: Phase::Error as i32,
-                            message: format!(
-                                "IndexVault refused before graph mutation because durable search-reconciliation debt could not be established: {error:#}"
-                            ),
-                            ..Default::default()
-                        }));
-                    return;
-                }
-            };
-
-            let index_result = run_full_vault_refresh_with_bridge_debt(
-                &state,
-                &format!("full index of vault {}", vault_path.display()),
-                || {
-                    nestweaver_engine::index_md::index_markdown_directory_with_store_and_write_gate(
-                        &state.store,
-                        &vault_path,
-                        &state.db_path,
-                        &instance_id,
-                        &vault_name,
-                        &extra_patterns,
-                        note_limits,
-                        || {
-                            acquire_search_mutation_gate(
-                                &state,
-                                "index_vault",
-                                &mut search_admission,
-                            )
-                        },
-                    )
-                },
-            );
-            let _postflight_gate = write_lock.blocking_lock("index_vault_postflight");
-
-            match index_result {
-                Ok(result) => {
-                    let skipped_files = index_skip_details(&result.index.skipped);
-                    // nw-585: indexed without frontmatter -- disclosed, but
-                    // not a skip and not a coverage gap.
-                    let frontmatter_unparsed =
-                        index_skip_details(&result.index.frontmatter_unparsed);
-                    let skipped_count = skipped_files.len();
-                    // nw-196 review (N2): `.brainignore`-only skips are
-                    // complete coverage, the rule `brain refresh --json` uses.
-                    let coverage_status = if nestweaver_engine::index_md::vault_coverage_degraded(
-                        &result.index.skipped,
-                    ) {
-                        CoverageStatus::Degraded as i32
-                    } else {
-                        CoverageStatus::Complete as i32
-                    };
-                    let _ = tx.blocking_send(Ok(IndexProgress {
-                        frontmatter_unparsed: frontmatter_unparsed.clone(),
-                        phase: Phase::Writing as i32,
-                        message: format!(
-                            "Indexed {} notes, {} headings, {} sections",
-                            result.index.notes_count,
-                            result.index.headings_count,
-                            result.index.sections_count
-                        ),
-                        files_processed: result.index.notes_count as u64,
-                        files_total: result.index.notes_count as u64,
-                        symbols_found: result.index.headings_count as u64,
-                        skipped_count: skipped_count as u64,
-                        skipped_files: skipped_files.clone(),
-                        coverage_status,
-                        trigram_refresh: None,
-                        exclusion_inventory: None,
-                    }));
-
-                    let mutation = indexed_search_mutation(
-                        indexed_before,
-                        &state.store,
-                        IndexedSearchMutationScope::MayIncludeVaultFiles,
-                    );
-                    if let Err(error) = finish_search_reconciliation(
-                        &state,
-                        mutation,
-                        "index_vault",
-                        search_admission,
-                    ) {
-                        tracing::error!(error = %error, "search reconciliation failed after vault indexing");
-                        let _ = tx.blocking_send(Ok(IndexProgress {
-                            phase: Phase::Error as i32,
-                            message: format!(
-                                "IndexVault committed graph changes but BM25 search reconciliation failed and remains durably pending: {error:#}"
-                            ),
-                            files_processed: result.index.notes_count as u64,
-                            files_total: result.index.notes_count as u64,
-                            symbols_found: result.index.headings_count as u64,
-                            ..Default::default()
-                        }));
-                        return;
-                    }
-
-                    if let Some(message) =
-                        degraded_graph_publication_message("IndexVault", &result.publication)
-                    {
-                        let _ = tx.blocking_send(Ok(IndexProgress {
-                            frontmatter_unparsed: frontmatter_unparsed.clone(),
-                            phase: Phase::Error as i32,
-                            message,
-                            files_processed: result.index.notes_count as u64,
-                            files_total: result.index.notes_count as u64,
-                            symbols_found: result.index.headings_count as u64,
-                            skipped_count: skipped_count as u64,
-                            skipped_files,
-                            coverage_status,
-                            trigram_refresh: None,
-                            exclusion_inventory: None,
-                        }));
-                        return;
-                    }
-
-                    let stamp = match vault_derivation::stamp_index_success(
-                        &state,
-                        &vault_path,
-                        &extra_patterns,
-                        note_limits.max_note_bytes(),
-                        &result,
-                    ) {
-                        Ok(stamp) => stamp,
-                        Err(error) => {
-                            let _ = tx.blocking_send(Ok(IndexProgress {
-                                frontmatter_unparsed: frontmatter_unparsed.clone(),
-                                phase: Phase::Error as i32,
-                                message: format!(
-                                    "IndexVault committed graph and search but could not persist Markdown derivation: {error:#}"
-                                ),
-                                files_processed: result.index.notes_count as u64,
-                                files_total: result.index.notes_count as u64,
-                                symbols_found: result.index.headings_count as u64,
-                                skipped_count: skipped_count as u64,
-                                skipped_files,
-                                coverage_status,
-                                trigram_refresh: None,
-                                exclusion_inventory: None,
-                            }));
-                            return;
-                        }
-                    };
-
-                    // `brain list` reads this as "Last indexed"; without it the
-                    // column falls back to the newest note mtime.
-                    if let Err(error) = nestweaver_engine::record_last_indexed_at(
-                        &state.db_path,
-                        &result.index.vault_uid,
-                    ) {
-                        tracing::warn!(%error, "failed to record vault index timestamp");
-                    }
-
-                    // DONE phase. nw-651: a coverage gap is disclosed (the
-                    // skip rows, degraded coverage), not a failure — say why
-                    // derivation was left un-Current instead of erroring.
-                    let mut message =
-                        nestweaver_engine::index_md::format_markdown_refresh_summary(&result);
-                    if stamp == vault_derivation::IndexStamp::WithheldForCoverageGap {
-                        message.push_str(&derivation_withheld_note(&result.index.skipped));
-                    }
-                    let _ = tx.blocking_send(Ok(IndexProgress {
-                        frontmatter_unparsed: frontmatter_unparsed.clone(),
-                        phase: Phase::Done as i32,
-                        message,
-                        files_processed: result.index.notes_count as u64,
-                        files_total: result.index.notes_count as u64,
-                        symbols_found: result.index.headings_count as u64,
-                        skipped_count: skipped_count as u64,
-                        skipped_files,
-                        coverage_status,
-                        trigram_refresh: None,
-                        exclusion_inventory: None,
-                    }));
-                }
-                Err(e) => {
-                    if !search_debt_after_prewrite_refusal(&state, &e, search_admission) {
-                        let error = anyhow::anyhow!("IndexVault graph mutation failed: {e:#}");
-                        if let Err(marker_error) =
-                            record_search_reconciliation_failure(&state, "index_vault", &error)
-                        {
-                            tracing::error!(
-                                error = %marker_error,
-                                "failed to update durable search debt after IndexVault error"
-                            );
-                        }
-                    }
-                    let _ = tx.blocking_send(Ok(IndexProgress {
-                        phase: Phase::Error as i32,
-                        message: format!("IndexVault failed: {e:#}"),
-                        files_processed: 0,
-                        files_total: 0,
-                        symbols_found: 0,
-                        ..Default::default()
-                    }));
-                }
-            }
-        });
-
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+        let index_timeout = index_timeout_from_env();
+        self.index_vault_with_expiry(
+            request,
+            index_timeout,
+            Box::pin(tokio::time::sleep(index_timeout)),
+        )
+        .await
     }
 
     type RefreshVaultSinceStream = ProgressStream;
@@ -20049,6 +20156,287 @@ credential_method = "gh"
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// nw-977 rig: start an IndexVault RPC whose "timeout" is a future the
+    /// test fires by hand, so ordering never depends on a clock. Dropping the
+    /// returned receiver is the client disconnect.
+    async fn start_index_vault_with_manual_expiry(
+        state: &Arc<DaemonState>,
+        root: &Path,
+    ) -> (
+        tokio::sync::mpsc::Receiver<Result<IndexProgress, Status>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let service = DaemonService::new(state.clone());
+        let mut request = Request::new(IndexVaultRequest {
+            vault_path: root.display().to_string(),
+            vault_name: "vault".to_string(),
+            ..Default::default()
+        });
+        request.extensions_mut().insert(crate::auth::IsAdmin(true));
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let expiry = Box::pin(async move {
+            // A dropped sender is not an expiry.
+            if fired.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        });
+        let rx = service
+            .index_vault_with_expiry(request, Duration::from_secs(1800), expiry)
+            .await
+            .unwrap()
+            .into_inner()
+            .into_inner();
+        (rx, fire)
+    }
+
+    fn one_note_vault() -> (tempfile::TempDir, PathBuf) {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::write(root.join("A.md"), "# A\n\nalpha body\n").unwrap();
+        (vault, root)
+    }
+
+    /// Everything a cancelled or finished request must have released.
+    fn assert_nothing_leaked(state: &DaemonState) {
+        assert_eq!(state.write_gate.waiting(), 0, "no queued gate waiter left");
+        assert!(
+            state.store.index_publication_owner_snapshot().is_none(),
+            "no publication lease left"
+        );
+        assert!(
+            load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none(),
+            "no search debt left behind"
+        );
+    }
+
+    /// nw-977: the shared watchdog trips its flag when the client drops the
+    /// progress stream (the disconnect IndexRepo and IndexVault both rely on).
+    #[tokio::test]
+    async fn index_watchdog_trips_the_flag_when_the_client_disconnects() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
+        let (flag, _done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(std::future::pending::<()>()),
+        );
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "an idle request is not cancelled"
+        );
+        drop(rx);
+        assert!(
+            eventually(|| flag.load(Ordering::Acquire)).await,
+            "a dropped stream must trip the flag"
+        );
+    }
+
+    /// nw-977: the expiry trips the flag and announces it before anything
+    /// else, and a finished request is never cancelled afterwards.
+    #[tokio::test]
+    async fn index_watchdog_announces_the_timeout_after_tripping_the_flag() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let (flag, _done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(async move {
+                let _ = fired.await;
+            }),
+        );
+        fire.send(()).unwrap();
+        let event = rx.recv().await.unwrap().unwrap();
+        assert!(event.message.contains("exceeded the 1800s timeout"));
+        assert!(
+            flag.load(Ordering::Acquire),
+            "the announcement is sent after the flag is set"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
+        let (flag, done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(std::future::pending::<()>()),
+        );
+        drop(done);
+        tokio::task::yield_now().await;
+        assert!(!flag.load(Ordering::Acquire), "finishing is not cancelling");
+    }
+
+    /// nw-977 (a) + (c): a client that disconnects while its IndexVault waits
+    /// for the write gate never takes the gate, writes nothing, leaves no debt,
+    /// and the next request proceeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_vault_client_disconnect_while_waiting_for_the_gate_never_takes_it() {
+        let state = test_state_with_writer();
+        let (_vault, root) = one_note_vault();
+        let generation = state.store.graph_generation();
+        let held = state.write_gate.lock("test_holder").await;
+
+        let (rx, _fire) = start_index_vault_with_manual_expiry(&state, &root).await;
+        assert!(
+            eventually(|| state.write_gate.waiting() == 1).await,
+            "the request must be queued on the write gate"
+        );
+        drop(rx); // client disconnect
+        assert!(
+            eventually(|| state.write_gate.waiting() == 0).await,
+            "a disconnected request must leave the gate queue"
+        );
+        assert_eq!(
+            state.write_gate.holder_snapshot().map(|(what, _)| what),
+            Some("test_holder".to_string()),
+            "the cancelled request never took the gate"
+        );
+        assert!(
+            eventually(|| load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none())
+            .await,
+            "the debt recorded for the cancelled attempt is settled"
+        );
+        assert_eq!(state.store.count_notes().unwrap(), 0, "no indexing work");
+        assert_eq!(state.store.graph_generation(), generation);
+        drop(held);
+
+        // (c): nothing leaked; a following request proceeds to completion.
+        let events =
+            tokio::time::timeout(Duration::from_secs(20), index_vault_via_rpc(&state, &root))
+                .await
+                .expect("a request after a cancelled one must not block");
+        assert!(events.iter().any(|event| event.phase == Phase::Done as i32));
+        assert_eq!(state.store.count_notes().unwrap(), 1);
+        assert_nothing_leaked(&state);
+    }
+
+    /// nw-977 (d) + (a) + (c): the timeout behaves like a disconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_vault_timeout_while_waiting_for_the_gate_never_takes_it() {
+        let state = test_state_with_writer();
+        let (_vault, root) = one_note_vault();
+        let generation = state.store.graph_generation();
+        let held = state.write_gate.lock("test_holder").await;
+
+        let (mut rx, fire) = start_index_vault_with_manual_expiry(&state, &root).await;
+        assert!(eventually(|| state.write_gate.waiting() == 1).await);
+        fire.send(()).unwrap();
+
+        let mut events = Vec::new();
+        let terminal = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = rx.recv().await {
+                events.push(event.unwrap());
+            }
+        })
+        .await;
+        assert!(
+            terminal.is_ok(),
+            "a timed-out request must end while the gate is still held elsewhere"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.message.contains("exceeded the 1800s timeout")),
+            "the timeout is announced like IndexRepo's: {events:?}"
+        );
+        let last = events.last().expect("a terminal event");
+        assert_eq!(last.phase, Phase::Error as i32, "{last:?}");
+        assert!(last.message.contains("cancelled"), "{last:?}");
+        assert!(
+            events.iter().all(|event| event.phase != Phase::Done as i32),
+            "no success was reported"
+        );
+        assert_eq!(
+            state.write_gate.holder_snapshot().map(|(what, _)| what),
+            Some("test_holder".to_string()),
+            "the timed-out request never took the gate"
+        );
+        assert_eq!(state.store.count_notes().unwrap(), 0);
+        assert_eq!(state.store.graph_generation(), generation);
+        drop(held);
+
+        let events =
+            tokio::time::timeout(Duration::from_secs(20), index_vault_via_rpc(&state, &root))
+                .await
+                .expect("a request after a timed-out one must not block");
+        assert!(events.iter().any(|event| event.phase == Phase::Done as i32));
+        assert_eq!(state.store.count_notes().unwrap(), 1);
+        assert_nothing_leaked(&state);
+    }
+
+    /// nw-977 (b) + (d): a request that already holds the gate completes
+    /// normally even though the timeout fires (same flag as a disconnect).
+    /// The request is parked just after taking the gate by the search-debt
+    /// lock, which the gate closure takes right after the gate; the test fires
+    /// the expiry only once the request is observed holding the gate, and
+    /// waits for the timeout announcement (sent after the flag is set).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_vault_timeout_after_the_gate_is_held_completes_normally() {
+        let state = test_state_with_writer();
+        let (_vault, root) = one_note_vault();
+        let held = state.write_gate.lock("test_holder").await;
+
+        let (mut rx, fire) = start_index_vault_with_manual_expiry(&state, &root).await;
+        assert!(eventually(|| state.write_gate.waiting() == 1).await);
+        // The request is parked on the gate, so it holds no debt lock now.
+        let debt_lock = SEARCH_DEBT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drop(held);
+        assert!(
+            eventually(|| {
+                state
+                    .write_gate
+                    .holder_snapshot()
+                    .is_some_and(|(what, _)| what == "index_vault")
+            })
+            .await,
+            "the request must be holding the write gate"
+        );
+
+        fire.send(()).unwrap();
+        let mut events = Vec::new();
+        // The announcement is sent after the flag is stored, so once it is
+        // read the flag is certainly set while the gate is held.
+        while let Some(event) = rx.recv().await {
+            let event = event.unwrap();
+            let announced = event.message.contains("exceeded the 1800s timeout");
+            events.push(event);
+            if announced {
+                break;
+            }
+        }
+        assert!(
+            events
+                .last()
+                .is_some_and(|event| event.message.contains("exceeded")),
+            "the timeout fired while the gate was held: {events:?}"
+        );
+        drop(debt_lock); // let the held request continue into its write
+
+        let tail = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = rx.recv().await {
+                events.push(event.unwrap());
+            }
+        })
+        .await;
+        assert!(tail.is_ok(), "the request must finish");
+        assert!(
+            events.iter().any(|event| event.phase == Phase::Done as i32),
+            "a request holding the gate completes normally: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.phase != Phase::Error as i32),
+            "and reports no error: {events:?}"
+        );
+        assert_eq!(state.store.count_notes().unwrap(), 1, "the write landed");
+        assert!(
+            state.write_gate.holder_snapshot().is_none(),
+            "gate released"
+        );
+        assert_nothing_leaked(&state);
     }
 
     async fn index_vault_via_rpc(state: &Arc<DaemonState>, root: &Path) -> Vec<IndexProgress> {

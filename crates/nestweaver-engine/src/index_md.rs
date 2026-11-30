@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::content_reader::ContentReader;
@@ -2208,6 +2209,44 @@ pub fn index_markdown_directory_with_store_and_write_gate<G, F>(
 where
     F: FnMut() -> Result<G, anyhow::Error>,
 {
+    index_markdown_directory_with_store_and_write_gate_cancellable(
+        store,
+        vault_root,
+        db_path,
+        instance_id,
+        vault_name,
+        extra_ignore_patterns,
+        note_limits,
+        None,
+        acquire_write_guard,
+    )
+}
+
+/// [`index_markdown_directory_with_store_and_write_gate`] that observes a
+/// cooperative cancellation flag (nw-977), the vault twin of the code path's
+/// pre-write cancellation.
+///
+/// Once `cancel` is set the run stops at the next pre-gate point (a parse
+/// throttle wait, a parsed note, the write-headroom reserve, or immediately
+/// before each attempt to take the write gate) and returns
+/// [`VaultIndexCancelled`] with the store untouched. The flag is never read
+/// again once `acquire_write_guard` has returned a guard: a publication that
+/// started runs to completion or rolls back exactly as without a flag.
+#[allow(clippy::too_many_arguments)]
+pub fn index_markdown_directory_with_store_and_write_gate_cancellable<G, F>(
+    store: &GraphStore,
+    vault_root: &Path,
+    db_path: &Path,
+    instance_id: &str,
+    vault_name: &str,
+    extra_ignore_patterns: &[String],
+    note_limits: crate::index_limits::NoteLimits,
+    cancel: Option<&AtomicBool>,
+    acquire_write_guard: F,
+) -> Result<MarkdownRefreshResult, anyhow::Error>
+where
+    F: FnMut() -> Result<G, anyhow::Error>,
+{
     let canonical = std::fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
     // nw-436: this reader's prune list is the VAULT one, not the code default
     // `FilesystemReader::with_limits` used to leave in place — see
@@ -2216,13 +2255,14 @@ where
     // repo's `.claude/` tooling config is meant to.
     let reader = filesystem_note_reader(&canonical, note_limits);
     let ignore_set = crate::brainignore::load_brain_ignore(&canonical, extra_ignore_patterns)?;
-    let result = index_into_store_with_write_gate(
+    let result = index_into_store_with_write_gate_cancellable(
         &reader,
         store,
         instance_id,
         vault_name,
         &ignore_set,
         None,
+        cancel,
         acquire_write_guard,
     )?;
 
@@ -4438,6 +4478,47 @@ fn index_into_store_with_write_gate<G, F>(
 where
     F: FnMut() -> Result<G, anyhow::Error>,
 {
+    index_into_store_with_write_gate_cancellable(
+        reader,
+        store,
+        instance_id,
+        vault_name,
+        ignore_set,
+        record_repo_sha,
+        None,
+        acquire_write_guard,
+    )
+}
+
+/// Marker error: a vault index observed its cancellation flag before it took
+/// the write gate (nw-977). Nothing was written, no gate, publication lease or
+/// reserve is held, and the search/code-link debt the caller recorded for the
+/// attempt is the caller's to settle.
+#[derive(Debug, thiserror::Error)]
+#[error("vault index cancelled before the write gate; nothing was written")]
+pub struct VaultIndexCancelled;
+
+fn ensure_not_cancelled(cancel: Option<&AtomicBool>) -> Result<(), anyhow::Error> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(VaultIndexCancelled.into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_into_store_with_write_gate_cancellable<G, F>(
+    reader: &dyn crate::content_reader::ContentReader,
+    store: &GraphStore,
+    instance_id: &str,
+    vault_name: &str,
+    ignore_set: &GlobSet,
+    record_repo_sha: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    acquire_write_guard: F,
+) -> Result<MarkdownRefreshResult, anyhow::Error>
+where
+    F: FnMut() -> Result<G, anyhow::Error>,
+{
     index_into_store_with_write_gate_attempt(
         reader,
         store,
@@ -4445,6 +4526,7 @@ where
         vault_name,
         ignore_set,
         record_repo_sha,
+        cancel,
         acquire_write_guard,
         0,
     )
@@ -4469,6 +4551,7 @@ fn rescan_after_concurrent_writer<G, F>(
     vault_name: &str,
     ignore_set: &GlobSet,
     record_repo_sha: Option<&str>,
+    cancel: Option<&AtomicBool>,
     acquire_write_guard: F,
     attempt: u32,
     snapshot_generation: u64,
@@ -4500,6 +4583,7 @@ where
         vault_name,
         ignore_set,
         record_repo_sha,
+        cancel,
         acquire_write_guard,
         next,
     )
@@ -4513,12 +4597,19 @@ fn index_into_store_with_write_gate_attempt<G, F>(
     vault_name: &str,
     ignore_set: &GlobSet,
     record_repo_sha: Option<&str>,
+    cancel: Option<&AtomicBool>,
     mut acquire_write_guard: F,
     attempt: u32,
 ) -> Result<MarkdownRefreshResult, anyhow::Error>
 where
     F: FnMut() -> Result<G, anyhow::Error>,
 {
+    // nw-977: cancellation is honoured only BEFORE the write gate is taken
+    // (here, in the parse waits, after the parse, around the write-headroom
+    // reserve, and immediately before each gate acquisition). Once
+    // `acquire_write_guard` has returned, `cancel` is never read again: a
+    // started publication runs to completion or rolls back as it always did.
+    ensure_not_cancelled(cancel)?;
     let started = Instant::now();
     let snapshot_generation = store.graph_generation();
     let snapshot_publication_revision = store.index_publication_revision();
@@ -4602,6 +4693,7 @@ where
     {
         scan_pb.finish_and_clear();
         let (_write_guard, publication_lease) = loop {
+            ensure_not_cancelled(cancel)?;
             let guard = acquire_write_guard()?;
             if let Some(lease) = store.try_acquire_index_publication_lease()? {
                 break (guard, lease);
@@ -4731,8 +4823,19 @@ where
     let cpu_throttle = crate::cpu_throttle::CpuThrottle::global();
 
     let parse_one = |scanned: &ScannedNote| -> NoteOutcome {
-        cpu_throttle.check();
+        // nw-977: a throttle wait ends as soon as the request is cancelled,
+        // and a cancelled request skips the read and parse of every note it
+        // has not reached; the run is refused after the parse barrier below.
+        cpu_throttle.check_with_cancel(cancel);
         let rel_path = scanned.rel_path.to_string_lossy().into_owned();
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            parse_pb.inc(1);
+            return NoteOutcome::Skipped(SkippedFile::new(
+                rel_path,
+                SkipReasonCode::Cancelled,
+                "index cancelled",
+            ));
+        }
 
         // Read via ContentReader.
         let source = match reader.read_file(&scanned.rel_path) {
@@ -4933,6 +5036,10 @@ where
         crate::parse_pool::install_parse_pool(|| scanned_notes.par_iter().map(parse_one).collect());
 
     parse_pb.finish_and_clear();
+    // nw-977: the flag only ever goes from unset to set, so a note skipped as
+    // cancelled above implies it is set here, and a partial parse can never
+    // reach the write.
+    ensure_not_cancelled(cancel)?;
 
     // ── Sequential merge of parallel results ────────────────────────────
     let mut all_notes: Vec<Note> = Vec::new();
@@ -5034,8 +5141,12 @@ where
     //
     // nw-812: the write region is not CPU-throttled, so leave it headroom in
     // the process-wide window first — before, never under, the gate.
+    ensure_not_cancelled(cancel)?;
     let _write_reservation =
-        crate::cpu_throttle::CpuThrottle::global().reserve_write_headroom(None);
+        crate::cpu_throttle::CpuThrottle::global().reserve_write_headroom(cancel);
+    // nw-977: last point at which a cancel is honoured. Nothing is held but
+    // the reserve claim, which `_write_reservation` releases on this return.
+    ensure_not_cancelled(cancel)?;
     let _write_guard = acquire_write_guard()?;
     let Some(publication_lease) = store.try_acquire_index_publication_lease()? else {
         // A watcher may own publication while needing this gate for its next
@@ -5052,6 +5163,7 @@ where
             vault_name,
             ignore_set,
             record_repo_sha,
+            cancel,
             acquire_write_guard,
             attempt,
             snapshot_generation,
@@ -5072,6 +5184,7 @@ where
             vault_name,
             ignore_set,
             record_repo_sha,
+            cancel,
             acquire_write_guard,
             attempt,
             snapshot_generation,
@@ -11136,6 +11249,215 @@ sub b body
             acquired, released,
             "the throttle was consulted while the write gate was held: {events:?}"
         );
+    }
+
+    /// Shared rig for the nw-977 cancellation tests: a small vault, a counting
+    /// write-gate closure, and a cancel flag.
+    struct CancelRig {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        store: GraphStore,
+        cancel: std::sync::Arc<AtomicBool>,
+        gate_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CancelRig {
+        fn new() -> Self {
+            let (dir, root) = make_vault(&[
+                ("a.md", "# A\n\nalpha\n"),
+                ("b.md", "# B\n\nbeta\n"),
+                ("c.md", "# C\n\ngamma\n"),
+            ]);
+            Self {
+                _dir: dir,
+                root,
+                store: GraphStore::in_memory().unwrap(),
+                cancel: std::sync::Arc::new(AtomicBool::new(false)),
+                gate_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        /// Run the cancellable entry point. `on_gate` runs when the write gate
+        /// is acquired (the closure the daemon supplies).
+        fn run(
+            &self,
+            on_gate: impl Fn() + 'static,
+        ) -> Result<MarkdownRefreshResult, anyhow::Error> {
+            let gate_calls = std::sync::Arc::clone(&self.gate_calls);
+            index_markdown_directory_with_store_and_write_gate_cancellable(
+                &self.store,
+                &self.root,
+                std::path::Path::new(""),
+                "test-instance",
+                "v",
+                &[],
+                crate::index_limits::NoteLimits::default(),
+                Some(self.cancel.as_ref()),
+                move || {
+                    gate_calls.fetch_add(1, Ordering::SeqCst);
+                    on_gate();
+                    Ok::<_, anyhow::Error>(())
+                },
+            )
+        }
+
+        fn gate_calls(&self) -> usize {
+            self.gate_calls.load(Ordering::SeqCst)
+        }
+
+        fn assert_untouched(&self) {
+            assert_eq!(self.store.count_notes().unwrap(), 0, "no note was written");
+            assert!(
+                self.store
+                    .lookup_vault(&vault_uid(
+                        "test-instance",
+                        &self.root.canonicalize().unwrap().to_string_lossy()
+                    ))
+                    .is_err(),
+                "no Vault node was registered"
+            );
+            assert_eq!(self.gate_calls(), 0, "the write gate was never taken");
+        }
+    }
+
+    fn assert_cancelled(result: Result<MarkdownRefreshResult, anyhow::Error>) {
+        let Err(error) = result else {
+            panic!("a cancelled vault index must not succeed");
+        };
+        assert!(
+            error.downcast_ref::<VaultIndexCancelled>().is_some(),
+            "expected the typed cancellation error, got: {error:#}"
+        );
+    }
+
+    /// nw-977: a cancel that lands while a parse-phase throttle wait is in
+    /// progress ends the wait, stops the run and writes nothing. Before the
+    /// fix the parse check ignored the flag, ran every wait out and committed.
+    #[test]
+    fn vault_cancelled_during_a_parse_throttle_wait_writes_nothing() {
+        let rig = CancelRig::new();
+        let flag = std::sync::Arc::clone(&rig.cancel);
+        let sleeps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slept = std::sync::Arc::clone(&sleeps);
+        // 100 s billed against a 72 s budget: every parse check must wait.
+        crate::cpu_throttle::test_seam::install_budget_throttle(
+            std::time::Duration::from_secs(100),
+            move |_| {
+                slept.fetch_add(1, Ordering::SeqCst);
+                flag.store(true, Ordering::SeqCst);
+            },
+        );
+        assert_cancelled(rig.run(|| {}));
+        rig.assert_untouched();
+        // Bounded: the wait ended on the flag instead of running its full
+        // 190 s (760 slices) out for every note.
+        assert!(
+            sleeps.load(Ordering::SeqCst) <= 4,
+            "waits must end once the flag is set, slept {} times",
+            sleeps.load(Ordering::SeqCst)
+        );
+    }
+
+    /// nw-977: the same for the write-headroom reserve wait, which sits
+    /// directly in front of the write gate. 60 s billed: under the parse
+    /// budget (72 s) but over the reserve limit (52 s), so only the reserve
+    /// waits.
+    #[test]
+    fn vault_cancelled_during_the_write_headroom_wait_writes_nothing() {
+        let rig = CancelRig::new();
+        let flag = std::sync::Arc::clone(&rig.cancel);
+        let sleeps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slept = std::sync::Arc::clone(&sleeps);
+        crate::cpu_throttle::test_seam::install_budget_throttle(
+            std::time::Duration::from_secs(60),
+            move |_| {
+                slept.fetch_add(1, Ordering::SeqCst);
+                flag.store(true, Ordering::SeqCst);
+            },
+        );
+        assert_cancelled(rig.run(|| {}));
+        assert_eq!(
+            sleeps.load(Ordering::SeqCst),
+            1,
+            "only the reserve waited, and it ended on the flag"
+        );
+        rig.assert_untouched();
+    }
+
+    /// nw-977: a flag already set when the run starts does no parse work and
+    /// never reaches the gate.
+    #[test]
+    fn vault_with_a_flag_already_set_does_no_work_and_never_takes_the_gate() {
+        let rig = CancelRig::new();
+        let throttle = crate::cpu_throttle::test_seam::install_counting_throttle();
+        rig.cancel.store(true, Ordering::SeqCst);
+        assert_cancelled(rig.run(|| {}));
+        rig.assert_untouched();
+        // The reserve is never reached, so the run stopped at or before the
+        // post-parse barrier.
+        assert!(
+            crate::cpu_throttle::test_seam::checks(throttle) <= 3,
+            "a cancelled run must not keep consulting the throttle"
+        );
+    }
+
+    /// nw-977 control: the flag is NOT consulted once the gate is held. A
+    /// cancel that arrives as the gate is acquired lets the publication run to
+    /// completion and commit.
+    #[test]
+    fn vault_cancel_after_the_write_gate_is_taken_does_not_abort_the_write() {
+        let rig = CancelRig::new();
+        crate::cpu_throttle::test_seam::install_counting_throttle();
+        let flag = std::sync::Arc::clone(&rig.cancel);
+        let result = rig.run(move || flag.store(true, Ordering::SeqCst));
+        let Ok(result) = result else {
+            panic!("a started publication must complete");
+        };
+        assert_eq!(result.index.notes_count, 3);
+        assert_eq!(rig.store.count_notes().unwrap(), 3);
+        assert!(rig.gate_calls() >= 1);
+    }
+
+    /// nw-977 control: an unset flag with the budget disabled completes.
+    #[test]
+    fn vault_with_an_unset_flag_and_no_budget_completes() {
+        let rig = CancelRig::new();
+        crate::cpu_throttle::test_seam::install_counting_throttle();
+        let result = rig.run(|| {}).unwrap();
+        assert_eq!(result.index.notes_count, 3);
+        assert_eq!(rig.store.count_notes().unwrap(), 3);
+    }
+
+    /// nw-977 control: an opted-in budget with headroom, flag unset, completes
+    /// without waiting.
+    #[test]
+    fn vault_with_an_unset_flag_under_an_opted_in_budget_completes() {
+        let rig = CancelRig::new();
+        let sleeps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slept = std::sync::Arc::clone(&sleeps);
+        crate::cpu_throttle::test_seam::install_budget_throttle(
+            std::time::Duration::from_secs(1),
+            move |_| {
+                slept.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let result = rig.run(|| {}).unwrap();
+        assert_eq!(result.index.notes_count, 3);
+        assert_eq!(sleeps.load(Ordering::SeqCst), 0);
+    }
+
+    /// nw-977 control: shutdown's `interrupt_waits` still releases a saturated
+    /// wait, and (flag unset) the run then completes unthrottled.
+    #[test]
+    fn vault_shutdown_interrupt_still_releases_waits_and_the_run_completes() {
+        let rig = CancelRig::new();
+        let throttle = crate::cpu_throttle::test_seam::install_budget_throttle(
+            std::time::Duration::from_secs(100),
+            |_| {},
+        );
+        throttle.interrupt_waits();
+        let result = rig.run(|| {}).unwrap();
+        assert_eq!(result.index.notes_count, 3);
     }
 
     /// A full vault index must advance the graph generation, mirroring

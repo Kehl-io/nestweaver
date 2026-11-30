@@ -12,6 +12,7 @@
 //! them stamp the holder, so `write_holder` is never empty while the lock is
 //! genuinely held.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -51,6 +52,23 @@ impl std::fmt::Debug for WriteGate {
 impl Default for WriteGate {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// How often a cancellable waiter re-reads its flag. A wake from the gate
+/// ends the park at once; this only bounds how stale a cancel can be.
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+/// Wakes the thread parked in `blocking_lock_cancellable`.
+struct ThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
     }
 }
 
@@ -184,6 +202,64 @@ impl WriteGate {
         self.stamp(what, guard)
     }
 
+    /// [`Self::blocking_lock`] that gives up as soon as `cancel` is set
+    /// (nw-977). Returns `None` without ever holding the gate when the flag is
+    /// set before, during or at the end of the wait: a lease is returned only
+    /// for a request still wanted at the instant it is granted.
+    ///
+    /// The wait keeps its place in the mutex's FIFO queue (the same acquire
+    /// future is polled until it resolves or is dropped), so a cancellable
+    /// waiter is neither starved nor able to barge ahead of earlier writers.
+    /// Dropping the future on cancellation leaves the queue and returns any
+    /// permit already assigned to it; the wait ticket drops with it. The flag
+    /// is polled every [`CANCEL_POLL`], never while the lease is held.
+    pub fn blocking_lock_cancellable(
+        &self,
+        what: &'static str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<WriteLease> {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = match Arc::clone(&self.mutex).try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let ticket = WaitTicket::new(&self.waiting);
+                let blocked_on = self.holder_snapshot();
+                let waited_since = Instant::now();
+                let mut acquire = Box::pin(Arc::clone(&self.mutex).lock_owned());
+                let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+                let mut context = std::task::Context::from_waker(&waker);
+                let mut next_report = WRITE_WAIT_REPORT_INTERVAL;
+                let guard = loop {
+                    if let std::task::Poll::Ready(guard) = acquire.as_mut().poll(&mut context) {
+                        break guard;
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        // `acquire` and `ticket` drop here: out of the queue.
+                        return None;
+                    }
+                    if waited_since.elapsed() >= next_report {
+                        next_report += WRITE_WAIT_REPORT_INTERVAL;
+                        tracing::warn!(what, waited_secs = waited_since.elapsed().as_secs(),
+                            holder = ?self.holder_snapshot(), "still waiting for write gate");
+                    }
+                    std::thread::park_timeout(CANCEL_POLL);
+                };
+                Self::log_wait(what, waited_since, blocked_on);
+                drop(ticket);
+                guard
+            }
+        };
+        if cancel.load(Ordering::Acquire) {
+            // Granted, but the request was cancelled meanwhile: hand it back
+            // before stamping so nothing ever observes this caller as holder.
+            drop(guard);
+            return None;
+        }
+        Some(self.stamp(what, guard))
+    }
+
     fn log_wait(what: &'static str, waited_since: Instant, blocked_on: Option<(String, Duration)>) {
         let waited = waited_since.elapsed();
         if waited >= WRITE_WAIT_LOG_AFTER {
@@ -233,6 +309,76 @@ mod tests {
         let gate = WriteGate::new();
         assert_eq!(gate.waiting(), 0);
         assert!(gate.holder_snapshot().is_none());
+    }
+
+    /// Spin (bounded) until `gate` reports `n` waiters.
+    fn wait_for_waiters(gate: &WriteGate, n: u32) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while gate.waiting() != n {
+            assert!(Instant::now() < deadline, "waiters never reached {n}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// nw-977: a cancel during the wait ends it without ever holding the gate,
+    /// leaves the queue, and leaves the gate usable.
+    #[test]
+    fn a_cancelled_waiter_returns_none_leaves_the_queue_and_never_holds_the_gate() {
+        let gate = WriteGate::new();
+        let held = gate.blocking_lock("holder");
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = {
+            let (gate, cancel) = (gate.clone(), Arc::clone(&cancel));
+            std::thread::spawn(move || gate.blocking_lock_cancellable("waiter", &cancel).is_some())
+        };
+        wait_for_waiters(&gate, 1);
+        cancel.store(true, Ordering::Release);
+        assert!(!waiter.join().unwrap(), "a cancelled wait yields no lease");
+        assert_eq!(gate.waiting(), 0, "the cancelled waiter left the queue");
+        assert_eq!(
+            gate.holder_snapshot().map(|(what, _)| what),
+            Some("holder".to_string())
+        );
+        drop(held);
+        let lease = gate.blocking_lock("next");
+        assert_eq!(
+            gate.holder_snapshot().map(|(what, _)| what),
+            Some("next".to_string()),
+            "the gate is usable after a cancelled waiter"
+        );
+        drop(lease);
+    }
+
+    /// nw-977: an uncancelled waiter is woken by the release and gets the gate.
+    #[test]
+    fn an_uncancelled_cancellable_waiter_acquires_when_the_gate_frees() {
+        let gate = WriteGate::new();
+        let held = gate.blocking_lock("holder");
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = {
+            let (gate, cancel) = (gate.clone(), Arc::clone(&cancel));
+            std::thread::spawn(move || gate.blocking_lock_cancellable("waiter", &cancel).is_some())
+        };
+        wait_for_waiters(&gate, 1);
+        drop(held);
+        assert!(waiter.join().unwrap());
+        assert_eq!(gate.waiting(), 0);
+        assert!(
+            gate.holder_snapshot().is_none(),
+            "lease dropped by the thread"
+        );
+    }
+
+    /// nw-977: a flag set before the call never takes even a free gate, and a
+    /// free gate with the flag unset is taken immediately.
+    #[test]
+    fn a_preset_flag_never_takes_a_free_gate() {
+        let gate = WriteGate::new();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(gate.blocking_lock_cancellable("w", &cancel).is_none());
+        assert!(gate.holder_snapshot().is_none());
+        cancel.store(false, Ordering::Release);
+        assert!(gate.blocking_lock_cancellable("w", &cancel).is_some());
     }
 
     #[tokio::test]
