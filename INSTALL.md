@@ -197,7 +197,7 @@ daemon and back up with the previous binary before upgrading. Downgrading after
 migration requires restoring that backup with the previous binary. See the
 [LadybugDB 0.22 storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-022-storage-format-and-rollback).
 
-For a compatible database, the current **`RESOLVER_GENERATION` is 24**.
+For a compatible database, the current **`RESOLVER_GENERATION` is 25**.
 Compatibility requires an exact match: a graph written by an older or newer
 resolver must be fully re-indexed before you trust its edges and rankings.
 
@@ -221,11 +221,31 @@ Force-index once after upgrading from generation 22 as well.
 12.2.8 uses generation 24/cache 18. Force re-index each repository once to
 refresh declaration spans, recovered symbols, and Rust module call edges.
 
-Markdown derivation version 4 updates eligible vaults on daemon startup.
+This release uses generation 25/cache 19. Force re-index each repository once
+to replace persisted symbols and edges: TypeScript constructor parameter
+properties become class fields, Rust format-string captures count as constant
+reads, symbol end lines no longer include trailing blank lines, Scala
+method-local `val`/`var` are no longer symbols, object-like C/C++ `#define`
+macros are Constants, Go typed-slice and parenthesized-composite receivers
+resolve, and same-directory `CALLS` edges now bind only within a language
+family (JS/TS/Vue/Svelte/Astro, C/C++/Objective-C/Swift, or JVM), never across
+languages such as Rust to C. A repository still at
+generation 24 reports `outdated_resolver` until then; rejecting the old parse
+cache alone does not repair the stored graph.
+
+Markdown derivation version 5 updates eligible vaults on daemon startup.
 If a vault still reports that it needs refreshing, run
 `nestweaver brain refresh /path/to/vault`. This also incorporates the earlier
-encoded path, frontmatter wikilink, and block reference fixes. Preserve the usual
-`--db` and `--config` bindings for every command.
+encoded path, frontmatter wikilink, and block reference fixes, and adds
+heading-path wikilink anchors, collision-free duplicate heading slugs, no tags
+from wikilink text, and block ids inside code no longer counting as block
+references. Preserve the usual `--db` and `--config` bindings for every command.
+
+Cluster ids are renumbered once (by size, then lowest member uid); rerun
+`nestweaver clusters` before using `cluster <id>`. A manifest sidecar written
+by an older release is rebuilt by the daemon or a staged publication, not by a
+plain local `index`; until then `dead-code` omits manifest-declared entry
+points and says so.
 
 See the [README upgrade notes](README.md#upgrading--re-index-before-you-trust-a-ranking)
 for the resolver history, Markdown derivation changes, and script/HTTP-client

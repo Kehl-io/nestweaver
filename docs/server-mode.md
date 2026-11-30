@@ -464,6 +464,7 @@ Core method parameters are validated separately from tool arguments.
 `clientInfo` with string `name` and `version`. `ping` and `tools/list` accept
 omitted or null parameters; when present, parameters must be an object.
 `tools/list.cursor` must be a string. Client `_meta` objects are accepted.
+On stdio (direct, daemon-proxy and hybrid routes) `tools/list` and `tools/call` are refused with `-32600` ("server not initialized: send initialize first") until an `initialize` request on that connection has returned a result; `ping`, `initialize` and notifications are always served. HTTP sessions are unchanged.
 Malformed method parameters return `-32602`, and so does a `tools/call` whose
 `name` is missing or is not a registered tool (`Unknown tool: <name>`).
 Arguments that fail a tool's schema are not a protocol error: they return a
@@ -709,7 +710,7 @@ type = "vault"           # index as markdown vault, not code
 ### How config changes are applied
 
 - **Persistence.** Admin add/remove rewrite the instance config atomically (temp file, fsync, rename) under an in-process lock and a cross-process sidecar lock, so concurrent admin calls all persist and readers never see a partial file. A symlinked config is followed and stays a symlink. Because the write is a rename, the config's directory must be writable, and a single-file bind mount of the config cannot be updated (mount the directory instead). Only the file mode is preserved (not owner, ACLs or xattrs). Cooperating CLI and daemon writers also use a stable `<config>.lock` beside the canonical target; a competing process is refused with “config is being edited by another process” and can retry, rather than overwriting an acknowledged edit. External editors that ignore this lock are not serialized.
-- **Reload and restart.** Newly declared repos are queued; a changed `branch` re-queues the repo; jobs (including dead letters) for repos no longer declared are cancelled, at reload and at startup. A dead-lettered repo stays quarantined across reload and restart until retried via `/admin/api/dead-letter/{id}/retry`; a corrected `branch` is recorded for that retry. A changed `type`, `exclude` or `unskip` policy takes effect on reload and queues a full repair even when the indexed Git SHA is unchanged. Code/vault strategy transitions replace the old graph and publish the new repo SHA/policy in one transaction; failed replacement preserves the prior graph. Other boot settings, such as worker count, credentials and workspace root, still need a restart.
+- **Reload and restart.** Newly declared repos are queued; a changed `branch` re-queues the repo; jobs (including dead letters) for repos no longer declared are cancelled, at reload and at startup. A dead-lettered repo stays quarantined across reload and restart until retried via `/admin/api/dead-letter/{id}/retry`; a corrected `branch` is recorded for that retry. A changed `type`, `exclude` or `unskip` policy takes effect on reload and queues a full repair even when the indexed Git SHA is unchanged; the reload reply says `N repos re-queued (branch or settings changed)`, or `N repos could NOT be queued` when the job queue was unavailable, and a settings change whose queueing failed is retried by the next reload even if the config file has not changed since (that owed retry is held in memory and does not survive a daemon restart). Code/vault strategy transitions replace the old graph and publish the new repo SHA/policy in one transaction; failed replacement preserves the prior graph. Other boot settings, such as worker count, credentials and workspace root, still need a restart.
 
 ### Vault repos
 
@@ -1326,8 +1327,8 @@ immediately in normal operation.
 
 > **This section is about *latency*, not *correctness*.** Everything below
 > describes how fast ranks are served, and assumes the underlying edges are the
-> ones the current resolver would write. **12.2.6 `RESOLVER_GENERATION` is 22**
-> (12.2.5 used 21)
+> ones the current resolver would write. **`RESOLVER_GENERATION` is 25**
+> (the previous release used 24)
 > (`crates/nestweaver-engine/src/resolver_generation.rs`), and compatibility is
 > an exact match rather than a floor, so a graph indexed by any other release
 > serves ranks *quickly* and *wrongly*. Through generation 4 that meant edges
@@ -1368,8 +1369,16 @@ immediately in normal operation.
 > 12.2.7 uses generation 23/cache 17 for Scala grammar 0.26.9;
 > force-reindex once after upgrading from generation 22 as well. LadybugDB
 > 0.22.3 retains the same storage format 49.
+> 12.2.8 uses generation 24/cache 18. Generation 25 and parsed cache 19 (this release) change
+> persisted symbols and edges (TypeScript constructor parameter properties,
+> Rust format-string constant reads, trimmed symbol end lines, Go typed-slice
+> and parenthesized-composite receivers, and no cross-language same-directory
+> `CALLS` edges), so every repository needs `nestweaver index --repo <path>
+> --force` once; a graph at generation 24 reads as stale until then.
 > Markdown derivation version 3 separately refreshes eligible vault links for
 > encoded URL paths and absolute paths contained within the registered root.
+> Derivation version 5 re-derives heading-path wikilink anchors, duplicate
+> heading slugs, tags and block references.
 > Run `nestweaver brain refresh <vault>` for each vault after upgrading; a
 > repository force index does not repair stored vault links.
 > A graph indexed by any other generation must also be

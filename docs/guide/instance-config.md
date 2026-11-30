@@ -919,7 +919,10 @@ doesn't declare what the repo publishes).
 
 The parsed data is saved as a JSON sidecar (`<db>.manifests.json`) and
 loaded by `suggest-links`. When repo A's dependency list includes repo B's
-package name, a high-confidence `package-dependency` link is suggested.
+package name, a high-confidence `package-dependency` link is suggested. Every
+recognised root manifest in a repo contributes (for example both `package.json`
+and `Cargo.toml`): their dependencies are unioned, and a dependency matches any
+of the repo's package names, not only the first manifest's.
 
 See `examples/manifests/` for complete examples of each format.
 
@@ -1211,6 +1214,12 @@ components = ["device-onboarding", "user-auth"]
 
 If your vault has a `Projects/<slug>/` folder containing a `<slug>.md` entry
 note, NestWeaver detects it as an implicit project during vault indexing.
+
+Detection never follows a symlink, as vault indexing does not: a project folder,
+an entry note or a container folder that is a symlink (including a dangling one)
+is not a project. `nestweaver detect-implicit-projects --dry-run` lists these as
+`skipped_symlink` (each with its `position`: `container`, `folder` or
+`entry_note`), separate from folders skipped for a missing entry note.
 
 ## Cross-Domain Configuration
 
