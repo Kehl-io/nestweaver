@@ -713,6 +713,29 @@ pub fn detect_dead_code_with_confidence_cancellable(
     detect_dead_code_inner(store, min_edge_confidence, &HashMap::new(), None, cancel)
 }
 
+/// Whether `path` matches any pattern in `buckets` (keyed by the pattern
+/// prefix's directory, `""` for a prefix with no `/`). A pattern matches when
+/// `path` is `prefix + <non-empty> + suffix`; the middle may contain `/`.
+fn path_matches_entry_pattern(
+    buckets: &HashMap<String, Vec<(String, String)>>,
+    path: &str,
+) -> bool {
+    let matches_bucket = |dir: &str| {
+        buckets.get(dir).is_some_and(|patterns| {
+            patterns.iter().any(|(prefix, suffix)| {
+                path.len() > prefix.len() + suffix.len()
+                    && path.starts_with(prefix.as_str())
+                    && path.ends_with(suffix.as_str())
+            })
+        })
+    };
+    if matches_bucket("") {
+        return true;
+    }
+    path.match_indices('/')
+        .any(|(i, _)| matches_bucket(&path[..=i]))
+}
+
 /// Like [`detect_dead_code`] but also accepts parsed manifest data so that
 /// symbols in manifest entry files (`main`, `bin`, `exports`) are treated as
 /// entry points.
@@ -932,6 +955,10 @@ fn detect_dead_code_inner(
     // (`index.rs`, the daemon's index RPCs, `main.rs`'s snapshot path, and
     // `watcher.rs`). `reconcile_deleted_graph_state` retains live entries
     // against the same UID set. Path keys are no longer written (nw-522).
+    //
+    // Subpath patterns (`entry_patterns`) are expanded against indexed files
+    // right below, which is why the sidecar stays independent of the source
+    // tree.
     let mut manifest_entry_files: HashMap<String, HashSet<String>> = HashMap::new();
     for (repo_uid, info) in manifests {
         if info.entry_files.is_empty() {
@@ -942,6 +969,31 @@ fn detect_dead_code_inner(
             bucket.insert(path.strip_prefix("./").unwrap_or(path).to_string());
         }
     }
+
+    // nw-499: `exports` subpath patterns (one `*`) are expanded HERE, against
+    // the indexed symbols' file paths, not in the sidecar. That keeps the
+    // sidecar a function of manifest bytes alone: a matching file added later
+    // is rooted with no manifest change. Bucketed by the pattern's directory
+    // prefix so each symbol path is tested only against patterns that could
+    // match it; scoped to the declaring repo like `entry_files` (nw-497).
+    let mut manifest_entry_patterns: HashMap<String, HashMap<String, Vec<(String, String)>>> =
+        HashMap::new();
+    for (repo_uid, info) in manifests {
+        for pattern in &info.entry_patterns {
+            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+            let Some((prefix, suffix)) = pattern.split_once('*') else {
+                continue;
+            };
+            let bucket_dir = prefix.rfind('/').map_or("", |i| &prefix[..=i]).to_string();
+            manifest_entry_patterns
+                .entry(repo_uid.clone())
+                .or_default()
+                .entry(bucket_dir)
+                .or_default()
+                .push((prefix.to_string(), suffix.to_string()));
+        }
+    }
+    let mut pattern_match_memo: HashMap<(String, String), bool> = HashMap::new();
 
     // 4. Identify entry points (flag + manifest-driven).
     //
@@ -985,6 +1037,14 @@ fn detect_dead_code_inner(
                 .is_some_and(|entry_files| {
                     let normalized = sym.file_path.strip_prefix("./").unwrap_or(&sym.file_path);
                     entry_files.contains(normalized)
+                })
+            || manifest_entry_patterns
+                .get(&sym.repo_uid)
+                .is_some_and(|buckets| {
+                    let normalized = sym.file_path.strip_prefix("./").unwrap_or(&sym.file_path);
+                    *pattern_match_memo
+                        .entry((sym.repo_uid.clone(), normalized.to_string()))
+                        .or_insert_with(|| path_matches_entry_pattern(buckets, normalized))
                 });
         if is_entry {
             entry_point_uids.push(sym.uid.clone());
@@ -3504,6 +3564,154 @@ mod tests {
         let result = detect_dead_code_with_manifests(&store, &manifests).unwrap();
         assert_eq!(result.reachable_symbols, 1);
         assert!(result.unreachable_symbols.is_empty());
+    }
+
+    fn symbol_in_repo(uid: &str, name: &str, file_path: &str, repo: &str) -> Symbol {
+        let mut sym = make_symbol_with_kind(uid, name, SymbolKind::Function, file_path, false);
+        sym.repo_uid = repo.to_string();
+        sym
+    }
+
+    fn unreachable_names(result: &DeadCodeResult) -> Vec<String> {
+        let mut names: Vec<String> = result
+            .unreachable_symbols
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn manifest_entry_pattern_roots_matching_files_only() {
+        let store = GraphStore::in_memory().unwrap();
+        for (uid, name, path) in [
+            ("x", "inX", "packages/a/src/f/x.js"),
+            ("y", "inY", "packages/a/src/f/deep/y.js"),
+            ("o", "inOther", "packages/a/src/other.js"),
+        ] {
+            store
+                .insert_symbol(&symbol_in_repo(uid, name, path, "repo-1"))
+                .unwrap();
+        }
+        let mut manifests = HashMap::new();
+        manifests.insert(
+            "repo-1".to_string(),
+            ManifestInfo {
+                entry_patterns: vec!["packages/a/src/f/*.js".to_string()],
+                ..Default::default()
+            },
+        );
+        let result = detect_dead_code_with_manifests(&store, &manifests).unwrap();
+        assert_eq!(result.reachable_symbols, 2);
+        assert_eq!(unreachable_names(&result), vec!["inOther".to_string()]);
+    }
+
+    #[test]
+    fn manifest_entry_pattern_does_not_root_another_repos_file() {
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_symbol(&symbol_in_repo("a", "inA", "src/f/x.js", "repo-a"))
+            .unwrap();
+        store
+            .insert_symbol(&symbol_in_repo("b", "inB", "src/f/x.js", "repo-b"))
+            .unwrap();
+        let mut manifests = HashMap::new();
+        manifests.insert(
+            "repo-a".to_string(),
+            ManifestInfo {
+                entry_patterns: vec!["src/f/*.js".to_string()],
+                ..Default::default()
+            },
+        );
+        let result = detect_dead_code_with_manifests(&store, &manifests).unwrap();
+        assert_eq!(unreachable_names(&result), vec!["inB".to_string()]);
+    }
+
+    #[test]
+    fn directory_index_candidate_roots_only_an_existing_file() {
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_symbol(&symbol_in_repo("i", "inIndex", "lib/index.ts", "repo-1"))
+            .unwrap();
+        store
+            .insert_symbol(&symbol_in_repo("o", "orphan", "lib/other.ts", "repo-1"))
+            .unwrap();
+        let mut manifests = HashMap::new();
+        manifests.insert(
+            "repo-1".to_string(),
+            ManifestInfo {
+                entry_files: [
+                    "index.js",
+                    "index.cjs",
+                    "index.mjs",
+                    "index.ts",
+                    "index.tsx",
+                    "index.jsx",
+                ]
+                .iter()
+                .map(|n| format!("lib/{n}"))
+                .collect(),
+                ..Default::default()
+            },
+        );
+        let result = detect_dead_code_with_manifests(&store, &manifests).unwrap();
+        assert_eq!(result.reachable_symbols, 1);
+        assert_eq!(unreachable_names(&result), vec!["orphan".to_string()]);
+    }
+
+    /// nw-499. The sidecar must not depend on the source tree: a matching file
+    /// added after the manifest was captured is rooted at analysis time with
+    /// no manifest change, so no sidecar rewrite is needed or triggered.
+    #[test]
+    fn a_file_added_after_capture_is_rooted_without_a_manifest_change() {
+        use crate::content_reader::FilesystemReader;
+        use crate::manifest::{capture_manifest_inputs, parse_manifest};
+
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, content) in [
+            (
+                "packages/a/package.json",
+                r#"{"name": "a", "exports": {"./f/*": "./src/f/*.js"}}"#,
+            ),
+            ("packages/a/src/f/x.js", ""),
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let capture = || {
+            let mut budget = 32 * 1024 * 1024;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            capture_manifest_inputs(&FilesystemReader::new(dir.path()), &mut budget, deadline)
+                .unwrap()
+        };
+        let inputs1 = capture();
+        let info1 = parse_manifest(&inputs1);
+        std::fs::write(dir.path().join("packages/a/src/f/new.js"), "").unwrap();
+        let inputs2 = capture();
+        let info2 = parse_manifest(&inputs2);
+        assert_eq!(inputs1, inputs2);
+        assert_eq!(inputs1.digest(), inputs2.digest());
+        assert_eq!(info1, info2);
+
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_symbol(&symbol_in_repo(
+                "n",
+                "inNew",
+                "packages/a/src/f/new.js",
+                "repo-1",
+            ))
+            .unwrap();
+        store
+            .insert_symbol(&symbol_in_repo("g", "inG", "packages/a/src/g.js", "repo-1"))
+            .unwrap();
+        let mut manifests = HashMap::new();
+        manifests.insert("repo-1".to_string(), info2);
+        let result = detect_dead_code_with_manifests(&store, &manifests).unwrap();
+        assert_eq!(result.reachable_symbols, 1);
+        assert_eq!(unreachable_names(&result), vec!["inG".to_string()]);
     }
 
     /// nw-497. `entry_files` are REPO-RELATIVE paths, and the entry-file set
