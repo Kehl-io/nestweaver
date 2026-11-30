@@ -6362,6 +6362,11 @@ fn bypass_requests_are_confined_to_classified_files() {
         ("cli_test.rs", "migrate", 67),
     ];
 
+    // The count is textual and recognises only the one-line spelling
+    // `"NESTWEAVER_X", "1"` in top-level `tests/*.rs` files. A call wrapped
+    // across lines, a constant holding the variable name, `tests/helpers/` and
+    // per-crate test directories are not seen, so keep new bypass requests in
+    // that one-line form.
     let needles: Vec<String> = ["NO_DAEMON", "ALLOW_NO_DAEMON"]
         .iter()
         .map(|var| format!("\"NESTWEAVER_{var}\", \"1\""))
@@ -8332,7 +8337,7 @@ fn detect_implicit_projects_preview_explains_missing_entry_notes() {
 /// `print_symlinks` call for a dry run fails it.
 #[cfg(unix)]
 #[test]
-fn detect_implicit_projects_preview_names_a_symlinked_project_folder() {
+fn daemon_route_detect_implicit_projects_preview_names_a_symlinked_project_folder() {
     let fixture = ExistingDbCliFixture::new();
     let root = fixture.db.parent().unwrap();
     let vault = root.join("vault");
@@ -14068,7 +14073,7 @@ fn brain_add_json_through_the_daemon_matches_the_direct_shape() {
 }
 
 #[test]
-fn brain_remove_json_reports_counts_and_not_found() {
+fn daemon_route_brain_remove_json_reports_counts_and_not_found() {
     let fixture = ExistingDbCliFixture::new();
     let vault = fixture.db.parent().unwrap().join("vault");
     write_json_test_vault(&vault);
@@ -14191,7 +14196,7 @@ fn brain_reindex_search_json_reports_document_count() {
 }
 
 #[test]
-fn brain_reindex_search_json_through_the_daemon() {
+fn daemon_route_brain_reindex_search_json() {
     let fixture = ExistingDbCliFixture::new();
     let vault = fixture.db.parent().unwrap().join("vault");
     write_json_test_vault(&vault);
@@ -14302,7 +14307,7 @@ fn detect_implicit_projects_json_empty_vault_is_an_object_not_prose() {
 }
 
 #[test]
-fn detect_implicit_projects_json_through_the_daemon() {
+fn daemon_route_detect_implicit_projects_json() {
     let fixture = ExistingDbCliFixture::new();
     let vault = fixture.db.parent().unwrap().join("vault");
     write_implicit_project_vault(&vault);

@@ -1019,7 +1019,8 @@ pub struct StopProbes<'a> {
     pub now: &'a mut dyn FnMut() -> std::time::Duration,
     pub sleep: &'a mut dyn FnMut(std::time::Duration),
     pub progress: &'a mut dyn FnMut(&str),
-    /// Best-effort plist removal; runs whether or not absence was confirmed.
+    /// Best-effort plist removal; runs whether or not absence was confirmed,
+    /// except when launchd refused the stop request (the job is still loaded).
     pub cleanup: &'a mut dyn FnMut(),
 }
 
@@ -1161,8 +1162,12 @@ pub fn stop_and_uninstall_with(
     // Best-effort regardless of confirmation: a stale plist left behind is
     // its own hazard (it would make a later `install_and_start` think an
     // update needs bootstrapping over a job that never existed), and removing
-    // it does not itself claim the JOB is gone.
-    (probes.cleanup)();
+    // it does not itself claim the JOB is gone. The one exception is a refused
+    // stop request: the job is still loaded and the daemon still running, so
+    // its plist stays and the daemon returns at the next login.
+    if !matches!(outcome, StopOutcome::StopRequestFailed { .. }) {
+        (probes.cleanup)();
+    }
 
     match outcome {
         StopOutcome::Stopped => Ok(()),
@@ -1596,7 +1601,10 @@ mod tests {
             !lower.contains("wedged") && !lower.contains("draining"),
             "{err}"
         );
-        assert!(fake.cleaned.get(), "plist cleanup still runs");
+        assert!(
+            !fake.cleaned.get(),
+            "the daemon is still loaded, so its plist must stay for the next login"
+        );
         assert!(
             fake.clock.get() < LAUNCHD_DRAIN_WAIT,
             "a refused request must not wait out the bound"

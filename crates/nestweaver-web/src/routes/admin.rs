@@ -1381,6 +1381,8 @@ async fn reload_config_owned(
                             "config reload: skipping repo — URL rejected by SSRF guard"
                         );
                         skipped_repos += 1;
+                        // A refused repo owes no enqueue.
+                        debt.remove(&repo_id);
                         continue;
                     }
                     let trigger = if is_new {
@@ -3452,6 +3454,44 @@ url = "https://example.com/org/kept"
         let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(debt(&state), 0, "the removed repo's debt must be dropped");
+    }
+
+    /// A repo whose enqueue failed (debt set) and which the URL guard then
+    /// refuses must not keep owing an enqueue: the refusal ends the debt.
+    /// Here the repo is quarantined when the debt is created (the guard is
+    /// skipped for a quarantined repo), then released and refused.
+    #[tokio::test]
+    async fn reload_clears_the_debt_of_a_repo_the_url_guard_later_refuses() {
+        let url = "http://localhost/org/internal";
+        let (state, config_path) =
+            state_with_config(&format!("[[repos]]\nurl = \"{url}\"\nbranch = \"new\"\n"));
+        dead_letter(&queue_for(&state), url, Some("old"));
+        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_update BEFORE UPDATE ON index_jobs
+                 BEGIN SELECT RAISE(ABORT, 'enqueue refused'); END;",
+            )
+            .unwrap();
+        }
+        let debt = |state: &AdminState| state.reload_enqueue_debt.lock().unwrap().len();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(debt(&state), 1, "the refused write stays owed: {body}");
+
+        {
+            let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER refuse_update;
+                 UPDATE index_jobs SET status = 'pending';",
+            )
+            .unwrap();
+        }
+        assert!(config_path.exists());
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(debt(&state), 0, "a refused repo owes nothing: {body}");
     }
 
     /// nw-913: reload leaves a dead-lettered repo quarantined (status and

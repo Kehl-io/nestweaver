@@ -825,30 +825,44 @@ fn find_close(bytes: &[u8], from: usize) -> Option<usize> {
 /// must stay a non-tag.
 fn blank_wikilinks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find("[[") {
-        let after = &rest[open + 2..];
-        let line_end = after.find('\n').unwrap_or(after.len());
-        match after[..line_end].find("]]") {
+    // Start of the text not yet copied to `out`.
+    let mut pos = 0;
+    // The first `]]` and the first newline at or after some earlier scan
+    // start. Each stays the answer for every later start up to its own
+    // position, so it is searched for again only once the scan passes it:
+    // the whole pass is linear however many `[[` share one line.
+    let mut close_at: Option<Option<usize>> = None;
+    let mut newline_at: Option<Option<usize>> = None;
+    while let Some(found) = text[pos..].find("[[") {
+        let open = pos + found;
+        let start = open + 2;
+        if !close_at.is_some_and(|c| c.is_none_or(|at| at >= start)) {
+            close_at = Some(text[start..].find("]]").map(|at| start + at));
+        }
+        if !newline_at.is_some_and(|n| n.is_none_or(|at| at >= start)) {
+            newline_at = Some(text[start..].find('\n').map(|at| start + at));
+        }
+        let line_end = newline_at.flatten().unwrap_or(text.len());
+        match close_at.flatten().filter(|&close| close + 2 <= line_end) {
             Some(close) => {
-                let mut head = &rest[..open];
+                let mut head = &text[pos..open];
                 let embed = head.ends_with('!');
                 if embed {
                     head = &head[..head.len() - 1];
                 }
                 out.push_str(head);
-                let span = open + 2 + close + 2 - head.len();
+                let span = close + 2 - pos - head.len();
                 out.extend(std::iter::repeat_n(' ', span - 1));
                 out.push(']');
-                rest = &rest[open + 2 + close + 2..];
+                pos = close + 2;
             }
             None => {
-                out.push_str(&rest[..open + 2]);
-                rest = after;
+                out.push_str(&text[pos..start]);
+                pos = start;
             }
         }
     }
-    out.push_str(rest);
+    out.push_str(&text[pos..]);
     out
 }
 
@@ -2921,6 +2935,91 @@ top 2 body
 #[cfg(test)]
 mod tag_boundary_tests {
     use super::*;
+
+    /// The previous implementation, kept as the oracle: rescans to the end of
+    /// the line for every `[[`.
+    fn blank_wikilinks_by_rescanning(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(open) = rest.find("[[") {
+            let after = &rest[open + 2..];
+            let line_end = after.find('\n').unwrap_or(after.len());
+            match after[..line_end].find("]]") {
+                Some(close) => {
+                    let mut head = &rest[..open];
+                    let embed = head.ends_with('!');
+                    if embed {
+                        head = &head[..head.len() - 1];
+                    }
+                    out.push_str(head);
+                    let span = open + 2 + close + 2 - head.len();
+                    out.extend(std::iter::repeat_n(' ', span - 1));
+                    out.push(']');
+                    rest = &rest[open + 2 + close + 2..];
+                }
+                None => {
+                    out.push_str(&rest[..open + 2]);
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The single linear pass gives byte-identical output to the rescanning
+    /// version on every combination of the pieces that matter: closed and
+    /// unclosed spans, embeds, a `]]` on a later line, nested and overlapping
+    /// brackets, multi-byte text and line ends.
+    #[test]
+    fn blank_wikilinks_matches_the_rescanning_oracle() {
+        let pieces = [
+            "[[", "]]", "[", "]", "!", "a", "é", "\n", "\r\n", " ", "#t", "|", "[[x]]", "![[y]]",
+        ];
+        let mut cases = vec![
+            String::new(),
+            "[[a]] [[b".to_string(),
+            "[[a\n]] [[b]]".to_string(),
+            "x [[[a]]] ![[![b]]]\n[[c".to_string(),
+            "[[a]]#tag word[[b]]#c ![[d]] #e".to_string(),
+        ];
+        // Every sequence of up to five pieces.
+        let mut stack: Vec<Vec<usize>> = vec![Vec::new()];
+        while let Some(seq) = stack.pop() {
+            cases.push(seq.iter().map(|&i| pieces[i]).collect());
+            if seq.len() < 5 {
+                for i in 0..pieces.len() {
+                    let mut next = seq.clone();
+                    next.push(i);
+                    stack.push(next);
+                }
+            }
+        }
+        for case in cases {
+            assert_eq!(
+                blank_wikilinks(&case),
+                blank_wikilinks_by_rescanning(&case),
+                "{case:?}"
+            );
+        }
+    }
+
+    /// One very long line holding hundreds of thousands of `[[` (unclosed,
+    /// closed, or closed only on a later line) is handled in a single linear
+    /// pass: the rescanning version needs about 10^11 byte comparisons for this
+    /// input, so a regression shows as a test that does not finish.
+    #[test]
+    fn blank_wikilinks_is_linear_on_one_long_line() {
+        let unclosed = "[[".repeat(500_000);
+        assert_eq!(blank_wikilinks(&unclosed), unclosed);
+        let later_line = format!("{}\n]]", "[[".repeat(500_000));
+        assert_eq!(blank_wikilinks(&later_line), later_line);
+        let closed = "[[1]],".repeat(200_000);
+        let blanked = blank_wikilinks(&closed);
+        assert_eq!(blanked.len(), closed.len());
+        assert!(blanked.starts_with("    ],"));
+        assert!(!blanked.contains('1'));
+    }
 
     /// nw-167: `](#anchor)` is a markdown in-page link, and `(#F5F5F5)` is a
     /// colour literal. Neither is a tag. Accepting `(` as a tag boundary made

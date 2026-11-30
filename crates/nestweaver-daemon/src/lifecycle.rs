@@ -2659,6 +2659,40 @@ pub(crate) struct DaemonMeta {
     pub written_at: u64,
 }
 
+/// Remove the group and other write bits from a state directory this user
+/// owns, so the metadata record is usable. Changes nothing when the mode is
+/// already right or the directory belongs to someone else. The directory is
+/// opened with `O_NOFOLLOW | O_DIRECTORY` and the mode is changed through that
+/// handle, so a path swapped for a symlink after the caller's check is
+/// refused instead of followed. Returns the `(old, new)` modes when one was
+/// applied, and logs that single change.
+#[cfg(unix)]
+fn tighten_state_directory_mode(state_dir: &Path) -> std::io::Result<Option<(u32, u32)>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(state_dir)?;
+    let directory = handle.metadata()?;
+    if directory.uid() != unsafe { libc::geteuid() } {
+        return Ok(None);
+    }
+    let current = directory.mode() & 0o7777;
+    let wanted = current & 0o7755;
+    if wanted == current {
+        return Ok(None);
+    }
+    // `set_permissions` on an open file is `fchmod` on the handle.
+    handle.set_permissions(std::fs::Permissions::from_mode(wanted))?;
+    tracing::info!(
+        directory = %state_dir.display(),
+        from = format_args!("{current:o}"),
+        to = format_args!("{wanted:o}"),
+        "removed group/other write from the state directory so its metadata record is usable"
+    );
+    Ok(Some((current, wanted)))
+}
+
 /// Atomically (re)write `<state_dir>/daemon.meta.json`: temp file in the same
 /// directory (created exclusively, so a planted name or symlink is never
 /// followed), mode 0600, fsync, rename over the target, fsync the directory.
@@ -2681,19 +2715,10 @@ pub(crate) fn write_daemon_meta(
         return Err(std::io::Error::other("state directory is not a directory"));
     }
     // A daemon started under a group-writable umask (0002) creates its state
-    // directory group-writable, which the reader refuses. Remove the group
-    // and other write bits from a directory this user owns so the record is
-    // usable; a directory owned by someone else is left alone.
+    // directory group-writable, which the reader refuses. Tighten it only when
+    // it differs from the wanted mode (see `tighten_state_directory_mode`).
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if directory.uid() == unsafe { libc::geteuid() } && directory.mode() & 0o022 != 0 {
-            std::fs::set_permissions(
-                state_dir,
-                std::fs::Permissions::from_mode(directory.mode() & 0o7755),
-            )?;
-        }
-    }
+    tighten_state_directory_mode(state_dir)?;
     let instance_id = state_dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -8116,6 +8141,84 @@ mod runtime_inspection_tests {
         let mode = std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode & 0o022, 0, "{mode:o}");
         assert!(read_daemon_meta(&entry).is_some());
+    }
+
+    /// The state directory's mode is changed only when it differs from the
+    /// wanted one: a correct directory is left untouched, and a wrong one is
+    /// corrected with exactly one logged line naming both modes.
+    #[test]
+    fn daemon_meta_write_changes_the_state_directory_mode_only_when_it_differs_and_logs_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, _roots, database, entry) = fixture();
+        let mode_of = || std::fs::metadata(&entry).unwrap().permissions().mode() & 0o7777;
+        for already_right in [0o755, 0o750, 0o700] {
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(already_right))
+                .unwrap();
+            assert_eq!(tighten_state_directory_mode(&entry).unwrap(), None);
+            assert_eq!(mode_of(), already_right);
+        }
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = std::sync::Arc::clone(&captured);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || Sink(std::sync::Arc::clone(&sink)))
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            write_daemon_meta(&entry, &database, None, None)
+        });
+        result.unwrap();
+        assert_eq!(mode_of(), 0o755);
+        let log = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("775") && log.contains("755"), "{log}");
+        // Already correct: a second write logs nothing and changes nothing.
+        captured.lock().unwrap().clear();
+        let sink = std::sync::Arc::clone(&captured);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || Sink(std::sync::Arc::clone(&sink)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            write_daemon_meta(&entry, &database, None, None).unwrap()
+        });
+        assert_eq!(mode_of(), 0o755);
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    /// A state directory that is a symlink is refused and the link's target is
+    /// left exactly as it was, whether the swap is seen by the caller's own
+    /// check or only by the mode change itself.
+    #[test]
+    fn daemon_meta_write_never_changes_the_mode_behind_a_symlinked_state_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, _roots, database, entry) = fixture();
+        let target = temp.path().join("private-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link = temp.path().join("state-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_daemon_meta(&link, &database, None, None).is_err());
+        assert!(
+            tighten_state_directory_mode(&link).is_err(),
+            "the mode change must not follow a link by itself"
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o777, "the link target must be untouched");
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+        assert!(entry.exists());
     }
 
     #[test]

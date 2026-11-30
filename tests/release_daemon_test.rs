@@ -78,7 +78,7 @@ fn closed_stderr_preserves_semantic_cli_exits() {
 // daemon. Locally and in CI the CLI takes the standard daemon route (the
 // fixture strips NESTWEAVER_* so no bypass variable is present).
 #[test]
-fn count_patterns_exit_75_through_real_cli_and_daemon() {
+fn daemon_count_patterns_exit_75_through_real_cli_and_daemon() {
     let _fixture_guard = release_fixture_guard();
     let result = Command::new("python3")
         .arg(concat!(

@@ -20318,7 +20318,7 @@ credential_method = "gh"
     /// request can never send a cancel-caused terminal event ahead of it.
     /// The channel is full, so the watchdog's send blocks; the flag must stay
     /// unset until that send has completed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn index_watchdog_queues_the_announcement_before_setting_the_flag() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(1);
         tx.send(Ok(IndexProgress {

@@ -5952,6 +5952,8 @@ struct LookupHeading<'a> {
     /// The heading text itself contains `#`.
     has_hash: bool,
     uid: &'a str,
+    /// Index of the nearest earlier heading with a smaller level, if any.
+    parent: Option<usize>,
 }
 
 struct WikilinkLookup<'a> {
@@ -6064,8 +6066,22 @@ impl<'a> WikilinkLookup<'a> {
                     base: slugify_anchor(text),
                     has_hash: text.contains('#'),
                     uid: uid.as_str(),
+                    parent: None,
                 })
                 .collect();
+            let mut heading_list = heading_list;
+            let mut open: Vec<usize> = Vec::new();
+            for index in 0..heading_list.len() {
+                let level = heading_list[index].level;
+                while open
+                    .last()
+                    .is_some_and(|&top| heading_list[top].level >= level)
+                {
+                    open.pop();
+                }
+                heading_list[index].parent = open.last().copied();
+                open.push(index);
+            }
             headings_by_note.insert(note.note_uid.as_str(), heading_list);
             if let Some(blocks) = &note.block_ids {
                 blocks_by_note.insert(note.note_uid.as_str(), blocks);
@@ -6574,18 +6590,16 @@ impl<'a> WikilinkLookup<'a> {
         }
         if segments.iter().all(|segment| !segment.is_empty()) {
             let (target, path) = segments.split_last()?;
-            for (idx, heading) in headings.iter().enumerate() {
+            for heading in headings.iter() {
                 if !names(heading, target) {
                     continue;
                 }
                 // Ancestors, nearest first, then compared outermost first.
                 let mut ancestors: Vec<&LookupHeading<'_>> = Vec::new();
-                let mut current = heading.level;
-                for previous in headings[..idx].iter().rev() {
-                    if previous.level < current {
-                        ancestors.push(previous);
-                        current = previous.level;
-                    }
+                let mut cursor = heading.parent;
+                while let Some(parent) = cursor {
+                    ancestors.push(&headings[parent]);
+                    cursor = headings[parent].parent;
                 }
                 ancestors.reverse();
                 let mut wanted = path.iter();
@@ -10170,6 +10184,38 @@ sub b body
             .map(|record| record.4)
             .collect();
         (resolved, unresolved)
+    }
+
+    /// A note with thousands of same-named child headings resolves path links
+    /// to the child under the named parent, and a path whose parent does not
+    /// exist is unresolved, without walking every earlier heading per
+    /// candidate (the ancestor chain is precomputed once per note).
+    #[test]
+    fn heading_path_resolution_scales_with_many_same_named_headings() {
+        const DAYS: usize = 3000;
+        let mut journal = String::new();
+        for day in 0..DAYS {
+            journal.push_str(&format!("## Day {day}\n\n### Entry\n\n"));
+        }
+        let mut caller = String::from("# L\n\n");
+        let probes = [0usize, 1, 1499, DAYS - 1];
+        for day in probes {
+            caller.push_str(&format!("[[Journal#Day {day}#Entry]]\n\n"));
+        }
+        for missing in 0..150 {
+            caller.push_str(&format!("[[Journal#Missing {missing}#Entry]]\n\n"));
+        }
+        let (resolved, unresolved) =
+            heading_link_outcomes(&[("Journal.md", journal.as_str()), ("L.md", caller.as_str())]);
+        for day in probes {
+            assert_eq!(
+                resolved[&format!("Journal#Day {day}#Entry")],
+                ("Entry".to_string(), (4 * day + 3) as u32),
+                "day {day}"
+            );
+        }
+        assert_eq!(unresolved.len(), 150);
+        assert!(unresolved.contains("Journal#Missing 0#Entry"));
     }
 
     /// nw-957: a path may skip a level (`# A` then `### B`).
