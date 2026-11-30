@@ -777,11 +777,12 @@ pub use process::{
     detect_changes_impact, trace_processes,
 };
 pub use project::{
-    DeclaredRepoMatch, ImplicitProjectDetectionResult, ProjectMaterializationResult,
-    ProjectMemberRepo, ProjectRepoIssue, REPO_ISSUES_KEY, RepoIssueKind, detect_implicit_projects,
-    detect_implicit_projects_with_mode, detect_implicit_projects_with_publication,
-    materialize_projects, materialize_projects_with_lease, project_member_repos,
-    recorded_repo_issues, repo_issue_warning_lines, repo_issues_summary, resolve_declared_repo,
+    DeclaredRepoMatch, ImplicitProjectDetectionResult, ImplicitProjectSymlinkSkip,
+    ProjectMaterializationResult, ProjectMemberRepo, ProjectRepoIssue, REPO_ISSUES_KEY,
+    RepoIssueKind, detect_implicit_projects, detect_implicit_projects_with_mode,
+    detect_implicit_projects_with_publication, materialize_projects,
+    materialize_projects_with_lease, project_member_repos, recorded_repo_issues,
+    repo_issue_warning_lines, repo_issues_summary, resolve_declared_repo,
 };
 pub use publication::*;
 pub use publication_source::*;

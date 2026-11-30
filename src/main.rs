@@ -27652,6 +27652,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         );
                     }
                 };
+            let print_symlinks =
+                |skipped: &[nestweaver_engine::project::ImplicitProjectSymlinkSkip]| {
+                    for skip in skipped {
+                        println!(
+                            "Skipped {:?}: symlink at {} position (indexing does not follow symlinks)",
+                            skip.path, skip.position
+                        );
+                    }
+                };
             let db_path = selected_db_path(&db.unwrap_or_else(default_db_path))?;
             require_existing_db(&db_path)?;
 
@@ -27712,6 +27721,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         let skipped = serde_json::from_value::<Vec<_>>(skipped.clone())
                             .context("decode skipped implicit project folders")?;
                         print_skipped(&skipped);
+                    }
+                    if dry_run && let Some(skipped) = payload.get("skipped_symlink") {
+                        let skipped = serde_json::from_value::<Vec<_>>(skipped.clone())
+                            .context("decode symlink-skipped implicit project paths")?;
+                        print_symlinks(&skipped);
                     }
                     let degraded = publication.and_then(|value| value["disposition"].as_str())
                         == Some("committed_degraded");
@@ -27791,6 +27805,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             }
             if dry_run {
                 print_skipped(&detected.skipped_missing_entry);
+                print_symlinks(&detected.skipped_symlink);
             }
             for warning in &detected.publication.warnings {
                 eprintln!(

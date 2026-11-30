@@ -417,6 +417,9 @@ pub fn resolve_declared_repo<'a>(
 pub struct ImplicitProjectDetectionResult {
     pub projects: Vec<String>,
     pub skipped_missing_entry: Vec<ImplicitProjectMissingEntry>,
+    /// Dry run only: positions excluded because they are symlinks, which
+    /// vault indexing never follows (nw-937). Sorted by path.
+    pub skipped_symlink: Vec<ImplicitProjectSymlinkSkip>,
     pub publication: GraphMutationPublicationOutcome,
 }
 
@@ -424,6 +427,20 @@ pub struct ImplicitProjectDetectionResult {
 pub struct ImplicitProjectMissingEntry {
     pub folder: String,
     pub entry_notes: [String; 2],
+}
+
+/// Position of a symlink that excluded a candidate implicit project.
+pub const SYMLINK_POSITION_CONTAINER: &str = "container";
+pub const SYMLINK_POSITION_FOLDER: &str = "folder";
+pub const SYMLINK_POSITION_ENTRY_NOTE: &str = "entry_note";
+
+/// A path implicit project detection refused because it is a symlink.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImplicitProjectSymlinkSkip {
+    /// Vault-relative path of the symlink.
+    pub path: String,
+    /// `container`, `folder` or `entry_note`.
+    pub position: String,
 }
 
 fn resolve_project_replacement<'a>(
@@ -1314,8 +1331,20 @@ pub fn detect_implicit_projects_with_publication_and_lease(
 ) -> Result<ImplicitProjectDetectionResult, anyhow::Error> {
     let mut detected: Vec<(String, String)> = Vec::new();
     let mut skipped_missing_entry = Vec::new();
+    let mut skipped_symlink = Vec::new();
     for container in PROJECT_CONTAINER_DIRS {
         let projects_dir = vault_root.join(container);
+        // Vault indexing follows no link, so a container reached through one
+        // is not walked and holds no eligible project (nw-937).
+        if crate::content_reader::path_is_unfollowed_symlink(&projects_dir) {
+            if dry_run {
+                skipped_symlink.push(ImplicitProjectSymlinkSkip {
+                    path: (*container).to_string(),
+                    position: SYMLINK_POSITION_CONTAINER.to_string(),
+                });
+            }
+            continue;
+        }
         if !projects_dir.is_dir() {
             continue;
         }
@@ -1324,9 +1353,11 @@ pub fn detect_implicit_projects_with_publication_and_lease(
             container,
             &mut detected,
             dry_run.then_some(&mut skipped_missing_entry),
+            dry_run.then_some(&mut skipped_symlink),
         )?;
     }
     skipped_missing_entry.sort_by(|left, right| left.folder.cmp(&right.folder));
+    skipped_symlink.sort_by(|left, right| left.path.cmp(&right.path));
 
     let mut project_names = Vec::new();
     let mut unique_names = std::collections::HashSet::new();
@@ -1340,6 +1371,7 @@ pub fn detect_implicit_projects_with_publication_and_lease(
         return Ok(ImplicitProjectDetectionResult {
             projects: project_names,
             skipped_missing_entry,
+            skipped_symlink,
             publication: finalize_committed_graph_mutation(store, false),
         });
     }
@@ -1412,6 +1444,7 @@ pub fn detect_implicit_projects_with_publication_and_lease(
     Ok(ImplicitProjectDetectionResult {
         projects: project_names,
         skipped_missing_entry,
+        skipped_symlink: Vec::new(),
         publication,
     })
 }
@@ -1421,23 +1454,53 @@ fn detect_in_container(
     container: &str,
     detected: &mut Vec<(String, String)>,
     mut skipped_missing_entry: Option<&mut Vec<ImplicitProjectMissingEntry>>,
+    mut skipped_symlink: Option<&mut Vec<ImplicitProjectSymlinkSkip>>,
 ) -> Result<(), anyhow::Error> {
     let read_dir = std::fs::read_dir(projects_dir)?;
     for entry in read_dir {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
         let slug = match path.file_name().and_then(|n| n.to_str()) {
             Some(s) => s.to_string(),
             None => continue,
         };
+        // `file_type()` of a directory entry does not follow the link.
+        match entry.file_type() {
+            Ok(file_type) if crate::content_reader::is_unfollowed_symlink(file_type) => {
+                if let Some(skipped) = skipped_symlink.as_deref_mut() {
+                    skipped.push(ImplicitProjectSymlinkSkip {
+                        path: format!("{container}/{slug}"),
+                        position: SYMLINK_POSITION_FOLDER.to_string(),
+                    });
+                }
+                continue;
+            }
+            Ok(file_type) if file_type.is_dir() => {}
+            _ => continue,
+        }
 
         let entry_notes = entry_note_names(&slug);
-        if !entry_notes.iter().any(|name| path.join(name).is_file()) {
-            if let Some(skipped) = skipped_missing_entry.as_deref_mut() {
+        let mut linked_entry: Option<String> = None;
+        let mut has_real_entry = false;
+        for name in &entry_notes {
+            let candidate = path.join(name);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) if crate::content_reader::is_unfollowed_symlink(meta.file_type()) => {
+                    linked_entry.get_or_insert_with(|| format!("{container}/{slug}/{name}"));
+                }
+                Ok(meta) if meta.is_file() => has_real_entry = true,
+                _ => {}
+            }
+        }
+        if !has_real_entry {
+            if let Some(linked) = linked_entry {
+                if let Some(skipped) = skipped_symlink.as_deref_mut() {
+                    skipped.push(ImplicitProjectSymlinkSkip {
+                        path: linked,
+                        position: SYMLINK_POSITION_ENTRY_NOTE.to_string(),
+                    });
+                }
+            } else if let Some(skipped) = skipped_missing_entry.as_deref_mut() {
                 skipped.push(ImplicitProjectMissingEntry {
                     folder: format!("{container}/{slug}"),
                     entry_notes,
@@ -2337,6 +2400,167 @@ timeout_secs = 5
 
     /// A watcher that already owns publication needs the write gate to finish.
     /// Detection must drop that gate before waiting, and a dry run must not take it.
+    #[cfg(unix)]
+    fn implicit_symlink_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        nestweaver_store::GraphStore,
+    ) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("linked-dir")).unwrap();
+        std::fs::write(outside.join("linked-dir/linked.md"), "# Linked\n").unwrap();
+        std::fs::write(outside.join("elsewhere.md"), "# Elsewhere\n").unwrap();
+        // Control: ordinary project.
+        std::fs::create_dir_all(vault.join("Workspaces/real")).unwrap();
+        std::fs::write(vault.join("Workspaces/real/_Overview.md"), "# Real\n").unwrap();
+        // Folder is a symlink to a directory outside the vault.
+        symlink(outside.join("linked-dir"), vault.join("Workspaces/linked")).unwrap();
+        // Folder is real, its only entry note is a symlink.
+        std::fs::create_dir_all(vault.join("Workspaces/entrylink")).unwrap();
+        symlink(
+            outside.join("elsewhere.md"),
+            vault.join("Workspaces/entrylink/entrylink.md"),
+        )
+        .unwrap();
+        // Dangling folder link under a real container.
+        std::fs::create_dir_all(vault.join("Projects")).unwrap();
+        symlink(outside.join("missing"), vault.join("Projects/dangling")).unwrap();
+        // Genuinely missing entry note stays a missing entry.
+        std::fs::create_dir_all(vault.join("Projects/bare")).unwrap();
+        std::fs::write(vault.join("Projects/bare/Other.md"), "# Other\n").unwrap();
+        let store = nestweaver_store::GraphStore::create(&dir.path().join("brain.lbug")).unwrap();
+        (dir, vault, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implicit_detection_does_not_follow_symlinks_at_any_position() {
+        let (_dir, vault, store) = implicit_symlink_fixture();
+        let dry = super::detect_implicit_projects_with_publication(
+            &store,
+            &vault,
+            "vault:test",
+            "test-instance",
+            true,
+        )
+        .unwrap();
+        assert_eq!(dry.projects, vec!["real"]);
+        let skips: Vec<(String, String)> = dry
+            .skipped_symlink
+            .iter()
+            .map(|skip| (skip.path.clone(), skip.position.clone()))
+            .collect();
+        assert_eq!(
+            skips,
+            vec![
+                ("Projects/dangling".to_string(), "folder".to_string()),
+                (
+                    "Workspaces/entrylink/entrylink.md".to_string(),
+                    "entry_note".to_string()
+                ),
+                ("Workspaces/linked".to_string(), "folder".to_string()),
+            ]
+        );
+        let missing: Vec<&str> = dry
+            .skipped_missing_entry
+            .iter()
+            .map(|skip| skip.folder.as_str())
+            .collect();
+        assert_eq!(missing, vec!["Projects/bare"]);
+
+        let applied = super::detect_implicit_projects_with_publication(
+            &store,
+            &vault,
+            "vault:test",
+            "test-instance",
+            false,
+        )
+        .unwrap();
+        assert_eq!(applied.projects, vec!["real"]);
+        assert!(
+            applied.skipped_symlink.is_empty(),
+            "apply does not disclose"
+        );
+        for slug in ["real", "linked", "entrylink", "dangling", "bare"] {
+            let uid = nestweaver_schema::project_uid("test-instance", slug);
+            assert_eq!(
+                store.project_exists(&uid).unwrap(),
+                slug == "real",
+                "project {slug}"
+            );
+        }
+        let generation = store.graph_generation();
+        let again = super::detect_implicit_projects_with_publication(
+            &store,
+            &vault,
+            "vault:test",
+            "test-instance",
+            false,
+        )
+        .unwrap();
+        assert_eq!(again.projects, vec!["real"]);
+        assert_eq!(store.graph_generation(), generation, "re-apply is a no-op");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implicit_detection_skips_a_container_that_is_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("proj")).unwrap();
+        std::fs::write(outside.join("proj/_Overview.md"), "# P\n").unwrap();
+        std::fs::create_dir_all(&vault).unwrap();
+        symlink(&outside, vault.join("Workspaces")).unwrap();
+        let store = nestweaver_store::GraphStore::create(&dir.path().join("brain.lbug")).unwrap();
+        let dry = super::detect_implicit_projects_with_publication(
+            &store,
+            &vault,
+            "vault:test",
+            "test-instance",
+            true,
+        )
+        .unwrap();
+        assert!(dry.projects.is_empty());
+        assert_eq!(
+            dry.skipped_symlink,
+            vec![super::ImplicitProjectSymlinkSkip {
+                path: "Workspaces".to_string(),
+                position: "container".to_string(),
+            }]
+        );
+        assert!(dry.skipped_missing_entry.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implicit_detection_admits_a_folder_with_one_real_entry_and_one_linked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let folder = vault.join("Workspaces/mixed");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("_Overview.md"), "# Mixed\n").unwrap();
+        std::fs::write(dir.path().join("target.md"), "# T\n").unwrap();
+        symlink(dir.path().join("target.md"), folder.join("mixed.md")).unwrap();
+        let store = nestweaver_store::GraphStore::create(&dir.path().join("brain.lbug")).unwrap();
+        let dry = super::detect_implicit_projects_with_publication(
+            &store,
+            &vault,
+            "vault:test",
+            "test-instance",
+            true,
+        )
+        .unwrap();
+        assert_eq!(dry.projects, vec!["mixed"]);
+        assert!(dry.skipped_symlink.is_empty());
+        assert!(dry.skipped_missing_entry.is_empty());
+    }
+
     #[test]
     fn implicit_detection_yields_the_write_lease_before_waiting_on_publication() {
         let dir = tempfile::tempdir().unwrap();

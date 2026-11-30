@@ -12152,6 +12152,10 @@ impl NestWeaverDaemon for DaemonService {
                     serde_json::to_value(detected.skipped_missing_entry).map_err(|error| {
                         Status::internal(format!("serialization failed: {error:#}"))
                     })?;
+                payload["skipped_symlink"] = serde_json::to_value(detected.skipped_symlink)
+                    .map_err(|error| {
+                        Status::internal(format!("serialization failed: {error:#}"))
+                    })?;
             }
             serde_json::to_string(&payload)
                 .map_err(|error| Status::internal(format!("serialization failed: {error:#}")))
@@ -27436,6 +27440,11 @@ repos = ["alpha"]
                 "folder": "Projects/missing-entry",
                 "entry_notes": ["missing-entry.md", "_Overview.md"],
             }])
+        );
+        assert_eq!(
+            preview["skipped_symlink"],
+            serde_json::json!([]),
+            "the dry-run payload carries the symlink disclosure, empty when none"
         );
         assert!(preview["projects"].as_array().is_some_and(|projects| {
             projects

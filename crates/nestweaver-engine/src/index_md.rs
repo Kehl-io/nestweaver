@@ -2782,7 +2782,7 @@ pub(crate) fn refresh_watched_paths(
         }
         // Not followed, as the full walk does not follow it: a note that was
         // at this path is gone from the graph, and the link is disclosed.
-        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if crate::content_reader::path_is_unfollowed_symlink(path) {
             files.remove(&relative);
             symlinks.push(crate::content_reader::symlink_row(path, &relative));
             continue;
