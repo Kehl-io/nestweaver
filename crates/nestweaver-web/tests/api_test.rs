@@ -1755,12 +1755,121 @@ async fn canvases_create_and_get() {
 }
 
 #[tokio::test]
+async fn canvases_put_rejects_mismatched_body_id() {
+    let (app, _dir) = make_app_with_tempdir();
+    let (status, created) =
+        post_json(&app, "/api/v1/canvases", json!({ "name": "Original" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = created["id"].as_str().expect("should have string id");
+
+    let (status, error) = put_json(
+        &app,
+        &format!("/api/v1/canvases/{id}"),
+        json!({ "id": "other", "name": "X", "elements": [], "connections": [], "sections": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error.get("error").is_some() || error.get("message").is_some(),
+        "{error}"
+    );
+
+    let (status, fetched) = get_json(&app, &format!("/api/v1/canvases/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["id"], id);
+    assert_eq!(fetched["name"], "Original");
+    let (_, list) = get_json(&app, "/api/v1/canvases").await;
+    let ids: Vec<&str> = list
+        .as_array()
+        .expect("list is an array")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(ids.contains(&id), "{ids:?}");
+    assert!(!ids.contains(&"other"), "{ids:?}");
+}
+
+#[tokio::test]
+async fn canvases_put_with_matching_id_updates() {
+    let (app, _dir) = make_app_with_tempdir();
+    let (_, created) = post_json(&app, "/api/v1/canvases", json!({ "name": "Original" })).await;
+    let id = created["id"].as_str().expect("should have string id");
+
+    let (status, updated) = put_json(
+        &app,
+        &format!("/api/v1/canvases/{id}"),
+        json!({ "id": id, "name": "Renamed", "elements": [], "connections": [], "sections": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, fetched) = get_json(&app, &format!("/api/v1/canvases/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["name"], "Renamed");
+    assert_eq!(fetched["id"], id);
+}
+
+#[tokio::test]
 async fn presentations_list_empty() {
     let (app, _dir) = make_app_with_tempdir();
     let (status, json) = get_json(&app, "/api/v1/presentations").await;
     assert_eq!(status, StatusCode::OK);
     let arr = json.as_array().expect("response should be an array");
     assert!(arr.is_empty(), "should return empty array");
+}
+
+#[tokio::test]
+async fn presentations_put_rejects_mismatched_body_id() {
+    let (app, _dir) = make_app_with_tempdir();
+    let (status, created) =
+        post_json(&app, "/api/v1/presentations", json!({ "name": "Original" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = created["id"].as_str().expect("should have string id");
+
+    let (status, error) = put_json(
+        &app,
+        &format!("/api/v1/presentations/{id}"),
+        json!({ "id": "other", "name": "X", "slides": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error.get("error").is_some() || error.get("message").is_some(),
+        "{error}"
+    );
+
+    let (status, fetched) = get_json(&app, &format!("/api/v1/presentations/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["id"], id);
+    assert_eq!(fetched["name"], "Original");
+    let (_, list) = get_json(&app, "/api/v1/presentations").await;
+    let ids: Vec<&str> = list
+        .as_array()
+        .expect("list is an array")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(ids.contains(&id), "{ids:?}");
+    assert!(!ids.contains(&"other"), "{ids:?}");
+}
+
+#[tokio::test]
+async fn presentations_put_with_matching_id_updates() {
+    let (app, _dir) = make_app_with_tempdir();
+    let (_, created) =
+        post_json(&app, "/api/v1/presentations", json!({ "name": "Original" })).await;
+    let id = created["id"].as_str().expect("should have string id");
+
+    let (status, updated) = put_json(
+        &app,
+        &format!("/api/v1/presentations/{id}"),
+        json!({ "id": id, "name": "Renamed", "slides": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, fetched) = get_json(&app, &format!("/api/v1/presentations/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["name"], "Renamed");
+    assert_eq!(fetched["id"], id);
 }
 
 #[tokio::test]
