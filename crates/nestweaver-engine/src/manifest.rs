@@ -37,7 +37,8 @@ pub struct ManifestInfo {
     /// anything. Targets with exactly one `*` go to `entry_patterns`. An entry
     /// is dropped when it is empty/whitespace-only, contains more than one
     /// `*`, is absolute (`/...`), contains `\` or a `://` scheme, or would
-    /// escape the repo root or its declaring package. A non-JSON manifest
+    /// escape the repo root. Package containment applies to directory and
+    /// pattern targets; a literal path is not confined to its package. A non-JSON manifest
     /// format (e.g. CMake) may also contribute its own entries here. These
     /// are entry points for the package(s) and their symbols should not be
     /// flagged as dead code.
@@ -72,9 +73,13 @@ pub struct ManifestInfo {
 /// discovered and unioned in (see [`discover_package_json_entry_files`]), so
 /// a root manifest of a different format (e.g. `Cargo.toml`) does not hide a
 /// nested `package.json`'s entry points, and a root `package.json` missing a
-/// `name` field still contributes its entries even though it cannot win the
-/// name/dependencies choice above.
+/// `name` field still contributes its entries and, when another manifest is
+/// primary, its dependencies, even though it cannot be the primary itself.
+///
+/// The file tree is listed once and the listing is shared by every parser
+/// that needs it.
 pub fn parse_manifest(reader: &dyn ContentReader) -> ManifestInfo {
+    let listing = reader.list_files().unwrap_or_default();
     let package_json = parse_package_json(reader);
     // A root package.json without a string `name` cannot be the primary (that
     // would change the repo's attribution), but its dependencies still count
@@ -93,7 +98,7 @@ pub fn parse_manifest(reader: &dyn ContentReader) -> ManifestInfo {
         parse_gemfile(reader),
         parse_pubspec_yaml(reader),
         parse_package_swift(reader),
-        parse_csproj(reader),
+        parse_csproj(reader, &listing),
         parse_build_gradle_kts(reader),
         parse_cmake(reader),
     ];
@@ -122,7 +127,7 @@ pub fn parse_manifest(reader: &dyn ContentReader) -> ManifestInfo {
         }
     }
 
-    let (files, patterns) = discover_package_json_entry_files(reader);
+    let (files, patterns) = discover_package_json_entry_files(reader, &listing);
     for entry in files {
         if !info.entry_files.contains(&entry) {
             info.entry_files.push(entry);
@@ -1240,7 +1245,8 @@ fn finalize_graph_mutation(
             Err(error) => {
                 // nw-459. The manifest cache is REBUILDABLE derived data. An
                 // upgrade invalidates it by construction (the artifact records
-                // the producing version), and the next index regenerates it.
+                // the producing version); daemon recovery or a staged
+                // publication regenerates it (a local index does not).
                 // Recording that as a publication WARNING flipped the
                 // disposition to `CommittedDegraded`, which the daemon and CLI
                 // both surface as a hard error — so the first index after every
@@ -1255,7 +1261,7 @@ fn finalize_graph_mutation(
                 if nestweaver_store::artifact_envelope::is_rebuildable_artifact(&rendered) {
                     tracing::debug!(
                         error = %rendered,
-                        "dropping a rebuildable manifest cache; the next index regenerates it"
+                        "dropping a rebuildable manifest cache; a daemon recovery or staged publication regenerates it"
                     );
                 } else {
                     outcome.record_warning(
@@ -1685,7 +1691,8 @@ fn rebase_package_json_entry(manifest_dir: &Path, entry: &str) -> Option<String>
 /// root, and return the union of their rebased, repo-relative entry-point
 /// files and subpath patterns, each in first-seen order and de-duplicated.
 ///
-/// Reuses `reader.list_files()`, the same repo-relative file listing the
+/// Takes the listing `parse_manifest` read from `reader.list_files()`, the
+/// same repo-relative file listing the
 /// index's own file walk uses, so `node_modules` and the other shared
 /// skip-dirs, plus `.gitignore`/`.git/info/exclude`, are already applied.
 /// Only `package.json` files are read here, so the result depends on manifest
@@ -1694,10 +1701,10 @@ fn rebase_package_json_entry(manifest_dir: &Path, entry: &str) -> Option<String>
 /// "already covered" by [`parse_package_json`]): a root `package.json` without
 /// a `name` field is invisible to `parse_package_json`, and this is the only
 /// place its entries are recovered.
-fn discover_package_json_entry_files(reader: &dyn ContentReader) -> (Vec<String>, Vec<String>) {
-    let Ok(listed) = reader.list_files() else {
-        return (Vec::new(), Vec::new());
-    };
+fn discover_package_json_entry_files(
+    reader: &dyn ContentReader,
+    listed: &[std::path::PathBuf],
+) -> (Vec<String>, Vec<String>) {
     let mut files = Vec::new();
     let mut patterns = Vec::new();
     for path in listed {
@@ -2052,12 +2059,11 @@ fn parse_package_swift(reader: &dyn ContentReader) -> Option<ManifestInfo> {
 
 /// Find the first `.csproj` file in the repo root or one level of
 /// subdirectories, using the reader's file listing instead of `read_dir`.
-fn find_csproj(reader: &dyn ContentReader) -> Option<std::path::PathBuf> {
-    let files = reader.list_files().ok()?;
+fn find_csproj(files: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
     // Prefer root-level csproj files, then one-level subdirectory files.
     let mut root_level: Option<std::path::PathBuf> = None;
     let mut subdir_level: Option<std::path::PathBuf> = None;
-    for f in &files {
+    for f in files {
         if f.extension().is_some_and(|ext| ext == "csproj") {
             let depth = f.components().count();
             if depth == 1 && root_level.is_none() {
@@ -2070,8 +2076,8 @@ fn find_csproj(reader: &dyn ContentReader) -> Option<std::path::PathBuf> {
     root_level.or(subdir_level)
 }
 
-fn parse_csproj(reader: &dyn ContentReader) -> Option<ManifestInfo> {
-    let csproj_rel = find_csproj(reader)?;
+fn parse_csproj(reader: &dyn ContentReader, files: &[std::path::PathBuf]) -> Option<ManifestInfo> {
+    let csproj_rel = find_csproj(files)?;
     let content = reader.read_file(&csproj_rel).ok()?;
 
     let mut deps = Vec::new();
@@ -3578,6 +3584,57 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
         assert!(value.get("entry_patterns").is_none(), "{value}");
     }
 
+    /// A reader that counts `list_files` calls.
+    struct CountingReader {
+        inner: FilesystemReader,
+        listings: std::sync::atomic::AtomicUsize,
+    }
+    impl ContentReader for CountingReader {
+        fn read_file(&self, path: &Path) -> anyhow::Result<String> {
+            self.inner.read_file(path)
+        }
+        fn list_files(&self) -> anyhow::Result<Vec<PathBuf>> {
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list_files()
+        }
+        fn file_meta_nanos(&self, path: &Path) -> anyhow::Result<Option<(u64, u64)>> {
+            self.inner.file_meta_nanos(path)
+        }
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn version_id(&self) -> &str {
+            self.inner.version_id()
+        }
+    }
+
+    /// nw-499. Parsing a manifest walks the file tree once, however many
+    /// parsers need the listing.
+    #[test]
+    fn parse_manifest_lists_files_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name": "glue", "main": "index.js"}"#),
+                ("Cargo.toml", "[package]\nname = \"host\"\n"),
+                ("MyApp.csproj", "<Project/>"),
+            ],
+        );
+        let reader = CountingReader {
+            inner: FilesystemReader::new(dir.path()),
+            listings: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let info = parse_manifest(&reader);
+        assert_eq!(info.package_name.as_deref(), Some("glue"));
+        assert_eq!(
+            reader.listings.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "parse_manifest must list the file tree exactly once"
+        );
+    }
+
     /// nw-499/nw-496. The sidecar gained fields without a fingerprint bump, so
     /// an older release's sidecar is a producer mismatch: rebuildable and
     /// retryable, never a hard `Incompatible`.
@@ -3605,6 +3662,11 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
         let mut envelope: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifests).unwrap()).unwrap();
         envelope["producer_version"] = serde_json::Value::String("10.3.1".to_string());
+        // The literal every shipped release writes: bumping the constant
+        // without a compatibility path must fail here, because an upgrader's
+        // sidecar would become a non-retryable `Incompatible`.
+        envelope["algorithm_fingerprint"] =
+            serde_json::Value::String("nestweaver-repo-manifest-v2".to_string());
         std::fs::write(&manifests, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
 
         let store = nestweaver_store::GraphStore::open(&db_path).unwrap();
