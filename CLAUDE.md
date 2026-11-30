@@ -570,7 +570,12 @@ federation          (leaf: schema + proto only)
 
 ### Current resolver upgrade
 
-Resolver generation 24 and parsed-cache version 18 incorporate Pascal,
+Resolver generation 25 and parsed-cache version 19 add TS/JS constructor
+parameter properties as class fields, Rust format-string capture references,
+trimmed parser end lines with Scala method-local and C/C++ `#define` symbol
+repairs, Go parenthesized-composite and typed-slice element receivers, and the
+removal of cross-language same-directory CALLS edges and of one-line functions
+owning later top-level calls. Generation 24 and cache 18 incorporate Pascal,
 Elixir, SystemVerilog, SQL and Objective-C query-capture repairs, plus Rust
 module-path resolution for `mod.rs` and crate-root `lib.rs`/`main.rs` files.
 Generation 23 and cache 17 include Scala grammar 0.26.9 repairs to Scala 2
@@ -590,9 +595,11 @@ remain included; the resolution-dependency sidecar format is unchanged.
 PHP declaration edits/additions/removals conservatively revisit repository PHP
 callers, reusing valid parses; unresolved names and ambiguity are negative
 dependencies absent from the file-edge/import-specifier cache.
-Markdown derivation version 4 re-derives eligible vault notes for CRLF
-frontmatter and link/tag extraction that ignores code, HTML comments, and
-dollar-delimited math. If a vault still reports that it needs refreshing,
+Markdown derivation version 5 re-derives eligible vault notes for
+heading-path wikilink anchors, collision-free duplicate heading slugs, no tags
+from wikilink text, and block ids inside code no longer counting as block
+references; version 4 covered CRLF frontmatter and link/tag extraction that
+ignores code, HTML comments, and dollar-delimited math. If a vault still reports that it needs refreshing,
 run `nestweaver brain refresh <vault>` with its configuration and database.
 
 ## Conventions

@@ -14,7 +14,10 @@ use std::time::Duration;
 /// filename tier.
 /// 3: URL-path decoding and registered-root absolute Markdown note identity.
 /// 4: CRLF frontmatter and CommonMark code/comment/math link and tag masking.
-pub const MARKDOWN_LINK_DERIVATION_VERSION: u32 = 4;
+/// 5: nw-957/nw-976: heading-path wikilink anchors, collision-free duplicate
+/// heading slugs, no tags from wikilink text, and block ids inside code are not
+/// block references.
+pub const MARKDOWN_LINK_DERIVATION_VERSION: u32 = 5;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CAPTURE_NOTES: usize = 100_000;
 const PREPARATION_BUDGET: Duration = Duration::from_secs(60);

@@ -78,7 +78,10 @@ use serde::{Deserialize, Serialize};
 ///      native traversal and error detection; discard earlier parser facts.
 /// 18 — Pascal, Elixir, SystemVerilog, SQL and Objective-C query captures
 ///      change parsed symbols; discard earlier parser facts.
-const CACHE_VERSION: u32 = 18;
+/// 19 — nw-798/nw-964/nw-965: TS constructor parameter properties as class
+///      fields, Rust format-string captures, and trimmed end lines with Scala
+///      local and C/C++ object-like #define symbol repairs; discard earlier facts.
+const CACHE_VERSION: u32 = 19;
 
 /// A log larger than this (and than the base) is folded into the base.
 const LOG_COMPACT_MIN_BYTES: u64 = 64 * 1024 * 1024;
