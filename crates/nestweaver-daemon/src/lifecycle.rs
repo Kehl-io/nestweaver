@@ -2676,8 +2676,23 @@ pub(crate) fn write_daemon_meta(
             std::io::Error::other("path is not valid UTF-8; daemon metadata not written")
         })
     };
-    if !std::fs::symlink_metadata(state_dir)?.is_dir() {
+    let directory = std::fs::symlink_metadata(state_dir)?;
+    if !directory.is_dir() {
         return Err(std::io::Error::other("state directory is not a directory"));
+    }
+    // A daemon started under a group-writable umask (0002) creates its state
+    // directory group-writable, which the reader refuses. Remove the group
+    // and other write bits from a directory this user owns so the record is
+    // usable; a directory owned by someone else is left alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if directory.uid() == unsafe { libc::geteuid() } && directory.mode() & 0o022 != 0 {
+            std::fs::set_permissions(
+                state_dir,
+                std::fs::Permissions::from_mode(directory.mode() & 0o7755),
+            )?;
+        }
     }
     let instance_id = state_dir
         .file_name()
@@ -2717,26 +2732,40 @@ pub(crate) fn write_daemon_meta(
     )
 }
 
+/// Whether a file or directory with this owner and mode may be trusted as
+/// part of the metadata record: owned by the current user and not writable by
+/// group or other. A pure function of its inputs so it is testable by value.
+#[cfg(unix)]
+fn meta_owner_and_mode_trusted(uid: u32, mode: u32, current_uid: u32) -> bool {
+    uid == current_uid && mode & 0o022 == 0
+}
+
 /// Read and validate `<state_dir>/daemon.meta.json`. `None` for every
 /// failure (absent, symlink, not a regular file, foreign owner, group/other
-/// writable, oversized, malformed, wrong version, relative db, or a database
+/// writable file or state directory, symlinked state directory, oversized, malformed, wrong version, relative db, or a database
 /// that does not hash to this directory's name): the caller then falls back
 /// to the logs. Never an error.
 pub(crate) fn read_daemon_meta(state_dir: &Path) -> Option<DaemonMeta> {
     use std::io::Read;
     let path = state_dir.join(DAEMON_META_FILE);
+    #[cfg(unix)]
+    let trusted = |meta: &std::fs::Metadata| -> bool {
+        use std::os::unix::fs::MetadataExt;
+        meta_owner_and_mode_trusted(meta.uid(), meta.mode(), unsafe { libc::geteuid() })
+    };
+    #[cfg(not(unix))]
+    let trusted = |_: &std::fs::Metadata| -> bool { true };
+    // The instance directory itself must be a real directory (not a symlink
+    // to somewhere else) that only this user can write to, or anyone who can
+    // swap its entries could plant a record. No existing helper fits: the
+    // runtime-directory verifiers demand exactly 0700, which would reject a
+    // normal 0755 state directory.
+    let directory = std::fs::symlink_metadata(state_dir).ok()?;
+    if !directory.is_dir() || !trusted(&directory) {
+        return None;
+    }
     let acceptable = |meta: &std::fs::Metadata| -> bool {
-        if !meta.is_file() || meta.len() > DAEMON_META_MAX_BYTES {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
-                return false;
-            }
-        }
-        true
+        meta.is_file() && meta.len() <= DAEMON_META_MAX_BYTES && trusted(meta)
     };
     // symlink_metadata first: a symlink is refused before it is ever opened.
     if !acceptable(&std::fs::symlink_metadata(&path).ok()?) {
@@ -5190,20 +5219,35 @@ mod tests {
         });
     }
 
+    /// A scratch directory outside every temp root (the temp-database rule
+    /// treats `$TMPDIR`, `/tmp` and the macOS temp folders as temporary), so a
+    /// database inside it counts as a real one. Removed on drop, panic
+    /// included. Fails rather than skipping when no such location exists.
+    fn non_temp_scratch() -> tempfile::TempDir {
+        let mut bases = vec![PathBuf::from("/var/tmp"), PathBuf::from("/dev/shm")];
+        bases.extend(std::env::var_os("HOME").map(PathBuf::from));
+        for base in &bases {
+            if let Ok(dir) = tempfile::Builder::new()
+                .prefix("nw-meta-gc-")
+                .tempdir_in(base)
+                && !is_recorded_temp_db_path(&dir.path().join("brain.lbug"))
+            {
+                return dir;
+            }
+        }
+        panic!("no writable scratch location outside the temp roots among {bases:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn daemon_meta_naming_an_existing_non_temp_database_is_kept() {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
-        // Outside every temp root, and present.
-        let home_like = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let db = home_like.join(format!("nw-meta-gc-kept-{}.lbug", std::process::id()));
+        let scratch = non_temp_scratch();
+        let db = scratch.path().join("brain.lbug");
         std::fs::write(&db, b"x").unwrap();
-        if is_recorded_temp_db_path(&db) {
-            std::fs::remove_file(&db).unwrap();
-            return;
-        }
+        assert!(!is_recorded_temp_db_path(&db));
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
             let instance = seed_meta_only_state_dir(&db);
             let report = gc_orphaned_daemon_dirs_in(&scratch_gc_roots(
@@ -5216,7 +5260,95 @@ mod tests {
             assert!(report.removed.is_empty());
             assert!(log_dir(&instance).exists());
         });
-        let _ = std::fs::remove_file(&db);
+    }
+
+    /// Pins today's rule for a metadata-identified instance whose non-temp
+    /// database file is missing: with no lock held the state directory (logs,
+    /// crash record, this file; nothing irreplaceable) is removed. The caveat
+    /// is a database on an unmounted volume, which reads as "gone"; that is
+    /// the same outcome a log-identified directory already gets, and keeping
+    /// such a directory is a separate card.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_naming_a_missing_non_temp_database_is_removed_like_a_logged_one() {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let scratch = non_temp_scratch();
+        let db = scratch.path().join("brain.lbug");
+        assert!(!db.exists());
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            let instance = seed_meta_only_state_dir(&db);
+            let report = gc_orphaned_daemon_dirs_in(&scratch_gc_roots(
+                state.path(),
+                runtime.path(),
+                fallback.path(),
+            ))
+            .unwrap();
+            assert!(report.removed.iter().any(|(_, name)| name == &instance));
+            assert!(!log_dir(&instance).exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_instance_holding_the_database_write_lock_is_spared() {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        // A temp database, so the temp rule alone would make it a reap
+        // candidate; only the held write lock spares it.
+        let db = db_dir.path().join("brain.lbug");
+        std::fs::write(&db, b"not really a database").unwrap();
+        assert!(is_temp_db_path(&db));
+        let holder = fork_write_lock_holder(&db);
+        let (instance, report) = with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            let instance = seed_meta_only_state_dir(&db);
+            let report = gc_orphaned_daemon_dirs_in(&scratch_gc_roots(
+                state.path(),
+                runtime.path(),
+                fallback.path(),
+            ))
+            .unwrap();
+            assert!(log_dir(&instance).exists());
+            (instance, report)
+        });
+        reap(holder);
+        assert_eq!(report.spared, vec![instance.clone()], "{report:?}");
+        assert_eq!(
+            report.spared_database_write_lock,
+            vec![(instance, Some(holder))]
+        );
+        assert!(report.removed.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_instance_holding_a_spawn_lock_is_spared() {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let db = Path::new("/tmp/nw-meta-gc-spawn/brain.lbug");
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            let instance = seed_meta_only_state_dir(db);
+            let runtime_instance = runtime_dir(&instance);
+            let held = gc_spawn_admission(&runtime_instance).unwrap().unwrap();
+            let report = gc_orphaned_daemon_dirs_in(&scratch_gc_roots(
+                state.path(),
+                runtime.path(),
+                fallback.path(),
+            ))
+            .unwrap();
+            assert_eq!(
+                report.spared_spawnlock,
+                vec![instance.clone()],
+                "{report:?}"
+            );
+            assert!(report.removed.is_empty());
+            assert!(log_dir(&instance).exists());
+            drop(held);
+        });
     }
 
     /// Write a runtime directory as a real daemon boot would leave it
@@ -6976,6 +7108,9 @@ mod runtime_inspection_tests {
         std::fs::write(&database, b"fixture lock only").unwrap();
         let entry = root.join(crate::instance_id_from_db_path(&database));
         std::fs::create_dir(&entry).unwrap();
+        // Explicit, so the result does not depend on the umask.
+        std::fs::set_permissions(&entry, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         let roots = DaemonGcRoots {
             state: root,
             runtime: None,
@@ -7151,6 +7286,67 @@ mod runtime_inspection_tests {
             assert_eq!(report["database"], "/logged/db.lbug", "{label}");
             assert_eq!(report["database_source"], "log", "{label}");
         }
+    }
+
+    #[test]
+    fn the_meta_trust_decision_by_value() {
+        // (file uid, mode, current uid) -> trusted
+        assert!(meta_owner_and_mode_trusted(1000, 0o100600, 1000));
+        assert!(meta_owner_and_mode_trusted(1000, 0o040755, 1000));
+        assert!(
+            !meta_owner_and_mode_trusted(0, 0o100600, 1000),
+            "foreign uid"
+        );
+        assert!(
+            !meta_owner_and_mode_trusted(1000, 0o100660, 1000),
+            "group-writable"
+        );
+        assert!(
+            !meta_owner_and_mode_trusted(1000, 0o100602, 1000),
+            "other-writable"
+        );
+        assert!(
+            !meta_owner_and_mode_trusted(1000, 0o040775, 1000),
+            "group-writable dir"
+        );
+    }
+
+    #[test]
+    fn daemon_meta_in_a_symlinked_instance_directory_is_ignored() {
+        let (temp, _roots, database, entry) = fixture();
+        write_meta_for(&entry, &database, |_| {});
+        assert!(read_daemon_meta(&entry).is_some());
+        let alias_root = temp.path().join("alias");
+        std::fs::create_dir(&alias_root).unwrap();
+        let alias = alias_root.join(entry.file_name().unwrap());
+        std::os::unix::fs::symlink(&entry, &alias).unwrap();
+        assert_eq!(read_daemon_meta(&alias), None);
+        assert_eq!(db_path_from_log_dir(&alias), None);
+    }
+
+    #[test]
+    fn daemon_meta_in_a_group_writable_instance_directory_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, _roots, database, entry) = fixture();
+        write_meta_for(&entry, &database, |_| {});
+        for (mode, accepted) in [(0o755, true), (0o775, false), (0o757, false)] {
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(read_daemon_meta(&entry).is_some(), accepted, "{mode:o}");
+        }
+    }
+
+    /// A daemon started under a group-writable umask (0002) creates its state
+    /// directory group-writable; writing the record tightens it so the record
+    /// is not then refused by the reader.
+    #[test]
+    fn daemon_meta_write_removes_group_and_other_write_from_the_state_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, _roots, database, entry) = fixture();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o777)).unwrap();
+        write_daemon_meta(&entry, &database, None, None).unwrap();
+        let mode = std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o022, 0, "{mode:o}");
+        assert!(read_daemon_meta(&entry).is_some());
     }
 
     #[test]
