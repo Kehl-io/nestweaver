@@ -4316,6 +4316,21 @@ fn project_context_and_investigate_still_accept_no_embed() {
     );
 }
 
+/// nw-980: a blank project name is a usage error (exit 64) rejected by clap
+/// before any routing, like the other blank positional arguments.
+#[test]
+fn project_context_blank_name_exits_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    nestweaver_cmd()
+        .args(["project-context", " ", "--no-embed", "--db"])
+        .arg(&db_path)
+        .assert()
+        .code(64)
+        .stderr(contains("project name"));
+}
+
 /// nw-432 / nw-217b: `blast-radius --limit` help advertised "(1-10000)" and
 /// enforced exactly that range, while the MCP `blast_radius` schema caps
 /// `limit` at 1000 (`RESULT_LIMIT_MAX`) -- every value in 1001-10000 parsed
@@ -17173,6 +17188,56 @@ fn read_symbols_qualifier_miss_is_not_found_with_suggestions() {
     assert_eq!(payload["symbols"][0]["path"], "src/cache.js", "{payload}");
 }
 
+/// nw-974: `pr-impact` without `--files` outside a git work tree is refused
+/// with a typed diagnostic; it used to surface `git diff`'s usage text, which
+/// the classifier then misreported as `Database is empty`.
+#[test]
+fn pr_impact_outside_git_repo_is_not_database_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    let non_git = tempfile::tempdir_in("/tmp").unwrap();
+    let output = nestweaver_cmd()
+        .args(["pr-impact", "--db"])
+        .arg(&db_path)
+        .current_dir(non_git.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("nestweaver::not_a_git_repository"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--files"), "{stderr}");
+    assert!(!stderr.contains("Database is empty"), "{stderr}");
+}
+
+/// nw-974: the refusal is only for the auto-detect path; `--files` still works
+/// outside a git work tree.
+#[test]
+fn pr_impact_files_flag_works_outside_git_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    let non_git = tempfile::tempdir_in("/tmp").unwrap();
+    let output = nestweaver_cmd()
+        .args(["pr-impact", "--files", "x.js", "--db"])
+        .arg(&db_path)
+        .current_dir(non_git.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("not_a_git_repository"),
+        "--files must not hit the git-repository refusal: {stderr}"
+    );
+}
+
 /// 12.1.1 (B4): a repo-relative `pr-impact --files` path resolves against the
 /// repo of the working directory (or an explicit `--repo`), not against every
 /// indexed repo that happens to have a file at the same relative path.
@@ -17581,6 +17646,43 @@ fn json_database_problems_write_an_envelope_on_stdout() {
         assert_eq!(envelope["error"], "database unavailable", "{envelope}");
         assert!(envelope["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
+}
+
+/// nw-980: a `--db` that yields no bytes and is not a regular file (the
+/// reported case is /dev/null) gets the same `--json` envelope as the other
+/// database refusals; a zero-byte regular file keeps its `db_no_schema` code.
+#[cfg(unix)]
+#[test]
+fn search_json_dev_null_prints_database_envelope() {
+    let scratch = tempfile::tempdir().unwrap();
+    let run = |db: &std::path::Path| {
+        let output = qa_isolated_cmd(scratch.path())
+            .args(["search", "--json", "--db"])
+            .arg(db)
+            .arg("foo")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{}", db.display());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        serde_json::from_str::<serde_json::Value>(stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "{}: stdout is not one JSON envelope ({e}): {stdout:?} / stderr {}",
+                db.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    };
+    let envelope = run(std::path::Path::new("/dev/null"));
+    assert_eq!(envelope["error"], "database unavailable", "{envelope}");
+    // Same code the sibling refusals (directory, non-LBUG header) carry.
+    let sibling = run(scratch.path());
+    assert_eq!(envelope["code"], sibling["code"], "{envelope} vs {sibling}");
+    assert!(envelope["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+    let zero_byte = scratch.path().join("zero.lbug");
+    std::fs::write(&zero_byte, b"").unwrap();
+    let envelope = run(&zero_byte);
+    assert_eq!(envelope["code"], "nestweaver::db_no_schema", "{envelope}");
 }
 
 /// QA (LOW): `NESTWEAVER_DB=` (empty) resolved to the path "" instead of

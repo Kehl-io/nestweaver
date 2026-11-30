@@ -1175,13 +1175,25 @@ pub fn refuse_special_database_anchor(path: &Path) -> anyhow::Result<()> {
         && !metadata.is_file()
         && !metadata.is_dir()
     {
-        anyhow::bail!(
-            "database path {} is not a regular file or directory (FIFO, socket or device); \
-             refusing to open it",
-            path.display()
-        );
+        return Err(SpecialDatabaseAnchor {
+            path: path.display().to_string(),
+        }
+        .into());
     }
     Ok(())
+}
+
+/// nw-980: the typed refusal behind [`refuse_special_database_anchor`], so a
+/// caller can tell "this `--db` cannot be a database" from other failures
+/// without matching on the message (the CLI uses it to emit its `--json`
+/// database envelope).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "database path {path} is not a regular file or directory (FIFO, socket or device); \
+     refusing to open it"
+)]
+pub struct SpecialDatabaseAnchor {
+    pub path: String,
 }
 
 fn resolve_selected_database_inner(

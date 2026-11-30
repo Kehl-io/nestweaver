@@ -559,6 +559,19 @@ enum CliDiagnostic {
     )]
     EmptyDatabase,
 
+    /// nw-974. `pr-impact` without `--files` asks git which files changed, and
+    /// git cannot answer outside a work tree. Which files changed is
+    /// information only the caller can supply.
+    #[error("Not a git repository: {path}")]
+    #[diagnostic(
+        code(nestweaver::not_a_git_repository),
+        help(
+            "Pass --files <a.rs,b.rs> to name the changed files, or run \
+             `nestweaver pr-impact` from inside a git work tree."
+        )
+    )]
+    NotAGitRepository { path: String },
+
     /// The database file is present but could not be opened. NEVER conflate
     /// this with `db_not_found`: suggesting `index --repo` at a path that
     /// already holds a database invites the user to write over their own data
@@ -1475,6 +1488,10 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
                 remedy: remedy.clone(),
             }
             .into(),
+            // nw-974. Raised directly by `pr-impact` before any database work.
+            CliDiagnostic::NotAGitRepository { path } => {
+                CliDiagnostic::NotAGitRepository { path: path.clone() }.into()
+            }
             // Every other variant is currently produced BY this function rather
             // than raised as an error, so there is nothing to pass through.
             // A variant that starts being raised directly adds its arm here.
@@ -1839,9 +1856,7 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
     // engine's message is better than the replacement in every case, so it
     // falls through to `General` and is printed verbatim.
 
-    if lower.contains("database is empty")
-        || (lower.contains("empty") && lower.contains("graph") && !lower.contains("not found"))
-    {
+    if lower.contains("database is empty") {
         return CliDiagnostic::EmptyDatabase.into();
     }
 
@@ -3196,11 +3211,46 @@ fn parse_non_blank_seed(value: &str) -> Result<String, String> {
     }
 }
 
+/// nw-974. `pr-impact` without `--files` needs a git work tree to ask. When git
+/// ran and said this is not one, refuse with a typed diagnostic instead of
+/// letting `git diff`'s usage text reach the classifier. A git binary that
+/// cannot be spawned falls through to the existing error path.
+fn refuse_outside_git_work_tree(repo_root: &std::path::Path) -> anyhow::Result<()> {
+    // `rev-parse` never reads working-tree contents, so plain isolation is
+    // enough (and GIT_DIR / GIT_WORK_TREE are left alone, as for `git diff`).
+    let mut command = nestweaver_engine::git_cmd::isolated_git();
+    command
+        .current_dir(repo_root)
+        .args(["rev-parse", "--is-inside-work-tree"]);
+    let Ok(output) = nestweaver_engine::git_cmd::run_git_with_timeout(
+        command,
+        std::time::Duration::from_secs(30),
+    ) else {
+        return Ok(());
+    };
+    if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true" {
+        return Ok(());
+    }
+    Err(anyhow::Error::new(CliDiagnostic::NotAGitRepository {
+        path: repo_root.display().to_string(),
+    }))
+}
+
 /// `pr-impact --files`: must name at least one file. `--files ""` (or only
 /// commas) used to fail later as exit 1.
 fn parse_changed_files_list(value: &str) -> Result<String, String> {
     if value.split(',').all(|file| file.trim().is_empty()) {
         Err("--files must name at least one file (omit it to auto-detect via git diff)".to_string())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+/// A project name, alias or UID: blank is a usage error (exit 64) on every
+/// route (nw-980), because it would otherwise match the first project.
+fn parse_non_blank_project_name(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("project name must be non-empty".to_string())
     } else {
         Ok(value.to_string())
     }
@@ -9163,6 +9213,7 @@ enum Commands {
     )]
     ProjectContext {
         /// Project name, alias, or UID
+        #[arg(value_parser = parse_non_blank_project_name)]
         name: String,
         #[arg(
             long,
@@ -16712,12 +16763,14 @@ fn require_openable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
 fn no_bytes_refusal(db_path: &std::path::Path) -> anyhow::Error {
     let regular_file = std::fs::metadata(db_path).is_ok_and(|meta| meta.is_file());
     if !regular_file {
-        return anyhow::anyhow!(
+        // Typed like the sibling refusals so `--json` gets the database envelope.
+        return DbAdmissionRefused(format!(
             "{} is not a NestWeaver database (it is not a regular file, and it \
              yields no bytes to read). Point --db at a `.lbug` file, or run \
              `nestweaver index --repo <path> --db <new path>` to create one.",
             db_path.display()
-        );
+        ))
+        .into();
     }
     anyhow::Error::new(CliDiagnostic::DatabaseNoSchema {
         path: db_path.display().to_string(),
@@ -16726,6 +16779,43 @@ fn no_bytes_refusal(db_path: &std::path::Path) -> anyhow::Error {
             db_path.display()
         ),
     })
+}
+
+#[cfg(test)]
+mod empty_graph_classifier_tests {
+    use super::*;
+
+    /// nw-974. A message that merely mentions "empty" and "graph" (git's usage
+    /// text did) is not an empty database; only the literal sentence is.
+    #[test]
+    fn empty_and_graph_words_do_not_mean_an_empty_database() {
+        let code = |message: &str| {
+            into_diagnostic(anyhow::anyhow!("{message}"))
+                .code()
+                .map(|code| code.to_string())
+                .unwrap_or_default()
+        };
+        assert_ne!(
+            code("git diff failed: usage: git diff --no-index ... empty graph"),
+            "nestweaver::empty_db"
+        );
+        assert_eq!(code("Database is empty"), "nestweaver::empty_db");
+    }
+}
+
+#[cfg(test)]
+mod non_blank_project_name_tests {
+    use super::*;
+
+    #[test]
+    fn project_name_parser_rejects_blank_and_keeps_names() {
+        assert!(parse_non_blank_project_name("").is_err());
+        assert!(parse_non_blank_project_name("  \t").is_err());
+        assert_eq!(
+            parse_non_blank_project_name(" my-project ").as_deref(),
+            Ok(" my-project ")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -18765,7 +18855,10 @@ fn main() {
             } else {
                 EXIT_ERROR
             };
-            let admission_refused = e.chain().any(|cause| cause.is::<DbAdmissionRefused>());
+            let admission_refused = e.chain().any(|cause| {
+                cause.is::<DbAdmissionRefused>()
+                    || cause.is::<nestweaver_engine::publication::SpecialDatabaseAnchor>()
+            });
             let report = into_diagnostic(e);
             if argv_requests_json()
                 && let Some(envelope) = db_problem_json_envelope(admission_refused, &report)
@@ -24498,11 +24591,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     .map(|s| PathBuf::from(s.trim()))
                     .collect()
             } else if let Some(ref base_ref) = base {
+                refuse_outside_git_work_tree(&repo_root)?;
                 out.status(&format!(
                     "Detecting changed files via git diff {base_ref}..."
                 ));
                 changed_files_from_git(&repo_root, Some(base_ref)).context("git diff")?
             } else {
+                refuse_outside_git_work_tree(&repo_root)?;
                 out.status("No --files given, detecting via git diff...");
                 changed_files_from_git(&repo_root, None).context("git diff")?
             };
@@ -27555,11 +27650,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             recency_half_life_days,
             no_embed,
         } => {
-            // An empty name would fall through to the UID-substring match and silently resolve
-            // to the first project — reject it up front (guards both the daemon and direct paths).
-            if name.trim().is_empty() {
-                anyhow::bail!("project name must be non-empty");
-            }
+            // A blank name is rejected by clap (`parse_non_blank_project_name`)
+            // before routing: it would otherwise fall through to the
+            // UID-substring match and resolve to the first project.
             // Concise orientation by default (research-backed — see ADR
             // server-mode-remainder-decisions); --detailed, or
             // --response-format detailed, opts into the full record.
@@ -31908,6 +32001,7 @@ mod cli_help_contract_tests {
             CliDiagnostic::RepoPathNotFound { .. } => "repo_not_found",
             CliDiagnostic::RepoPathNotADirectory { .. } => "repo_not_a_directory",
             CliDiagnostic::EmptyDatabase => "empty_db",
+            CliDiagnostic::NotAGitRepository { .. } => "not_a_git_repository",
             CliDiagnostic::DatabaseUnavailable { .. } => "db_unavailable",
             CliDiagnostic::DatabaseWalUnreplayed { .. } => "db_wal_unreplayed",
             CliDiagnostic::DatabaseCorrupt { .. } => "db_corrupt",
@@ -31957,6 +32051,15 @@ mod cli_help_contract_tests {
                 CliDiagnostic::EmptyDatabase,
                 Clears::Never,
                 WriteRemedy::Barred,
+                Remedy::Invocation,
+            ),
+            // nw-974: git cannot name changed files outside a work tree.
+            (
+                CliDiagnostic::NotAGitRepository { path: sample("r") },
+                Clears::Never,
+                WriteRemedy::Barred,
+                // The help names `nestweaver pr-impact`, so the harness
+                // requires `Invocation` (an `Instruction` may not name one).
                 Remedy::Invocation,
             ),
             // The one genuinely transient case: a live holder of the write lock
@@ -32172,7 +32275,7 @@ mod cli_help_contract_tests {
         // this equality is what then forces it into the inventory too.
         assert_eq!(
             inventory.len(),
-            15,
+            16,
             "a `CliDiagnostic` variant was added or removed without \
              classifying it here"
         );
