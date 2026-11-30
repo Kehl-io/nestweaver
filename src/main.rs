@@ -19196,27 +19196,35 @@ fn render_daemon_gc_report(
 }
 
 /// The launch-agent summary of `daemon gc`, shared by the real run and
-/// `--dry-run` for the same reason as [`render_daemon_gc_report`].
-#[cfg(target_os = "macos")]
-fn render_agent_gc_report(report: &nestweaver_daemon::launchd::GcReport, dry_run: bool) -> String {
+/// `--dry-run` for the same reason as [`render_daemon_gc_report`]. Takes plain
+/// data so it is compiled and tested on every platform; only the thin
+/// wrapper that feeds it from the launchd types is macOS-gated.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn render_agent_gc_summary(
+    removed: &[String],
+    kept: usize,
+    spared: &[String],
+    unreadable: &[String],
+    dry_run: bool,
+) -> String {
     let mut out = String::new();
-    if report.removed.is_empty() {
+    if removed.is_empty() {
         push_line!(
             out,
             "No orphaned launch agents found ({} kept, {} spared).",
-            report.kept.len(),
-            report.spared.len()
+            kept,
+            spared.len()
         );
     } else {
         push_line!(
             out,
             "{} {} orphaned launch agent(s); kept {} live, spared {}.",
             if dry_run { "Would remove" } else { "Removed" },
-            report.removed.len(),
-            report.kept.len(),
-            report.spared.len()
+            removed.len(),
+            kept,
+            spared.len()
         );
-        for label in &report.removed {
+        for label in removed {
             push_line!(
                 out,
                 "  {}: {label}",
@@ -19227,27 +19235,65 @@ fn render_agent_gc_report(report: &nestweaver_daemon::launchd::GcReport, dry_run
     // A live daemon still holds the pidfile lock even though its
     // DB path is currently missing (e.g. an unmounted volume) —
     // reaping it would kill a healthy daemon, so it was spared.
-    for label in &report.spared {
+    for label in spared {
         push_line!(out, "  spared (live daemon, DB path missing): {label}");
+    }
+    for label in unreadable {
+        push_line!(out, "  left alone (plist could not be read): {label}");
     }
     out
 }
 
-/// One line per launch agent the sweep looked at, with its reason. Dry run
-/// only: the real run reports the same decisions through the summary above.
+/// One line per launch agent the sweep looked at (verb, label, reason), plus
+/// what a dry run cannot predict. Dry run only: the real run reports the same
+/// decisions through [`render_agent_gc_summary`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn render_agent_gc_lines(lines: &[(&str, &str, &str)]) -> String {
+    let mut out = String::new();
+    for (verb, label, reason) in lines {
+        push_line!(out, "    {verb}: {label} ({reason})");
+    }
+    push_line!(
+        out,
+        "  not predicted (launch agents): the real run re-reads each plist and probes its \
+         daemon's pidfile lock immediately before booting the agent out; a changed or \
+         unreadable plist, or a live daemon, leaves the agent alone."
+    );
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn render_agent_gc_report(report: &nestweaver_daemon::launchd::GcReport, dry_run: bool) -> String {
+    render_agent_gc_summary(
+        &report.removed,
+        report.kept.len(),
+        &report.spared,
+        &report.unreadable,
+        dry_run,
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn render_agent_gc_items(plan: &nestweaver_daemon::launchd::AgentGcPlan) -> String {
-    use nestweaver_daemon::launchd::GcVerdict;
-    let mut out = String::new();
-    for entry in &plan.entries {
-        let verb = match entry.verdict {
-            GcVerdict::Reap => "would remove",
-            GcVerdict::Keep => "keep",
-            GcVerdict::Spare => "spare",
-        };
-        push_line!(out, "    {verb}: {} ({})", entry.label, entry.reason);
-    }
-    out
+    let lines: Vec<(&str, &str, &str)> = plan
+        .entries()
+        .iter()
+        .map(|entry| {
+            let verb = match entry.verdict() {
+                nestweaver_daemon::launchd::GcVerdict::Reap
+                    if entry.liveness_checked_at_apply() =>
+                {
+                    "would remove unless live"
+                }
+                nestweaver_daemon::launchd::GcVerdict::Reap => "would remove",
+                nestweaver_daemon::launchd::GcVerdict::Keep => "keep",
+                nestweaver_daemon::launchd::GcVerdict::Spare => "spare",
+                nestweaver_daemon::launchd::GcVerdict::Unreadable => "leave alone",
+            };
+            (verb, entry.label(), entry.reason())
+        })
+        .collect();
+    render_agent_gc_lines(&lines)
 }
 
 /// One line per daemon instance the sweep looked at, with its reason and the
@@ -19256,16 +19302,19 @@ fn render_agent_gc_items(plan: &nestweaver_daemon::launchd::AgentGcPlan) -> Stri
 fn render_daemon_gc_items(plan: &nestweaver_daemon::lifecycle::DaemonGcPlan) -> String {
     use nestweaver_daemon::lifecycle::{DaemonGcDisposition, GcRoot};
     let mut out = String::new();
-    for item in &plan.items {
-        let verb = match item.disposition {
+    for item in plan.items() {
+        let verb = match item.disposition() {
+            DaemonGcDisposition::Remove if item.pidfile_lock_checked_at_apply() => {
+                "would remove unless locked"
+            }
             DaemonGcDisposition::Remove => "would remove",
             DaemonGcDisposition::Keep => "keep",
             DaemonGcDisposition::Spare => "spare",
             DaemonGcDisposition::Unidentified => "unidentified",
         };
-        push_line!(out, "    {verb}: {} ({})", item.instance, item.reason);
-        if item.disposition == DaemonGcDisposition::Remove {
-            for (root, path) in &item.locations {
+        push_line!(out, "    {verb}: {} ({})", item.instance(), item.reason());
+        if item.disposition() == DaemonGcDisposition::Remove {
+            for (root, path) in item.locations() {
                 let root = match root {
                     GcRoot::PersistentState => "state",
                     GcRoot::RuntimeDir => "runtime",
@@ -19285,7 +19334,7 @@ fn render_daemon_gc_dry_run(db: Option<&Path>) -> Result<String, anyhow::Error> 
     let mut out = String::new();
     push_line!(
         out,
-        "Dry run: nothing is removed, booted out, created or modified; \
+        "Dry run: nothing is removed, booted out, created, modified or locked; \
          each line below is what a real `daemon gc` would do."
     );
     #[cfg(target_os = "macos")]
@@ -19305,11 +19354,24 @@ fn render_daemon_gc_dry_run(db: Option<&Path>) -> Result<String, anyhow::Error> 
 /// The directory-sweep half of the dry run, from a plan.
 fn render_daemon_gc_plan_preview(plan: &nestweaver_daemon::lifecycle::DaemonGcPlan) -> String {
     let mut out = render_daemon_gc_report(&plan.predicted_report(), true);
+    let unless_locked = plan
+        .items()
+        .iter()
+        .filter(|item| item.pidfile_lock_checked_at_apply())
+        .count();
+    if unless_locked > 0 {
+        push_line!(
+            out,
+            "  unless locked: {unless_locked} of the instance(s) to remove depend on a pidfile \
+             lock that only the real run probes; each is spared if a daemon holds it."
+        );
+    }
     out.push_str(&render_daemon_gc_items(plan));
     push_line!(
         out,
-        "  not predicted: a spawn handshake that is active or starts before the real run; \
-         the real run re-checks it, and ownership, before deleting each instance."
+        "  not predicted: a spawn handshake, a pidfile lock or an ownership change; the real \
+         run takes the spawn handshake and probes both locks immediately before deleting each \
+         instance, and spares it if anything holds it."
     );
     out
 }
@@ -19462,6 +19524,125 @@ mod daemon_gc_preview_tests {
             roots.state.join("aaaaaaaa").exists(),
             "a dry run removes nothing"
         );
+    }
+
+    /// nw-785. An instance that only the pidfile lock can decide is printed as
+    /// "would remove unless locked", with the recorded PID as a hint, and the
+    /// summary says why. An instance with no pidfile is a plain removal.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_gc_dry_run_names_an_instance_only_the_pidfile_lock_can_decide() {
+        let scratch = tempfile::tempdir().unwrap();
+        let roots = DaemonGcRoots {
+            state: scratch.path().join("state"),
+            runtime: Some(scratch.path().join("runtime")),
+            socket_fallback: scratch.path().join("fallback"),
+        };
+        for (id, db) in [
+            ("aaaaaaaa", "/nonexistent-root-31337/a.lbug"),
+            ("bbbbbbbb", "/nonexistent-root-31337/b.lbug"),
+        ] {
+            let dir = roots.state.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("daemon.log"),
+                format!("[daemon] starting for {db} (instance label-{id})\n"),
+            )
+            .unwrap();
+        }
+        let runtime = roots.runtime.as_ref().unwrap().join("aaaaaaaa");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("daemon.pid"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+
+        let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+        let text = render_daemon_gc_plan_preview(&plan);
+        assert!(
+            text.contains("would remove unless locked: aaaaaaaa ("),
+            "{text}"
+        );
+        assert!(text.contains("which is running"), "{text}");
+        assert!(
+            text.contains("  unless locked: 1 of the instance(s) to remove"),
+            "{text}"
+        );
+        assert!(text.contains("would remove: bbbbbbbb ("), "{text}");
+        assert!(text.contains("no pidfile"), "{text}");
+        assert!(
+            text.contains(
+                "not predicted: a spawn handshake, a pidfile lock or an ownership change"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("skipped"), "{text}");
+    }
+
+    /// nw-785. The launch-agent text is built by ungated functions over plain
+    /// data so this platform tests what a Mac prints.
+    #[test]
+    fn agent_gc_text_covers_every_verb() {
+        let removed = vec!["io.kehl.nestweaver.aaaaaaaa".to_string()];
+        let spared = vec!["io.kehl.nestweaver.cccccccc".to_string()];
+        let unreadable = vec!["io.kehl.nestweaver.eeeeeeee".to_string()];
+
+        let dry = render_agent_gc_summary(&removed, 2, &spared, &unreadable, true);
+        assert!(dry.contains("Would remove 1 orphaned launch agent(s); kept 2 live, spared 1."));
+        assert!(dry.contains("  would remove: io.kehl.nestweaver.aaaaaaaa"));
+        assert!(
+            dry.contains("  spared (live daemon, DB path missing): io.kehl.nestweaver.cccccccc")
+        );
+        assert!(
+            dry.contains("  left alone (plist could not be read): io.kehl.nestweaver.eeeeeeee"),
+            "{dry}"
+        );
+
+        let real = render_agent_gc_summary(&removed, 2, &spared, &unreadable, false);
+        assert!(real.contains("Removed 1 orphaned launch agent(s)"));
+        assert!(real.contains("  removed: io.kehl.nestweaver.aaaaaaaa"));
+        assert!(real.contains("left alone (plist could not be read)"));
+
+        let none = render_agent_gc_summary(&[], 1, &[], &[], true);
+        assert_eq!(
+            none,
+            "No orphaned launch agents found (1 kept, 0 spared).\n"
+        );
+
+        let lines = render_agent_gc_lines(&[
+            (
+                "would remove",
+                "io.kehl.nestweaver.aaaaaaaa",
+                "database is under a temp directory",
+            ),
+            (
+                "would remove unless live",
+                "io.kehl.nestweaver.dddddddd",
+                "database gone",
+            ),
+            (
+                "keep",
+                "io.kehl.nestweaver.bbbbbbbb",
+                "database still present",
+            ),
+            ("spare", "io.kehl.nestweaver.cccccccc", "live"),
+            (
+                "leave alone",
+                "io.kehl.nestweaver.eeeeeeee",
+                "plist could not be read; left alone",
+            ),
+        ]);
+        for expected in [
+            "    would remove: io.kehl.nestweaver.aaaaaaaa (database is under a temp directory)",
+            "    would remove unless live: io.kehl.nestweaver.dddddddd (database gone)",
+            "    keep: io.kehl.nestweaver.bbbbbbbb (",
+            "    spare: io.kehl.nestweaver.cccccccc (",
+            "    leave alone: io.kehl.nestweaver.eeeeeeee (plist could not be read; left alone)",
+            "  not predicted (launch agents): the real run re-reads each plist and probes its daemon's pidfile lock immediately before booting the agent out; a changed or unreadable plist, or a live daemon, leaves the agent alone.",
+        ] {
+            assert!(lines.contains(expected), "missing {expected:?} in {lines}");
+        }
     }
 }
 

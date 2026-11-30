@@ -6597,6 +6597,108 @@ fn daemon_gc_db_reaps_only_that_instance() {
     );
 }
 
+/// nw-785. `daemon gc --dry-run` previews every sweep and changes nothing:
+/// it lists would-remove, keep and unidentified entries with reasons, no
+/// longer says the sweeps were skipped, and leaves the whole scratch tree
+/// (contents, mtimes and modes, including no new runtime directory)
+/// identical.
+///
+/// Route: runs the CLI binary directly (`daemon gc` never goes through the
+/// daemon), so it behaves the same with and without the `ci-direct-tests`
+/// feature. Every root, `HOME` and the authority registry are scratch.
+#[cfg(unix)]
+#[test]
+fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn snapshot(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, (Option<Vec<u8>>, std::time::SystemTime, u32)>
+    {
+        fn walk(
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<
+                std::path::PathBuf,
+                (Option<Vec<u8>>, std::time::SystemTime, u32),
+            >,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let bytes = (!meta.is_dir()).then(|| std::fs::read(&path).unwrap_or_default());
+                out.insert(
+                    path.clone(),
+                    (bytes, meta.modified().unwrap(), meta.permissions().mode()),
+                );
+                if meta.is_dir() {
+                    walk(&path, out);
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        let meta = std::fs::symlink_metadata(root).unwrap();
+        out.insert(
+            root.to_path_buf(),
+            (None, meta.modified().unwrap(), meta.permissions().mode()),
+        );
+        walk(root, &mut out);
+        out
+    }
+
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let state = scratch.path().join("state");
+    let runtime = scratch.path().join("runtime");
+    let fallback = scratch.path().join("fallback");
+    let home = scratch.path().join("home");
+    let authority = scratch.path().join("authority");
+    for dir in [&state, &runtime, &fallback, &home, &authority] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let seed = |id: &str, boot: Option<&str>| {
+        let dir = state.join("nestweaver").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = match boot {
+            Some(db) => format!("[daemon] starting for {db} (instance label-{id})\n"),
+            None => "rotated away\n".to_string(),
+        };
+        std::fs::write(dir.join("daemon.log"), log).unwrap();
+    };
+    seed("aaaaaaaa", Some("/nonexistent-root-31337/brain.lbug"));
+    seed("bbbbbbbb", Some("/bin/sh"));
+    seed("cccccccc", None);
+
+    let before = snapshot(scratch.path());
+    let output = nestweaver_cmd()
+        .args(["daemon", "gc", "--dry-run"])
+        .env_remove("NESTWEAVER_DB")
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("NESTWEAVER_SOCK_FALLBACK_DIR", &fallback)
+        .env("NESTWEAVER_AUTHORITY_DIR", &authority)
+        .output()
+        .expect("daemon gc --dry-run must run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dry run must succeed; stdout: {stdout}; stderr: {stderr}"
+    );
+    assert!(stdout.contains("would remove:"), "{stdout}");
+    assert!(stdout.contains("keep: bbbbbbbb"), "{stdout}");
+    assert!(stdout.contains("unidentified: cccccccc"), "{stdout}");
+    assert!(
+        !stdout.contains("sweeps skipped") && !stdout.contains("sweeps are not part"),
+        "the dry run no longer skips sweeps: {stdout}"
+    );
+    assert_eq!(
+        snapshot(scratch.path()),
+        before,
+        "a dry run must change nothing, including creating no runtime directory"
+    );
+}
+
 /// nw-246 (second hole), direct route: the ambiguity refusal must be
 /// REACHABLE.
 ///

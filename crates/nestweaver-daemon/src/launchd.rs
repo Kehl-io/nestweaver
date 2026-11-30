@@ -197,6 +197,10 @@ pub struct GcReport {
     /// pidfile flock (e.g. the DB volume is transiently unmounted), so reaping
     /// would kill a healthy daemon and delete its plist.
     pub spared: Vec<String>,
+    /// Labels whose plist could not be read (at planning, or when re-read just
+    /// before the bootout). The re-check fails toward not acting: these agents
+    /// are left alone.
+    pub unreadable: Vec<String>,
 }
 
 /// What to do with a launch agent, from the facts about its `--db`.
@@ -205,6 +209,8 @@ pub enum GcVerdict {
     Reap,
     Keep,
     Spare,
+    /// The plist could not be read, so nothing is known; leave the agent alone.
+    Unreadable,
 }
 
 /// Decide an agent's fate. Reaping a LIVE daemon is the catastrophic direction —
@@ -213,18 +219,17 @@ pub enum GcVerdict {
 /// daemon holds the pidfile flock (a crash-looper dies at DB-open before ever
 /// taking the lock). Temp/unparseable DBs are always ephemeral cruft. Probe
 /// errors resolve to `daemon_live = true` upstream, biasing toward Spare.
-fn gc_verdict(db_parsed: bool, is_temp: bool, db_exists: bool, daemon_live: bool) -> GcVerdict {
-    gc_verdict_with_reason(db_parsed, is_temp, db_exists, daemon_live).0
-}
-
-/// [`gc_verdict`] plus the sentence the sweep reports for it: one decision
+/// The verdict plus the sentence the sweep reports for it: one decision
 /// function feeds the dry-run preview and the real run, so they cannot word
 /// (or reach) different answers.
+///
+/// `daemon_live` is `None` when liveness was not probed (a dry run takes no
+/// lock): only the database-gone, non-temp branch depends on it.
 fn gc_verdict_with_reason(
     db_parsed: bool,
     is_temp: bool,
     db_exists: bool,
-    daemon_live: bool,
+    daemon_live: Option<bool>,
 ) -> (GcVerdict, &'static str) {
     if !db_parsed {
         return (GcVerdict::Reap, "plist names no --db path");
@@ -235,18 +240,23 @@ fn gc_verdict_with_reason(
     if db_exists {
         return (GcVerdict::Keep, "database still present");
     }
-    if daemon_live {
-        (
+    match daemon_live {
+        Some(true) => (
             GcVerdict::Spare,
             "database path missing, but a live daemon holds the pidfile lock",
-        )
-    } else {
-        (
+        ),
+        Some(false) => (
             GcVerdict::Reap,
             "database gone and no live daemon holds the pidfile lock",
-        )
+        ),
+        None => (GcVerdict::Reap, LIVENESS_NOT_PROBED_REASON),
     }
 }
+
+/// The reason for a reap that depends on a liveness probe a dry run did not
+/// make.
+const LIVENESS_NOT_PROBED_REASON: &str = "database gone; pidfile lock not probed by a dry run, \
+the real run spares the agent if a live daemon holds it";
 
 /// Is a live daemon holding the pidfile flock for `label`'s instance? The daemon
 /// opens the DB *before* it takes the pidfile `flock(LOCK_EX)` and holds it for
@@ -302,7 +312,7 @@ fn daemon_agent_instance_id(label: &str) -> Option<&str> {
 fn agent_gc_verdict(
     label: &str,
     plist: &str,
-    daemon_is_live: impl Fn(&str) -> bool,
+    daemon_is_live: impl Fn(&str) -> Option<bool>,
 ) -> Option<GcVerdict> {
     agent_gc_decision(label, plist, daemon_is_live).map(|(verdict, _)| verdict)
 }
@@ -312,7 +322,7 @@ fn agent_gc_verdict(
 fn agent_gc_decision(
     label: &str,
     plist: &str,
-    daemon_is_live: impl Fn(&str) -> bool,
+    daemon_is_live: impl Fn(&str) -> Option<bool>,
 ) -> Option<(GcVerdict, &'static str)> {
     daemon_agent_instance_id(label)?;
     let db = parse_db_path_from_plist(plist);
@@ -326,7 +336,11 @@ fn agent_gc_decision(
     };
     // Only probe liveness when it actually decides the outcome (DB gone,
     // non-temp) — avoids a flock syscall on every kept/temp agent.
-    let daemon_live = db_parsed && !is_temp && !db_exists && daemon_is_live(label);
+    let daemon_live = if db_parsed && !is_temp && !db_exists {
+        daemon_is_live(label)
+    } else {
+        Some(false)
+    };
     Some(gc_verdict_with_reason(
         db_parsed,
         is_temp,
@@ -346,23 +360,48 @@ pub fn gc_orphaned_agents() -> Result<GcReport> {
 }
 
 /// One launch agent the sweep looked at, with what it would do and why.
+/// Fields are private; a plan can only come from [`plan_orphaned_agents_in`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentGcEntry {
-    pub label: String,
-    pub plist: PathBuf,
-    pub verdict: GcVerdict,
-    pub reason: &'static str,
+    label: String,
+    verdict: GcVerdict,
+    reason: String,
+    liveness_checked_at_apply: bool,
+}
+
+impl AgentGcEntry {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub fn verdict(&self) -> GcVerdict {
+        self.verdict
+    }
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+    /// True when the planned reap still depends on a pidfile lock that only
+    /// the real run probes.
+    pub fn liveness_checked_at_apply(&self) -> bool {
+        self.liveness_checked_at_apply
+    }
 }
 
 /// What a sweep would do to the launch agents, decided without doing any of
-/// it. [`apply_agent_gc_plan`] executes it; `daemon gc --dry-run` only prints
-/// it, so the preview and the real run share one decision.
+/// it and without taking any lock. [`apply_agent_gc_plan`] executes it;
+/// `daemon gc --dry-run` only prints it, so the preview and the real run share
+/// one decision. Apply derives each plist path from the stored directory and
+/// the label, and re-judges every planned reap from a fresh read.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AgentGcPlan {
-    pub entries: Vec<AgentGcEntry>,
+    dir: PathBuf,
+    entries: Vec<AgentGcEntry>,
 }
 
 impl AgentGcPlan {
+    pub fn entries(&self) -> &[AgentGcEntry] {
+        &self.entries
+    }
+
     /// The report a run would produce if nothing changed between planning and
     /// applying.
     pub fn predicted_report(&self) -> GcReport {
@@ -373,22 +412,57 @@ impl AgentGcPlan {
                 GcVerdict::Reap => report.removed.push(label),
                 GcVerdict::Keep => report.kept.push(label),
                 GcVerdict::Spare => report.spared.push(label),
+                GcVerdict::Unreadable => report.unreadable.push(label),
             }
         }
         report
     }
 }
 
+/// Largest plist gc will read.
+const AGENT_PLIST_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Read a launch-agent plist without following a symlink or blocking on a
+/// special file: a regular file of at most 1 MiB, valid UTF-8.
+fn read_agent_plist(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "plist is not a regular file",
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(AGENT_PLIST_MAX_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > AGENT_PLIST_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "plist is too large",
+        ));
+    }
+    String::from_utf8(raw)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// Decide the fate of every launch agent in `dir` (optionally only
-/// `only_instance`'s) without changing anything: plists are read, and the
-/// pidfile flock is probed exactly as the real run probes it (taken and
-/// released at once, leaving no file behind).
+/// `only_instance`'s) without changing anything and without taking any lock:
+/// plists are read, and liveness is never probed. A reap that depends on
+/// liveness is flagged, with the PID the instance's pidfile records (from
+/// `pidfile_for`) printed as a hint only.
 pub fn plan_orphaned_agents_in(
     dir: &Path,
     only_instance: Option<&str>,
-    daemon_is_live: impl Fn(&str) -> bool,
+    pidfile_for: impl Fn(&str) -> PathBuf,
 ) -> AgentGcPlan {
-    let mut plan = AgentGcPlan::default();
+    let mut plan = AgentGcPlan {
+        dir: dir.to_path_buf(),
+        entries: Vec::new(),
+    };
     let Ok(entries) = std::fs::read_dir(dir) else {
         return plan;
     };
@@ -409,18 +483,37 @@ pub fn plan_orphaned_agents_in(
 
         // Decide ownership from the label before reading anything: other
         // agents in this directory are not ours to open.
-        if daemon_agent_instance_id(label).is_none() {
-            continue;
-        }
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let Some((verdict, reason)) = agent_gc_decision(label, &content, &daemon_is_live) else {
+        let Some(instance_id) = daemon_agent_instance_id(label) else {
             continue;
         };
+        let content = match read_agent_plist(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                plan.entries.push(AgentGcEntry {
+                    label: label.to_string(),
+                    verdict: GcVerdict::Unreadable,
+                    reason: "plist could not be read; left alone".to_string(),
+                    liveness_checked_at_apply: false,
+                });
+                continue;
+            }
+        };
+        let Some((verdict, reason)) = agent_gc_decision(label, &content, |_| None) else {
+            continue;
+        };
+        let liveness_checked_at_apply = reason == LIVENESS_NOT_PROBED_REASON;
+        let mut reason = reason.to_string();
+        if liveness_checked_at_apply {
+            let recorded = lifecycle::recorded_pid_status(&pidfile_for(instance_id));
+            reason.push_str("; ");
+            reason.push_str(&recorded.describe());
+        }
         plan.entries.push(AgentGcEntry {
             label: label.to_string(),
-            plist: path,
             verdict,
             reason,
+            liveness_checked_at_apply,
         });
     }
     plan.entries.sort_by(|a, b| a.label.cmp(&b.label));
@@ -434,14 +527,15 @@ pub fn plan_orphaned_agents_for(only_db: Option<&Path>) -> AgentGcPlan {
     plan_orphaned_agents_in(
         &launchd_agents_dir(),
         only_instance.as_deref(),
-        agent_daemon_is_live,
+        lifecycle::pidfile_path,
     )
 }
 
 /// Execute `plan`. Every agent the plan would reap is judged again from a
 /// fresh read of its plist and a fresh liveness probe immediately before it is
 /// booted out, so a daemon that came alive since planning is spared rather
-/// than killed. `bootout` is the only side effect besides deleting the plist.
+/// than killed. A plist that can no longer be read is left alone. `bootout` is
+/// the only side effect besides deleting the plist.
 pub fn apply_agent_gc_plan_with(
     plan: &AgentGcPlan,
     daemon_is_live: impl Fn(&str) -> bool,
@@ -450,10 +544,19 @@ pub fn apply_agent_gc_plan_with(
     let mut report = GcReport::default();
     for entry in &plan.entries {
         let label = entry.label.clone();
+        // The path is derived, never stored: only a per-instance daemon label
+        // names a file this sweep may touch.
+        if daemon_agent_instance_id(&entry.label).is_none() {
+            continue;
+        }
+        let plist = plan.dir.join(format!("{}.plist", entry.label));
         let verdict = match entry.verdict {
             GcVerdict::Reap => {
-                let content = std::fs::read_to_string(&entry.plist).unwrap_or_default();
-                match agent_gc_verdict(&entry.label, &content, &daemon_is_live) {
+                let Ok(content) = read_agent_plist(&plist) else {
+                    report.unreadable.push(label);
+                    continue;
+                };
+                match agent_gc_verdict(&entry.label, &content, |l| Some(daemon_is_live(l))) {
                     Some(verdict) => verdict,
                     None => continue,
                 }
@@ -463,11 +566,12 @@ pub fn apply_agent_gc_plan_with(
         match verdict {
             GcVerdict::Reap => {
                 bootout(&entry.label);
-                let _ = std::fs::remove_file(&entry.plist);
+                let _ = std::fs::remove_file(&plist);
                 report.removed.push(label);
             }
             GcVerdict::Keep => report.kept.push(label),
             GcVerdict::Spare => report.spared.push(label),
+            GcVerdict::Unreadable => report.unreadable.push(label),
         }
     }
     report
@@ -1929,7 +2033,7 @@ mod tests {
     /// as cruft. Neither is a per-instance daemon agent, so gc has no opinion.
     #[test]
     fn gc_never_judges_an_agent_that_is_not_a_per_instance_daemon_agent() {
-        let never_live = |_: &str| false;
+        let never_live = |_: &str| Some(false);
         let app = foreign_plist(
             "io.kehl.nestweaver.app",
             &["/usr/bin/open", "-g", "/Applications/NestWeaver.app"],
@@ -1991,7 +2095,7 @@ mod tests {
         if verdict_observable {
             assert!(
                 matches!(
-                    agent_gc_verdict(label, &render(&anchor), |_| false),
+                    agent_gc_verdict(label, &render(&anchor), |_| Some(false)),
                     Some(GcVerdict::Reap)
                 ),
                 "an anchor with nothing behind it and no live daemon is an orphan"
@@ -2014,7 +2118,7 @@ mod tests {
         }
         assert!(
             matches!(
-                agent_gc_verdict(label, &render(&anchor), |_| false),
+                agent_gc_verdict(label, &render(&anchor), |_| Some(false)),
                 Some(GcVerdict::Keep)
             ),
             "CURRENT selects a graph, so the agent's database is present"
@@ -2023,7 +2127,7 @@ mod tests {
         // still names a present database.
         let pruned_slot = root.join("slots/00000000-0000-4000-8000-000000000001/graph.lbug");
         assert!(matches!(
-            agent_gc_verdict(label, &render(&pruned_slot), |_| false),
+            agent_gc_verdict(label, &render(&pruned_slot), |_| Some(false)),
             Some(GcVerdict::Keep)
         ));
     }
@@ -2044,20 +2148,20 @@ mod tests {
             )
         };
         assert!(matches!(
-            agent_gc_verdict(label, &render("/tmp/scratch/test.lbug"), |_| true),
+            agent_gc_verdict(label, &render("/tmp/scratch/test.lbug"), |_| Some(true)),
             Some(GcVerdict::Reap)
         ));
         assert!(matches!(
-            agent_gc_verdict(label, "not a plist", |_| true),
+            agent_gc_verdict(label, "not a plist", |_| Some(true)),
             Some(GcVerdict::Reap)
         ));
         let gone = "/nonexistent-root-13579/definitely/not/here/brain.lbug";
         assert!(matches!(
-            agent_gc_verdict(label, &render(gone), |_| false),
+            agent_gc_verdict(label, &render(gone), |_| Some(false)),
             Some(GcVerdict::Reap)
         ));
         assert!(matches!(
-            agent_gc_verdict(label, &render(gone), |_| true),
+            agent_gc_verdict(label, &render(gone), |_| Some(true)),
             Some(GcVerdict::Spare)
         ));
     }
@@ -2128,48 +2232,93 @@ mod tests {
         files
     }
 
-    /// nw-785. The plan reads and decides; it changes nothing and never
-    /// reaches `launchctl`.
+    /// A pidfile locator for tests: instance ids map into `dir`, where a test
+    /// may write a pidfile named `<id>.pid`.
+    fn pidfiles_in(dir: &Path) -> impl Fn(&str) -> PathBuf + '_ {
+        move |id| dir.join(format!("{id}.pid"))
+    }
+
+    /// nw-785. The plan reads and decides; it changes nothing, takes no lock
+    /// and never reaches `launchctl`. A reap that only liveness can decide is
+    /// flagged for apply.
     #[test]
     fn agent_gc_plan_decides_each_verdict_and_changes_nothing() {
         let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pids.path().join("cccccccc.pid"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
         let before = gc_agents_snapshot(dir.path());
-        let plan = plan_orphaned_agents_in(dir.path(), None, |label| label.ends_with("cccccccc"));
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
         assert_eq!(gc_agents_snapshot(dir.path()), before);
 
         let verdicts: Vec<_> = plan
-            .entries
+            .entries()
             .iter()
-            .map(|entry| (entry.label.as_str(), entry.verdict))
+            .map(|entry| (entry.label(), entry.verdict()))
             .collect();
         assert_eq!(
             verdicts,
             vec![
                 ("io.kehl.nestweaver.aaaaaaaa", GcVerdict::Reap),
                 ("io.kehl.nestweaver.bbbbbbbb", GcVerdict::Keep),
-                ("io.kehl.nestweaver.cccccccc", GcVerdict::Spare),
+                ("io.kehl.nestweaver.cccccccc", GcVerdict::Reap),
                 ("io.kehl.nestweaver.dddddddd", GcVerdict::Reap),
             ],
             "login items and other agents are never listed"
         );
-        assert!(plan.entries.iter().all(|entry| !entry.reason.is_empty()));
+        let by_label = |label: &str| {
+            plan.entries()
+                .iter()
+                .find(|entry| entry.label() == label)
+                .unwrap()
+        };
+        let c = by_label("io.kehl.nestweaver.cccccccc");
+        assert!(c.liveness_checked_at_apply());
+        assert!(
+            c.reason().contains("which is running"),
+            "recorded PID is shown as a hint: {}",
+            c.reason()
+        );
+        assert!(by_label("io.kehl.nestweaver.dddddddd").liveness_checked_at_apply());
+        assert!(
+            by_label("io.kehl.nestweaver.dddddddd")
+                .reason()
+                .contains("pidfile records no PID")
+        );
+        assert!(!by_label("io.kehl.nestweaver.aaaaaaaa").liveness_checked_at_apply());
+        assert!(
+            plan.entries()
+                .iter()
+                .all(|entry| !entry.reason().is_empty())
+        );
     }
 
     /// nw-785. One fixture, dry run then real run: the real run's actions are
-    /// the plan's predictions, and the `launchctl bootout` seam is called for
-    /// exactly the reaped labels (and never by planning).
+    /// the plan's predictions except where only a liveness probe could decide,
+    /// and the `launchctl bootout` seam is called for exactly the reaped
+    /// labels (and never by planning).
     #[test]
     fn agent_gc_apply_does_exactly_what_the_plan_predicted() {
         let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
         let live = |label: &str| label.ends_with("cccccccc");
-        let plan = plan_orphaned_agents_in(dir.path(), None, live);
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
         let predicted = plan.predicted_report();
+        assert!(predicted.spared.is_empty(), "a dry run probes no liveness");
 
         let mut booted_out = Vec::new();
         let report = apply_agent_gc_plan_with(&plan, live, |label| {
             booted_out.push(label.to_string());
         });
-        assert_eq!(report, predicted);
+        assert_eq!(
+            report.spared,
+            vec!["io.kehl.nestweaver.cccccccc".to_string()]
+        );
+        assert_eq!(report.removed.len(), 2);
+        assert_eq!(report.kept, predicted.kept);
         assert_eq!(
             booted_out,
             vec![
@@ -2199,7 +2348,8 @@ mod tests {
     #[test]
     fn agent_gc_apply_spares_a_daemon_that_came_alive_after_planning() {
         let dir = gc_agents_fixture();
-        let plan = plan_orphaned_agents_in(dir.path(), None, |label| label.ends_with("cccccccc"));
+        let pids = tempfile::tempdir().unwrap();
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
         let mut booted_out = Vec::new();
         let report = apply_agent_gc_plan_with(
             &plan,
@@ -2223,42 +2373,136 @@ mod tests {
         );
     }
 
+    /// nw-785. The re-check at apply is a real re-check: a plist that now
+    /// names a present database is kept, not booted out.
+    #[test]
+    fn agent_gc_apply_keeps_an_agent_whose_plist_now_names_a_present_database() {
+        let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
+        std::fs::write(
+            dir.path().join("io.kehl.nestweaver.dddddddd.plist"),
+            generate_plist(
+                "dddddddd",
+                Path::new("/usr/local/bin/nestweaver"),
+                Path::new("/etc/hosts"),
+                Path::new("/var/log/x.log"),
+                None,
+            ),
+        )
+        .unwrap();
+        let mut booted_out = Vec::new();
+        let report = apply_agent_gc_plan_with(
+            &plan,
+            |_| false,
+            |label| {
+                booted_out.push(label.to_string());
+            },
+        );
+        assert!(
+            report
+                .kept
+                .contains(&"io.kehl.nestweaver.dddddddd".to_string())
+        );
+        assert!(!booted_out.contains(&"io.kehl.nestweaver.dddddddd".to_string()));
+        assert!(
+            dir.path()
+                .join("io.kehl.nestweaver.dddddddd.plist")
+                .exists()
+        );
+    }
+
+    /// nw-785. A plist that cannot be read fails toward not acting, at plan
+    /// time and at apply time. Directories stand in for unreadable files so
+    /// the test also holds when run as root.
+    #[test]
+    fn agent_gc_leaves_an_unreadable_plist_alone() {
+        let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        // (i) unreadable at planning.
+        std::fs::create_dir(dir.path().join("io.kehl.nestweaver.eeeeeeee.plist")).unwrap();
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
+        let e = plan
+            .entries()
+            .iter()
+            .find(|entry| entry.label() == "io.kehl.nestweaver.eeeeeeee")
+            .unwrap();
+        assert_eq!(e.verdict(), GcVerdict::Unreadable);
+        assert_eq!(e.reason(), "plist could not be read; left alone");
+        assert_eq!(
+            plan.predicted_report().unreadable,
+            vec!["io.kehl.nestweaver.eeeeeeee".to_string()]
+        );
+
+        // (ii) a planned reap replaced by a directory, (iii) one deleted.
+        let aaa = dir.path().join("io.kehl.nestweaver.aaaaaaaa.plist");
+        std::fs::remove_file(&aaa).unwrap();
+        std::fs::create_dir(&aaa).unwrap();
+        std::fs::remove_file(dir.path().join("io.kehl.nestweaver.dddddddd.plist")).unwrap();
+        let mut booted_out = Vec::new();
+        let report = apply_agent_gc_plan_with(
+            &plan,
+            |_| true,
+            |label| {
+                booted_out.push(label.to_string());
+            },
+        );
+        assert!(booted_out.is_empty(), "{booted_out:?}");
+        assert_eq!(
+            report.unreadable,
+            vec![
+                "io.kehl.nestweaver.aaaaaaaa".to_string(),
+                "io.kehl.nestweaver.dddddddd".to_string(),
+                "io.kehl.nestweaver.eeeeeeee".to_string(),
+            ]
+        );
+        assert!(aaa.is_dir());
+    }
+
     /// nw-785. `--db` scope applies to the plan.
     #[test]
     fn agent_gc_plan_honours_the_instance_scope() {
         let dir = gc_agents_fixture();
-        let plan = plan_orphaned_agents_in(dir.path(), Some("dddddddd"), |_| false);
-        let labels: Vec<_> = plan.entries.iter().map(|e| e.label.as_str()).collect();
+        let pids = tempfile::tempdir().unwrap();
+        let plan = plan_orphaned_agents_in(dir.path(), Some("dddddddd"), pidfiles_in(pids.path()));
+        let labels: Vec<_> = plan.entries().iter().map(|e| e.label()).collect();
         assert_eq!(labels, vec!["io.kehl.nestweaver.dddddddd"]);
     }
 
     #[test]
     fn gc_verdict_spares_live_daemon_but_reaps_crash_looper() {
         // args: (db_parsed, is_temp, db_exists, daemon_live)
+        let verdict =
+            |parsed, temp, exists, live| gc_verdict_with_reason(parsed, temp, exists, live).0;
         // Unparseable plist → reap as cruft.
         assert!(matches!(
-            gc_verdict(false, false, false, false),
+            verdict(false, false, false, Some(false)),
             GcVerdict::Reap
         ));
         // Temp DB → always reap (ephemeral; the original leak), liveness irrelevant.
         assert!(matches!(
-            gc_verdict(true, true, false, true),
+            verdict(true, true, false, Some(true)),
             GcVerdict::Reap
         ));
         // Real DB present → keep.
         assert!(matches!(
-            gc_verdict(true, false, true, false),
+            verdict(true, false, true, Some(false)),
             GcVerdict::Keep
         ));
         // DB gone but a live daemon holds the pidfile flock (transient unmount) → SPARE.
         assert!(matches!(
-            gc_verdict(true, false, false, true),
+            verdict(true, false, false, Some(true)),
             GcVerdict::Spare
         ));
         // DB gone and no live daemon (crash-looper / orphan) → reap.
         assert!(matches!(
-            gc_verdict(true, false, false, false),
+            verdict(true, false, false, Some(false)),
             GcVerdict::Reap
         ));
+        // DB gone, liveness not probed (dry run) → reap, flagged for apply.
+        assert_eq!(
+            gc_verdict_with_reason(true, false, false, None),
+            (GcVerdict::Reap, LIVENESS_NOT_PROBED_REASON)
+        );
     }
 }
