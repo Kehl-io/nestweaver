@@ -6315,6 +6315,124 @@ fn every_cli_invocation_pins_its_daemon_routing() {
     );
 }
 
+/// Bypass requests (`NESTWEAVER_NO_DAEMON=1` / `NESTWEAVER_ALLOW_NO_DAEMON=1`)
+/// are confined to classified files, and the per-file count only goes down
+/// (nw-519, first slice: inventory and ratchet).
+///
+/// A "bypass request" is one line of a top-level `tests/*.rs` file that is not
+/// a comment line (`//`, `///`, `//!`) and that sets either bypass variable to
+/// `"1"`, i.e. contains `"NESTWEAVER_NO_DAEMON", "1"` or
+/// `"NESTWEAVER_ALLOW_NO_DAEMON", "1"`. One line counts once, so the usual
+/// `.env(NO_DAEMON, "1").env(ALLOW_NO_DAEMON, "1")` pair counts as two.
+/// `env_remove` calls, comment mentions, the `--no-daemon` flag and
+/// `tests/support/*` are not counted. The needles are assembled at runtime so
+/// this scanner does not match its own source, and the table below holds only
+/// file names and numbers.
+///
+/// Categories:
+/// - `ci-control`: the test needs direct-store semantics (corrupt database,
+///   repair, crash hooks, the direct leg of a direct-versus-daemon parity
+///   check). The bypass is the point and is expected to stay.
+/// - `migrate`: local bootstrap debt. Move these onto the private-daemon
+///   helpers (`daemon_cmd` / `isolate_nestweaver_cmd` in `daemon_test.rs`).
+///
+/// The ceiling is a ratchet in both directions: a count above the ceiling, an
+/// unlisted file or a stale entry fails; a count below the ceiling also fails
+/// until the ceiling is lowered, so the numbers only ever go down. On any
+/// failure the message prints the full current table in copy-paste form.
+#[test]
+fn bypass_requests_are_confined_to_classified_files() {
+    // (file, category, max count, one-line rationale)
+    const TABLE: &[(&str, &str, usize)] = &[
+        // Direct leg of the direct-versus-daemon parity matrix.
+        ("parity_test.rs", "ci-control", 14),
+        // Corrupt-WAL and repair rows need the direct store.
+        ("error_remedy_test.rs", "ci-control", 2),
+        // Rebuild-worker crash/retry hooks run against the direct store.
+        ("publication_creation_test.rs", "ci-control", 8),
+        // Fixture bootstrap through the bypass; move to a private daemon.
+        ("ready_regression_test.rs", "migrate", 14),
+        // Index helper only; smallest migration.
+        ("ci_integration_test.rs", "migrate", 2),
+        // Index and serve helpers bootstrap through the bypass.
+        ("server_test.rs", "migrate", 50),
+        // Daemon tests that still bootstrap or compare through the bypass.
+        ("daemon_test.rs", "migrate", 8),
+        // `nestweaver_cmd()` pins the bypass for every test that uses it.
+        ("cli_test.rs", "migrate", 67),
+    ];
+
+    let needles: Vec<String> = ["NO_DAEMON", "ALLOW_NO_DAEMON"]
+        .iter()
+        .map(|var| format!("\"NESTWEAVER_{var}\", \"1\""))
+        .collect();
+
+    let suite_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&suite_dir).expect("read tests/") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(&path).expect("read test source");
+        let n = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| needles.iter().any(|needle| l.contains(needle.as_str())))
+            .count();
+        if n > 0 {
+            counts.insert(name, n);
+        }
+    }
+
+    let mut problems = Vec::new();
+    for (file, count) in &counts {
+        match TABLE.iter().find(|(f, _, _)| f == file) {
+            None => problems.push(format!(
+                "tests/{file} has {count} bypass request(s) but is not in the table. \
+                 Use the private-daemon helpers instead; if it genuinely needs direct-store \
+                 semantics, add it as `ci-control` with a rationale and justify it in review."
+            )),
+            Some((_, _, max)) if count > max => problems.push(format!(
+                "tests/{file} now has {count} bypass request(s); the allowed count is {max}. \
+                 Migrate the new test to the private-daemon helpers, or justify raising the \
+                 ceiling in review."
+            )),
+            Some((_, _, max)) if count < max => problems.push(format!(
+                "tests/{file} now has {count} bypass request(s), below the ceiling of {max}. \
+                 Lower its ceiling to {count} so the count only goes down."
+            )),
+            Some(_) => {}
+        }
+    }
+    for (file, _, max) in TABLE {
+        if !counts.contains_key(*file) {
+            problems.push(format!(
+                "tests/{file} is in the table (ceiling {max}) but has no bypass requests; \
+                 remove the entry."
+            ));
+        }
+    }
+
+    let current: String = counts
+        .iter()
+        .map(|(file, count)| {
+            let category = TABLE
+                .iter()
+                .find(|(f, _, _)| f == file)
+                .map_or("CATEGORY", |(_, c, _)| *c);
+            format!("        (\"{file}\", \"{category}\", {count}),\n")
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "bypass-request ratchet:\n- {}\n\nCurrent table (copy into TABLE; give new files a category \
+         and a rationale comment):\n{current}",
+        problems.join("\n- ")
+    );
+}
+
 // ── text/JSON honesty parity ─────────────────────────────────────────────
 //
 // The engine computes caveats correctly; the failures this guards against are
