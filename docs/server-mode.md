@@ -786,6 +786,17 @@ Gitea signs the payload with its own `X-Gitea-Signature` header, carrying a raw 
 
 A webhook is matched to a configured repo by its normalized `host/path` across ssh, scp-like and https spellings (scheme, userinfo, `.git`, trailing slash and case are ignored): the `https://` clone URL a forge sends reaches a repo configured as `ssh://git@host/org/repo` or `git@host:org/repo`. A non-default port is part of the identity, so `ssh://git@host:2222/org/repo` does not match an `https://host/org/repo` payload. Only configured repos match (payloads with backslashes, percent-escapes, dot-segments or an ambiguous host are ignored), and the job is queued with the configured URL and branch, never the payload's.
 
+### Which events reindex
+
+After the signature (or token) check and the repo match, the server answers `200 ignored` and queues nothing for:
+
+- **Non-push events**: GitHub `ping`, `issues`, `pull_request`, `create`, `delete`, `release` and the like; GitLab `object_kind` other than `push` (for example `tag_push`, `merge_request`); Gitea and Gogs non-push events. Gitea sends `X-Gitea-Event` and `X-GitHub-Event`; the Gitea/Gogs header is checked first. Event names compare case-insensitively.
+- **Tag pushes** (`ref` starting `refs/tags/`).
+- **Branch deletions** (`deleted: true`, an all-zero `after`, or a null `checkout_sha`).
+- **Pushes to another branch**: a `refs/heads/<name>` push is ignored when the repo has a configured branch and `<name>` differs.
+
+A repo with no configured branch cannot be branch-filtered (the server does not know its default branch), so a push to any branch still reindexes it; set the branch in the repo config to filter. Requests that carry no event header, or no `ref`, are treated as pushes, so older or custom senders keep working. A GitLab `System Hook` is judged by its payload.
+
 ### Webhook configuration
 
 The webhook secret is set via CLI flag or environment variable (not the config file):
