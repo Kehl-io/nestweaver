@@ -455,6 +455,14 @@ fn repo_scope(tool: &str) -> RepoScope {
         // afterwards would delete a subtree and leave `children: []`, which is
         // precisely the "looks like a leaf" defect nw-390 exists to remove.
         "flow_trace" => RepoScope::EnforcedInArm,
+        // nw-502. Whole-graph communities describe partitions that cross into
+        // repos the caller cannot see, so the arm refuses an unscoped call.
+        // A `repos` scope is computed on the subgraph induced by VISIBLE repos
+        // only (`compute_clusters_scoped_visible`): an invisible repo resolves
+        // like an unindexed one and its symbols and edges never enter the
+        // computation, so no number in the answer can describe it. The scoped
+        // path never reads or writes the global clusters sidecar.
+        "clusters" => RepoScope::EnforcedInArm,
 
         // ── Redacted after dispatch ──────────────────────────────────────
         // Every row of these carries a uid, so one walk attributes them all.
@@ -504,11 +512,6 @@ fn repo_scope(tool: &str) -> RepoScope {
             "the response is corpus-wide aggregates (total_matches, files_matched, top_files) \
              with no node uid to attribute; a count filtered to nothing and a count of zero \
              are indistinguishable, and top_files leaks hidden repo paths outright",
-        ),
-        "clusters" => RepoScope::FailClosed(
-            "communities are computed over the WHOLE graph — modularity, cohesion, size and \
-             key_files describe cross-repo partitions, so redacting members would leave every \
-             surviving number describing a population the caller cannot see",
         ),
         "brain_guide" => RepoScope::FailClosed(
             "the guide is generated prose over the whole graph, including cross-repo edges \
@@ -5131,7 +5134,7 @@ fn dispatch_tool_arm(
         "brain_guide" => tool_brain_guide(store, args),
         "flow_trace" => tool_flow_trace(store, args, cancel, visible),
         "detect_changes" => tool_detect_changes_scoped(store, args, visible),
-        "clusters" => tool_clusters(store, args),
+        "clusters" => tool_clusters(store, args, visible),
         "stale_check" => tool_stale_check(store, visible),
         "set_extension" => tool_set_extension(args),
         "unset_extension" => tool_unset_extension(args),
@@ -18621,7 +18624,28 @@ fn bind_cluster_page(
     Ok(())
 }
 
-fn tool_clusters(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error> {
+fn tool_clusters(
+    store: &GraphStore,
+    args: Value,
+    visible: Option<&nestweaver_engine::authz::VisibleRepos>,
+) -> Result<Value, anyhow::Error> {
+    // nw-502: a restricted caller gets the repo-scoped path or nothing. Checked
+    // first so neither the unscoped computation nor the sidecar it writes and
+    // `cluster_id` resolves against is ever reached for that caller.
+    if matches!(
+        visible,
+        Some(nestweaver_engine::authz::VisibleRepos::Only(_))
+    ) && !args
+        .get("repos")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| !entries.is_empty())
+    {
+        return Err(RepositoryScopeRefused {
+            tool: "clusters".to_string(),
+            reason: "whole-graph communities cannot be computed over a restricted view; pass repos",
+        }
+        .into());
+    }
     let requested_limit = read_limit(&args, "limit", 50, 0, CLUSTERS_LIMIT_MAX)?;
     let limit = if requested_limit == 0 {
         50
@@ -18680,8 +18704,12 @@ fn tool_clusters(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
         )?;
         // No `.context()`: the outermost message is what a client renders,
         // and wrapping here hid an unresolved repo's class and candidates.
-        let mut scoped =
-            nestweaver_engine::compute_clusters_scoped(store, &selectors, resolution_arg)?;
+        let mut scoped = nestweaver_engine::cluster_dispatch::compute_clusters_scoped_visible(
+            store,
+            &selectors,
+            resolution_arg,
+            visible,
+        )?;
 
         require_cluster(requested_id, &scoped.communities)?;
         let (rows, total) = mcp_clusters_rows(
@@ -31583,8 +31611,12 @@ mod arg_alias_tests {
                     .unwrap();
             }
         }
-        let listed =
-            tool_clusters(&store, json!({"repos":["repo-a"],"limit":0,"members":0})).unwrap();
+        let listed = tool_clusters(
+            &store,
+            json!({"repos":["repo-a"],"limit":0,"members":0}),
+            None,
+        )
+        .unwrap();
         let largest = listed["clusters"]
             .as_array()
             .unwrap()
@@ -31602,6 +31634,7 @@ mod arg_alias_tests {
         let first = tool_clusters(
             &store,
             json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20}),
+            None,
         )
         .unwrap();
         assert!(
@@ -31610,10 +31643,11 @@ mod arg_alias_tests {
                 .unwrap()
                 .contains("page_token")
         );
-        assert!(tool_clusters(&store, json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"]})).unwrap_err().to_string().contains("token changed or missing"));
+        assert!(tool_clusters(&store, json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"]}), None).unwrap_err().to_string().contains("token changed or missing"));
         let next = tool_clusters(
             &store,
             json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"],"page_token":first["page_token"]}),
+            None,
         )
         .unwrap();
         let a = &first["clusters"][0]["members"];
@@ -31630,8 +31664,12 @@ mod arg_alias_tests {
     #[test]
     fn tool_clusters_repo_scope_returns_only_the_scoped_repos_members() {
         let store = cluster_scope_store();
-        let payload = tool_clusters(&store, json!({ "repos": ["repo-a"], "resolution": 1.0 }))
-            .expect("scoped clusters call must succeed");
+        let payload = tool_clusters(
+            &store,
+            json!({ "repos": ["repo-a"], "resolution": 1.0 }),
+            None,
+        )
+        .expect("scoped clusters call must succeed");
 
         assert_eq!(payload["scope"]["id_space"], json!("repo_scoped"));
         assert_eq!(payload["scope"]["repos"], json!(["repo-a"]));
@@ -31653,7 +31691,7 @@ mod arg_alias_tests {
     #[test]
     fn tool_clusters_rejects_an_unknown_repo_name() {
         let store = cluster_scope_store();
-        let err = tool_clusters(&store, json!({ "repos": ["no-such-repo"] }))
+        let err = tool_clusters(&store, json!({ "repos": ["no-such-repo"] }), None)
             .expect_err("an unknown repo name must not resolve");
         assert!(
             format!("{err:#}").contains("no-such-repo"),
@@ -31672,8 +31710,8 @@ mod arg_alias_tests {
     #[test]
     fn tool_clusters_without_repos_is_unscoped_and_unchanged() {
         let store = cluster_scope_store();
-        let payload =
-            tool_clusters(&store, json!({ "resolution": 1.0 })).expect("unscoped clusters call");
+        let payload = tool_clusters(&store, json!({ "resolution": 1.0 }), None)
+            .expect("unscoped clusters call");
         assert!(
             payload.get("scope").is_none(),
             "an unscoped call must not carry a scope object: {payload}"
@@ -31691,8 +31729,8 @@ mod arg_alias_tests {
     #[test]
     fn tool_clusters_discloses_graph_generation_and_cached_for_cli_parity() {
         let store = cluster_scope_store();
-        let payload =
-            tool_clusters(&store, json!({ "resolution": 1.0 })).expect("unscoped clusters call");
+        let payload = tool_clusters(&store, json!({ "resolution": 1.0 }), None)
+            .expect("unscoped clusters call");
         assert_eq!(payload["graph_generation"], json!(store.graph_generation()));
         assert_eq!(payload["cached"], json!(false));
     }
@@ -31704,7 +31742,7 @@ mod arg_alias_tests {
     fn tool_clusters_offset_past_the_end_is_not_truncated() {
         let store = cluster_scope_store();
         let first =
-            tool_clusters(&store, json!({ "resolution": 1.0 })).expect("first clusters page");
+            tool_clusters(&store, json!({ "resolution": 1.0 }), None).expect("first clusters page");
         let past_end = tool_clusters(
             &store,
             json!({
@@ -31713,6 +31751,7 @@ mod arg_alias_tests {
                 "expected_generation": first["graph_generation"],
                 "page_token": first["page_token"],
             }),
+            None,
         )
         .expect("a page past the end");
         assert_eq!(past_end["returned"], 0, "{past_end}");
@@ -35911,6 +35950,18 @@ mod repo_visibility_coverage_tests {
                 RepoScope::EnforcedInArm => {}
             }
         }
+        // nw-502: `clusters` filters in its arm (a restricted caller must name
+        // visible `repos`); the global-partition readers still refuse.
+        assert!(
+            matches!(repo_scope("clusters"), RepoScope::EnforcedInArm),
+            "clusters must enforce visibility in its arm"
+        );
+        for name in ["hub_nodes", "bridge_nodes", "blast_radius"] {
+            assert!(
+                matches!(repo_scope(name), RepoScope::FailClosed(_)),
+                "{name} must stay fail-closed"
+            );
+        }
         // Counterweight: the fallback really is fail-closed, so a tool added
         // tomorrow cannot inherit the old "leak" default.
         match repo_scope("a_tool_that_was_added_without_thinking_about_authz") {
@@ -36061,6 +36112,354 @@ mod repo_visibility_coverage_tests {
                 );
             }
         }
+    }
+
+    // ── nw-502: repo-scoped `clusters` for a repository-scoped caller ────
+
+    fn only(uids: &[&str]) -> VisibleRepos {
+        VisibleRepos::Only(uids.iter().map(|uid| uid.to_string()).collect())
+    }
+
+    /// Two visible repos (alpha, beta) joined by one edge, and — when
+    /// `with_hidden` — a hidden repo wired to alpha on both sides plus an
+    /// internal edge of its own. Fixture B (`with_hidden == false`) is the
+    /// SAME graph with the hidden repo never indexed, so any difference a
+    /// restricted caller can observe between the two is a leak.
+    fn populate_cluster_visibility(store: &GraphStore, with_hidden: bool) {
+        let mut repos = vec![
+            ("repo:alpha", "https://example.test/alpha", "alpha"),
+            ("repo:beta", "https://example.test/beta", "beta"),
+        ];
+        if with_hidden {
+            repos.push((
+                "repo:hidden",
+                "https://example.test/hidden-secret",
+                "hidden-secret",
+            ));
+        }
+        for (uid, url, name) in repos {
+            store
+                .insert_repo(&Repo {
+                    uid: uid.to_string(),
+                    url: url.to_string(),
+                    indexed_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    staleness_commits_behind: 0,
+                    instance_id: "inst".to_string(),
+                    name: Some(name.to_string()),
+                    root_path: None,
+                })
+                .unwrap();
+        }
+        let mut symbols = vec![
+            ("sym:alpha:0", "alphaZero", "repo:alpha", "src/alpha.py"),
+            ("sym:alpha:1", "alphaOne", "repo:alpha", "src/alpha.py"),
+            ("sym:alpha:2", "alphaTwo", "repo:alpha", "src/alpha_two.py"),
+            ("sym:beta:0", "betaZero", "repo:beta", "src/beta.py"),
+            ("sym:beta:1", "betaOne", "repo:beta", "src/beta.py"),
+        ];
+        let mut edges = vec![
+            ("sym:alpha:0", "sym:alpha:1"),
+            ("sym:alpha:1", "sym:alpha:2"),
+            ("sym:beta:0", "sym:beta:1"),
+            ("sym:alpha:0", "sym:beta:0"),
+        ];
+        if with_hidden {
+            symbols.extend([
+                (
+                    "sym:hidden:0",
+                    "hiddenSecretZero",
+                    "repo:hidden",
+                    "secret/hidden.py",
+                ),
+                (
+                    "sym:hidden:1",
+                    "hiddenSecretOne",
+                    "repo:hidden",
+                    "secret/hidden.py",
+                ),
+            ]);
+            edges.extend([
+                ("sym:hidden:0", "sym:alpha:0"),
+                ("sym:alpha:2", "sym:hidden:1"),
+                ("sym:hidden:0", "sym:hidden:1"),
+            ]);
+        }
+        for (line, (uid, name, repo_uid, file)) in symbols.into_iter().enumerate() {
+            store
+                .insert_symbol(&Symbol {
+                    uid: uid.to_string(),
+                    name: name.to_string(),
+                    kind: SymbolKind::Function,
+                    repo_uid: repo_uid.to_string(),
+                    file_path: file.to_string(),
+                    start_line: line as u32 + 1,
+                    end_line: line as u32 + 1,
+                    signature: format!("def {name}():"),
+                    summary: None,
+                    content_hash: format!("h_{uid}"),
+                    embedding: None,
+                    pagerank_score: Some(0.5),
+                    is_entry_point: false,
+                    entry_point_kind: None,
+                    visibility: Visibility::Inferred,
+                    type_info: None,
+                    framework_hint: None,
+                    canonical_id: None,
+                })
+                .unwrap();
+        }
+        for (source, target) in edges {
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: source.to_string(),
+                    target_uid: target.to_string(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+    }
+
+    fn cluster_visibility_store(with_hidden: bool) -> GraphStore {
+        let store = GraphStore::in_memory().expect("in_memory store");
+        populate_cluster_visibility(&store, with_hidden);
+        store
+    }
+
+    fn scoped_clusters(
+        store: &GraphStore,
+        args: Value,
+        visible: Option<&VisibleRepos>,
+    ) -> Result<Value, anyhow::Error> {
+        dispatch_cancellable(store, None, "clusters", args, None, None, visible)
+    }
+
+    /// The store-wide counters are not part of the noninterference claim
+    /// (nw-502 risks): `graph_generation` advances when ANY repo is indexed,
+    /// and `page_token` hashes it.
+    fn without_store_counters(mut value: Value) -> Value {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("graph_generation");
+            object.remove("page_token");
+        }
+        value
+    }
+
+    /// nw-502: a caller restricted to alpha and beta may cluster them, and gets
+    /// only their symbols back.
+    #[test]
+    fn a_repo_scoped_caller_can_cluster_the_repos_it_may_see() {
+        let store = cluster_visibility_store(true);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+        for (repos, prefixes) in [
+            (json!(["alpha"]), vec!["sym:alpha:"]),
+            (
+                json!(["repo:alpha", "beta"]),
+                vec!["sym:alpha:", "sym:beta:"],
+            ),
+        ] {
+            let value = scoped_clusters(
+                &store,
+                json!({ "repos": repos, "resolution": 1.0, "members": 0, "no_cache": true }),
+                Some(&visible),
+            )
+            .unwrap_or_else(|error| panic!("{repos}: a visible scope must answer: {error:#}"));
+            assert_eq!(value["scope"]["id_space"], json!("repo_scoped"), "{value}");
+            let clusters = value["clusters"].as_array().expect("clusters");
+            assert!(!clusters.is_empty(), "{value}");
+            for member in clusters
+                .iter()
+                .flat_map(|c| c["members"].as_array().expect("members"))
+            {
+                let uid = member["uid"].as_str().unwrap();
+                assert!(
+                    prefixes.iter().any(|prefix| uid.starts_with(prefix)),
+                    "{repos}: out-of-scope member {uid}: {value}"
+                );
+            }
+            assert_eq!(leaked(&value.to_string()), None, "{value}");
+        }
+        let both = scoped_clusters(
+            &store,
+            json!({ "repos": ["alpha", "beta"], "no_cache": true }),
+            Some(&visible),
+        )
+        .unwrap();
+        assert_eq!(
+            both["scope"]["repos"],
+            json!(["repo:alpha", "repo:beta"]),
+            "scope.repos lists the selected repos only: {both}"
+        );
+    }
+
+    /// nw-502: whole-graph communities stay refused for a restricted caller,
+    /// with the typed refusal, and a hidden repo cannot be named.
+    #[test]
+    fn a_repo_scoped_caller_must_name_repos_and_cannot_name_a_hidden_one() {
+        let with_hidden = cluster_visibility_store(true);
+        let without_hidden = cluster_visibility_store(false);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+
+        for args in [
+            json!({ "no_cache": true }),
+            json!({ "cluster_id": 0, "no_cache": true }),
+        ] {
+            let error = scoped_clusters(&with_hidden, args.clone(), Some(&visible))
+                .expect_err("an unscoped clusters call must refuse a restricted caller");
+            assert!(
+                error.downcast_ref::<RepositoryScopeRefused>().is_some(),
+                "{args}: {error:#}"
+            );
+            assert!(format!("{error:#}").contains("pass repos"), "{error:#}");
+        }
+        assert!(
+            scoped_clusters(
+                &with_hidden,
+                json!({ "repos": [], "no_cache": true }),
+                Some(&visible)
+            )
+            .is_err(),
+            "an empty scope is not an unscoped call"
+        );
+
+        // A hidden repo is indistinguishable from one that was never indexed:
+        // the same typed error, byte for byte, by UID, by name and by a
+        // substring of its name.
+        for selector in ["repo:hidden", "hidden-secret", "hidden"] {
+            let args = json!({ "repos": [selector], "no_cache": true });
+            let hidden = scoped_clusters(&with_hidden, args.clone(), Some(&visible))
+                .expect_err("a hidden repo must not resolve");
+            let absent = scoped_clusters(&without_hidden, args.clone(), Some(&visible))
+                .expect_err("an absent repo must not resolve");
+            assert!(
+                hidden.chain().any(|cause| cause
+                    .downcast_ref::<nestweaver_engine::node_scope::RepoFilterUnresolved>()
+                    .is_some()),
+                "{selector}: {hidden:#}"
+            );
+            assert_eq!(format!("{hidden:#}"), format!("{absent:#}"), "{selector}");
+            assert!(
+                !format!("{hidden:#}").contains("example.test/hidden"),
+                "{hidden:#}"
+            );
+        }
+    }
+
+    /// nw-502 noninterference: indexing a hidden repo wired into alpha must not
+    /// change one byte of what an alpha/beta caller sees, store-wide counters
+    /// aside.
+    #[test]
+    fn a_hidden_repo_cannot_change_a_scoped_callers_clusters() {
+        let with_hidden = cluster_visibility_store(true);
+        let without_hidden = cluster_visibility_store(false);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+        for args in [
+            json!({ "repos": ["alpha"], "no_cache": true }),
+            json!({ "repos": ["alpha"], "resolution": 2.0, "members": 0, "no_cache": true }),
+            json!({ "repos": ["alpha", "beta"], "resolution": 1.0, "no_cache": true }),
+            json!({ "repos": ["alpha"], "cluster_id": 0, "no_cache": true }),
+        ] {
+            let a = scoped_clusters(&with_hidden, args.clone(), Some(&visible))
+                .unwrap_or_else(|error| panic!("{args}: {error:#}"));
+            let b = scoped_clusters(&without_hidden, args.clone(), Some(&visible))
+                .unwrap_or_else(|error| panic!("{args}: {error:#}"));
+            assert_eq!(
+                without_store_counters(a.clone()),
+                without_store_counters(b),
+                "{args}: the hidden repo changed a restricted response"
+            );
+            assert_eq!(leaked(&a.to_string()), None, "{a}");
+        }
+    }
+
+    /// nw-502: the excluded-edge count keeps counting edges to a VISIBLE repo
+    /// outside the scope and stops counting edges to a hidden one.
+    #[test]
+    fn a_scoped_callers_excluded_edge_count_ignores_hidden_repos() {
+        let store = cluster_visibility_store(true);
+        let args = json!({ "repos": ["alpha"], "no_cache": true });
+        let restricted = scoped_clusters(
+            &store,
+            args.clone(),
+            Some(&only(&["repo:alpha", "repo:beta"])),
+        )
+        .unwrap();
+        assert_eq!(
+            restricted["scope"]["cross_repo_edges_excluded"],
+            json!(1),
+            "only alpha -> beta: {restricted}"
+        );
+        let alpha_only =
+            scoped_clusters(&store, args.clone(), Some(&only(&["repo:alpha"]))).unwrap();
+        assert_eq!(
+            alpha_only["scope"]["cross_repo_edges_excluded"],
+            json!(0),
+            "{alpha_only}"
+        );
+        // COUNTERWEIGHT: an unrestricted caller still counts all three.
+        for visible in [None, Some(VisibleRepos::All)] {
+            let unrestricted = scoped_clusters(&store, args.clone(), visible.as_ref()).unwrap();
+            assert_eq!(
+                unrestricted["scope"]["cross_repo_edges_excluded"],
+                json!(3),
+                "{unrestricted}"
+            );
+        }
+    }
+
+    /// nw-502: a restricted caller's clusters never touch the global sidecar.
+    /// A garbage sidecar stays byte-identical (never rewritten) and does not
+    /// break the scoped answer (never read); with none present, none appears.
+    #[test]
+    fn a_scoped_callers_clusters_never_read_or_write_the_global_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nw502.lbug");
+        let store = GraphStore::open(&db_path).expect("on-disk store");
+        populate_cluster_visibility(&store, true);
+        let _guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
+        set_current_db_path(db_path.clone());
+        let sidecar = nestweaver_engine::cluster_dispatch::sidecar_path(&db_path);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+
+        let first = scoped_clusters(
+            &store,
+            json!({ "repos": ["alpha"], "no_cache": true }),
+            Some(&visible),
+        )
+        .unwrap();
+        assert_eq!(first["scope"]["id_space"], json!("repo_scoped"));
+        assert!(!sidecar.exists(), "a restricted call wrote {sidecar:?}");
+
+        std::fs::write(&sidecar, b"not a clusters sidecar").unwrap();
+        let id = first["clusters"][0]["id"].clone();
+        let paged = scoped_clusters(
+            &store,
+            json!({ "repos": ["alpha"], "cluster_id": id, "no_cache": true }),
+            Some(&visible),
+        )
+        .expect("a scoped cluster_id lookup must not read the global sidecar");
+        assert_eq!(paged["scope"]["id_space"], json!("repo_scoped"));
+        assert_eq!(paged["clusters"][0]["id"], id, "{paged}");
+        assert!(
+            scoped_clusters(
+                &store,
+                json!({ "cluster_id": id, "no_cache": true }),
+                Some(&visible)
+            )
+            .is_err(),
+            "an unscoped cluster_id lookup must refuse rather than read the sidecar"
+        );
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"not a clusters sidecar".to_vec()
+        );
+
+        // COUNTERWEIGHT: the unrestricted unscoped call still persists it.
+        std::fs::remove_file(&sidecar).unwrap();
+        scoped_clusters(&store, json!({ "no_cache": true }), None).unwrap();
+        assert!(sidecar.exists(), "the unscoped path must still write it");
     }
 
     /// A concise rendering drops the uid the redactor attributes rows by. It

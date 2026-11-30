@@ -173,7 +173,9 @@ pub struct ClusterScope {
     /// that touch the scope but were cut because the graph is induced, not
     /// filtered. An edge with BOTH endpoints outside `repos` is unrelated to
     /// this scope and is not counted; an edge with both endpoints inside is
-    /// part of the subgraph and is not "excluded".
+    /// part of the subgraph and is not "excluded". For a restricted caller
+    /// (nw-502) an edge whose outside endpoint is in a repo it cannot see is
+    /// not counted either.
     pub cross_repo_edges_excluded: usize,
     /// Always `"repo_scoped"`. Community `id`s in a scoped run are assigned
     /// by a Louvain run over a DIFFERENT graph than the global one `clusters`
@@ -239,6 +241,26 @@ pub fn compute_clusters_scoped(
     repo_selectors: &[String],
     resolution: Option<f64>,
 ) -> Result<ScopedClusteringOutput> {
+    compute_clusters_scoped_visible(store, repo_selectors, resolution, None)
+}
+
+/// [`compute_clusters_scoped`] for a caller whose repository visibility is
+/// restricted (nw-502). `None` and `Some(VisibleRepos::All)` are exactly
+/// [`compute_clusters_scoped`].
+///
+/// Under `VisibleRepos::Only`, a repo the caller cannot see is removed BEFORE
+/// anything is computed: selectors resolve against the visible repos only, so
+/// an invisible repo fails with the same typed error as one that was never
+/// indexed, and its symbols are dropped from the population, so an edge to
+/// one is skipped like any edge to an unindexed endpoint. Nothing in the
+/// result — membership, ids, cohesion, key files, modularity, the default
+/// resolution, `cross_repo_edges_excluded` — can then depend on it.
+pub fn compute_clusters_scoped_visible(
+    store: &GraphStore,
+    repo_selectors: &[String],
+    resolution: Option<f64>,
+    visible: Option<&crate::authz::VisibleRepos>,
+) -> Result<ScopedClusteringOutput> {
     if repo_selectors.is_empty() {
         return Err(anyhow::anyhow!(
             "compute_clusters_scoped requires at least one repo selector; \
@@ -248,13 +270,17 @@ pub fn compute_clusters_scoped(
 
     // No `.context()`: it would become the message a client renders and hide
     // the typed failure's class and candidates.
-    let resolved_repos = crate::node_scope::resolve_repo_filter(store, repo_selectors, None)?;
+    let resolved_repos = crate::node_scope::resolve_repo_filter(store, repo_selectors, visible)?;
 
     let (mut symbols, edges) = store
         .load_code_symbols_and_edges()
         .map_err(|e| anyhow::anyhow!(e))
         .context("failed to load graph data for scoped clustering")?;
     retain_cluster_candidates(&mut symbols);
+    // nw-502: a no-op unless visibility is restricted. Dropping an invisible
+    // repo's symbols here makes the edge loop below skip every edge that
+    // touches one, so it is never counted as a cut edge.
+    symbols.retain(|symbol| crate::authz::repo_is_visible(&symbol.repo_uid, visible));
 
     let mut scope_repos: Vec<String> = resolved_repos.iter().cloned().collect();
     scope_repos.sort();
@@ -1475,6 +1501,142 @@ mod tests {
                 "an unknown repo selector must surface as a typed \
                  RepoFilterUnresolved, got: {err:#}"
             );
+        }
+
+        /// a0-a1, a1-b0 (a visible neighbour), a0-c0 and c0-a1 (a hidden
+        /// neighbour), plus b0-b1 and c0-c1 inside their own repos.
+        fn visibility_store(with_c: bool) -> GraphStore {
+            let store = GraphStore::in_memory().unwrap();
+            let repos: &[&str] = if with_c {
+                &["repo-a", "repo-b", "repo-c"]
+            } else {
+                &["repo-a", "repo-b"]
+            };
+            for repo in repos {
+                insert_test_repo(&store, repo);
+            }
+            for (uid, repo) in [
+                ("a0", "repo-a"),
+                ("a1", "repo-a"),
+                ("b0", "repo-b"),
+                ("b1", "repo-b"),
+                ("c0", "repo-c"),
+                ("c1", "repo-c"),
+            ] {
+                if with_c || repo != "repo-c" {
+                    store
+                        .insert_symbol(&make_symbol_in_repo(uid, uid, repo))
+                        .unwrap();
+                }
+            }
+            for (src, dst) in [
+                ("a0", "a1"),
+                ("a1", "b0"),
+                ("b0", "b1"),
+                ("a0", "c0"),
+                ("c0", "a1"),
+                ("c0", "c1"),
+            ] {
+                if with_c || !(src.starts_with('c') || dst.starts_with('c')) {
+                    store.insert_edge(&make_edge(src, dst)).unwrap();
+                }
+            }
+            store
+        }
+
+        fn visible_ab() -> crate::authz::VisibleRepos {
+            crate::authz::VisibleRepos::Only(
+                ["repo-a".to_string(), "repo-b".to_string()]
+                    .into_iter()
+                    .collect(),
+            )
+        }
+
+        /// nw-502: under a restricted visible set an invisible repo resolves
+        /// exactly like a repo that was never indexed.
+        #[test]
+        fn clusters_restricted_scope_treats_an_invisible_repo_as_absent() {
+            let with_c = visibility_store(true);
+            let without_c = visibility_store(false);
+            let visible = visible_ab();
+            let selectors = ["repo-c".to_string()];
+            let hidden = compute_clusters_scoped_visible(&with_c, &selectors, None, Some(&visible))
+                .unwrap_err();
+            let absent =
+                compute_clusters_scoped_visible(&without_c, &selectors, None, Some(&visible))
+                    .unwrap_err();
+            assert!(
+                hidden.chain().any(|cause| cause
+                    .downcast_ref::<crate::node_scope::RepoFilterUnresolved>()
+                    .is_some()),
+                "{hidden:#}"
+            );
+            assert_eq!(format!("{hidden:#}"), format!("{absent:#}"));
+            // COUNTERWEIGHT: unrestricted, the same selector resolves.
+            assert!(compute_clusters_scoped_visible(&with_c, &selectors, None, None).is_ok());
+        }
+
+        /// nw-502: the excluded-edge count drops edges whose outside endpoint
+        /// is invisible, and the partition ignores the hidden repo entirely.
+        #[test]
+        fn clusters_restricted_scope_ignores_edges_to_invisible_repos() {
+            let with_c = visibility_store(true);
+            let without_c = visibility_store(false);
+            let visible = visible_ab();
+            let selectors = ["repo-a".to_string()];
+            let restricted =
+                compute_clusters_scoped_visible(&with_c, &selectors, Some(1.0), Some(&visible))
+                    .unwrap();
+            assert_eq!(restricted.scope.cross_repo_edges_excluded, 1, "a1-b0 only");
+            assert_eq!(restricted.scope.repos, vec!["repo-a".to_string()]);
+            let baseline =
+                compute_clusters_scoped_visible(&without_c, &selectors, Some(1.0), Some(&visible))
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(&restricted).unwrap(),
+                serde_json::to_value(&baseline).unwrap(),
+                "a hidden repo changed a restricted scoped result"
+            );
+            // COUNTERWEIGHT: unrestricted, all three cut edges are counted.
+            for visible in [None, Some(crate::authz::VisibleRepos::All)] {
+                let unrestricted = compute_clusters_scoped_visible(
+                    &with_c,
+                    &selectors,
+                    Some(1.0),
+                    visible.as_ref(),
+                )
+                .unwrap();
+                assert_eq!(unrestricted.scope.cross_repo_edges_excluded, 3);
+            }
+        }
+
+        /// nw-502 COUNTERWEIGHT: with no restriction the visibility-aware
+        /// entry point is exactly the existing one.
+        #[test]
+        fn clusters_scoped_without_a_restriction_is_unchanged() {
+            let store = visibility_store(true);
+            for selectors in [
+                vec!["repo-a".to_string()],
+                vec!["repo-a".to_string(), "repo-c".to_string()],
+            ] {
+                let before = serde_json::to_value(
+                    compute_clusters_scoped(&store, &selectors, Some(1.0)).unwrap(),
+                )
+                .unwrap();
+                for visible in [None, Some(crate::authz::VisibleRepos::All)] {
+                    let after = serde_json::to_value(
+                        compute_clusters_scoped_visible(
+                            &store,
+                            &selectors,
+                            Some(1.0),
+                            visible.as_ref(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(before, after, "{selectors:?}");
+                }
+            }
         }
 
         /// COUNTERWEIGHT: `compute_clusters_scoped` requires a non-empty
