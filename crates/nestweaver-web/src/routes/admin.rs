@@ -1774,11 +1774,13 @@ impl AuthRateLimiter {
 
 /// Derive the rate-limit key for an inbound `/auth` request.
 ///
-/// Prefers the direct peer address (`ConnectInfo`, unspoofable) when the server
-/// wired it; otherwise falls back to a reverse-proxy-supplied client IP
-/// (`X-Forwarded-For`/`X-Real-IP`); if neither is available the key collapses to
-/// a single global bucket, which degrades the per-IP limit to a global rate cap
-/// on `/auth` (the documented fallback when no peer-addr source exists).
+/// Prefers the direct peer address (`ConnectInfo`, unspoofable). The daemon
+/// supplies it on both the plaintext listener and the daemon-terminated TLS
+/// listener, so in server mode the key is always the direct TCP peer IP and
+/// forwarded-for headers never choose the bucket. Only when a caller mounts this
+/// router without peer info (embedders, unit tests) does it fall back to
+/// `X-Forwarded-For`/`X-Real-IP`, which a client can forge; if neither is
+/// present the key collapses to a single global bucket.
 fn auth_rate_limit_key(req: &axum::extract::Request) -> String {
     if let Some(ci) = req
         .extensions()

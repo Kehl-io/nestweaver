@@ -14121,6 +14121,18 @@ async fn accept_tls_with_timeout(
 /// loop instead.
 const MAX_INFLIGHT_HANDSHAKES: usize = 256;
 
+/// Per-connection service for the daemon-terminated MCP TLS listener.
+///
+/// Serving a router straight through hyper does not populate
+/// `ConnectInfo<SocketAddr>` the way the plaintext listener's
+/// `into_make_service_with_connect_info` does, so the device-flow `/auth` rate
+/// limiter and the unauthenticated-MCP limiter would fall back to
+/// client-supplied `X-Forwarded-For`/`X-Real-IP`. This injects the direct TCP
+/// peer, so both listeners key those limiters on the same unspoofable value.
+fn mcp_tls_connection_service(router: axum::Router, peer: std::net::SocketAddr) -> axum::Router {
+    router.layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+}
+
 /// Run one TLS handshake while holding `permit` for its whole duration, so the
 /// caller's semaphore bounds how many handshakes run concurrently (the permit
 /// is released when this future completes — on success, timeout, or error). A
@@ -17326,10 +17338,10 @@ pub async fn run_server(
 
                 tracing::info!("TLS enabled for TCP server and MCP HTTP");
                 tracing::warn!(
-                    "TLS mode: MCP HTTP rate limiter uses per-token buckets instead of per-IP \
-                     because ConnectInfo is unavailable over TLS; all clients sharing the same \
-                     bearer token share one rate-limit bucket. Terminate TLS at a trusted \
-                     reverse proxy that sets X-Forwarded-For for per-IP granularity."
+                    "TLS mode: /auth and unauthenticated MCP requests are rate limited per \
+                     direct TCP peer IP (forwarded-for headers are ignored); authenticated MCP \
+                     requests are limited per bearer token. Behind a TLS-passthrough or other \
+                     L4 proxy, all of its clients share the proxy's IP bucket."
                 );
                 eprintln!("[daemon] TLS enabled for TCP server and MCP HTTP");
                 Some((Some(tonic_tls), tls_acceptor))
@@ -17419,17 +17431,24 @@ pub async fn run_server(
                             ));
                         }
                         Some(stream) = handshake_rx.recv() => {
-                            // Serving the router directly via hyper here does not
-                            // populate `ConnectInfo<SocketAddr>`, so the nested
-                            // device-flow `/auth` rate limiter (`auth_rate_limit_key`)
-                            // can't see the direct peer IP over TLS and falls back to
-                            // the proxy-supplied `X-Forwarded-For`/`X-Real-IP` (client
-                            // spoofable) or a single global bucket. The limiter's key
-                            // map is bounded, so a spoofed-XFF flood degrades to a
-                            // global cap rather than unbounded growth — matching the
-                            // MCP limiter's documented TLS fallback below. Terminate
-                            // TLS at a trusted proxy that sets XFF for per-IP fidelity.
-                            let svc = mcp_router.clone();
+                            // Serving the router directly via hyper does not
+                            // populate `ConnectInfo<SocketAddr>`, so read the
+                            // direct peer from the TLS stream and inject it per
+                            // connection (as the plaintext listener does). The
+                            // `/auth` limiter and the unauthenticated-MCP limiter
+                            // then key on the TCP peer, never on a client-supplied
+                            // `X-Forwarded-For`/`X-Real-IP`. Without a peer we drop
+                            // the connection rather than serve it unkeyed.
+                            let peer = match stream.get_ref().0.peer_addr() {
+                                Ok(peer) => peer,
+                                Err(error) => {
+                                    tracing::debug!(
+                                        "MCP TLS connection dropped: peer address unavailable: {error}"
+                                    );
+                                    continue;
+                                }
+                            };
+                            let svc = mcp_tls_connection_service(mcp_router.clone(), peer);
                             let mut connection_shutdown = mcp_shutdown_rx.clone();
                             connections.spawn(async move {
                                 let hyper_svc =
@@ -17473,12 +17492,12 @@ pub async fn run_server(
                 while connections.join_next().await.is_some() {}
             } else {
                 // `into_make_service_with_connect_info` populates
-                // `ConnectInfo<SocketAddr>` so the MCP rate limiter can key
-                // pre-session requests (e.g. `initialize`) on the peer IP.
-                // The TLS branch above serves connections directly via hyper
-                // and cannot supply ConnectInfo, so over TLS the limiter falls
-                // back to the bearer identity — still a stable key, just
-                // coarser (residual: no per-IP granularity for TLS clients).
+                // `ConnectInfo<SocketAddr>` so the `/auth` limiter and the MCP
+                // rate limiter can key unauthenticated requests (e.g.
+                // `initialize`) on the direct peer IP. The TLS branch above
+                // serves connections directly via hyper and injects the same
+                // peer per connection (`mcp_tls_connection_service`), so both
+                // listeners key on the TCP peer.
                 axum::serve(
                     mcp_listener,
                     mcp_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -28456,6 +28475,83 @@ repos = ["alpha"]
             "permits must be released after handshakes finish"
         );
         drop(clients);
+    }
+
+    /// A stand-in `/auth` router: the real per-IP limiter middleware that
+    /// `create_device_flow_router` layers on its public routes, in front of a
+    /// trivial handler (the limiter only reads the request, never the state).
+    fn auth_limiter_router() -> axum::Router {
+        use nestweaver_web::routes::admin;
+        let limiter = std::sync::Arc::new(admin::AuthRateLimiter::new(
+            admin::AUTH_RATE_PER_MIN,
+            admin::AUTH_RATE_MAX_KEYS,
+        ));
+        let public = axum::Router::new()
+            .route("/device", axum::routing::post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let limiter = limiter.clone();
+                    admin::auth_rate_limit(limiter, req, next)
+                },
+            ));
+        axum::Router::new().nest("/auth", public)
+    }
+
+    /// POST /auth/device with a forged `X-Forwarded-For`; returns the status.
+    async fn post_auth_device_with_xff(app: &axum::Router, xff: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/auth/device")
+            .header("x-forwarded-for", xff)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn mcp_tls_service_keys_auth_rate_limit_on_peer_not_forwarded_for() {
+        let peer: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+
+        // Control: without the peer, a rotating X-Forwarded-For picks a fresh
+        // bucket every time and is never throttled.
+        let raw = auth_limiter_router();
+        for i in 0..(nestweaver_web::routes::admin::AUTH_RATE_PER_MIN + 1) {
+            let status = post_auth_device_with_xff(&raw, &format!("203.0.113.{i}")).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "control request {i}");
+        }
+
+        // With the peer injected, the forged header cannot choose the bucket.
+        let app = mcp_tls_connection_service(auth_limiter_router(), peer);
+        for i in 0..nestweaver_web::routes::admin::AUTH_RATE_PER_MIN {
+            let status = post_auth_device_with_xff(&app, &format!("203.0.113.{i}")).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "request {i}");
+        }
+        let status = post_auth_device_with_xff(&app, "198.51.100.200").await;
+        assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn mcp_tls_service_buckets_are_per_peer() {
+        let limiter_router = auth_limiter_router();
+        let first =
+            mcp_tls_connection_service(limiter_router.clone(), "127.0.0.1:5000".parse().unwrap());
+        let second = mcp_tls_connection_service(limiter_router, "127.0.0.2:5000".parse().unwrap());
+        for _ in 0..nestweaver_web::routes::admin::AUTH_RATE_PER_MIN {
+            assert_eq!(
+                post_auth_device_with_xff(&first, "203.0.113.1").await,
+                axum::http::StatusCode::OK
+            );
+        }
+        assert_eq!(
+            post_auth_device_with_xff(&first, "203.0.113.1").await,
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            post_auth_device_with_xff(&second, "203.0.113.1").await,
+            axum::http::StatusCode::OK,
+            "a different peer must not be throttled by the first peer's bucket"
+        );
     }
 
     #[tokio::test]

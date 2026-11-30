@@ -1548,10 +1548,17 @@ on the same listener. Route these three if NestWeaver is behind a reverse proxy:
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
-| `/auth/device` | POST | none (per-IP rate limited) | Start the device flow; returns a user code |
-| `/auth/token` | POST | none (per-IP rate limited) | Poll for the issued token |
+| `/auth/device` | POST | none (per-peer-IP rate limited) | Start the device flow; returns a user code |
+| `/auth/token` | POST | none (per-peer-IP rate limited) | Poll for the issued token |
 | `/auth/device/approve` | POST | admin token | Operator approves a pending device |
 | `/metrics` | GET | Prometheus metrics (served by the daemon on the MCP HTTP port `:9379`; requires a valid bearer token when `auth_token` is configured — the query token or the admin token both work, it is not admin-only; open only on unauthenticated loopback dev binds) |
+
+"Per-IP" for `/auth/device`, `/auth/token` and unauthenticated MCP requests means
+the direct TCP peer address, for both the plaintext listener and daemon-terminated
+TLS (`--tls-cert`/ACME). `X-Forwarded-For` and `X-Real-IP` are ignored, so a client
+cannot pick its own rate-limit bucket. Behind a reverse proxy, all of the proxy's
+clients share the proxy's IP bucket (60 requests/minute). Authenticated MCP
+requests are still limited per bearer token, not per IP.
 
 ```bash
 # List repos

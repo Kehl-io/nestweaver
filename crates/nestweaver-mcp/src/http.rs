@@ -908,8 +908,8 @@ pub fn router(state: Arc<McpHttpState>) -> Router {
 /// Optional peer-address extractor.
 ///
 /// `ConnectInfo<SocketAddr>` *rejects* the request when connection info is
-/// absent (the TLS listener serves connections directly via hyper without it,
-/// and `oneshot` in tests supplies none), and axum 0.8 does not implement
+/// absent (`oneshot` in tests supplies none; the daemon injects it on both the
+/// plaintext and daemon-terminated TLS listeners), and axum 0.8 does not implement
 /// `OptionalFromRequestParts` for it. This wrapper reads the `ConnectInfo`
 /// extension directly and yields `None` instead of failing, so the handler can
 /// fall back to a different rate-limit identity.
@@ -1019,9 +1019,9 @@ async fn close_mcp_session(State(state): State<Arc<McpHttpState>>, headers: Head
 async fn handle_mcp(
     State(state): State<Arc<McpHttpState>>,
     // Peer address, populated by `into_make_service_with_connect_info` on the
-    // plaintext listener; `None` over TLS (served directly via hyper) and in
-    // unit tests (`oneshot`). When absent we fall back to the bearer identity
-    // for keying.
+    // plaintext listener and injected per connection on the daemon-terminated
+    // TLS listener; `None` only in unit tests (`oneshot`) and embedders that
+    // supply none. When absent we fall back to the bearer identity for keying.
     OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     headers: HeaderMap,
     raw_request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
