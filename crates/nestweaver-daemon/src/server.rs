@@ -19291,6 +19291,7 @@ credential_method = "gh"
                 package_name: Some(package_name.to_string()),
                 dependencies: Vec::new(),
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         );
         nestweaver_engine::save_manifest_cache_for_db(&manifests, &state.store, &state.db_path)
@@ -19458,6 +19459,7 @@ credential_method = "gh"
                         package_name: Some("survivor".into()),
                         dependencies: vec![],
                         entry_files: vec!["src/main.rs".into()],
+                        ..Default::default()
                     },
                 );
             }
@@ -24837,6 +24839,7 @@ repos = ["alpha"]
                     package_name: Some("app-package".to_string()),
                     dependencies: vec!["dependency-package".to_string()],
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -24845,6 +24848,7 @@ repos = ["alpha"]
                     package_name: Some("dependency-package".to_string()),
                     dependencies: Vec::new(),
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
         ]);
@@ -24883,6 +24887,7 @@ repos = ["alpha"]
                     package_name: Some("legacy-app-package".to_string()),
                     dependencies: vec!["legacy-dependency-package".to_string()],
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -24891,6 +24896,7 @@ repos = ["alpha"]
                     package_name: Some("legacy-dependency-package".to_string()),
                     dependencies: Vec::new(),
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
         ]);

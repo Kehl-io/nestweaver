@@ -11,7 +11,7 @@ mod validation;
 
 pub(crate) const MANIFEST_ARTIFACT_KIND: &str = "repo_manifest";
 pub(crate) const MANIFEST_ARTIFACT_SCHEMA_VERSION: u32 = 2;
-pub(crate) const MANIFEST_ALGORITHM_FINGERPRINT: &str = "nestweaver-repo-manifest-v2";
+pub(crate) const MANIFEST_ALGORITHM_FINGERPRINT: &str = "nestweaver-repo-manifest-v3";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestInfo {
@@ -27,21 +27,33 @@ pub struct ManifestInfo {
     /// value is a string (the object form is a bundler replacement map, not
     /// an entry point). Each raw path is rebased onto the directory
     /// containing its own manifest and normalized to a repo-relative,
-    /// `/`-joined path (`.`/`..` resolved); an entry is dropped when it is
-    /// empty/whitespace-only, contains a `*` pattern, is absolute (`/...`),
-    /// contains `\` or a `://` scheme, ends in `/` (a directory reference),
-    /// or would escape the repo root — see
-    /// [`rebase_package_json_entry`] for the exact rules. A non-JSON manifest
-    /// format (e.g. CMake) may also contribute its own entries here. These
-    /// are entry points for the package(s) and their symbols should not be
-    /// flagged as dead code.
+    /// `/`-joined path (`.`/`..` resolved). A literal file path is rooted
+    /// as written. A target with exactly one `*` (an `exports` subpath
+    /// pattern) roots every indexed file under the manifest's own directory
+    /// that matches it, and a target ending in `/` roots the directory's
+    /// `index.*` file(s); see [`expand_package_json_entry`]. An entry is
+    /// dropped when it is empty/whitespace-only, contains more than one `*`,
+    /// is absolute (`/...`), contains `\` or a `://` scheme, or would escape
+    /// the repo root. A non-JSON manifest format (e.g. CMake) may also
+    /// contribute its own entries here. These are entry points for the
+    /// package(s) and their symbols should not be flagged as dead code.
     #[serde(default)]
     pub entry_files: Vec<String>,
+    /// Package names declared by the repo's other root manifests (for example
+    /// the `Cargo.toml` name of a repo whose `package.json` wins
+    /// `package_name`), de-duplicated and never equal to `package_name`.
+    /// `suggest-links` matches dependencies against `package_name` and these
+    /// names alike.
+    #[serde(default)]
+    pub additional_package_names: Vec<String>,
 }
 
 /// Parse the manifest file(s) found in `repo_path` and return extracted
-/// package name and dependency list. The first recognized manifest format
-/// wins for `package_name`/`dependencies`.
+/// package name and dependency list. Every recognized root manifest format
+/// contributes: the first one, in display precedence order (`package.json`,
+/// `go.mod`, `Cargo.toml`, ...), supplies `package_name`; `dependencies` is
+/// the ordered, de-duplicated union across all of them; the other manifests'
+/// names go to `additional_package_names`.
 ///
 /// `entry_files` is independent of that first-format-wins choice: every
 /// `package.json` in the repo, at any depth and including the root, is
@@ -51,19 +63,39 @@ pub struct ManifestInfo {
 /// `name` field still contributes its entries even though it cannot win the
 /// name/dependencies choice above.
 pub fn parse_manifest(reader: &dyn ContentReader) -> ManifestInfo {
-    let mut info = parse_package_json(reader)
-        .or_else(|| parse_go_mod(reader))
-        .or_else(|| parse_cargo_toml(reader))
-        .or_else(|| parse_pyproject_toml(reader))
-        .or_else(|| parse_requirements_txt(reader))
-        .or_else(|| parse_composer_json(reader))
-        .or_else(|| parse_gemfile(reader))
-        .or_else(|| parse_pubspec_yaml(reader))
-        .or_else(|| parse_package_swift(reader))
-        .or_else(|| parse_csproj(reader))
-        .or_else(|| parse_build_gradle_kts(reader))
-        .or_else(|| parse_cmake(reader))
-        .unwrap_or_default();
+    let parsed = [
+        parse_package_json(reader),
+        parse_go_mod(reader),
+        parse_cargo_toml(reader),
+        parse_pyproject_toml(reader),
+        parse_requirements_txt(reader),
+        parse_composer_json(reader),
+        parse_gemfile(reader),
+        parse_pubspec_yaml(reader),
+        parse_package_swift(reader),
+        parse_csproj(reader),
+        parse_build_gradle_kts(reader),
+        parse_cmake(reader),
+    ];
+    let mut parsed = parsed.into_iter().flatten();
+    let mut info = parsed.next().unwrap_or_default();
+    for other in parsed {
+        for dep in other.dependencies {
+            if !info.dependencies.contains(&dep) {
+                info.dependencies.push(dep);
+            }
+        }
+        match other.package_name {
+            Some(name) if info.package_name.is_none() => info.package_name = Some(name),
+            Some(name)
+                if info.package_name.as_ref() != Some(&name)
+                    && !info.additional_package_names.contains(&name) =>
+            {
+                info.additional_package_names.push(name);
+            }
+            _ => {}
+        }
+    }
 
     for entry in discover_package_json_entry_files(reader) {
         if !info.entry_files.contains(&entry) {
@@ -1495,6 +1527,7 @@ fn parse_package_json(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -1561,17 +1594,16 @@ fn collect_package_json_raw_entries(json: &serde_json::Value) -> Vec<String> {
 /// path:
 /// - empty or whitespace-only (on a nested manifest this would otherwise
 ///   rebase to the manifest's own directory, which is not a file);
-/// - contains a `*` (a subpath-pattern target, not a literal file —
-///   expanding it is out of scope);
+/// - contains a `*` (a subpath-pattern target, not a literal file — see
+///   [`expand_package_json_entry`]);
 /// - starts with `/` (an absolute filesystem path, never repo-relative —
 ///   rebasing it under the manifest's directory would be silently wrong,
 ///   not merely inert);
 /// - contains `\` or a `://` scheme (a Windows-style path or a URL; neither
 ///   is ever a repo-relative path here — Windows paths are unsupported);
-/// - ends with `/` (a directory reference, e.g. `"lib/"`; npm resolves a
-///   directory `main`/`exports` target via its own `index.js`/`package.json`
-///   lookup, which this function does not implement — filed as follow-up
-///   nw-499, not silently mis-rooted as the literal directory name);
+/// - ends with `/` (a directory reference, e.g. `"lib/"`, handled by
+///   [`expand_package_json_entry`], never mis-rooted as the literal
+///   directory name);
 /// - a leading `..` that would walk outside the repo root (nothing left to
 ///   pop).
 fn rebase_package_json_entry(manifest_dir: &Path, entry: &str) -> Option<String> {
@@ -1621,6 +1653,10 @@ fn discover_package_json_entry_files(reader: &dyn ContentReader) -> Vec<String> 
     let Ok(files) = reader.list_files() else {
         return Vec::new();
     };
+    let inventory: Vec<String> = files
+        .iter()
+        .filter_map(|p| p.to_str().map(|s| s.replace('\\', "/")))
+        .collect();
     let mut entries = Vec::new();
     for path in files {
         if path.file_name().and_then(|n| n.to_str()) != Some("package.json") {
@@ -1634,14 +1670,112 @@ fn discover_package_json_entry_files(reader: &dyn ContentReader) -> Vec<String> 
         };
         let manifest_dir = path.parent().unwrap_or(Path::new(""));
         for raw in collect_package_json_raw_entries(&json) {
-            if let Some(rebased) = rebase_package_json_entry(manifest_dir, &raw)
-                && !entries.contains(&rebased)
-            {
-                entries.push(rebased);
+            let resolved = match rebase_package_json_entry(manifest_dir, &raw) {
+                Some(rebased) => vec![rebased],
+                None => expand_package_json_entry(manifest_dir, &raw, &inventory),
+            };
+            for entry in resolved {
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
             }
         }
     }
     entries
+}
+
+/// The `index.*` files a directory target roots, in fixed order (the set
+/// `entry_points.rs` treats as barrel/index files, minus the `.mts`/`.cts`
+/// forms Node does not resolve for a directory).
+const DIRECTORY_INDEX_FILES: [&str; 6] = [
+    "index.js",
+    "index.cjs",
+    "index.mjs",
+    "index.ts",
+    "index.tsx",
+    "index.jsx",
+];
+
+/// Expand a `package.json` entry that [`rebase_package_json_entry`] cannot
+/// treat as a literal file: an `exports` subpath pattern with exactly one `*`,
+/// or a directory target ending in `/`. `inventory` is the repo's indexed,
+/// `/`-joined file listing (so `node_modules` and ignored files never match).
+///
+/// - A pattern roots every inventory file under `manifest_dir` that matches
+///   `prefix + <non-empty, may include '/'> + suffix` (sorted). A target that
+///   normalizes outside the manifest's directory matches nothing. Over-rooting
+///   (e.g. files of a nested package, or most of a package for `./*`) is the
+///   safe direction for a deletion aid.
+/// - A directory target roots the directory's `index.*` files that exist.
+///
+/// Empty, absolute, `\`/`://` targets, more than one `*`, and targets that
+/// escape the repo root yield nothing.
+fn expand_package_json_entry(
+    manifest_dir: &Path,
+    entry: &str,
+    inventory: &[String],
+) -> Vec<String> {
+    let entry = entry.trim();
+    let stars = entry.matches('*').count();
+    if entry.is_empty()
+        || stars > 1
+        || entry.starts_with('/')
+        || entry.contains('\\')
+        || entry.contains("://")
+        || (stars == 0 && !entry.ends_with('/'))
+    {
+        return Vec::new();
+    }
+    let mut segments: Vec<&str> = manifest_dir
+        .iter()
+        .filter_map(|c| c.to_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for part in entry.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                if segments.pop().is_none() {
+                    return Vec::new();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    let normalized = segments.join("/");
+    if stars == 0 {
+        let dir = if normalized.is_empty() {
+            String::new()
+        } else {
+            format!("{normalized}/")
+        };
+        return DIRECTORY_INDEX_FILES
+            .iter()
+            .map(|name| format!("{dir}{name}"))
+            .filter(|candidate| inventory.contains(candidate))
+            .collect();
+    }
+    let Some((prefix, suffix)) = normalized.split_once('*') else {
+        return Vec::new();
+    };
+    let manifest_prefix = manifest_dir
+        .iter()
+        .filter_map(|c| c.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}/"))
+        .collect::<String>();
+    let mut matches: Vec<String> = inventory
+        .iter()
+        .filter(|file| {
+            file.starts_with(&manifest_prefix)
+                && file.starts_with(prefix)
+                && file.ends_with(suffix)
+                && file.len() > prefix.len() + suffix.len()
+        })
+        .cloned()
+        .collect();
+    matches.sort();
+    matches
 }
 
 fn parse_go_mod(reader: &dyn ContentReader) -> Option<ManifestInfo> {
@@ -1666,6 +1800,7 @@ fn parse_cargo_toml(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1697,6 +1832,7 @@ fn parse_pyproject_toml(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1725,6 +1861,7 @@ fn parse_requirements_txt(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name: None,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1749,6 +1886,7 @@ fn parse_composer_json(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1780,6 +1918,7 @@ fn parse_gemfile(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name: None,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1807,6 +1946,7 @@ fn parse_pubspec_yaml(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1852,6 +1992,7 @@ fn parse_package_swift(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1902,6 +2043,7 @@ fn parse_csproj(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name: None,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1940,6 +2082,7 @@ fn parse_build_gradle_kts(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name: None,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1969,6 +2112,7 @@ fn parse_cmake(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: cmake_executable_sources(&content),
+        ..Default::default()
     })
 }
 
@@ -2176,6 +2320,7 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
                 package_name: Some("my-pkg".to_string()),
                 dependencies: vec!["dep-a".to_string()],
                 entry_files: vec![],
+                ..Default::default()
             },
         );
         save_manifest_cache(&cache, &cache_path).unwrap();
@@ -2197,6 +2342,7 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
                 package_name: Some("old-package".to_string()),
                 dependencies: Vec::new(),
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         )]);
         save_manifest_cache(&old, &cache_path).unwrap();
@@ -2208,6 +2354,7 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
                 package_name: Some("new-package".to_string()),
                 dependencies: Vec::new(),
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         )]);
         save_manifest_cache(&new, &cache_path).unwrap();
@@ -2295,6 +2442,7 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
                 package_name: Some("pkg".to_string()),
                 dependencies: vec![],
                 entry_files: vec!["index.js".to_string()],
+                ..Default::default()
             },
         )]);
         save_manifest_cache_for_db(&manifests, &store, &db_path).unwrap();
@@ -3029,22 +3177,310 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
         assert!(info.entry_files.contains(&"legacy.js".to_string()));
     }
 
+    /// Write `files` (repo-relative path, content) under `root`.
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (rel, content) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    fn entry_files_of(root: &Path) -> Vec<String> {
+        parse_manifest(&FilesystemReader::new(root)).entry_files
+    }
+
     #[test]
-    fn trailing_slash_directory_entry_is_dropped() {
+    fn directory_main_roots_index_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("package.json"),
-            r#"{"name": "x", "main": "lib/"}"#,
-        )
-        .unwrap();
-        let info = parse_manifest(&FilesystemReader::new(dir.path()));
-        assert!(
-            info.entry_files.is_empty(),
-            "a directory-main target must not become the inert literal \
-             \"lib\" — npm's directory-main resolution is unimplemented \
-             (nw-499), so it must be dropped, not mis-rooted: {:?}",
-            info.entry_files
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name": "x", "main": "lib/"}"#),
+                ("lib/index.js", ""),
+                ("lib/other.js", ""),
+            ],
         );
+        assert_eq!(entry_files_of(dir.path()), vec!["lib/index.js".to_string()]);
+    }
+
+    #[test]
+    fn directory_main_without_index_file_yields_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name": "x", "main": "lib/"}"#),
+                ("lib/other.js", ""),
+            ],
+        );
+        assert!(entry_files_of(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn directory_target_in_nested_manifest_roots_index_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "packages/a/package.json",
+                    r#"{"name": "a", "main": "./lib/"}"#,
+                ),
+                ("packages/a/lib/index.ts", ""),
+                ("packages/a/lib/index.mjs", ""),
+                ("lib/index.js", ""),
+            ],
+        );
+        assert_eq!(
+            entry_files_of(dir.path()),
+            vec![
+                "packages/a/lib/index.mjs".to_string(),
+                "packages/a/lib/index.ts".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn exports_star_pattern_roots_matching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "packages/a/package.json",
+                    r#"{"name": "a", "exports": {"./f/*": "./src/f/*.js"}}"#,
+                ),
+                ("packages/a/src/f/x.js", ""),
+                ("packages/a/src/f/deep/y.js", ""),
+                ("packages/a/src/f/z.ts", ""),
+                ("packages/a/src/other.js", ""),
+            ],
+        );
+        assert_eq!(
+            entry_files_of(dir.path()),
+            vec![
+                "packages/a/src/f/deep/y.js".to_string(),
+                "packages/a/src/f/x.js".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn exports_star_with_condition_object_and_array_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name": "x", "exports": {"./f/*": {
+                        "import": "./esm/*.mjs",
+                        "require": ["./cjs/*.cjs", "./cjs2/*.cjs"]
+                    }}}"#,
+                ),
+                ("esm/a.mjs", ""),
+                ("cjs/b.cjs", ""),
+                ("cjs2/c.cjs", ""),
+                ("esm/a.js", ""),
+            ],
+        );
+        assert_eq!(
+            entry_files_of(dir.path()),
+            vec![
+                "esm/a.mjs".to_string(),
+                "cjs/b.cjs".to_string(),
+                "cjs2/c.cjs".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn star_pattern_never_leaves_its_package() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "packages/a/package.json",
+                    r#"{"name": "a", "exports": {"./x": "../b/*.js", "./y": "../../../*.js"}}"#,
+                ),
+                ("packages/b/x.js", ""),
+                ("top.js", ""),
+            ],
+        );
+        assert!(entry_files_of(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn star_pattern_unmatched_yields_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name": "x", "exports": {"./*": "./nope/*.js"}}"#,
+                ),
+                ("src/a.js", ""),
+            ],
+        );
+        assert!(entry_files_of(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn two_stars_and_unsupported_star_targets_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name": "x", "exports": {
+                        "./a": "./*/*.js",
+                        "./b": "/abs/*.js",
+                        "./c": ".\\win\\*.js",
+                        "./d": "https://example.com/*.js"
+                    }}"#,
+                ),
+                ("a/b.js", ""),
+                ("abs/q.js", ""),
+            ],
+        );
+        assert!(entry_files_of(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn star_matches_are_deduplicated_and_deterministic() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name": "x", "main": "./src/b.js",
+                        "exports": {"./a/*": "./src/*.js", "./b/*": "./src/*.js"}}"#,
+                ),
+                ("src/b.js", ""),
+                ("src/a.js", ""),
+                ("src/c.js", ""),
+            ],
+        );
+        let first = entry_files_of(dir.path());
+        assert_eq!(
+            first,
+            vec![
+                "src/b.js".to_string(),
+                "src/a.js".to_string(),
+                "src/c.js".to_string()
+            ]
+        );
+        assert_eq!(first, entry_files_of(dir.path()));
+    }
+
+    #[test]
+    fn star_pattern_skips_node_modules_and_gitignored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name": "x", "exports": {"./*": "./*.js"}}"#,
+                ),
+                (".gitignore", "ignored.js\n"),
+                ("kept.js", ""),
+                ("ignored.js", ""),
+                ("node_modules/dep/index.js", ""),
+            ],
+        );
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        assert_eq!(entry_files_of(dir.path()), vec!["kept.js".to_string()]);
+    }
+
+    #[test]
+    fn root_with_package_json_and_cargo_toml_unions_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name": "glue", "dependencies": {"react": "1"}}"#,
+                ),
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+                ),
+            ],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name.as_deref(), Some("glue"));
+        assert_eq!(
+            info.dependencies,
+            vec!["react".to_string(), "serde".to_string()]
+        );
+        assert_eq!(info.additional_package_names, vec!["host".to_string()]);
+    }
+
+    #[test]
+    fn single_manifest_repo_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[(
+                "Cargo.toml",
+                "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+            )],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name.as_deref(), Some("host"));
+        assert_eq!(info.dependencies, vec!["serde".to_string()]);
+        assert!(info.additional_package_names.is_empty());
+    }
+
+    #[test]
+    fn unnamed_package_json_leaves_cargo_name_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"dependencies": {"react": "1"}}"#),
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+                ),
+            ],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name.as_deref(), Some("host"));
+        assert!(info.dependencies.contains(&"serde".to_string()));
+        assert!(info.additional_package_names.is_empty());
+    }
+
+    #[test]
+    fn same_name_in_two_manifests_is_not_an_additional_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name": "same"}"#),
+                ("Cargo.toml", "[package]\nname = \"same\"\n"),
+                ("pyproject.toml", "[project]\nname = \"other\"\n"),
+                ("pubspec.yaml", "name: other\n"),
+            ],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name.as_deref(), Some("same"));
+        assert_eq!(info.additional_package_names, vec!["other".to_string()]);
+    }
+
+    #[test]
+    fn old_sidecar_without_additional_names_deserializes() {
+        let info: ManifestInfo =
+            serde_json::from_str(r#"{"package_name":"a","dependencies":["b"],"entry_files":[]}"#)
+                .unwrap();
+        assert!(info.additional_package_names.is_empty());
     }
 
     #[test]

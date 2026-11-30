@@ -3464,6 +3464,7 @@ mod tests {
                 package_name: Some("my-pkg".to_string()),
                 dependencies: vec![],
                 entry_files: vec!["./src/index.ts".to_string()],
+                ..Default::default()
             },
         );
 
@@ -3496,6 +3497,7 @@ mod tests {
                 package_name: Some("my-cli".to_string()),
                 dependencies: vec![],
                 entry_files: vec!["bin/cli.js".to_string()],
+                ..Default::default()
             },
         );
 
@@ -3549,6 +3551,7 @@ mod tests {
                 package_name: Some("pkg-a".to_string()),
                 dependencies: vec![],
                 entry_files: vec!["index.js".to_string()],
+                ..Default::default()
             },
         );
 
@@ -3614,6 +3617,7 @@ mod tests {
                 package_name: Some("my-pkg".to_string()),
                 dependencies: vec![],
                 entry_files: vec!["./src/index.ts".to_string()],
+                ..Default::default()
             },
         );
 
