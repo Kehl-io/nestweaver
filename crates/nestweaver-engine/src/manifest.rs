@@ -212,6 +212,11 @@ pub struct ManifestRecoveryStatus {
     pub retry_after_seconds: Option<u64>,
     pub error: Option<ManifestUnavailable>,
     pub revision: u64,
+    /// nw-823: set by the recovery loop when the graph generation did not
+    /// move since the previous attempt, so the error is a stable condition
+    /// and its remedy must be shown. Never set by default, so a status
+    /// published without it is treated as a transient, still-retrying one.
+    pub generation_stable: bool,
 }
 
 /// Shared read-side status and wakeup only; the daemon is the sole job owner.
@@ -232,6 +237,7 @@ impl Default for ManifestRecoveryRuntime {
                 retry_after_seconds: Some(2),
                 error: None,
                 revision: 0,
+                generation_stable: false,
             }),
             wake: tokio::sync::Notify::new(),
             changed: tokio::sync::watch::channel(0).0,
@@ -253,15 +259,29 @@ impl ManifestRecoveryRuntime {
         delay: Option<u64>,
         error: Option<ManifestUnavailable>,
     ) {
+        self.publish_with(state, attempts, delay, error, false);
+    }
+    /// [`Self::publish`], also recording whether the generation was stable
+    /// across the last two recovery attempts (nw-823).
+    pub fn publish_with(
+        &self,
+        state: &'static str,
+        attempts: u32,
+        delay: Option<u64>,
+        error: Option<ManifestUnavailable>,
+        generation_stable: bool,
+    ) {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if status.state == state
             && status.attempts == attempts
             && status.retry_after_seconds == delay
             && status.error == error
+            && status.generation_stable == generation_stable
         {
             return;
         }
         status.revision = status.revision.saturating_add(1);
+        status.generation_stable = generation_stable;
         status.state = state;
         status.attempts = attempts;
         status.retry_after_seconds = delay;

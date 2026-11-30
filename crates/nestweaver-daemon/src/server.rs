@@ -2011,7 +2011,16 @@ fn disclose_manifest_recovery(
     value: &mut serde_json::Value,
     status: &nestweaver_engine::manifest::ManifestRecoveryStatus,
 ) {
-    let message = status.error.as_ref().map(|error| error.message.clone());
+    // nw-823: while recovery is still retrying a moved generation, no
+    // publisher may leak the force-reindex remedy. `blocked`, an exhausted
+    // budget and a stable generation keep the message as published.
+    let message = status.error.as_ref().map(|error| {
+        if manifest_recovery::recovery_is_actively_retrying(status) {
+            manifest_recovery::transient_recovery_message(&error.reason, &error.message)
+        } else {
+            error.message.clone()
+        }
+    });
     value["manifest_recovery"] = serde_json::json!({
         "state": status.state,
         "attempts": status.attempts,
@@ -30300,6 +30309,239 @@ unskip = ["vendor"]
         super::disclose_manifest_recovery(&mut status, &state.manifest_recovery.status());
         assert_eq!(status["manifest_recovery"]["state"], "ready");
         assert!(status.get("warnings").is_none());
+    }
+
+    /// nw-823: the raw stale-generation problem recovery used to publish.
+    fn stale_generation_problem(
+        state: &DaemonState,
+    ) -> nestweaver_engine::manifest::ManifestUnavailable {
+        nestweaver_engine::manifest::ManifestUnavailable::new(
+            nestweaver_engine::manifest::ManifestUnavailableReason::StaleGeneration,
+            state.store.graph_generation() + 2,
+            "repo_manifest stale artifact generation 10897, expected 10899; re-index with \
+             `nestweaver index --repo <path> --force`",
+        )
+    }
+
+    /// nw-823: while recovery is retrying a moved generation, `brain status`
+    /// must not tell the user to force-reindex, in the error and in the
+    /// warning text.
+    #[test]
+    fn disclose_manifest_recovery_hides_force_advice_while_retrying() {
+        for (name, delay) in [
+            ("running", None),
+            ("deferred", Some(30)),
+            ("retry_scheduled", Some(2)),
+        ] {
+            let state = test_state_with_writer();
+            state
+                .manifest_recovery
+                .publish(name, 1, delay, Some(stale_generation_problem(&state)));
+            let mut status = serde_json::json!({});
+            super::disclose_manifest_recovery(&mut status, &state.manifest_recovery.status());
+            let error = status["manifest_recovery"]["error"].as_str().unwrap();
+            assert!(error.contains("generation moved"), "{name}: {error}");
+            assert!(error.contains("recovery is retrying"), "{name}: {error}");
+            assert!(
+                error.contains("10897") && error.contains("10899"),
+                "{name}: {error}"
+            );
+            let mut texts = vec![error.to_string()];
+            if let Some(warning) = status["warnings"][0]["warning"].as_str() {
+                texts.push(warning.to_string());
+            } else {
+                assert_eq!(name, "running", "{name} must warn");
+            }
+            for text in texts {
+                assert!(!text.contains("--force"), "{name}: {text}");
+                assert!(!text.contains("re-index"), "{name}: {text}");
+            }
+        }
+    }
+
+    fn disclosed_recovery(state: &DaemonState) -> (String, Option<String>) {
+        let mut status = serde_json::json!({});
+        super::disclose_manifest_recovery(&mut status, &state.manifest_recovery.status());
+        (
+            status["manifest_recovery"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            status["warnings"][0]["warning"]
+                .as_str()
+                .map(str::to_string),
+        )
+    }
+
+    /// nw-823 COUNTERWEIGHT: every state where recovery cannot or will not
+    /// succeed by retrying keeps the real remedy, in the error and the
+    /// warning.
+    #[test]
+    fn disclose_manifest_recovery_keeps_the_remedy_when_not_retrying() {
+        let state = test_state_with_writer();
+        let remedy = "re-index with `nestweaver index --repo <path> --force`";
+        // Blocked: retries are exhausted.
+        state
+            .manifest_recovery
+            .publish("blocked", 3, None, Some(stale_generation_problem(&state)));
+        let (error, warning) = disclosed_recovery(&state);
+        assert!(error.contains(remedy), "{error}");
+        assert!(warning.unwrap().contains(remedy));
+        // Deferred with the budget spent (the cooldown before it rearms).
+        state.manifest_recovery.publish(
+            "deferred",
+            3,
+            Some(30),
+            Some(stale_generation_problem(&state)),
+        );
+        let (error, warning) = disclosed_recovery(&state);
+        assert!(error.contains(remedy), "{error}");
+        assert!(warning.unwrap().contains(remedy));
+        // Running or scheduled, but the generation did not move since the
+        // previous attempt: a stable stale artifact.
+        for (name, delay) in [("running", None), ("retry_scheduled", Some(2))] {
+            state.manifest_recovery.publish_with(
+                name,
+                2,
+                delay,
+                Some(stale_generation_problem(&state)),
+                true,
+            );
+            let (error, _) = disclosed_recovery(&state);
+            assert!(error.contains(remedy), "{name}: {error}");
+            assert!(!error.contains("generation moved"), "{name}: {error}");
+        }
+        // A non-retryable corruption keeps its whole message.
+        let corrupt = nestweaver_engine::manifest::ManifestUnavailable::new(
+            nestweaver_engine::manifest::ManifestUnavailableReason::Corrupt,
+            state.store.graph_generation(),
+            "invalid artifact envelope; re-index with `nestweaver index --repo <path> --force`",
+        );
+        state
+            .manifest_recovery
+            .publish("running", 1, None, Some(corrupt.clone()));
+        let (error, _) = disclosed_recovery(&state);
+        assert_eq!(error, corrupt.message);
+    }
+
+    /// nw-823: `publish_attempt` is the recovery loop's publisher. A moved
+    /// generation publishes the transient text, a stable one and `blocked`
+    /// publish the remedy, and no state shows neither.
+    #[test]
+    fn recovery_attempts_publish_transient_text_only_while_the_generation_moves() {
+        let remedy = "re-index with `nestweaver index --repo <path> --force`";
+        for (name, attempts, moving, transient) in [
+            ("running", 1, true, true),
+            ("running", 3, true, true),
+            ("running", 2, false, false),
+            ("retry_scheduled", 1, true, true),
+            ("retry_scheduled", 2, false, false),
+            ("blocked", 3, true, false),
+            ("blocked", 3, false, false),
+        ] {
+            let state = test_state_with_writer();
+            super::manifest_recovery::publish_attempt(
+                &state.manifest_recovery,
+                name,
+                attempts,
+                None,
+                stale_generation_problem(&state),
+                moving,
+            );
+            let (error, _) = disclosed_recovery(&state);
+            let case = format!("{name} attempt {attempts} moving={moving}: {error}");
+            assert_eq!(
+                error.contains("generation moved; recovery is retrying"),
+                transient,
+                "{case}"
+            );
+            assert_eq!(error.contains(remedy), !transient, "{case}");
+            assert!(error.contains("10897") && error.contains("10899"), "{case}");
+        }
+    }
+
+    /// nw-823: a nested reconcile/store error carrying the stale-generation
+    /// advice is sanitised while another attempt is coming and kept raw once
+    /// blocked.
+    #[test]
+    fn recovery_attempt_sanitises_nested_stale_advice_only_while_retrying() {
+        let nested = "repo_manifest stale artifact generation 4, expected 6; re-index with \
+                      `nestweaver index --repo <path> --force`";
+        for (name, attempts, expect_remedy) in [("retry_scheduled", 1, false), ("blocked", 3, true)]
+        {
+            let state = test_state_with_writer();
+            super::manifest_recovery::publish_attempt(
+                &state.manifest_recovery,
+                name,
+                attempts,
+                None,
+                nestweaver_engine::manifest::ManifestUnavailable::new(
+                    nestweaver_engine::manifest::ManifestUnavailableReason::PendingSourceChange,
+                    state.store.graph_generation(),
+                    nested,
+                ),
+                true,
+            );
+            let (error, warning) = disclosed_recovery(&state);
+            assert_eq!(error.contains("--force"), expect_remedy, "{name}: {error}");
+            assert_eq!(
+                warning.unwrap().contains("--force"),
+                expect_remedy,
+                "{name}"
+            );
+            assert!(
+                error.contains("stale artifact generation 4, expected 6"),
+                "{error}"
+            );
+        }
+    }
+
+    /// nw-823: a generation bumped between the two captures of one
+    /// reconciliation is the existing retry, and its published status shows
+    /// no remedy.
+    #[tokio::test]
+    async fn a_generation_moved_mid_derivation_is_a_retry_without_a_remedy() {
+        let state = test_state_with_writer();
+        manifest_recovery_fixture(&state);
+        nestweaver_engine::manifest::mark_manifest_reconciliation_pending(
+            &state.db_path,
+            "repository index",
+        )
+        .unwrap();
+        let before = super::manifest_recovery::capture(
+            &state,
+            super::manifest_recovery::REPO_CAPTURE_BUDGET,
+        )
+        .unwrap();
+        state.store.bump_graph_generation();
+        let guard = ConnectionGuard::write(&state).unwrap();
+        let lease = state.write_gate.lock("manifest_reconciliation").await;
+        let owned = MutationWorkerOwnership {
+            _write_lease: lease,
+            _connection_guard: guard,
+        };
+        let result = super::manifest_recovery::reconcile(&state, before);
+        drop(owned);
+        let message = format!("{:#}", result.expect_err("a moved generation must retry"));
+        assert!(
+            message
+                .contains("manifest sources changed during derivation; retrying a fresh snapshot"),
+            "{message}"
+        );
+        super::manifest_recovery::publish_attempt(
+            &state.manifest_recovery,
+            "retry_scheduled",
+            1,
+            Some(1),
+            nestweaver_engine::manifest::ManifestUnavailable::new(
+                nestweaver_engine::manifest::ManifestUnavailableReason::PendingSourceChange,
+                state.store.graph_generation(),
+                message,
+            ),
+            true,
+        );
+        let (error, warning) = disclosed_recovery(&state);
+        assert!(!error.contains("--force") && !warning.unwrap().contains("--force"));
     }
 
     /// D3 review: the per-repo budget had no pass-level cap, so the write
