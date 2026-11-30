@@ -30345,9 +30345,13 @@ unskip = ["vendor"]
             ("retry_scheduled", Some(2)),
         ] {
             let state = test_state_with_writer();
-            state
-                .manifest_recovery
-                .publish(name, 1, delay, Some(stale_generation_problem(&state)));
+            state.manifest_recovery.publish_with(
+                name,
+                1,
+                delay,
+                Some(stale_generation_problem(&state)),
+                false,
+            );
             let mut status = serde_json::json!({});
             super::disclose_manifest_recovery(&mut status, &state.manifest_recovery.status());
             let error = status["manifest_recovery"]["error"].as_str().unwrap();
@@ -30367,6 +30371,31 @@ unskip = ["vendor"]
                 assert!(!text.contains("--force"), "{name}: {text}");
                 assert!(!text.contains("re-index"), "{name}: {text}");
             }
+        }
+    }
+
+    /// nw-823: a status published through plain `publish` says nothing about
+    /// the generation, so it is a stable one and shows the remedy even with
+    /// attempts left. Only the recovery loop's own publisher claims a moving
+    /// generation.
+    #[test]
+    fn disclose_manifest_recovery_shows_the_remedy_for_a_plain_publish() {
+        let remedy = "re-index with `nestweaver index --repo <path> --force`";
+        for (name, attempts, delay) in [
+            ("running", 1, None),
+            ("retry_scheduled", 1, Some(2)),
+            ("deferred", 2, Some(30)),
+        ] {
+            let state = test_state_with_writer();
+            state.manifest_recovery.publish(
+                name,
+                attempts,
+                delay,
+                Some(stale_generation_problem(&state)),
+            );
+            let (error, _) = disclosed_recovery(&state);
+            assert!(error.contains(remedy), "{name}: {error}");
+            assert!(!error.contains("generation moved"), "{name}: {error}");
         }
     }
 
@@ -30441,14 +30470,16 @@ unskip = ["vendor"]
     #[test]
     fn recovery_attempts_publish_transient_text_only_while_the_generation_moves() {
         let remedy = "re-index with `nestweaver index --repo <path> --force`";
+        use super::manifest_recovery::GenerationTrend::{Moving, Stable, StillChanging};
         for (name, attempts, moving, transient) in [
-            ("running", 1, true, true),
-            ("running", 3, true, true),
-            ("running", 2, false, false),
-            ("retry_scheduled", 1, true, true),
-            ("retry_scheduled", 2, false, false),
-            ("blocked", 3, true, false),
-            ("blocked", 3, false, false),
+            ("running", 1, Moving, true),
+            ("running", 3, Moving, true),
+            ("running", 2, Stable, false),
+            ("retry_scheduled", 1, Moving, true),
+            ("retry_scheduled", 2, Stable, false),
+            ("blocked", 3, Moving, false),
+            ("blocked", 3, Stable, false),
+            ("blocked", 3, StillChanging, false),
         ] {
             let state = test_state_with_writer();
             super::manifest_recovery::publish_attempt(
@@ -30460,7 +30491,7 @@ unskip = ["vendor"]
                 moving,
             );
             let (error, _) = disclosed_recovery(&state);
-            let case = format!("{name} attempt {attempts} moving={moving}: {error}");
+            let case = format!("{name} attempt {attempts} {moving:?}: {error}");
             assert_eq!(
                 error.contains("generation moved; recovery is retrying"),
                 transient,
@@ -30491,7 +30522,7 @@ unskip = ["vendor"]
                     state.store.graph_generation(),
                     nested,
                 ),
-                true,
+                super::manifest_recovery::GenerationTrend::Moving,
             );
             let (error, warning) = disclosed_recovery(&state);
             assert_eq!(error.contains("--force"), expect_remedy, "{name}: {error}");
@@ -30549,7 +30580,7 @@ unskip = ["vendor"]
                 state.store.graph_generation(),
                 message,
             ),
-            true,
+            super::manifest_recovery::GenerationTrend::Moving,
         );
         let (error, warning) = disclosed_recovery(&state);
         assert!(!error.contains("--force") && !warning.unwrap().contains("--force"));

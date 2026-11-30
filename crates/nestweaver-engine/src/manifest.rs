@@ -212,10 +212,10 @@ pub struct ManifestRecoveryStatus {
     pub retry_after_seconds: Option<u64>,
     pub error: Option<ManifestUnavailable>,
     pub revision: u64,
-    /// nw-823: set by the recovery loop when the graph generation did not
-    /// move since the previous attempt, so the error is a stable condition
-    /// and its remedy must be shown. Never set by default, so a status
-    /// published without it is treated as a transient, still-retrying one.
+    /// nw-823: false only when the recovery loop says the graph generation
+    /// moved since the previous attempt, so the error is transient and no
+    /// remedy is shown. True by default, so a status published without the
+    /// flag is treated as a stable condition and keeps its remedy.
     pub generation_stable: bool,
 }
 
@@ -237,7 +237,7 @@ impl Default for ManifestRecoveryRuntime {
                 retry_after_seconds: Some(2),
                 error: None,
                 revision: 0,
-                generation_stable: false,
+                generation_stable: true,
             }),
             wake: tokio::sync::Notify::new(),
             changed: tokio::sync::watch::channel(0).0,
@@ -259,10 +259,11 @@ impl ManifestRecoveryRuntime {
         delay: Option<u64>,
         error: Option<ManifestUnavailable>,
     ) {
-        self.publish_with(state, attempts, delay, error, false);
+        self.publish_with(state, attempts, delay, error, true);
     }
     /// [`Self::publish`], also recording whether the generation was stable
-    /// across the last two recovery attempts (nw-823).
+    /// across the last two recovery attempts (nw-823). `false` is the only
+    /// value that lets the remedy be replaced by a retrying message.
     pub fn publish_with(
         &self,
         state: &'static str,
@@ -3243,6 +3244,20 @@ mod release_manifest_tests {
         assert_eq!(error.reason, ManifestUnavailableReason::StaleGeneration);
         assert_eq!(error.expected_generation, store.graph_generation());
         assert_eq!(std::fs::read(manifest_cache_path(&db)).unwrap(), before);
+    }
+
+    /// nw-823: a status published without saying anything about the generation
+    /// is a stable one, so a forgetful publisher shows the remedy rather than
+    /// a reassurance. Only an explicit `publish_with(.., false)` is transient.
+    #[test]
+    fn a_plain_publish_marks_the_generation_stable() {
+        let runtime = ManifestRecoveryRuntime::default();
+        runtime.publish("running", 1, None, None);
+        assert!(runtime.status().generation_stable);
+        runtime.publish_with("running", 1, None, None, false);
+        assert!(!runtime.status().generation_stable);
+        runtime.publish("running", 1, None, None);
+        assert!(runtime.status().generation_stable);
     }
 
     /// nw-705: a repo the rebuild refused is excused from coverage, and ONLY
