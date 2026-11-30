@@ -2431,6 +2431,350 @@ mod tests {
         );
     }
 
+    // ── nw-929: per-mode fake-upstream regression for regex_search ───────
+    //
+    // `regex_search` is FanOut, so the upstream's RoutingMode must never change
+    // how it is routed (nw-904): local first, then the upstream, rows
+    // concatenated. These tests drive the real `HybridClient::query` against
+    // two in-process gRPC servers bound to ephemeral loopback ports. Decode of
+    // a malformed envelope by the CLI lives in `decode_hybrid_regex_result`'s
+    // own test in the root crate (src/main.rs); it is deliberately not repeated
+    // here.
+
+    /// What the fake daemon answers for `RegexSearch`.
+    #[derive(Clone)]
+    enum FakeRegexReply {
+        /// A `JsonResponse.result_json` body, verbatim.
+        Body(String),
+        /// A gRPC error status.
+        Status(tonic::Code),
+    }
+
+    /// A minimal `NestWeaverDaemon` endpoint. It answers `HealthCheck` (the
+    /// upstream cold-connect probe) and `RegexSearch`; every other RPC is
+    /// `unimplemented`, so a test that routes anywhere else fails loudly.
+    #[derive(Clone)]
+    struct FakeRegexDaemon {
+        reply: FakeRegexReply,
+        regex_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tonic::server::NamedService for FakeRegexDaemon {
+        const NAME: &'static str = "nestweaver.daemon.v1.NestWeaverDaemon";
+    }
+
+    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for FakeRegexDaemon {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+        >;
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn call(
+            &mut self,
+            request: tonic::codegen::http::Request<tonic::body::Body>,
+        ) -> Self::Future {
+            let fake = self.clone();
+            Box::pin(async move {
+                #[derive(Clone)]
+                struct Health;
+                impl tonic::server::UnaryService<nestweaver_proto::HealthCheckRequest> for Health {
+                    type Response = nestweaver_proto::HealthCheckResponse;
+                    type Future =
+                        std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+                    fn call(
+                        &mut self,
+                        _: tonic::Request<nestweaver_proto::HealthCheckRequest>,
+                    ) -> Self::Future {
+                        std::future::ready(Ok(tonic::Response::new(
+                            nestweaver_proto::HealthCheckResponse::default(),
+                        )))
+                    }
+                }
+                #[derive(Clone)]
+                struct Regex(FakeRegexDaemon);
+                impl tonic::server::UnaryService<nestweaver_proto::JsonRequest> for Regex {
+                    type Response = nestweaver_proto::JsonResponse;
+                    type Future =
+                        std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+                    fn call(
+                        &mut self,
+                        _: tonic::Request<nestweaver_proto::JsonRequest>,
+                    ) -> Self::Future {
+                        self.0
+                            .regex_calls
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::future::ready(match &self.0.reply {
+                            FakeRegexReply::Body(body) => {
+                                Ok(tonic::Response::new(nestweaver_proto::JsonResponse {
+                                    result_json: body.clone(),
+                                }))
+                            }
+                            FakeRegexReply::Status(code) => {
+                                Err(tonic::Status::new(*code, "fake upstream failure"))
+                            }
+                        })
+                    }
+                }
+                let path = request.uri().path().to_owned();
+                Ok(if path.ends_with("/HealthCheck") {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(Health, request)
+                        .await
+                } else if path.ends_with("/RegexSearch") {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(Regex(fake), request)
+                        .await
+                } else {
+                    tonic::Status::unimplemented(format!("fake daemon: {path}")).into_http()
+                })
+            })
+        }
+    }
+
+    /// Serve a fake daemon on an ephemeral loopback port. Returns its address,
+    /// its `RegexSearch` call counter, and the server task (abort it at the end).
+    async fn spawn_fake_regex_daemon(
+        reply: FakeRegexReply,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let regex_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake = FakeRegexDaemon {
+            reply,
+            regex_calls: regex_calls.clone(),
+        };
+        let task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(fake)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+        (addr, regex_calls, task)
+    }
+
+    fn fake_regex_row(path: &str) -> Value {
+        json!({"node_uid": format!("uid:{path}"), "path": path, "snippet": "needle"})
+    }
+
+    fn local_regex_body() -> Value {
+        json!({
+            "results": [fake_regex_row("local/a.rs"), fake_regex_row("local/b.rs")],
+            "truncated": false, "scanned_fallback": false, "stale_index": true,
+            "ready_scopes": 4, "dirty_scopes": 1, "error_scopes": 0,
+            "posting_hits": 7, "hydrated_candidates": 3, "scanned_candidates": 2,
+            "timings": {"planning_ms": 1, "hydration_ms": 2, "verification_ms": 3, "total_ms": 6}
+        })
+    }
+
+    fn server_regex_body() -> Value {
+        json!({
+            "results": [fake_regex_row("server/c.rs")],
+            "truncated": true, "truncation_reason": "deadline",
+            "scanned_fallback": true, "stale_index": false,
+            "ready_scopes": 3, "dirty_scopes": 2, "error_scopes": 0,
+            "posting_hits": 5, "hydrated_candidates": 1, "scanned_candidates": 4,
+            "timings": {"planning_ms": 10, "hydration_ms": 20, "verification_ms": 30, "total_ms": 60}
+        })
+    }
+
+    /// A hybrid client over a fake local daemon and one fake upstream in `mode`.
+    /// Returns the client, both `RegexSearch` counters and both server tasks.
+    async fn fake_regex_hybrid(
+        mode: RoutingMode,
+        local_reply: FakeRegexReply,
+        upstream_reply: FakeRegexReply,
+    ) -> (
+        HybridClient,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
+        let (local_addr, local_calls, local_task) = spawn_fake_regex_daemon(local_reply).await;
+        let (upstream_addr, upstream_calls, upstream_task) =
+            spawn_fake_regex_daemon(upstream_reply).await;
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{local_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let upstream = UpstreamHandle::from_config(&crate::discovery::UpstreamConfig {
+            name: Some("fake-upstream".to_string()),
+            url: format!("http://{upstream_addr}"),
+            token: None,
+            repos: vec![],
+            mode,
+            timeout: "2s".to_string(),
+            ca_cert: None,
+            fallback_timeout: None,
+            vault_mappings: Default::default(),
+        })
+        .unwrap();
+        let client = HybridClient::from_parts(DaemonClient::from_channel(channel), vec![upstream]);
+        (
+            client,
+            local_calls,
+            upstream_calls,
+            [local_task, upstream_task],
+        )
+    }
+
+    fn calls(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn regex_fanout_composes_local_and_server_under_every_mode() {
+        for mode in [
+            RoutingMode::Fallback,
+            RoutingMode::Merge,
+            RoutingMode::Primary,
+        ] {
+            let (mut client, local_calls, server_calls, tasks) = fake_regex_hybrid(
+                mode,
+                FakeRegexReply::Body(local_regex_body().to_string()),
+                FakeRegexReply::Body(server_regex_body().to_string()),
+            )
+            .await;
+            let result = client
+                .query("regex_search", &json!({"pattern": "needle"}))
+                .await
+                .unwrap_or_else(|e| panic!("{mode:?}: {e:#}"));
+
+            // FanOut: exactly one RegexSearch to each side, whatever the mode.
+            assert_eq!(calls(&local_calls), 1, "{mode:?}: local calls");
+            assert_eq!(calls(&server_calls), 1, "{mode:?}: server calls");
+
+            // Rows are concatenated, local first, nothing dropped.
+            let paths: Vec<&str> = result["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{mode:?}: results not an array: {result}"))
+                .iter()
+                .map(|row| row["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                paths,
+                ["local/a.rs", "local/b.rs", "server/c.rs"],
+                "{mode:?}"
+            );
+
+            // Planner counts are summed across tiers.
+            for (key, want) in [
+                ("ready_scopes", 7),
+                ("dirty_scopes", 3),
+                ("error_scopes", 0),
+                ("posting_hits", 12),
+                ("hydrated_candidates", 4),
+                ("scanned_candidates", 6),
+            ] {
+                assert_eq!(result[key], want, "{mode:?}: {key}");
+            }
+            assert_eq!(result["timings"]["total_ms"], 66, "{mode:?}");
+
+            // Completeness flags are OR-ed: either tier sets them.
+            assert_eq!(result["truncated"], true, "{mode:?}");
+            assert_eq!(result["stale_index"], true, "{mode:?}");
+            assert_eq!(result["scanned_fallback"], true, "{mode:?}");
+            assert_eq!(result["truncation_reason"], "deadline", "{mode:?}");
+
+            // Each tier's own work stays visible.
+            let tiers = &result["planner_work"]["tiers"];
+            assert_eq!(tiers["local"]["ready_scopes"], 4, "{mode:?}");
+            assert_eq!(tiers["local"]["truncated"], false, "{mode:?}");
+            assert_eq!(tiers["server"]["ready_scopes"], 3, "{mode:?}");
+            assert_eq!(tiers["server"]["truncated"], true, "{mode:?}");
+
+            // Provenance names both sides; the upstream stayed in rotation.
+            assert_eq!(
+                result["_meta"]["sources"],
+                json!(["local", "server"]),
+                "{mode:?}"
+            );
+            assert_eq!(
+                result["_meta"]["upstream_attempts"][0]["outcome"], "success",
+                "{mode:?}"
+            );
+            assert_eq!(
+                result["_meta"]["upstream_attempts"][0]["ejected"], false,
+                "{mode:?}"
+            );
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regex_fanout_malformed_upstream_body_keeps_local_rows_not_empty() {
+        for (label, body) in [
+            ("not json", "not json"),
+            ("results is a string", r#"{"results": "oops"}"#),
+        ] {
+            let (mut client, _local_calls, server_calls, tasks) = fake_regex_hybrid(
+                RoutingMode::Merge,
+                FakeRegexReply::Body(local_regex_body().to_string()),
+                FakeRegexReply::Body(body.to_string()),
+            )
+            .await;
+            let result = client
+                .query("regex_search", &json!({"pattern": "needle"}))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: query must degrade, not fail: {e:#}"));
+            assert_eq!(calls(&server_calls), 1, "{label}: upstream was asked");
+
+            // Never empty, never server-only: the local rows and stats survive.
+            let paths: Vec<&str> = result["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label}: results not an array: {result}"))
+                .iter()
+                .map(|row| row["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(paths, ["local/a.rs", "local/b.rs"], "{label}");
+            assert_eq!(result["ready_scopes"], 4, "{label}");
+            assert_eq!(result["posting_hits"], 7, "{label}");
+            assert_eq!(result["truncated"], false, "{label}");
+            assert_eq!(result["stale_index"], true, "{label}");
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regex_fanout_upstream_grpc_error_degrades_to_local() {
+        let (mut client, local_calls, server_calls, tasks) = fake_regex_hybrid(
+            RoutingMode::Primary,
+            FakeRegexReply::Body(local_regex_body().to_string()),
+            FakeRegexReply::Status(tonic::Code::Internal),
+        )
+        .await;
+        let result = client
+            .query("regex_search", &json!({"pattern": "needle"}))
+            .await
+            .expect("an upstream error must degrade to the local result");
+        assert_eq!(calls(&local_calls), 1);
+        assert_eq!(calls(&server_calls), 1);
+        assert_eq!(result["results"].as_array().map(Vec::len), Some(2));
+        assert_eq!(result["ready_scopes"], 4);
+        assert_eq!(result["_meta"]["sources"], json!(["local"]));
+        // A live server that rejects the query is Rejected, not ejected.
+        let attempt = &result["_meta"]["upstream_attempts"][0];
+        assert_eq!(attempt["outcome"], "rejected");
+        assert_eq!(attempt["ejected"], false);
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     #[test]
     fn mode_override_still_promotes_overridable_tools() {
         assert_eq!(

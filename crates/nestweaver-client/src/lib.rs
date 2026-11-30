@@ -1587,6 +1587,14 @@ impl DaemonClient {
         })
     }
 
+    /// Wrap an already-built channel. Test seam for in-process fake daemons.
+    #[cfg(test)]
+    pub(crate) fn from_channel(channel: Channel) -> Self {
+        Self {
+            inner: NestWeaverDaemonClient::new(channel),
+        }
+    }
+
     /// Returns a mutable reference to the underlying gRPC client.
     pub fn inner_mut(&mut self) -> &mut NestWeaverDaemonClient<Channel> {
         &mut self.inner
