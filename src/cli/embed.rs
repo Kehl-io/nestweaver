@@ -108,6 +108,41 @@ pub(crate) fn render_daemon_embed_outcome(
     (lines, exit)
 }
 
+/// Render the outcome of an embed request that may have asked for an identity
+/// repair. A repair request answered with the no-op shape prints the
+/// "nothing was repaired" line; every other outcome renders as before.
+pub(crate) fn render_embed_request_outcome(
+    resp: &nestweaver_proto::EmbedResponse,
+    repair_identity: bool,
+    elapsed: std::time::Duration,
+    stats: bool,
+) -> (Vec<String>, i32) {
+    if repair_identity && is_identity_repair_noop(resp) {
+        return (
+            vec!["The embedding identity is readable; nothing was repaired.".to_string()],
+            EXIT_SUCCESS,
+        );
+    }
+    render_daemon_embed_outcome(resp, elapsed, stats)
+}
+
+/// nw-488: a daemon answers `--repair-identity` on a readable identity with an
+/// all-zero response that does not claim a repair. A daemon that did repair
+/// always sets `identity_repaired`, and a normal pass over a non-empty scope
+/// carries counters, so this shape is unambiguous for a repair request.
+fn is_identity_repair_noop(resp: &nestweaver_proto::EmbedResponse) -> bool {
+    !resp.identity_repaired
+        && !resp.restart_required
+        && resp.discarded_embeddings == 0
+        && resp.succeeded == 0
+        && resp.failed == 0
+        && resp.rejected == 0
+        && resp.scoped == 0
+        && resp.eligible == 0
+        && resp.skipped == 0
+        && !resp.model_seeded
+}
+
 // Missing/legacy status is not evidence that an existing semantic corpus is usable.
 // Only an actually empty scope may skip the runtime regardless of its state.
 fn embedding_plan_can_skip_runtime(
@@ -318,13 +353,17 @@ where
                 }) {
                     Ok(resp) => {
                         let elapsed = t0.elapsed();
-                        if repair_identity && !resp.identity_repaired {
+                        if repair_identity
+                            && !resp.identity_repaired
+                            && !is_identity_repair_noop(&resp)
+                        {
                             anyhow::bail!(
                                 "daemon returned without confirming embedding identity repair; \
                                  restart it and retry --repair-identity"
                             );
                         }
-                        let (lines, exit_code) = render_daemon_embed_outcome(&resp, elapsed, stats);
+                        let (lines, exit_code) =
+                            render_embed_request_outcome(&resp, repair_identity, elapsed, stats);
                         for line in lines {
                             eprintln!("{line}");
                         }

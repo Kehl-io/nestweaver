@@ -35036,6 +35036,27 @@ mod render_daemon_embed_outcome_tests {
         );
     }
 
+    /// nw-488: a repair request answered with the all-zero, not-repaired shape
+    /// means the identity was readable. A plain embed over an empty scope has
+    /// the same shape and must keep printing its normal summary.
+    #[test]
+    fn identity_repair_noop_says_nothing_was_repaired() {
+        let resp = nestweaver_proto::EmbedResponse::default();
+        let (lines, exit) =
+            render_embed_request_outcome(&resp, true, std::time::Duration::from_secs(1), false);
+        assert_eq!(exit, EXIT_SUCCESS);
+        assert_eq!(
+            lines,
+            vec!["The embedding identity is readable; nothing was repaired.".to_string()]
+        );
+        let (plain, _) =
+            render_embed_request_outcome(&resp, false, std::time::Duration::from_secs(1), false);
+        assert!(
+            plain.iter().any(|line| line.starts_with("Done:")),
+            "{plain:?}"
+        );
+    }
+
     #[test]
     fn stats_mode_prints_the_stats_line_instead_of_done() {
         let resp = response(4, 1);
