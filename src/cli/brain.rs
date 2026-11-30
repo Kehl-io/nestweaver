@@ -160,6 +160,7 @@ pub(crate) fn run_brain(
             db,
             config,
             ignore,
+            json,
         } => {
             if let Some(code) = refuse_invalid_source_name(name.as_deref()) {
                 return Ok((code, None));
@@ -241,7 +242,9 @@ pub(crate) fn run_brain(
                 // files skipped with no way to learn why, because the daemon
                 // serves this by default.
                 let mut skipped_files: Vec<nestweaver_proto::IndexSkipDetail> = Vec::new();
-                rt.block_on(async {
+                // nw-972: the Done event, for `--json` (same capture as `brain refresh`).
+                let mut terminal: Option<nestweaver_proto::IndexProgress> = None;
+                let done_message = rt.block_on(async {
                     let stream = client.inner_mut().index_vault(req).await?.into_inner();
                     consume_cli_index_progress(stream, |progress| {
                         let phase_name = match progress.phase {
@@ -261,9 +264,28 @@ pub(crate) fn run_brain(
                         if !progress.skipped_files.is_empty() {
                             skipped_files = progress.skipped_files.clone();
                         }
+                        if progress.phase == nestweaver_proto::Phase::Done as i32 {
+                            terminal = Some(progress.clone());
+                        }
                     })
                     .await
                 })?;
+                if json {
+                    // An older daemon may send no skip rows on its Done event;
+                    // fall back to the rows seen on any event, and to the
+                    // stream's own terminal message.
+                    let (message, skipped, unparsed) =
+                        add_json_rows_from_daemon(terminal.as_ref(), &skipped_files, &done_message);
+                    return finish_vault_refresh(
+                        true,
+                        false,
+                        &vault_name,
+                        false,
+                        &message,
+                        &skipped,
+                        &unparsed,
+                    );
+                }
                 if !skipped_files.is_empty() {
                     out.status(&format!("Skipped {} file(s):", skipped_files.len()));
                     for file in &skipped_files {
@@ -319,7 +341,10 @@ pub(crate) fn run_brain(
 
             let notes_count = result.notes_count;
 
-            if result.notes_count == 0 {
+            if json {
+                // Stdout carries only the JSON document; the human sentences
+                // are in its `message`.
+            } else if result.notes_count == 0 {
                 // The Vault node was created, but no markdown files were
                 // found. Tell the user clearly rather than print a row of
                 // zeros that looks like an indexing bug.
@@ -393,6 +418,25 @@ pub(crate) fn run_brain(
             }
 
             let stats = format!("{} notes in {}", notes_count, format_elapsed(t0.elapsed()));
+            if json {
+                finish_vault_refresh(
+                    true,
+                    false,
+                    &result.vault_name,
+                    false,
+                    &nestweaver_engine::index_md::format_markdown_refresh_summary(&full_refresh),
+                    &result
+                        .skipped
+                        .iter()
+                        .map(RefreshSkipRow::from_engine)
+                        .collect::<Vec<_>>(),
+                    &result
+                        .frontmatter_unparsed
+                        .iter()
+                        .map(RefreshSkipRow::from_engine)
+                        .collect::<Vec<_>>(),
+                )?;
+            }
             Ok((EXIT_SUCCESS, Some(stats)))
         }
 
@@ -1782,6 +1826,7 @@ pub(crate) fn run_brain(
             instance,
             db,
             config,
+            json,
         } => {
             // The SAME two helpers `brain add` and `brain refresh` use, so all
             // three resolve a pinned config identically. Hand-rolling
@@ -1893,11 +1938,19 @@ pub(crate) fn run_brain(
                     }
                 }
                 if uids_to_remove.is_empty() {
-                    eprintln!(
+                    let message = format!(
                         "Error: no vault with instance '{instance_id}' found at {canon_str}.\n  \
                          Run `nestweaver brain status` to see registered vaults and their instance ids,\n  \
                          then re-run with the correct --instance (or omit --instance to clean up every row at this path)."
                     );
+                    eprintln!("{message}");
+                    if json {
+                        print_brain_json(&brain_remove_not_found_payload(
+                            &canon_str,
+                            Some(instance_id),
+                            &message,
+                        ))?;
+                    }
                     return Ok((EXIT_NOT_FOUND, None));
                 }
             } else {
@@ -1928,13 +1981,35 @@ pub(crate) fn run_brain(
                     }
                 };
                 if forgotten > 0 {
-                    println!(
-                        "No vault in the graph at {canon_str}; forgot {forgotten} registration(s) \
-                         it had lost."
-                    );
+                    if json {
+                        print_brain_json(&brain_remove_payload(&BrainRemoveOutcome {
+                            status: "registration_forgotten",
+                            vault: &path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("vault")
+                                .to_string(),
+                            path: &canon_str,
+                            rows_cleaned: 0,
+                            notes_dropped: 0,
+                            reconciliation_failures: &[],
+                            forgotten_registrations: forgotten,
+                        }))?;
+                    } else {
+                        println!(
+                            "No vault in the graph at {canon_str}; forgot {forgotten} registration(s) \
+                             it had lost."
+                        );
+                    }
                     return Ok((EXIT_SUCCESS, None));
                 }
-                println!("No vault found at {canon_str}; 0 row(s) cleaned.");
+                if json {
+                    let message = format!("No vault found at {canon_str}; 0 row(s) cleaned.");
+                    eprintln!("{message}");
+                    print_brain_json(&brain_remove_not_found_payload(&canon_str, None, &message))?;
+                } else {
+                    println!("No vault found at {canon_str}; 0 row(s) cleaned.");
+                }
                 return Ok((EXIT_NOT_FOUND, None));
             }
 
@@ -1998,7 +2073,26 @@ pub(crate) fn run_brain(
             // the misses a stale index after an ADD causes. It was already
             // handled one layer down, and I did not check before adding a
             // second writer.
-            if reconciliation_failures.is_empty() {
+            if json {
+                print_brain_json(&brain_remove_payload(&BrainRemoveOutcome {
+                    status: "removed",
+                    vault: &vault_name,
+                    path: &canon_str,
+                    rows_cleaned,
+                    notes_dropped: total_dropped,
+                    reconciliation_failures: &reconciliation_failures,
+                    forgotten_registrations: 0,
+                }))?;
+                if !reconciliation_failures.is_empty() {
+                    eprintln!(
+                        "WARNING: {} post-commit step(s) failed, so `brain search` may keep \
+                         returning notes from this vault. Run `nestweaver brain reindex-search` \
+                         to clear them:\n  {}",
+                        reconciliation_failures.len(),
+                        reconciliation_failures.join("\n  ")
+                    );
+                }
+            } else if reconciliation_failures.is_empty() {
                 println!(
                     "Removed vault '{vault_name}' ({total_dropped} note(s) dropped, \
                      {rows_cleaned} row(s) cleaned). Search index rebuilt."
@@ -2017,7 +2111,7 @@ pub(crate) fn run_brain(
             Ok((EXIT_SUCCESS, None))
         }
 
-        BrainCommands::ReindexSearch { db } => {
+        BrainCommands::ReindexSearch { db, json } => {
             let base_db = db.unwrap_or_else(default_db_path);
             let db_path = selected_db_path(&base_db)?;
             require_openable_db(&db_path)?;
@@ -2039,11 +2133,19 @@ pub(crate) fn run_brain(
                                 match rpc {
                                     Ok(resp) => {
                                         let sidecar = tantivy_sidecar_path_for(&db_path);
-                                        println!(
-                                            "Tantivy reindex complete: {} document(s) at {} (via daemon)",
-                                            resp.document_count,
-                                            sidecar.display()
-                                        );
+                                        if json {
+                                            print_brain_json(&brain_reindex_search_payload(
+                                                resp.document_count as u64,
+                                                &sidecar,
+                                                "daemon",
+                                            ))?;
+                                        } else {
+                                            println!(
+                                                "Tantivy reindex complete: {} document(s) at {} (via daemon)",
+                                                resp.document_count,
+                                                sidecar.display()
+                                            );
+                                        }
                                         return Ok((EXIT_SUCCESS, None));
                                     }
                                     Err(status) => {
@@ -2108,10 +2210,18 @@ pub(crate) fn run_brain(
             let count = idx
                 .reindex_from_store(&store)
                 .with_context(|| "reindex Tantivy from store")?;
-            println!(
-                "Tantivy reindex complete: {count} document(s) at {}",
-                sidecar.display()
-            );
+            if json {
+                print_brain_json(&brain_reindex_search_payload(
+                    count as u64,
+                    &sidecar,
+                    "direct",
+                ))?;
+            } else {
+                println!(
+                    "Tantivy reindex complete: {count} document(s) at {}",
+                    sidecar.display()
+                );
+            }
             Ok((EXIT_SUCCESS, None))
         }
 
@@ -4793,5 +4903,294 @@ mod timestamp_provenance_tests {
             ),
             "unavailable"
         );
+    }
+}
+
+// ── nw-972: `--json` documents for brain add / remove / reindex-search and
+// detect-implicit-projects ───────────────────────────────────────────────────
+
+/// Print one JSON document on stdout, pretty-printed like the sibling
+/// `brain list --json` / `brain refresh --json` output.
+fn print_brain_json(value: &serde_json::Value) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+/// The rows and message for a daemon-routed `brain add --json`: the Done event
+/// when the daemon sent one with rows, else the rows seen on any event and the
+/// stream's own terminal message (an older daemon).
+fn add_json_rows_from_daemon(
+    terminal: Option<&nestweaver_proto::IndexProgress>,
+    seen_skipped: &[nestweaver_proto::IndexSkipDetail],
+    done_message: &str,
+) -> (String, Vec<RefreshSkipRow>, Vec<RefreshSkipRow>) {
+    let skipped_wire = match terminal {
+        Some(done) if !done.skipped_files.is_empty() => &done.skipped_files[..],
+        _ => seen_skipped,
+    };
+    let message = terminal.map_or(done_message, |done| done.message.as_str());
+    (
+        message.to_string(),
+        skipped_wire.iter().map(RefreshSkipRow::from_wire).collect(),
+        terminal
+            .map(|done| {
+                done.frontmatter_unparsed
+                    .iter()
+                    .map(RefreshSkipRow::from_wire)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// What a finished `brain remove` did, for [`brain_remove_payload`].
+struct BrainRemoveOutcome<'a> {
+    /// `removed` or `registration_forgotten`.
+    status: &'a str,
+    vault: &'a str,
+    path: &'a str,
+    rows_cleaned: usize,
+    notes_dropped: usize,
+    reconciliation_failures: &'a [String],
+    forgotten_registrations: usize,
+}
+
+fn brain_remove_payload(outcome: &BrainRemoveOutcome<'_>) -> serde_json::Value {
+    serde_json::json!({
+        "status": outcome.status,
+        "vault": outcome.vault,
+        "path": outcome.path,
+        "rows_cleaned": outcome.rows_cleaned,
+        "notes_dropped": outcome.notes_dropped,
+        "search_index_rebuilt": outcome.reconciliation_failures.is_empty(),
+        "reconciliation_failures": outcome.reconciliation_failures,
+        "forgotten_registrations": outcome.forgotten_registrations,
+    })
+}
+
+/// The not-found envelope, shaped like `brain context`'s
+/// ([`brain_context_not_found_payload`]): `error`, `status`, `message`.
+fn brain_remove_not_found_payload(
+    path: &str,
+    instance: Option<&str>,
+    message: &str,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "error": "not found",
+        "status": "not_found",
+        "path": path,
+        "message": message,
+    });
+    if let Some(instance) = instance {
+        payload["instance"] = instance.into();
+    }
+    payload
+}
+
+fn brain_reindex_search_payload(
+    document_count: u64,
+    sidecar: &std::path::Path,
+    route: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "document_count": document_count,
+        "sidecar": sidecar.display().to_string(),
+        "route": route,
+    })
+}
+
+/// The `publication` object the daemon's `detect_implicit_projects` returns,
+/// for the direct route so both routes print one shape.
+fn implicit_project_publication_json(
+    publication: &nestweaver_engine::manifest::GraphMutationPublicationOutcome,
+) -> serde_json::Value {
+    use nestweaver_engine::manifest::GraphMutationPublicationDisposition as Disposition;
+    let disposition = match publication.disposition {
+        Disposition::ConfirmedNoChange => "confirmed_no_change",
+        Disposition::CommittedComplete => "committed_complete",
+        Disposition::CommittedDegraded => "committed_degraded",
+    };
+    serde_json::json!({
+        "disposition": disposition,
+        "generation_before": publication.generation_before,
+        "generation_after": publication.generation_after,
+        "warnings": publication.warnings.iter().map(|warning| {
+            serde_json::json!({"stage": warning.stage, "message": warning.message})
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// `detect-implicit-projects --json` from the direct route's engine result.
+/// The skip lists are a dry-run disclosure; an apply prints them empty so both
+/// modes and both routes share one shape.
+pub(crate) fn detect_implicit_projects_json_document(
+    detected: &nestweaver_engine::project::ImplicitProjectDetectionResult,
+    dry_run: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let (missing, symlinks) = if dry_run {
+        (
+            serde_json::to_value(&detected.skipped_missing_entry)?,
+            serde_json::to_value(&detected.skipped_symlink)?,
+        )
+    } else {
+        (serde_json::json!([]), serde_json::json!([]))
+    };
+    Ok(serde_json::json!({
+        "dry_run": dry_run,
+        "projects": detected.projects,
+        "skipped_missing_entry": missing,
+        "skipped_symlink": symlinks,
+        "publication": implicit_project_publication_json(&detected.publication),
+    }))
+}
+
+/// `detect-implicit-projects --json` from the daemon's payload. A pre-publication
+/// daemon answers a bare array of slugs; it becomes the same object with a
+/// `null` publication.
+pub(crate) fn detect_implicit_projects_json_from_daemon(
+    payload: &serde_json::Value,
+    dry_run: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let projects = if payload.is_array() {
+        payload.clone()
+    } else {
+        payload["projects"].clone()
+    };
+    let projects: Vec<String> = serde_json::from_value(projects)
+        .context("decode detected implicit projects from the daemon")?;
+    let list = |key: &str| {
+        payload
+            .get(key)
+            .filter(|value| value.is_array())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]))
+    };
+    Ok(serde_json::json!({
+        "dry_run": dry_run,
+        "projects": projects,
+        "skipped_missing_entry": list("skipped_missing_entry"),
+        "skipped_symlink": list("skipped_symlink"),
+        "publication": payload.get("publication").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+}
+
+/// Print the `detect-implicit-projects` document and pick the exit code: a
+/// degraded publication stays `EXIT_ERROR`, with its warnings on stderr, as in
+/// the text mode.
+pub(crate) fn finish_detect_implicit_projects_json(
+    document: &serde_json::Value,
+) -> anyhow::Result<(i32, Option<String>)> {
+    print_brain_json(document)?;
+    let publication = &document["publication"];
+    if let Some(warnings) = publication["warnings"].as_array() {
+        for warning in warnings {
+            eprintln!(
+                "Warning: graph mutation committed, but publication stage '{}' is degraded: {}",
+                warning["stage"].as_str().unwrap_or("unknown"),
+                warning["message"].as_str().unwrap_or("unknown failure")
+            );
+        }
+    }
+    let degraded = publication["disposition"].as_str() == Some("committed_degraded");
+    Ok((if degraded { EXIT_ERROR } else { EXIT_SUCCESS }, None))
+}
+
+#[cfg(test)]
+mod brain_json_document_tests {
+    use super::*;
+
+    #[test]
+    fn remove_payload_reports_search_index_state_from_the_failures() {
+        let ok = brain_remove_payload(&BrainRemoveOutcome {
+            status: "removed",
+            vault: "v",
+            path: "/p",
+            rows_cleaned: 1,
+            notes_dropped: 3,
+            reconciliation_failures: &[],
+            forgotten_registrations: 0,
+        });
+        assert_eq!(ok["search_index_rebuilt"], true);
+        assert_eq!(ok["notes_dropped"], 3);
+        let failures = ["tantivy: locked".to_string()];
+        let degraded = brain_remove_payload(&BrainRemoveOutcome {
+            status: "removed",
+            vault: "v",
+            path: "/p",
+            rows_cleaned: 1,
+            notes_dropped: 3,
+            reconciliation_failures: &failures,
+            forgotten_registrations: 0,
+        });
+        assert_eq!(degraded["search_index_rebuilt"], false);
+        assert_eq!(
+            degraded["reconciliation_failures"],
+            serde_json::json!(["tantivy: locked"])
+        );
+    }
+
+    #[test]
+    fn not_found_payload_carries_the_instance_only_when_given() {
+        let plain = brain_remove_not_found_payload("/p", None, "gone");
+        assert_eq!(plain["error"], "not found");
+        assert_eq!(plain["status"], "not_found");
+        assert!(plain.get("instance").is_none());
+        let scoped = brain_remove_not_found_payload("/p", Some("i"), "gone");
+        assert_eq!(scoped["instance"], "i");
+    }
+
+    #[test]
+    fn reindex_payload_names_the_route() {
+        let value = brain_reindex_search_payload(4, std::path::Path::new("/s"), "daemon");
+        assert_eq!(value["document_count"], 4);
+        assert_eq!(value["route"], "daemon");
+        assert_eq!(value["sidecar"], "/s");
+    }
+
+    #[test]
+    fn detect_from_a_legacy_daemon_array_has_the_object_shape() {
+        let value =
+            detect_implicit_projects_json_from_daemon(&serde_json::json!(["a", "b"]), false)
+                .unwrap();
+        assert_eq!(value["projects"], serde_json::json!(["a", "b"]));
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["skipped_missing_entry"], serde_json::json!([]));
+        assert_eq!(value["skipped_symlink"], serde_json::json!([]));
+        assert!(value["publication"].is_null());
+    }
+
+    #[test]
+    fn detect_from_the_daemon_keeps_symlink_skips_and_publication() {
+        let payload = serde_json::json!({
+            "projects": [],
+            "skipped_symlink": [{"path": "Workspaces/L", "position": "folder"}],
+            "publication": {"disposition": "committed_degraded", "warnings": [
+                {"stage": "s", "message": "m"}]},
+        });
+        let value = detect_implicit_projects_json_from_daemon(&payload, true).unwrap();
+        assert_eq!(value["skipped_symlink"][0]["position"], "folder");
+        assert_eq!(value["publication"]["disposition"], "committed_degraded");
+        assert_eq!(value["dry_run"], true);
+    }
+
+    #[test]
+    fn add_rows_prefer_the_done_event_and_fall_back_to_seen_rows() {
+        let seen = [nestweaver_proto::IndexSkipDetail {
+            path: "a.md".into(),
+            reason_code: "oversized".into(),
+            detail: "big".into(),
+            ..Default::default()
+        }];
+        let (message, skipped, unparsed) = add_json_rows_from_daemon(None, &seen, "done");
+        assert_eq!(message, "done");
+        assert_eq!(skipped.len(), 1);
+        assert!(unparsed.is_empty());
+        let done = nestweaver_proto::IndexProgress {
+            message: "from done".into(),
+            ..Default::default()
+        };
+        let (message, skipped, _) = add_json_rows_from_daemon(Some(&done), &seen, "done");
+        assert_eq!(message, "from done");
+        assert_eq!(skipped.len(), 1);
     }
 }

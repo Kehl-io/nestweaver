@@ -9153,6 +9153,8 @@ enum Commands {
         dry_run: bool,
         #[arg(long, help = "Path to the database file")]
         db: Option<PathBuf>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
 
     /// Get context for a project: all notes and symbols, ranked by PPR
@@ -10651,6 +10653,8 @@ enum BrainCommands {
         config: Option<PathBuf>,
         #[arg(long, help = "Additional glob patterns to ignore (comma-separated)")]
         ignore: Option<String>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
     /// List all indexed vaults with their note counts.
     List {
@@ -10826,6 +10830,8 @@ enum BrainCommands {
             help = "Path to instance config (TOML) — uses its instance_id and db field"
         )]
         config: Option<PathBuf>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
     /// Rebuild the Tantivy BM25 search index from the current graph
     /// state. Use after a fresh `brain add`, or to recover from an
@@ -10836,6 +10842,8 @@ enum BrainCommands {
             help = "Path to the database file [env: NESTWEAVER_DB] [default: ./nestweaver.lbug]"
         )]
         db: Option<PathBuf>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
     /// Search notes, headings, and sections by keyword. Uses BM25
     /// full-text search when a Tantivy index exists, falls back to
@@ -28001,7 +28009,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             Ok((EXIT_SUCCESS, None))
         }
 
-        Commands::DetectImplicitProjects { vault, dry_run, db } => {
+        Commands::DetectImplicitProjects {
+            vault,
+            dry_run,
+            db,
+            json,
+        } => {
             let print_skipped =
                 |skipped: &[nestweaver_engine::project::ImplicitProjectMissingEntry]| {
                     for candidate in skipped {
@@ -28059,6 +28072,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // projects detected" — that is a claim about the vault,
                     // made from a failure to read the response.
                     let payload = unwrap_hybrid_payload(value);
+                    if json {
+                        let document = cli::brain::detect_implicit_projects_json_from_daemon(
+                            &payload, dry_run,
+                        )?;
+                        return cli::brain::finish_detect_implicit_projects_json(&document);
+                    }
                     let detected: Vec<String> = if payload.is_array() {
                         // Backward compatibility with pre-publication-outcome
                         // daemons.
@@ -28143,6 +28162,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 dry_run,
             )?;
 
+            if json {
+                let document =
+                    cli::brain::detect_implicit_projects_json_document(&detected, dry_run)?;
+                return cli::brain::finish_detect_implicit_projects_json(&document);
+            }
             if detected.projects.is_empty() {
                 println!(
                     "No implicit projects detected in {} (looked under {})",

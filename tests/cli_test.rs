@@ -13716,6 +13716,394 @@ fn brain_refresh_json_and_fail_on_skip_on_the_direct_route() {
     );
 }
 
+// ── nw-972: `--json` on brain add / remove / reindex-search and
+// detect-implicit-projects ───────────────────────────────────────────────────
+
+/// Parse stdout as exactly one JSON document (no prose before or after it).
+fn one_json_document(output: &std::process::Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be exactly one JSON document ({e}): stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// Two notes, one `.brainignore`d file.
+fn write_json_test_vault(vault: &std::path::Path) {
+    std::fs::create_dir_all(vault).unwrap();
+    std::fs::write(vault.join("one.md"), "# One\nalpha\n").unwrap();
+    std::fs::write(vault.join("two.md"), "# Two\nbeta\n").unwrap();
+    std::fs::write(vault.join(".brainignore"), "secret.md\n").unwrap();
+    std::fs::write(vault.join("secret.md"), "# Secret\nexcluded\n").unwrap();
+}
+
+fn assert_brain_add_json_shape(payload: &serde_json::Value) {
+    assert_eq!(payload["mode"], "full", "{payload}");
+    assert!(payload["vault"].is_string(), "{payload}");
+    assert!(payload["coverage_status"].is_string(), "{payload}");
+    assert!(payload["skipped_count"].as_u64().unwrap() >= 1, "{payload}");
+    assert!(
+        payload["excluded_by_request_count"].as_u64().unwrap() >= 1,
+        "{payload}"
+    );
+    assert!(payload["frontmatter_unparsed"].is_array(), "{payload}");
+    assert!(payload["message"].is_string(), "{payload}");
+    let rows = payload["skipped_files"].as_array().unwrap();
+    let secret = rows
+        .iter()
+        .find(|row| {
+            row["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("secret.md"))
+        })
+        .unwrap_or_else(|| panic!("no skip row for secret.md: {payload}"));
+    assert_eq!(secret["excluded_by_request"], true, "{payload}");
+}
+
+#[test]
+fn brain_add_json_matches_refresh_json_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    write_json_test_vault(&vault);
+
+    let output = nestweaver_cmd()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        !stdout.contains("Indexed vault") && !stdout.contains("Tantivy"),
+        "no prose on stdout under --json: {stdout}"
+    );
+    let payload = one_json_document(&output);
+    assert_brain_add_json_shape(&payload);
+
+    // Same keys as `brain refresh --json` for the same vault.
+    let refresh = nestweaver_cmd()
+        .args(["brain", "refresh"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let refresh_payload = one_json_document(&refresh);
+    let keys = |value: &serde_json::Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(&payload), keys(&refresh_payload));
+}
+
+#[test]
+fn brain_add_json_through_the_daemon_matches_the_direct_shape() {
+    let fixture = ExistingDbCliFixture::new();
+    let vault = fixture.db.parent().unwrap().join("vault");
+    write_json_test_vault(&vault);
+    let output = fixture
+        .command()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&fixture.db)
+        .arg("--json")
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_brain_add_json_shape(&one_json_document(&output));
+}
+
+#[test]
+fn brain_remove_json_reports_counts_and_not_found() {
+    let fixture = ExistingDbCliFixture::new();
+    let vault = fixture.db.parent().unwrap().join("vault");
+    write_json_test_vault(&vault);
+    fixture
+        .command()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(120))
+        .assert()
+        .success();
+
+    let remove = || {
+        fixture
+            .command()
+            .args(["brain", "remove"])
+            .arg(&vault)
+            .arg("--db")
+            .arg(&fixture.db)
+            .arg("--json")
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap()
+    };
+    let first = remove();
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let payload = one_json_document(&first);
+    assert_eq!(payload["status"], "removed", "{payload}");
+    assert_eq!(payload["vault"], "vault", "{payload}");
+    assert_eq!(payload["rows_cleaned"], 1, "{payload}");
+    assert_eq!(payload["notes_dropped"], 2, "{payload}");
+    assert_eq!(payload["search_index_rebuilt"], true, "{payload}");
+    assert_eq!(payload["reconciliation_failures"], serde_json::json!([]));
+    assert_eq!(payload["forgotten_registrations"], 0, "{payload}");
+    assert!(payload["path"].is_string(), "{payload}");
+
+    let second = remove();
+    assert_eq!(second.status.code(), Some(2));
+    let payload = one_json_document(&second);
+    assert_eq!(payload["error"], "not found", "{payload}");
+    assert_eq!(payload["status"], "not_found", "{payload}");
+    assert!(payload["path"].is_string(), "{payload}");
+    assert!(payload["message"].is_string(), "{payload}");
+}
+
+#[test]
+fn brain_remove_json_not_found_on_the_direct_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    write_json_test_vault(&vault);
+    nestweaver_cmd()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .assert()
+        .success();
+    let absent = dir.path().join("absent");
+    std::fs::create_dir_all(&absent).unwrap();
+    let output = nestweaver_cmd()
+        .args(["brain", "remove"])
+        .arg(&absent)
+        .arg("--db")
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let payload = one_json_document(&output);
+    assert_eq!(payload["status"], "not_found", "{payload}");
+    assert_eq!(payload["error"], "not found", "{payload}");
+}
+
+#[test]
+fn brain_reindex_search_json_reports_document_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    write_json_test_vault(&vault);
+    nestweaver_cmd()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .assert()
+        .success();
+    let output = nestweaver_cmd()
+        .args(["brain", "reindex-search", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = one_json_document(&output);
+    assert!(payload["document_count"].as_u64().unwrap() > 0, "{payload}");
+    assert!(payload["sidecar"].is_string(), "{payload}");
+    // This local build serves the CLI through a sandboxed daemon; only the
+    // `ci-direct-tests` build reaches the direct route.
+    let route = if cfg!(feature = "ci-direct-tests") {
+        "direct"
+    } else {
+        "daemon"
+    };
+    assert_eq!(payload["route"], route, "{payload}");
+}
+
+#[test]
+fn brain_reindex_search_json_through_the_daemon() {
+    let fixture = ExistingDbCliFixture::new();
+    let vault = fixture.db.parent().unwrap().join("vault");
+    write_json_test_vault(&vault);
+    fixture
+        .command()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(120))
+        .assert()
+        .success();
+    let output = fixture
+        .command()
+        .args(["brain", "reindex-search", "--json", "--db"])
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = one_json_document(&output);
+    assert!(payload["document_count"].as_u64().unwrap() > 0, "{payload}");
+    assert_eq!(payload["route"], "daemon", "{payload}");
+}
+
+fn write_implicit_project_vault(vault: &std::path::Path) {
+    std::fs::create_dir_all(vault.join("Workspaces/A")).unwrap();
+    std::fs::write(vault.join("Workspaces/A/A.md"), "# A\n").unwrap();
+    std::fs::create_dir_all(vault.join("Workspaces/B")).unwrap();
+    std::fs::write(vault.join("Workspaces/B/Intro.md"), "# B\n").unwrap();
+}
+
+fn assert_detect_json_shape(payload: &serde_json::Value, dry_run: bool) {
+    assert_eq!(payload["dry_run"], dry_run, "{payload}");
+    assert_eq!(payload["projects"], serde_json::json!(["A"]), "{payload}");
+    assert!(
+        payload["publication"]["disposition"].is_string(),
+        "{payload}"
+    );
+    assert!(payload["publication"]["warnings"].is_array(), "{payload}");
+    assert!(payload["skipped_symlink"].is_array(), "{payload}");
+    let skipped = payload["skipped_missing_entry"].as_array().unwrap();
+    if dry_run {
+        assert_eq!(skipped.len(), 1, "{payload}");
+        assert_eq!(skipped[0]["folder"], "Workspaces/B", "{payload}");
+        assert_eq!(
+            skipped[0]["entry_notes"],
+            serde_json::json!(["B.md", "_Overview.md"]),
+            "{payload}"
+        );
+    }
+}
+
+#[test]
+fn detect_implicit_projects_json_dry_run_and_apply_on_the_direct_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    write_implicit_project_vault(&vault);
+    nestweaver_store::GraphStore::open_or_create(&db).unwrap();
+    for dry_run in [true, false] {
+        let mut command = nestweaver_cmd();
+        command.arg("detect-implicit-projects");
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let output = command
+            .arg("--json")
+            .arg("--vault")
+            .arg(&vault)
+            .arg("--db")
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_detect_json_shape(&one_json_document(&output), dry_run);
+    }
+}
+
+#[test]
+fn detect_implicit_projects_json_empty_vault_is_an_object_not_prose() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    std::fs::create_dir_all(&vault).unwrap();
+    nestweaver_store::GraphStore::open_or_create(&db).unwrap();
+    let output = nestweaver_cmd()
+        .args(["detect-implicit-projects", "--dry-run", "--json", "--vault"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let payload = one_json_document(&output);
+    assert_eq!(payload["projects"], serde_json::json!([]), "{payload}");
+    assert_eq!(payload["dry_run"], true, "{payload}");
+}
+
+#[test]
+fn detect_implicit_projects_json_through_the_daemon() {
+    let fixture = ExistingDbCliFixture::new();
+    let vault = fixture.db.parent().unwrap().join("vault");
+    write_implicit_project_vault(&vault);
+    nestweaver_store::GraphStore::open_or_create(&fixture.db).unwrap();
+    fixture
+        .command()
+        .args(["daemon", "--db"])
+        .arg(&fixture.db)
+        .arg("start")
+        .assert()
+        .success();
+    for dry_run in [true, false] {
+        let mut command = fixture.command();
+        command.arg("detect-implicit-projects");
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let output = command
+            .arg("--json")
+            .arg("--vault")
+            .arg(&vault)
+            .arg("--db")
+            .arg(&fixture.db)
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_detect_json_shape(&one_json_document(&output), dry_run);
+    }
+}
+
 // ── Storage-engine cutover (LadybugDB 0.21) ─────────────────────────────────
 //
 // LadybugDB 0.21 changed how text keys are hashed and kept the same storage
