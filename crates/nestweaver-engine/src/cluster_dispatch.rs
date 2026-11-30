@@ -1734,30 +1734,44 @@ mod tests {
         }
 
         /// nw-502 COUNTERWEIGHT: with no restriction the visibility-aware
-        /// entry point is exactly the existing one.
+        /// entry point answers exactly what the pre-nw-502 semantics promised.
+        /// The expectation is written out by hand from the fixture (not
+        /// computed by the code under test): selecting `repo-a` cuts a1-b0,
+        /// a0-c0 and c0-a1 (three edges to repos outside the scope, hidden or
+        /// not); selecting `repo-a` and `repo-c` cuts only a1-b0.
         #[test]
         fn clusters_scoped_without_a_restriction_is_unchanged() {
             let store = visibility_store(true);
-            for selectors in [
-                vec!["repo-a".to_string()],
-                vec!["repo-a".to_string(), "repo-c".to_string()],
+            for (selectors, repos, members, excluded) in [
+                (vec!["repo-a"], vec!["repo-a"], vec!["a0", "a1"], 3),
+                (
+                    vec!["repo-a", "repo-c"],
+                    vec!["repo-a", "repo-c"],
+                    vec!["a0", "a1", "c0", "c1"],
+                    1,
+                ),
             ] {
-                let before = serde_json::to_value(
+                let selectors: Vec<String> = selectors.iter().map(|s| s.to_string()).collect();
+                let all = Some(crate::authz::VisibleRepos::All);
+                let entry_points = [
                     compute_clusters_scoped(&store, &selectors, Some(1.0)).unwrap(),
-                )
-                .unwrap();
-                for visible in [None, Some(crate::authz::VisibleRepos::All)] {
-                    let after = serde_json::to_value(
-                        compute_clusters_scoped_visible(
-                            &store,
-                            &selectors,
-                            Some(1.0),
-                            visible.as_ref(),
-                        )
+                    compute_clusters_scoped_visible(&store, &selectors, Some(1.0), None).unwrap(),
+                    compute_clusters_scoped_visible(&store, &selectors, Some(1.0), all.as_ref())
                         .unwrap(),
-                    )
-                    .unwrap();
-                    assert_eq!(before, after, "{selectors:?}");
+                ];
+                for out in entry_points {
+                    assert_eq!(out.scope.repos, repos, "{selectors:?}");
+                    assert_eq!(
+                        out.scope.cross_repo_edges_excluded, excluded,
+                        "{selectors:?}"
+                    );
+                    let mut found: Vec<&str> = out
+                        .communities
+                        .iter()
+                        .flat_map(|c| c.members.iter().map(|m| m.uid.as_str()))
+                        .collect();
+                    found.sort_unstable();
+                    assert_eq!(found, members, "{selectors:?}");
                 }
             }
         }

@@ -4554,7 +4554,37 @@ pub fn admit_tool_arguments(
 
     let args = canonicalize_tool_arguments(name, args);
     validate_tool_arguments(name, &args)?;
+    // nw-502: `clusters` is enforced in its arm for a restricted caller, but
+    // the whole-graph form is refused HERE, ahead of the response cache and
+    // shared flights, so the typed refusal never depends on coalescing. The
+    // arm repeats the check as defence in depth.
+    if name == "clusters"
+        && let Some(refusal) = clusters_scope_refusal(&args, visible)
+    {
+        return Err(refusal.into());
+    }
     Ok(args)
+}
+
+/// nw-502: a repository-restricted caller may run `clusters` only over named
+/// repositories; a whole-graph partition cannot be computed over a restricted
+/// view. `None` means the call may proceed.
+fn clusters_scope_refusal(
+    args: &Value,
+    visible: Option<&nestweaver_engine::authz::VisibleRepos>,
+) -> Option<RepositoryScopeRefused> {
+    let restricted = matches!(
+        visible,
+        Some(nestweaver_engine::authz::VisibleRepos::Only(_))
+    );
+    let names_repos = args
+        .get("repos")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| !entries.is_empty());
+    (restricted && !names_repos).then(|| RepositoryScopeRefused {
+        tool: "clusters".to_string(),
+        reason: "whole-graph communities cannot be computed over a restricted view; pass repos",
+    })
 }
 
 /// Like [`dispatch`], but threads a cooperative cancellation flag into the
@@ -18629,22 +18659,13 @@ fn tool_clusters(
     args: Value,
     visible: Option<&nestweaver_engine::authz::VisibleRepos>,
 ) -> Result<Value, anyhow::Error> {
-    // nw-502: a restricted caller gets the repo-scoped path or nothing. Checked
-    // first so neither the unscoped computation nor the sidecar it writes and
-    // `cluster_id` resolves against is ever reached for that caller.
-    if matches!(
-        visible,
-        Some(nestweaver_engine::authz::VisibleRepos::Only(_))
-    ) && !args
-        .get("repos")
-        .and_then(Value::as_array)
-        .is_some_and(|entries| !entries.is_empty())
-    {
-        return Err(RepositoryScopeRefused {
-            tool: "clusters".to_string(),
-            reason: "whole-graph communities cannot be computed over a restricted view; pass repos",
-        }
-        .into());
+    // nw-502: a restricted caller gets the repo-scoped path or nothing.
+    // `admit_tool_arguments` already refused the whole-graph form; this is the
+    // defence in depth. Checked first so neither the unscoped computation nor
+    // the sidecar it writes and `cluster_id` resolves against is ever reached
+    // for that caller.
+    if let Some(refusal) = clusters_scope_refusal(&args, visible) {
+        return Err(refusal.into());
     }
     let requested_limit = read_limit(&args, "limit", 50, 0, CLUSTERS_LIMIT_MAX)?;
     let limit = if requested_limit == 0 {
@@ -36361,6 +36382,39 @@ mod repo_visibility_coverage_tests {
         store
     }
 
+    /// Two more hidden repositories whose only job is to be selector
+    /// co-candidates of visible ones: one carries the visible repo's display
+    /// name, the other's UID equals a visible repo's name. They own no
+    /// symbols, so the graph itself is unchanged. They share the
+    /// `example.test` URL prefix with the visible repos, so a substring
+    /// selector matches visible and hidden repositories alike.
+    fn add_selector_decoys(store: &GraphStore) {
+        for (uid, url, name) in [
+            (
+                "repo:hidden-mirror",
+                "https://example.test/hidden-secret-mirror",
+                "alpha",
+            ),
+            (
+                "alpha",
+                "https://example.test/hidden-secret-two",
+                "hidden-secret-two",
+            ),
+        ] {
+            store
+                .insert_repo(&Repo {
+                    uid: uid.to_string(),
+                    url: url.to_string(),
+                    indexed_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    staleness_commits_behind: 0,
+                    instance_id: "inst".to_string(),
+                    name: Some(name.to_string()),
+                    root_path: None,
+                })
+                .unwrap();
+        }
+    }
+
     fn scoped_clusters(
         store: &GraphStore,
         args: Value,
@@ -36504,6 +36558,241 @@ mod repo_visibility_coverage_tests {
                 "{args}: the hidden repo changed a restricted response"
             );
             assert_eq!(leaked(&a.to_string()), None, "{a}");
+        }
+    }
+
+    fn clusters_outcome(result: Result<Value, anyhow::Error>) -> Result<Value, String> {
+        result
+            .map(without_store_counters)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    /// nw-502 (judge item 4): a hidden repository that is a selector
+    /// co-candidate of a visible one (same display name, a UID equal to a
+    /// visible name, a shared URL prefix) must not change how a restricted
+    /// caller's selector resolves, what the continuation calls return, or what
+    /// an empty visible set sees.
+    #[test]
+    fn a_hidden_selector_decoy_cannot_change_a_scoped_callers_clusters() {
+        let with_decoys = cluster_visibility_store(true);
+        add_selector_decoys(&with_decoys);
+        let without_hidden = cluster_visibility_store(false);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+        let run = |store: &GraphStore, args: Value, visible: &VisibleRepos| {
+            clusters_outcome(scoped_clusters(store, args, Some(visible)))
+        };
+
+        for selector in [
+            "alpha",
+            "beta",
+            "example.test",
+            "example.test/alpha",
+            "repo:alpha",
+        ] {
+            let args = json!({ "repos": [selector], "no_cache": true });
+            let a = run(&with_decoys, args.clone(), &visible);
+            let b = run(&without_hidden, args.clone(), &visible);
+            assert_eq!(a, b, "{selector}: a hidden decoy changed the outcome");
+            assert_eq!(leaked(&format!("{a:?}")), None, "{selector}: {a:?}");
+        }
+        assert!(
+            run(
+                &with_decoys,
+                json!({ "repos": ["alpha"], "no_cache": true }),
+                &visible
+            )
+            .is_ok(),
+            "the visible `alpha` must still resolve for a restricted caller"
+        );
+        assert!(
+            run(
+                &with_decoys,
+                json!({ "repos": ["example.test"], "no_cache": true }),
+                &visible
+            )
+            .is_err(),
+            "alpha and beta both match the shared URL prefix"
+        );
+        // COUNTERWEIGHT: the decoys really are co-candidates. An unrestricted
+        // caller sees them, so the same selector does not resolve the same way.
+        let unrestricted = clusters_outcome(scoped_clusters(
+            &with_decoys,
+            json!({ "repos": ["alpha"], "no_cache": true }),
+            None,
+        ));
+        let restricted = run(
+            &with_decoys,
+            json!({ "repos": ["alpha"], "no_cache": true }),
+            &visible,
+        );
+        assert_ne!(
+            unrestricted, restricted,
+            "the decoys no longer compete for `alpha`, so this test is vacuous"
+        );
+
+        // Continuation calls: each fixture continues from its own first page.
+        let first = |store: &GraphStore| {
+            scoped_clusters(
+                store,
+                json!({ "repos": ["alpha", "beta"], "limit": 1, "no_cache": true }),
+                Some(&visible),
+            )
+            .expect("first page")
+        };
+        let (first_a, first_b) = (first(&with_decoys), first(&without_hidden));
+        let continuation = |store: &GraphStore, page: &Value, extra: Value| {
+            let mut args = json!({
+                "repos": ["alpha", "beta"],
+                "limit": 1,
+                "no_cache": true,
+                "expected_generation": page["graph_generation"],
+                "page_token": page["page_token"],
+            });
+            for (key, value) in extra.as_object().expect("object") {
+                args[key] = value.clone();
+            }
+            run(store, args, &visible)
+        };
+        for extra in [
+            json!({ "cluster_offset": 1 }),
+            json!({ "cluster_id": first_a["clusters"][0]["id"], "member_offset": 1 }),
+        ] {
+            let a = continuation(&with_decoys, &first_a, extra.clone());
+            let b = continuation(&without_hidden, &first_b, extra.clone());
+            assert_eq!(a, b, "{extra}: continuation differs");
+        }
+        assert!(
+            continuation(
+                &with_decoys,
+                &first_a,
+                json!({ "cluster_id": first_a["clusters"][0]["id"], "member_offset": 1 })
+            )
+            .is_ok(),
+            "the member continuation must answer, or the comparison above is vacuous"
+        );
+
+        // A caller with an empty visible set sees an empty store, in both.
+        let nothing = only(&[]);
+        let args = json!({ "repos": ["alpha"], "no_cache": true });
+        let a = run(&with_decoys, args.clone(), &nothing);
+        let b = run(&without_hidden, args, &nothing);
+        assert_eq!(a, b);
+        assert!(a.is_err(), "an empty visible set resolves nothing: {a:?}");
+        assert_eq!(leaked(&format!("{a:?}")), None, "{a:?}");
+    }
+
+    /// nw-502 (judge item 1): the unscoped refusal is an ADMISSION decision,
+    /// made before the response cache and shared flights, so it is always the
+    /// typed `RepositoryScopeRefused` and never depends on timing. `no_cache`
+    /// is deliberately not set anywhere here.
+    #[test]
+    fn admission_refuses_an_unscoped_clusters_call_for_a_restricted_caller() {
+        let visible = only(&["repo:alpha", "repo:beta"]);
+        for args in [
+            json!({}),
+            json!({ "cluster_id": 0 }),
+            json!({ "resolution": 1.0, "limit": 5 }),
+        ] {
+            let error = admit_tool_arguments("clusters", args.clone(), Some(&visible))
+                .expect_err("admission must refuse an unscoped clusters call");
+            assert!(
+                error.downcast_ref::<RepositoryScopeRefused>().is_some(),
+                "{args}: {error:#}"
+            );
+            assert!(format!("{error:#}").contains("pass repos"), "{error:#}");
+        }
+        // COUNTERWEIGHT: a scoped call, and any unrestricted caller, is admitted.
+        assert!(
+            admit_tool_arguments("clusters", json!({ "repos": ["alpha"] }), Some(&visible)).is_ok()
+        );
+        for unrestricted in [None, Some(VisibleRepos::All)] {
+            assert!(admit_tool_arguments("clusters", json!({}), unrestricted.as_ref()).is_ok());
+        }
+        // The refusal is specific to `clusters`.
+        assert!(admit_tool_arguments("stale_check", json!({}), Some(&visible)).is_ok());
+
+        // Through the whole dispatcher with the cache ENABLED: the typed
+        // refusal comes back and the cache layer is never consulted.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nw502-admission.lbug");
+        let store = GraphStore::open(&db_path).expect("on-disk store");
+        populate_cluster_visibility(&store, true);
+        let _guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
+        set_current_db_path(db_path);
+        CACHE_HITS.with(|c| c.set(0));
+        CACHE_MISSES.with(|c| c.set(0));
+        let error = scoped_clusters(&store, json!({}), Some(&visible))
+            .expect_err("the dispatcher must refuse too");
+        assert!(
+            error.downcast_ref::<RepositoryScopeRefused>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            CACHE_MISSES.with(|c| c.get()) + CACHE_HITS.with(|c| c.get()),
+            0,
+            "the refusal must precede the response cache"
+        );
+    }
+
+    /// nw-502 (judge item 3): with the response cache ENABLED, an unrestricted
+    /// answer is never served to a restricted caller and the reverse, in
+    /// either order. The unrestricted answer counts three excluded edges, the
+    /// restricted one counts one.
+    #[test]
+    fn the_response_cache_never_serves_one_clusters_view_to_the_other() {
+        let restricted_view = only(&["repo:alpha", "repo:beta"]);
+        let args = json!({ "repos": ["alpha"] });
+        for unrestricted_first in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join("nw502-cache.lbug");
+            let store = GraphStore::open(&db_path).expect("on-disk store");
+            populate_cluster_visibility(&store, true);
+            let _guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
+            set_current_db_path(db_path);
+            RESPONSE_CACHE.with(|m| m.borrow_mut().clear());
+            CACHE_HITS.with(|c| c.set(0));
+            CACHE_MISSES.with(|c| c.set(0));
+
+            let excluded = |value: &Value| value["scope"]["cross_repo_edges_excluded"].clone();
+            let reference = scoped_clusters(
+                &store,
+                json!({ "repos": ["alpha"], "no_cache": true }),
+                Some(&restricted_view),
+            )
+            .unwrap();
+            assert_eq!(excluded(&reference), json!(1));
+
+            let call = |visible: Option<&VisibleRepos>| {
+                scoped_clusters(&store, args.clone(), visible).unwrap()
+            };
+            // Two rounds per identity, so the second is a cache hit and the
+            // test cannot pass because the cache silently stayed off.
+            let order: [bool; 4] = if unrestricted_first {
+                [true, false, true, false]
+            } else {
+                [false, true, false, true]
+            };
+            for unrestricted in order {
+                if unrestricted {
+                    let value = call(None);
+                    assert_eq!(excluded(&value), json!(3), "first={unrestricted_first}");
+                } else {
+                    let value = call(Some(&restricted_view));
+                    assert_eq!(excluded(&value), json!(1), "first={unrestricted_first}");
+                    assert_eq!(value, reference, "first={unrestricted_first}");
+                    assert_eq!(leaked(&value.to_string()), None, "{value}");
+                }
+            }
+            assert_eq!(
+                CACHE_MISSES.with(|c| c.get()),
+                2,
+                "one miss per identity (first={unrestricted_first})"
+            );
+            assert_eq!(
+                CACHE_HITS.with(|c| c.get()),
+                2,
+                "one hit per identity (first={unrestricted_first})"
+            );
         }
     }
 
