@@ -134,6 +134,41 @@ pub fn run_stdio(dispatch: impl FnMut(&Request, &CancelFlag) -> Value) -> anyhow
     )
 }
 
+/// Per-connection admission gate for stdio dispatch (nw-612). A connection is
+/// admitted when an `initialize` request has returned a success frame; until
+/// then `tools/list` and `tools/call` are refused with `INVALID_REQUEST` and
+/// never reach the wrapped dispatcher. `initialize` and `ping` are always
+/// served, unknown methods keep their own error, and the id-less
+/// `notifications/initialized` never reaches dispatch at all. State lives in
+/// the gate, so each connection (one `run_stdio` call) is isolated.
+#[derive(Debug, Default)]
+pub struct InitGate {
+    initialized: bool,
+}
+
+impl InitGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Serve `req` through `dispatch`, or refuse it if the connection has not
+    /// completed `initialize`. `dispatch` is not called on a refusal.
+    pub fn run(&mut self, req: &Request, dispatch: impl FnOnce() -> Value) -> Value {
+        if !self.initialized && matches!(req.method.as_str(), "tools/list" | "tools/call") {
+            return failure(
+                req.id.clone().unwrap_or(Value::Null),
+                error_code::INVALID_REQUEST,
+                "server not initialized: send `initialize` first",
+            );
+        }
+        let response = dispatch();
+        if req.method == "initialize" && response.get("error").is_none() {
+            self.initialized = true;
+        }
+        response
+    }
+}
+
 /// One stdio frame as read by [`read_frame`].
 enum FrameRead {
     /// A complete line, without its `\n` / `\r\n` terminator.
@@ -480,6 +515,149 @@ mod tests {
             },
             receiver,
         )
+    }
+
+    /// Run `lines` through a gated in-memory connection. Returns every output
+    /// frame in order and the methods that reached the wrapped dispatcher.
+    fn run_gated(lines: &[Value]) -> (Vec<Value>, Vec<String>) {
+        let (writer, output) = writer();
+        let input = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        let mut reached = Vec::new();
+        let mut gate = InitGate::new();
+        run_with_io(std::io::Cursor::new(input), writer, |req, _| {
+            gate.run(req, || {
+                reached.push(req.method.clone());
+                match req.method.as_str() {
+                    "initialize" | "tools/list" | "tools/call" => {
+                        json!({"jsonrpc":"2.0","id":req.id,"result":{}})
+                    }
+                    other => failure(
+                        req.id.clone().unwrap_or(Value::Null),
+                        error_code::METHOD_NOT_FOUND,
+                        format!("unknown {other}"),
+                    ),
+                }
+            })
+        })
+        .unwrap();
+        let frames = output.try_iter().collect();
+        (frames, reached)
+    }
+
+    fn req(id: u64, method: &str, params: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+    }
+    fn init(id: u64) -> Value {
+        req(
+            id,
+            "initialize",
+            json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
+        )
+    }
+    fn call(id: u64) -> Value {
+        req(id, "tools/call", json!({"name":"brain_status"}))
+    }
+
+    /// nw-612: before `initialize`, tools/list and tools/call are -32600 and
+    /// nothing reaches the dispatcher; ping and unknown methods are unchanged.
+    #[test]
+    fn tools_are_refused_before_initialize_and_never_dispatched() {
+        let (frames, reached) = run_gated(&[
+            req(1, "tools/list", json!({})),
+            call(2),
+            req(3, "ping", json!({})),
+            req(4, "no/such/method", json!({})),
+        ]);
+        assert_eq!(frames.len(), 4, "{frames:?}");
+        // `ping` is answered by the reader thread, so output order across
+        // control and dispatched frames is not fixed: look frames up by id.
+        let by_id = |id: u64| frames.iter().find(|f| f["id"] == id).unwrap().clone();
+        let frames = [by_id(1), by_id(2), by_id(3), by_id(4)];
+        for (frame, id) in frames[..2].iter().zip([1, 2]) {
+            assert_eq!(frame["id"], id, "{frame}");
+            assert_eq!(frame["error"]["code"], -32600, "{frame}");
+            assert_eq!(
+                frame["error"]["message"],
+                "server not initialized: send `initialize` first"
+            );
+        }
+        assert!(frames[2].get("error").is_none(), "{}", frames[2]);
+        assert_eq!(frames[3]["error"]["code"], -32601, "{}", frames[3]);
+        assert_eq!(reached, vec!["no/such/method"], "tools reached dispatch");
+    }
+
+    /// nw-612: the usual handshake, a repeated initialize and an initialize in
+    /// the same batch as the tool requests all admit; notifications get no
+    /// frame.
+    #[test]
+    fn tools_are_served_after_initialize() {
+        let (frames, reached) = run_gated(&[
+            init(1),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            req(2, "tools/list", json!({})),
+            call(3),
+            init(4),
+            call(5),
+        ]);
+        assert_eq!(frames.len(), 5, "{frames:?}");
+        assert!(
+            frames.iter().all(|f| f.get("error").is_none()),
+            "{frames:?}"
+        );
+        assert_eq!(
+            reached,
+            [
+                "initialize",
+                "tools/list",
+                "tools/call",
+                "initialize",
+                "tools/call"
+            ]
+        );
+
+        let (writer, output) = writer();
+        let batch = json!([init(1), req(2, "tools/list", json!({}))]).to_string();
+        let mut gate = InitGate::new();
+        run_with_io(std::io::Cursor::new(batch), writer, |req, _| {
+            gate.run(req, || json!({"jsonrpc":"2.0","id":req.id,"result":{}}))
+        })
+        .unwrap();
+        let frames = output.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(frames[0].get("error").is_none(), "{frames}");
+        assert!(frames[1].get("error").is_none(), "{frames}");
+    }
+
+    /// nw-612: an initialize that fails (invalid params never reach dispatch;
+    /// an error frame from dispatch is the other shape) does not admit.
+    #[test]
+    fn a_failed_initialize_does_not_admit() {
+        let (frames, _) = run_gated(&[
+            req(1, "initialize", json!([])),
+            req(2, "tools/list", json!({})),
+        ]);
+        assert_eq!(frames[0]["error"]["code"], -32602, "{frames:?}");
+        assert_eq!(frames[1]["error"]["code"], -32600, "{frames:?}");
+
+        let mut gate = InitGate::new();
+        let init_req: Request = serde_json::from_value(init(1)).unwrap();
+        let list_req: Request = serde_json::from_value(req(2, "tools/list", json!({}))).unwrap();
+        let failed = gate.run(&init_req, || failure(json!(1), -32603, "boom"));
+        assert_eq!(failed["error"]["code"], -32603);
+        let refused = gate.run(&list_req, || panic!("must not dispatch"));
+        assert_eq!(refused["error"]["code"], -32600);
+    }
+
+    /// nw-612: admission is per connection.
+    #[test]
+    fn initialize_on_one_connection_does_not_admit_another() {
+        let (first, _) = run_gated(&[init(1), req(2, "tools/list", json!({}))]);
+        assert!(first[1].get("error").is_none(), "{first:?}");
+        let (second, reached) = run_gated(&[req(1, "tools/list", json!({}))]);
+        assert_eq!(second[0]["error"]["code"], -32600, "{second:?}");
+        assert!(reached.is_empty());
     }
 
     #[test]

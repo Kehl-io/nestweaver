@@ -319,14 +319,17 @@ pub fn run_stdio_server(
         "brain MCP server ready on stdio"
     );
 
+    let mut gate = session::InitGate::new();
     let result = session::run_stdio(|req, cancel| {
-        frame_value(dispatch_method_cancellable(
-            &store,
-            tantivy.as_ref(),
-            req,
-            tracker.as_ref(),
-            Some(cancel),
-        ))
+        gate.run(req, || {
+            frame_value(dispatch_method_cancellable(
+                &store,
+                tantivy.as_ref(),
+                req,
+                tracker.as_ref(),
+                Some(cancel),
+            ))
+        })
     });
     if let Some(tracker) = &tracker {
         maybe_record_terminal_success(tracker);
@@ -372,14 +375,17 @@ pub fn run_stdio_server_daemon(
         "brain MCP server ready on stdio (daemon proxy mode)"
     );
 
+    let mut gate = session::InitGate::new();
     let result = session::run_stdio(|req, cancel| {
-        frame_value(dispatch_method_daemon_cancellable(
-            &mut grpc_client,
-            &rt,
-            req,
-            tracker.as_ref(),
-            Some(cancel),
-        ))
+        gate.run(req, || {
+            frame_value(dispatch_method_daemon_cancellable(
+                &mut grpc_client,
+                &rt,
+                req,
+                tracker.as_ref(),
+                Some(cancel),
+            ))
+        })
     });
     if let Some(tracker) = &tracker {
         maybe_record_terminal_success(tracker);
@@ -1050,6 +1056,62 @@ mod tests {
             }
             Frame::Error(e) => panic!("initialize should succeed: {}", e.error.message),
         }
+    }
+
+    /// nw-612: the real direct dispatcher behind the admission gate, over the
+    /// in-memory stdio harness. The two stdio entry points wrap their
+    /// dispatchers in the same `InitGate`.
+    #[test]
+    fn direct_dispatcher_refuses_tools_until_initialize() {
+        #[derive(Clone)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let run = |lines: &[Value]| -> Vec<Value> {
+            let store = GraphStore::in_memory().unwrap();
+            let sink = Sink(Default::default());
+            let input = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+            let mut gate = session::InitGate::new();
+            session::run_with_io(std::io::Cursor::new(input), sink.clone(), |req, cancel| {
+                gate.run(req, || {
+                    frame_value(dispatch_method_cancellable(
+                        &store,
+                        None,
+                        req,
+                        None,
+                        Some(cancel),
+                    ))
+                })
+            })
+            .unwrap();
+            let bytes = sink.0.lock().unwrap().clone();
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+        let status = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"brain_status","arguments":{}}});
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let notified = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+
+        let frames = run(&[list.clone(), status.clone()]);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0]["error"]["code"], -32600, "{frames:?}");
+        assert_eq!(frames[1]["error"]["code"], -32600, "{frames:?}");
+
+        let frames = run(&[init, notified, list, status]);
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert!(frames[1]["result"]["tools"].is_array(), "{frames:?}");
+        assert_eq!(frames[2]["result"]["isError"], false, "{frames:?}");
     }
 
     #[test]

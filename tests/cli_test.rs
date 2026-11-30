@@ -12003,7 +12003,7 @@ fn dead_code_names_the_language_causing_a_degrade_on_every_surface() {
     let frames = [
         serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": { "protocolVersion": "2024-11-05" }
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }
         }),
         serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         serde_json::json!({
@@ -13652,7 +13652,10 @@ fn mcp_invalid_config_answers_initialize_with_a_jsonrpc_error() {
         .arg(&db)
         .arg("--config")
         .arg(&good)
-        .write_stdin("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        .write_stdin(concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"
+        ))
         .output()
         .unwrap();
     assert!(
@@ -13660,8 +13663,12 @@ fn mcp_invalid_config_answers_initialize_with_a_jsonrpc_error() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let frame: serde_json::Value =
-        serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim()).unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let frame: serde_json::Value = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|frame| frame["id"] == 1)
+        .unwrap_or_else(|| panic!("no tools/list frame in: {stdout}"));
     assert!(
         !frame["result"]["tools"].as_array().unwrap().is_empty(),
         "{frame}"

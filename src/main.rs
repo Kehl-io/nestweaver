@@ -32796,7 +32796,7 @@ mod cli_help_contract_tests {
             }
             twins
         });
-        let listing = nestweaver_mcp::tools::tool_list(false);
+        let listing = nestweaver_mcp::tools::tool_list(false, false);
         let tools = listing["tools"].as_array().expect("registered tools");
         assert!(tools.len() >= 30, "registry coverage must not be vacuous");
         let missing: Vec<_> = tools
@@ -32888,7 +32888,7 @@ mod cli_help_contract_tests {
     /// the Hole 2 fix means the parse genuinely turned on the bound.
     #[test]
     fn cli_flags_enforce_the_bounds_their_mcp_schema_twins_declare() {
-        let listing = nestweaver_mcp::tools::tool_list(false);
+        let listing = nestweaver_mcp::tools::tool_list(false, false);
         let mut schema_by_tool: std::collections::HashMap<String, serde_json::Value> =
             std::collections::HashMap::new();
         for tool in listing["tools"].as_array().expect("tool list") {
@@ -45524,7 +45524,7 @@ mod include_components_tri_state_tests {
     /// tool does. Restating `true` in two places is how these routes diverged.
     #[test]
     fn the_direct_path_default_matches_the_tools_documented_default() {
-        let schema = nestweaver_mcp::tools::tool_list(false);
+        let schema = nestweaver_mcp::tools::tool_list(false, false);
         let tool = schema["tools"]
             .as_array()
             .expect("tool list")
