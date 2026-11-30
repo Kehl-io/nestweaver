@@ -1179,6 +1179,29 @@ pub fn canonicalize_tool_arguments(name: &str, mut args: Value) -> Value {
     args
 }
 
+/// nw-860: `uid` and `uid_digest` are two ways to name the same entry:
+/// exactly one is required. Enforced in code, not as `anyOf`/`pattern` in the
+/// schema, to keep the catalogue inside its wire budget (an `anyOf` costs 62
+/// bytes the budget cannot spare). It runs only AFTER schema validation has
+/// passed, so a schema error (an empty `key`, a non-string `uid`) is reported
+/// first and names its path, as for every other tool.
+fn unset_extension_target_error(args: &Value) -> Option<String> {
+    match (args.get("uid"), args.get("uid_digest")) {
+        (Some(_), Some(_)) => {
+            Some("conflicting arguments: pass only one of 'uid' or 'uid_digest'".to_string())
+        }
+        (None, None) => Some("provide either 'uid' or 'uid_digest'".to_string()),
+        (None, Some(digest))
+            if !digest
+                .as_str()
+                .is_some_and(nestweaver_engine::extensions::is_uid_digest) =>
+        {
+            Some("'uid_digest' must be 64 lowercase hex characters".to_string())
+        }
+        _ => None,
+    }
+}
+
 fn conflicting_alias_error(name: &str, args: &Value) -> Option<String> {
     if !args.is_object() {
         return None;
@@ -1223,24 +1246,6 @@ fn conflicting_alias_error(name: &str, args: &Value) -> Option<String> {
                 "conflicting arguments: 'name' and 'symbol' are aliases — pass only one, or the same value in both".to_string(),
             )
         }
-        // nw-860: `uid` and `uid_digest` are two ways to name the same entry:
-        // exactly one is required. Enforced here, not as `anyOf`/`pattern` in
-        // the schema, to keep the catalogue inside its wire budget (nw-860
-        // fix round: an `anyOf` costs 62 bytes the budget cannot spare).
-        "unset_extension" => match (args.get("uid"), args.get("uid_digest")) {
-            (Some(_), Some(_)) => {
-                Some("conflicting arguments: pass only one of 'uid' or 'uid_digest'".to_string())
-            }
-            (None, None) => Some("provide either 'uid' or 'uid_digest'".to_string()),
-            (None, Some(digest))
-                if !digest
-                    .as_str()
-                    .is_some_and(nestweaver_engine::extensions::is_uid_digest) =>
-            {
-                Some("'uid_digest' must be 64 lowercase hex characters".to_string())
-            }
-            _ => None,
-        },
         _ => generic(),
     }
 }
@@ -1469,6 +1474,13 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), anyhow::E
             .take(3)
             .map(|error| render_validation_error(name, &error))
             .collect()
+    };
+    let errors = if errors.is_empty() && name == "unset_extension" {
+        unset_extension_target_error(args)
+            .map(|message| vec![truncate_utf8_bytes(&message, MAX_VALIDATION_ITEM_BYTES)])
+            .unwrap_or_default()
+    } else {
+        errors
     };
     if errors.is_empty() {
         Ok(())
@@ -2934,6 +2946,41 @@ mod tool_schema_validation_tests {
             json!({ "uid_digest": "ABC", "key": "k" }),
         );
         assert_invalid("unset_extension", json!({ "uid": "sym:x" }));
+    }
+
+    /// nw-860 fix round 2: schema errors come first and name their path; the
+    /// exactly-one-of rule applies only to schema-valid arguments. An empty
+    /// `uid` follows the registry-wide empty-identifier rule (`uid` is in
+    /// `NONEMPTY_STRING_PARAMS`: a schema error at `/uid`). `uid_digest` is not
+    /// in that list; its fixed shape is checked after the schema, so an empty
+    /// digest is refused as a malformed digest.
+    #[test]
+    fn unset_extension_reports_schema_errors_before_the_either_or_rule() {
+        let digest = "a".repeat(64);
+        for (args, path) in [
+            (json!({ "key": "" }), "/key"),
+            (json!({ "uid": "x", "key": "" }), "/key"),
+            (json!({ "uid": "", "key": "k" }), "/uid"),
+        ] {
+            let error = assert_invalid("unset_extension", args.clone());
+            assert!(error.contains(path), "{args}: {error}");
+            assert!(!error.contains("provide either"), "{args}: {error}");
+        }
+        let error = assert_invalid("unset_extension", json!({ "uid_digest": "", "key": "k" }));
+        assert!(error.contains("64 lowercase hex"), "{error}");
+        let error = assert_invalid("unset_extension", json!({ "key": "k" }));
+        assert!(
+            error.contains("provide either 'uid' or 'uid_digest'"),
+            "{error}"
+        );
+        let error = assert_invalid(
+            "unset_extension",
+            json!({ "uid": "x", "uid_digest": digest, "key": "k" }),
+        );
+        assert!(
+            error.contains("pass only one of 'uid' or 'uid_digest'"),
+            "{error}"
+        );
     }
 
     /// nw-630: schema-level (not handler-level) coverage for the `symbol`
