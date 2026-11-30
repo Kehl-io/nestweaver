@@ -396,6 +396,10 @@ pub struct PendingDevice {
 /// resources (store, queue depth, drain state) that the admin API needs.
 pub struct AdminState {
     pub runtime_repo_configs: nestweaver_engine::worker::RuntimeRepoConfigs,
+    /// nw-932: canonical ids of repos whose settings-only reload enqueue
+    /// failed. The runtime settings are swapped before reconciliation, so a
+    /// second identical reload sees no change; this set carries the retry.
+    pub reload_enqueue_debt: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub admin_token: String,
     /// Configured org-wide query (read) token, handed to developers on
     /// device-flow approval. `None` when the server runs without query auth.

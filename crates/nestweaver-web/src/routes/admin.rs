@@ -1257,6 +1257,7 @@ async fn reload_config_owned(
     let db_path = state.db_path.clone();
     let job_queue = state.job_queue.clone();
     let runtime_repos = state.runtime_repo_configs.clone();
+    let enqueue_debt = state.reload_enqueue_debt.clone();
     let write_gate = state.write_gate.clone();
     let (message, reloaded_cfg) = tokio::task::spawn_blocking(move || {
         let _guard = write_gate.as_ref().map(|gate| gate.blocking_lock("config_reload"));
@@ -1310,6 +1311,13 @@ async fn reload_config_owned(
                     .map(|u| nestweaver_engine::jobs::canonical_repo_id(u))
                     .collect();
 
+                // nw-932: the settings swap above is not retried by an
+                // identical reload (previous == next), so a repo whose enqueue
+                // failed stays owed until an enqueue succeeds. Repos no longer
+                // declared owe nothing.
+                let mut debt = enqueue_debt.lock().unwrap_or_else(|e| e.into_inner());
+                debt.retain(|id| declared_ids.contains(id));
+
                 let mut new_repos = 0usize;
                 let mut not_queued_repos = 0usize;
                 let mut orphaned_repos = 0usize;
@@ -1351,7 +1359,9 @@ async fn reload_config_owned(
                     // holds the last configured branch, including the default
                     // branch represented by None.
                     let branch_changed = existing.as_ref().is_some_and(|j| j.branch != r.branch);
-                    let settings_changed = previous_runtime.get(&repo_id) != next_runtime.get(&repo_id);
+                    let settings_changed = previous_runtime.get(&repo_id)
+                        != next_runtime.get(&repo_id)
+                        || debt.contains(&repo_id);
                     let is_new = !indexed_ids.contains(&repo_id);
 
                     if !quarantined && !is_new && !branch_changed && !settings_changed {
@@ -1399,6 +1409,7 @@ async fn reload_config_owned(
                             ) {
                                 Ok(enqueued) => {
                                     enqueue_failed = false;
+                                    debt.remove(&repo_id);
                                     enqueued
                                 }
                                 Err(error) => {
@@ -1413,6 +1424,9 @@ async fn reload_config_owned(
                             false
                         }
                     };
+                    if enqueue_failed {
+                        debt.insert(repo_id.clone());
+                    }
                     if quarantined {
                         tracing::warn!(
                             url = %r.url,
@@ -2446,6 +2460,7 @@ mod tests {
         let db_path_clone = db_path.clone();
         Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token,
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -2770,6 +2785,7 @@ url = "https://github.com/example/existing"
             nestweaver_store::GraphStore::open_or_create(&db_path).expect("open test store");
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3267,6 +3283,106 @@ url = "https://example.com/org/kept"
         assert_eq!(keys(&state), before, "the running config must not change");
     }
 
+    /// Index `url` for the reload tests below: a node in the graph and a
+    /// succeeded job row, so only a settings change can make it eligible.
+    fn indexed_with_succeeded_job(state: &AdminState, url: &str) {
+        insert_indexed_repo(state, url);
+        let q = queue_for(state);
+        q.upsert(url, url, nestweaver_engine::jobs::JobTrigger::Poll, None)
+            .unwrap();
+        let job = q.claim_next(0).unwrap().unwrap();
+        q.complete(job.id, &job.repo_id, job.claimed_by.as_deref())
+            .unwrap();
+    }
+
+    /// Put a directory where the jobs sidecar belongs (the file moves to
+    /// `.aside`), so the queue cannot be opened.
+    fn break_job_queue(state: &AdminState) {
+        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
+        std::fs::rename(&jobs_path, jobs_path.with_extension("aside")).unwrap();
+        std::fs::create_dir_all(&jobs_path).unwrap();
+    }
+
+    fn repair_job_queue(state: &AdminState) {
+        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
+        std::fs::remove_dir_all(&jobs_path).unwrap();
+        std::fs::rename(jobs_path.with_extension("aside"), &jobs_path).unwrap();
+    }
+
+    /// nw-932: a settings-only change whose enqueue failed is retried by the
+    /// next reload even though the config file is unchanged, and a third
+    /// identical reload does not queue it again.
+    #[tokio::test]
+    async fn reload_retries_settings_only_change_after_failed_enqueue() {
+        let url = "https://example.com/org/settings-only";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        indexed_with_succeeded_job(&state, url);
+        // Only a runtime setting changes: the repo type.
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\ntype = \"vault\"\n"),
+        )
+        .unwrap();
+
+        break_job_queue(&state);
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("1 repos could NOT be queued"), "{body}");
+        repair_job_queue(&state);
+
+        // Identical file, repaired queue: the owed enqueue happens.
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("could NOT be queued"), "{body}");
+        assert!(body.contains("1 repos re-queued"), "{body}");
+        let job = queue_for(&state).job_for_repo(url).unwrap().unwrap();
+        assert_eq!(job.status, nestweaver_engine::jobs::JobStatus::Pending);
+
+        // Debt paid: a third identical reload queues nothing.
+        {
+            let q = queue_for(&state);
+            let job = q.claim_next(0).unwrap().unwrap();
+            q.complete(job.id, &job.repo_id, job.claimed_by.as_deref())
+                .unwrap();
+        }
+        let (_, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert!(!body.contains("re-queued"), "{body}");
+        assert!(!body.contains("could NOT be queued"), "{body}");
+        assert_eq!(
+            queue_for(&state).job_for_repo(url).unwrap().unwrap().status,
+            nestweaver_engine::jobs::JobStatus::Succeeded
+        );
+    }
+
+    /// nw-932: a repo removed from the config no longer owes an enqueue.
+    #[tokio::test]
+    async fn reload_drops_enqueue_debt_for_a_repo_removed_from_the_config() {
+        let url = "https://example.com/org/owes-then-removed";
+        let kept = "https://example.com/org/kept-around";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        indexed_with_succeeded_job(&state, url);
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\ntype = \"vault\"\n"),
+        )
+        .unwrap();
+        break_job_queue(&state);
+        let (_, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert!(body.contains("could NOT be queued"), "{body}");
+        let debt = |state: &AdminState| state.reload_enqueue_debt.lock().unwrap().len();
+        assert_eq!(debt(&state), 1);
+        repair_job_queue(&state);
+
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{kept}\"\n"),
+        )
+        .unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(debt(&state), 0, "the removed repo's debt must be dropped");
+    }
+
     /// nw-913: reload leaves a dead-lettered repo quarantined (status and
     /// attempt budget untouched) but records a corrected branch for the
     /// explicit retry.
@@ -3482,6 +3598,7 @@ credential_method = "ssh"
             nestweaver_store::GraphStore::open_or_create(&db_path).expect("open test store");
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3640,6 +3757,7 @@ credential_method = "ssh"
         let generation_before = store.graph_generation();
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),

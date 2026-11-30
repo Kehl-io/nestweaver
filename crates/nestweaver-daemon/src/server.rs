@@ -17249,6 +17249,7 @@ pub async fn run_server(
         {
             let admin_state = std::sync::Arc::new(nestweaver_web::state::AdminState {
                 runtime_repo_configs: runtime_repo_configs.clone(),
+                reload_enqueue_debt: Default::default(),
                 admin_token: admin_tok.clone(),
                 auth_token: opts.auth_token.clone(),
                 device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
