@@ -15868,6 +15868,17 @@ pub async fn run_server(
     // launcher's lock instead of trying to acquire a conflicting second flock.
     let _pid_guard = claim_instance_lock(&instance_id)?;
 
+    // nw-616: record the database, config and idle timeout where `inspect-runtime`
+    // and `daemon gc` can read them even when the log is empty. Written only
+    // after the instance lock is ours, so a stale record is replaced by the
+    // owner and never by a duplicate that was just refused. Identification
+    // only; a failure never stops the daemon.
+    if let Err(error) =
+        lifecycle::write_daemon_meta(&log_dir_path, &db_path, config_path, idle_timeout)
+    {
+        tracing::warn!(%error, "could not write daemon metadata; logs remain the fallback");
+    }
+
     // Record how this daemon ends, and read how the previous one did. Armed
     // under the instance lock, which is what makes a leftover sentinel mean
     // "the previous daemon was killed". Disclosure only: a daemon that cannot

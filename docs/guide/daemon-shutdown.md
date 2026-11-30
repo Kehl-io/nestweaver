@@ -292,7 +292,11 @@ its owning unit is stopped; `daemon stop` addresses the selected database's
 verified daemon, while `systemctl --user stop UNIT` addresses that unit.
 
 Use `daemon inspect-runtime /exact/runtime/root/0123abcd` to report a single
-entry's contents, age and missing ownership proof without changing it. After
+entry's contents, age and missing ownership proof without changing it. It also
+reports the entry's `database` and a `database_source` (`meta` when read from the
+daemon's bound `daemon.meta.json`, `log` when parsed from the daemon log, or
+`null`); the metadata file only identifies a database and never authorises
+removal. After
 inspection, `daemon prune-runtime /exact/runtime/root/0123abcd --database
 /path/to/brain.lbug` can retire an empty entry or one containing only an empty
 spawnlock. It requires an existing regular database with an exact matching

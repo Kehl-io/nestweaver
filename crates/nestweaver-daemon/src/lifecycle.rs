@@ -2602,6 +2602,176 @@ fn is_instance_dir_name(name: &str) -> bool {
 /// Dated files are tried newest-first, so a long-lived directory resolves from
 /// the most recent boot rather than a stale one.
 fn db_path_from_log_dir(log_dir: &Path) -> Option<PathBuf> {
+    db_path_and_source_from_log_dir(log_dir).map(|(path, _)| path)
+}
+
+/// Where a state directory's database was identified from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DbSource {
+    /// A bound `daemon.meta.json` (see [`read_daemon_meta`]).
+    Meta,
+    /// The daemon's boot line in `daemon.log` / `daemon.log.<date>`.
+    Log,
+}
+
+impl DbSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Meta => "meta",
+            Self::Log => "log",
+        }
+    }
+}
+
+/// [`db_path_from_log_dir`] that also says which source answered. The bound
+/// metadata file is tried first; a missing or invalid one falls back to the
+/// log parsers unchanged. Identification only, never deletion authority.
+pub(crate) fn db_path_and_source_from_log_dir(log_dir: &Path) -> Option<(PathBuf, DbSource)> {
+    if let Some(meta) = read_daemon_meta(log_dir) {
+        return Some((meta.db, DbSource::Meta));
+    }
+    db_path_from_boot_logs(log_dir).map(|path| (path, DbSource::Log))
+}
+
+/// File name of the daemon metadata record, inside the instance's state
+/// directory (the same directory as `daemon.log`).
+pub const DAEMON_META_FILE: &str = "daemon.meta.json";
+const DAEMON_META_VERSION: u32 = 1;
+/// A real record is a few hundred bytes; anything larger is not ours.
+const DAEMON_META_MAX_BYTES: u64 = 4096;
+
+/// Instance-bound record a daemon writes at startup (nw-616) so its database
+/// can be named without parsing logs that a SIGKILL or `/dev/null` stdio may
+/// have left empty. Identification hint only: nothing here authorises a
+/// deletion; `gc` and `prune` still require their own lock, spawnlock,
+/// pidfile and emptiness proofs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DaemonMeta {
+    pub version: u32,
+    /// Canonical absolute database path.
+    pub db: PathBuf,
+    /// The state directory name this record belongs to.
+    pub instance_id: String,
+    pub config: Option<PathBuf>,
+    pub idle_timeout_secs: Option<u64>,
+    /// Informational; liveness is decided by the lock proofs, not this field.
+    pub pid: u32,
+    pub written_at: u64,
+}
+
+/// Atomically (re)write `<state_dir>/daemon.meta.json`: temp file in the same
+/// directory (created exclusively, so a planted name or symlink is never
+/// followed), mode 0600, fsync, rename over the target, fsync the directory.
+/// A path that is not valid UTF-8 cannot be recorded faithfully, so it is an
+/// error and the daemon simply has no record (log parsing still applies).
+pub(crate) fn write_daemon_meta(
+    state_dir: &Path,
+    db: &Path,
+    config: Option<&Path>,
+    idle_timeout: Option<std::time::Duration>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let utf8 = |path: &Path| -> std::io::Result<PathBuf> {
+        path.to_str().map(PathBuf::from).ok_or_else(|| {
+            std::io::Error::other("path is not valid UTF-8; daemon metadata not written")
+        })
+    };
+    if !std::fs::symlink_metadata(state_dir)?.is_dir() {
+        return Err(std::io::Error::other("state directory is not a directory"));
+    }
+    let instance_id = state_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::other("state directory has no UTF-8 name"))?
+        .to_owned();
+    let meta = DaemonMeta {
+        version: DAEMON_META_VERSION,
+        db: utf8(db)?,
+        instance_id,
+        config: config
+            .map(|path| utf8(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())))
+            .transpose()?,
+        idle_timeout_secs: idle_timeout.map(|timeout| timeout.as_secs()),
+        pid: std::process::id(),
+        written_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0),
+    };
+    let bytes = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".daemon.meta.").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut temp = builder.tempfile_in(state_dir)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    // rename(2) replaces a symlink at the destination rather than following it.
+    temp.persist(state_dir.join(DAEMON_META_FILE))
+        .map_err(|failure| failure.error)?;
+    nestweaver_store::durable_sidecar::sync_parent_directory_durable(
+        &state_dir.join(DAEMON_META_FILE),
+    )
+}
+
+/// Read and validate `<state_dir>/daemon.meta.json`. `None` for every
+/// failure (absent, symlink, not a regular file, foreign owner, group/other
+/// writable, oversized, malformed, wrong version, relative db, or a database
+/// that does not hash to this directory's name): the caller then falls back
+/// to the logs. Never an error.
+pub(crate) fn read_daemon_meta(state_dir: &Path) -> Option<DaemonMeta> {
+    use std::io::Read;
+    let path = state_dir.join(DAEMON_META_FILE);
+    let acceptable = |meta: &std::fs::Metadata| -> bool {
+        if !meta.is_file() || meta.len() > DAEMON_META_MAX_BYTES {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+                return false;
+            }
+        }
+        true
+    };
+    // symlink_metadata first: a symlink is refused before it is ever opened.
+    if !acceptable(&std::fs::symlink_metadata(&path).ok()?) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).ok()?;
+    // Re-check the OPENED file: the path may have been swapped since.
+    if !acceptable(&file.metadata().ok()?) {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(DAEMON_META_MAX_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > DAEMON_META_MAX_BYTES {
+        return None;
+    }
+    let meta: DaemonMeta = serde_json::from_slice(&raw).ok()?;
+    let name = state_dir.file_name()?.to_str()?;
+    let bound = meta.version == DAEMON_META_VERSION
+        && meta.db.is_absolute()
+        && meta.instance_id == name
+        && (instance_id_from_db_path(&meta.db) == name
+            || legacy_instance_id_from_db_path(&meta.db) == name);
+    bound.then_some(meta)
+}
+
+fn db_path_from_boot_logs(log_dir: &Path) -> Option<PathBuf> {
     let undated = std::fs::read_to_string(log_dir.join("daemon.log")).unwrap_or_default();
     if let Some(db_path) = db_path_from_daemon_log(&undated) {
         return Some(db_path);
@@ -4953,6 +5123,102 @@ mod tests {
         .unwrap();
     }
 
+    /// A state directory holding ONLY a valid `daemon.meta.json` (empty log),
+    /// as a daemon killed before its log flushed leaves it. Returns the id.
+    fn seed_meta_only_state_dir(db_path: &Path) -> String {
+        let instance = instance_id_from_db_path(db_path);
+        let dir = log_dir(&instance);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("daemon.log"), b"").unwrap();
+        write_daemon_meta(&dir, db_path, None, None).unwrap();
+        instance
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_alone_never_deletes_a_live_instance() {
+        use std::os::unix::io::AsRawFd;
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            let db = Path::new("/tmp/nw-meta-gc-live/brain.lbug");
+            let instance = seed_meta_only_state_dir(db);
+            let pidfile = pidfile_path(&instance);
+            std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
+            std::fs::write(&pidfile, "12345\n").unwrap();
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pidfile)
+                .unwrap();
+            assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+            let report = gc_orphaned_daemon_dirs_in(&scratch_gc_roots(
+                state.path(),
+                runtime.path(),
+                fallback.path(),
+            ))
+            .unwrap();
+            assert_eq!(report.spared, vec![instance.clone()]);
+            assert!(report.unidentified.is_empty(), "{report:?}");
+            assert!(report.removed.is_empty());
+            assert!(log_dir(&instance).exists());
+            unsafe {
+                libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_identifies_an_unowned_temp_instance_so_gc_can_reap_it() {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            let db = Path::new("/tmp/nw-meta-gc-dead/brain.lbug");
+            let instance = seed_meta_only_state_dir(db);
+            let report = gc_orphaned_daemon_dirs_in(&scratch_gc_roots(
+                state.path(),
+                runtime.path(),
+                fallback.path(),
+            ))
+            .unwrap();
+            assert!(report.unidentified.is_empty(), "{report:?}");
+            assert!(report.removed.iter().any(|(_, name)| name == &instance));
+            assert!(!log_dir(&instance).exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_naming_an_existing_non_temp_database_is_kept() {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        // Outside every temp root, and present.
+        let home_like = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let db = home_like.join(format!("nw-meta-gc-kept-{}.lbug", std::process::id()));
+        std::fs::write(&db, b"x").unwrap();
+        if is_recorded_temp_db_path(&db) {
+            std::fs::remove_file(&db).unwrap();
+            return;
+        }
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            let instance = seed_meta_only_state_dir(&db);
+            let report = gc_orphaned_daemon_dirs_in(&scratch_gc_roots(
+                state.path(),
+                runtime.path(),
+                fallback.path(),
+            ))
+            .unwrap();
+            assert_eq!(report.kept, vec![instance.clone()], "{report:?}");
+            assert!(report.removed.is_empty());
+            assert!(log_dir(&instance).exists());
+        });
+        let _ = std::fs::remove_file(&db);
+    }
+
     /// Write a runtime directory as a real daemon boot would leave it
     /// (pidfile + a leftover spawnlock), returning its path.
     fn seed_runtime_dir(instance: &str) -> PathBuf {
@@ -6591,10 +6857,12 @@ fn inspect_runtime_entry_in(
         .and_then(|time| time.elapsed().ok())
         .map(|age| age.as_secs());
     let name = path.file_name().unwrap_or_default();
-    let database = db_path_from_log_dir(&roots.state.join(name));
+    let identified = db_path_and_source_from_log_dir(&roots.state.join(name));
+    let database = identified.as_ref().map(|(path, _)| path);
+    let database_source = identified.as_ref().map(|(_, source)| source.as_str());
     Ok(
         serde_json::json!({"path": path, "contents": contents, "age_seconds": age,
-        "database": database, "ownership_proof": "not established by inspection",
+        "database": database, "database_source": database_source, "ownership_proof": "not established by inspection",
         "prune_requires": "explicit --database matching this instance, exclusive spawn admission and database lease; only an empty entry or empty spawnlock is eligible"}),
     )
 }
@@ -6726,6 +6994,223 @@ mod runtime_inspection_tests {
         assert!(!entry.exists());
         assert!(inspect_runtime_entry_in(&roots.state, &roots).is_err());
     }
+    /// Write a `daemon.meta.json` the way a daemon would, then let `edit`
+    /// rewrite its JSON so a negative can break exactly one field.
+    fn write_meta_for(entry: &Path, database: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut meta = serde_json::json!({
+            "version": 1,
+            "db": database,
+            "instance_id": entry.file_name().unwrap().to_str().unwrap(),
+            "config": null,
+            "idle_timeout_secs": 600,
+            "pid": 1,
+            "written_at": 1,
+        });
+        edit(&mut meta);
+        use std::os::unix::fs::PermissionsExt;
+        let path = entry.join(DAEMON_META_FILE);
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn daemon_meta_names_the_database_when_the_log_is_empty() {
+        let (_temp, roots, database, entry) = fixture();
+        std::fs::write(entry.join("daemon.log"), b"").unwrap();
+        write_meta_for(&entry, &database, |_| {});
+        assert_eq!(db_path_from_log_dir(&entry), Some(database.clone()));
+        let report = inspect_runtime_entry_in(&entry, &roots).unwrap();
+        assert_eq!(report["database"], serde_json::json!(database));
+        assert_eq!(report["database_source"], "meta");
+        assert_eq!(report["ownership_proof"], "not established by inspection");
+    }
+
+    #[test]
+    fn daemon_meta_is_accepted_under_the_legacy_directory_name() {
+        let (_temp, roots, database, entry) = fixture();
+        let legacy = roots.state.join(legacy_instance_id_from_db_path(&database));
+        std::fs::rename(&entry, &legacy).unwrap();
+        let legacy_name = legacy.file_name().unwrap().to_str().unwrap().to_owned();
+        write_meta_for(&legacy, &database, |meta| {
+            meta["instance_id"] = serde_json::json!(legacy_name);
+        });
+        assert_eq!(db_path_from_log_dir(&legacy), Some(database));
+    }
+
+    #[test]
+    fn daemon_meta_without_a_file_or_with_a_log_reports_the_log_source() {
+        let (_temp, roots, database, entry) = fixture();
+        let report = inspect_runtime_entry_in(&entry, &roots).unwrap();
+        assert_eq!(report["database"], serde_json::Value::Null);
+        assert_eq!(report["database_source"], serde_json::Value::Null);
+        std::fs::write(
+            entry.join("daemon.log"),
+            format!(
+                "[daemon] starting for {} (instance x)\n",
+                database.display()
+            ),
+        )
+        .unwrap();
+        let report = inspect_runtime_entry_in(&entry, &roots).unwrap();
+        assert_eq!(report["database"], serde_json::json!(database));
+        assert_eq!(report["database_source"], "log");
+    }
+
+    #[test]
+    fn daemon_meta_that_fails_binding_is_ignored_and_the_log_wins() {
+        let logged = |entry: &Path| {
+            std::fs::write(
+                entry.join("daemon.log"),
+                "[daemon] starting for /logged/db.lbug (instance x)\n",
+            )
+            .unwrap();
+        };
+        type Break = Box<dyn Fn(&Path, &Path)>;
+        let cases: Vec<(&str, Break)> = vec![
+            (
+                "wrong database for the directory name",
+                Box::new(|entry, database| {
+                    write_meta_for(entry, database, |meta| {
+                        meta["db"] = serde_json::json!("/elsewhere/other.lbug");
+                    })
+                }),
+            ),
+            (
+                "wrong instance_id field",
+                Box::new(|entry, database| {
+                    write_meta_for(entry, database, |meta| {
+                        meta["instance_id"] = serde_json::json!("deadbeef");
+                    })
+                }),
+            ),
+            (
+                "version 2",
+                Box::new(|entry, database| {
+                    write_meta_for(entry, database, |meta| {
+                        meta["version"] = serde_json::json!(2)
+                    })
+                }),
+            ),
+            (
+                "relative database",
+                Box::new(|entry, database| {
+                    write_meta_for(entry, database, |meta| {
+                        meta["db"] = serde_json::json!("relative/db.lbug");
+                    })
+                }),
+            ),
+            (
+                "malformed json",
+                Box::new(|entry, _| {
+                    std::fs::write(entry.join(DAEMON_META_FILE), b"{\"version\": 1, \"db\"")
+                        .unwrap()
+                }),
+            ),
+            (
+                "oversized",
+                Box::new(|entry, database| {
+                    write_meta_for(entry, database, |meta| {
+                        meta["config"] = serde_json::json!("x".repeat(8192));
+                    })
+                }),
+            ),
+            (
+                "symlinked",
+                Box::new(|entry, database| {
+                    let real = entry.parent().unwrap().join("planted.json");
+                    write_meta_for(entry, database, |_| {});
+                    std::fs::rename(entry.join(DAEMON_META_FILE), &real).unwrap();
+                    std::os::unix::fs::symlink(&real, entry.join(DAEMON_META_FILE)).unwrap();
+                }),
+            ),
+            (
+                "group-writable",
+                Box::new(|entry, database| {
+                    use std::os::unix::fs::PermissionsExt;
+                    write_meta_for(entry, database, |_| {});
+                    std::fs::set_permissions(
+                        entry.join(DAEMON_META_FILE),
+                        std::fs::Permissions::from_mode(0o664),
+                    )
+                    .unwrap();
+                }),
+            ),
+            (
+                "not a regular file",
+                Box::new(|entry, _| std::fs::create_dir(entry.join(DAEMON_META_FILE)).unwrap()),
+            ),
+        ];
+        for (label, break_it) in cases {
+            let (_temp, roots, database, entry) = fixture();
+            break_it(&entry, &database);
+            // Nothing else in the entry: ignored meta means no database.
+            assert_eq!(db_path_from_log_dir(&entry), None, "{label}");
+            logged(&entry);
+            let report = inspect_runtime_entry_in(&entry, &roots)
+                .unwrap_or_else(|error| panic!("{label}: inspect must not fail: {error}"));
+            assert_eq!(report["database"], "/logged/db.lbug", "{label}");
+            assert_eq!(report["database_source"], "log", "{label}");
+        }
+    }
+
+    #[test]
+    fn daemon_meta_does_not_make_a_nonempty_entry_prunable() {
+        let (_temp, roots, database, entry) = fixture();
+        write_meta_for(&entry, &database, |_| {});
+        assert!(prune_runtime_entry_in(&entry, &database, &roots).is_err());
+        assert!(entry.join(DAEMON_META_FILE).exists());
+    }
+
+    #[test]
+    fn daemon_meta_write_is_atomic_private_and_replaces_a_stale_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, roots, database, entry) = fixture();
+        write_meta_for(&entry, &database, |meta| {
+            meta["pid"] = serde_json::json!(999_999)
+        });
+        let config = entry.join("brain.toml");
+        write_daemon_meta(
+            &entry,
+            &database,
+            Some(&config),
+            Some(std::time::Duration::from_secs(90)),
+        )
+        .unwrap();
+        let path = entry.join(DAEMON_META_FILE);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let names: Vec<_> = std::fs::read_dir(&entry)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![DAEMON_META_FILE.to_string()], "no temp left");
+        let meta = read_daemon_meta(&entry).expect("fresh meta validates");
+        assert_eq!(meta.pid, std::process::id());
+        assert_eq!(meta.idle_timeout_secs, Some(90));
+        assert_eq!(meta.config.as_deref(), Some(config.as_path()));
+        assert_eq!(meta.db, database);
+        let report = inspect_runtime_entry_in(&entry, &roots).unwrap();
+        assert_eq!(report["database_source"], "meta");
+    }
+
+    #[test]
+    fn daemon_meta_write_replaces_a_planted_symlink_without_following_it() {
+        let (temp, _roots, database, entry) = fixture();
+        let victim = temp.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, entry.join(DAEMON_META_FILE)).unwrap();
+        write_daemon_meta(&entry, &database, None, None).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(read_daemon_meta(&entry).is_some());
+    }
+
+    #[test]
+    fn daemon_meta_write_failure_is_an_error_not_a_panic() {
+        let (temp, _roots, database, _entry) = fixture();
+        let missing = temp.path().join("no-such-dir");
+        assert!(write_daemon_meta(&missing, &database, None, None).is_err());
+    }
+
     #[test]
     fn known_legacy_hash_is_prunable_with_exact_database_proof() {
         let (_temp, roots, database, entry) = fixture();
