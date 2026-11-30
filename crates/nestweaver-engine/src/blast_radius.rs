@@ -1090,7 +1090,7 @@ pub fn analyze_blast_radius(
                 affected_clusters = compute_affected_clusters(&clustering, &all_affected_uids);
                 // nw-662: the sidecar's ids and membership are served as
                 // stored, but the cluster-count risk boost was computed from
-                // an older graph. Disclosed as a Warning and, like the
+                // an older graph. Disclosed as a Note and, like the
                 // `clusters-not-computed` note below, WITHOUT escalating
                 // status, so `gate_state` is unchanged.
                 if let Some(stale) = staleness {

@@ -356,14 +356,36 @@ fn arm_disconnect_cancel(cancel: Arc<AtomicBool>) -> tokio_util::sync::DropGuard
     token.drop_guard()
 }
 
-/// Overall timeout for an index RPC: `NESTWEAVER_INDEX_TIMEOUT_SECS`, default
-/// 1800 s. Shared by IndexRepo and IndexVault (nw-977).
+/// The operator's explicit overall index timeout:
+/// `NESTWEAVER_INDEX_TIMEOUT_SECS` when it is set to a positive number.
+fn explicit_index_timeout_from_env() -> Option<std::time::Duration> {
+    nestweaver_schema::env::env_parse::<u64>("NESTWEAVER_INDEX_TIMEOUT_SECS")
+        .filter(|s| *s > 0)
+        .map(std::time::Duration::from_secs)
+}
+
+/// Overall timeout for an IndexRepo RPC: `NESTWEAVER_INDEX_TIMEOUT_SECS`,
+/// default 1800 s (nw-977). IndexVault does not use the default; see
+/// `vault_index_expiry`.
 fn index_timeout_from_env() -> std::time::Duration {
-    std::time::Duration::from_secs(
-        nestweaver_schema::env::env_parse::<u64>("NESTWEAVER_INDEX_TIMEOUT_SECS")
-            .filter(|s| *s > 0)
-            .unwrap_or(1800),
-    )
+    explicit_index_timeout_from_env().unwrap_or(std::time::Duration::from_secs(1800))
+}
+
+/// The expiry for an IndexVault RPC, with the duration to print if it fires.
+///
+/// nw-977 decision: IndexVault cancels on disconnect; an overall timeout
+/// applies only when the operator set one, because a vault index's realistic
+/// long wait is the write-gate queue behind an embed or a large index, which
+/// 12.2.9 let finish. With no explicit timeout the expiry never resolves (and
+/// the duration, printed only when the expiry fires, is never shown).
+fn vault_index_expiry(explicit: Option<std::time::Duration>) -> (std::time::Duration, IndexExpiry) {
+    match explicit {
+        Some(timeout) => (timeout, Box::pin(tokio::time::sleep(timeout))),
+        None => (
+            std::time::Duration::ZERO,
+            Box::pin(std::future::pending::<()>()),
+        ),
+    }
 }
 
 /// What ends an index RPC by timeout: resolves when the overall timeout has
@@ -4638,9 +4660,10 @@ struct EmbedOnChangeState {
 
 impl DaemonService {
     /// `IndexVault` with an explicit watchdog. `expiry` resolves when the
-    /// overall timeout elapses (the RPC passes a sleep of `index_timeout`,
-    /// the `NESTWEAVER_INDEX_TIMEOUT_SECS` value; tests pass a future they
-    /// fire by hand so ordering never depends on a clock).
+    /// overall timeout elapses (the RPC passes a sleep of `index_timeout`, the
+    /// explicit `NESTWEAVER_INDEX_TIMEOUT_SECS` value, or a future that never
+    /// resolves when none is set; tests pass a future they fire by hand so
+    /// ordering never depends on a clock).
     async fn index_vault_with_expiry(
         &self,
         request: Request<IndexVaultRequest>,
@@ -4683,8 +4706,9 @@ impl DaemonService {
 
         let guard = ConnectionGuard::write(&self.state)?;
         let write_lock = self.state.write_gate.clone();
-        // nw-977: the IndexRepo watchdog. One flag per request, tripped on
-        // client disconnect or on the overall timeout. The engine honours it
+        // nw-977: the index watchdog. One flag per request, tripped on
+        // client disconnect, or on the overall timeout when
+        // NESTWEAVER_INDEX_TIMEOUT_SECS is set (IndexRepo always has one). The engine honours it
         // only before the write gate is taken (parse throttle waits, the
         // write-headroom reserve, and the gate acquisition below); once the
         // gate is held it is never read again.
@@ -9788,13 +9812,9 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         request: Request<IndexVaultRequest>,
     ) -> Result<Response<Self::IndexVaultStream>, Status> {
-        let index_timeout = index_timeout_from_env();
-        self.index_vault_with_expiry(
-            request,
-            index_timeout,
-            Box::pin(tokio::time::sleep(index_timeout)),
-        )
-        .await
+        let (index_timeout, expiry) = vault_index_expiry(explicit_index_timeout_from_env());
+        self.index_vault_with_expiry(request, index_timeout, expiry)
+            .await
     }
 
     type RefreshVaultSinceStream = ProgressStream;
@@ -20203,6 +20223,27 @@ credential_method = "gh"
             load_search_reconciliation_debt(&state.db_path)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// nw-977: an IndexVault has no overall timeout unless one is set
+    /// explicitly; an explicit one expires after its duration.
+    #[tokio::test(start_paused = true)]
+    async fn vault_index_has_no_timeout_unless_one_is_set() {
+        let (_, expiry) = vault_index_expiry(None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(7 * 24 * 3600), expiry)
+                .await
+                .is_err(),
+            "no explicit timeout: the expiry must never fire"
+        );
+        let (shown, expiry) = vault_index_expiry(Some(Duration::from_secs(5)));
+        assert_eq!(shown, Duration::from_secs(5));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), expiry)
+                .await
+                .is_ok(),
+            "an explicit timeout expires after its duration"
         );
     }
 
