@@ -3213,8 +3213,10 @@ fn parse_non_blank_seed(value: &str) -> Result<String, String> {
 
 /// nw-974. `pr-impact` without `--files` needs a git work tree to ask. When git
 /// ran and said this is not one, refuse with a typed diagnostic instead of
-/// letting `git diff`'s usage text reach the classifier. A git binary that
-/// cannot be spawned falls through to the existing error path.
+/// letting `git diff`'s usage text reach the classifier. Only git's own
+/// "false" answer or its "not a git repository" message refuses; a git binary
+/// that cannot be spawned, or any other failure (dubious ownership and the
+/// like), falls through to the existing error path.
 fn refuse_outside_git_work_tree(repo_root: &std::path::Path) -> anyhow::Result<()> {
     // `rev-parse` never reads working-tree contents, so plain isolation is
     // enough (and GIT_DIR / GIT_WORK_TREE are left alone, as for `git diff`).
@@ -3228,12 +3230,15 @@ fn refuse_outside_git_work_tree(repo_root: &std::path::Path) -> anyhow::Result<(
     ) else {
         return Ok(());
     };
-    if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true" {
-        return Ok(());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    let says_false = output.status.success() && stdout.trim() == "false";
+    if says_false || stderr.contains("not a git repository") {
+        return Err(anyhow::Error::new(CliDiagnostic::NotAGitRepository {
+            path: repo_root.display().to_string(),
+        }));
     }
-    Err(anyhow::Error::new(CliDiagnostic::NotAGitRepository {
-        path: repo_root.display().to_string(),
-    }))
+    Ok(())
 }
 
 /// `pr-impact --files`: must name at least one file. `--files ""` (or only
@@ -19520,20 +19525,7 @@ fn render_agent_gc_items(plan: &nestweaver_daemon::launchd::AgentGcPlan) -> Stri
     let lines: Vec<(&str, &str, &str)> = plan
         .entries()
         .iter()
-        .map(|entry| {
-            let verb = match entry.verdict() {
-                nestweaver_daemon::launchd::GcVerdict::Reap
-                    if entry.liveness_checked_at_apply() =>
-                {
-                    "would remove unless live"
-                }
-                nestweaver_daemon::launchd::GcVerdict::Reap => "would remove",
-                nestweaver_daemon::launchd::GcVerdict::Keep => "keep",
-                nestweaver_daemon::launchd::GcVerdict::Spare => "spare",
-                nestweaver_daemon::launchd::GcVerdict::Unreadable => "leave alone",
-            };
-            (verb, entry.label(), entry.reason())
-        })
+        .map(|entry| (entry.dry_run_verb(), entry.label(), entry.reason()))
         .collect();
     render_agent_gc_lines(&lines)
 }
@@ -19576,8 +19568,9 @@ fn render_daemon_gc_dry_run(db: Option<&Path>) -> Result<String, anyhow::Error> 
     let mut out = String::new();
     push_line!(
         out,
-        "Dry run: nothing is removed, booted out, created, modified or locked; \
-         each line below is what a real `daemon gc` would do."
+        "Dry run: nothing is removed, booted out, created or modified, and the directory \
+         and launch-agent previews take no lock; each line below is what a real \
+         `daemon gc` would do."
     );
     #[cfg(target_os = "macos")]
     {
@@ -34300,6 +34293,16 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
             .to_string();
         assert!(error.contains("not a NestWeaver database"), "{error}");
         assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    /// nw-980: the character-device refusal is the typed admission refusal, so
+    /// `--json` keeps its database envelope. Returning an untyped error here
+    /// fails it.
+    #[cfg(unix)]
+    #[test]
+    fn a_character_device_refusal_is_a_typed_db_admission_refusal() {
+        let error = no_bytes_refusal(std::path::Path::new("/dev/null"));
+        assert!(error.is::<DbAdmissionRefused>(), "{error:#}");
     }
 
     /// nw-385 COUNTERWEIGHT for the create path, which must keep today's

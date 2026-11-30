@@ -383,6 +383,20 @@ fn ensure_config_can_start(config: &RestartConfig) -> Result<()> {
     Ok(())
 }
 
+/// The select-then-ensure sequence `prepare_restart_for` runs before any
+/// shutdown, as one function so production and its test cannot drift apart.
+fn select_restartable_config(
+    explicit_config: Option<&Path>,
+    binding: impl FnOnce() -> Result<
+        nestweaver_daemon::lifecycle::EffectiveConfigBinding,
+        nestweaver_daemon::lifecycle::EffectiveConfigBindingError,
+    >,
+) -> Result<RestartConfig> {
+    let config = select_restart_config(explicit_config, binding)?;
+    ensure_config_can_start(&config)?;
+    Ok(config)
+}
+
 fn select_restart_config(
     explicit_config: Option<&Path>,
     binding: impl FnOnce() -> Result<
@@ -759,8 +773,7 @@ fn prepare_restart_for(
             nestweaver_daemon::lifecycle::launchd_label(&instance_id),
             db_path.display()
         );
-        let config = select_restart_config(explicit_config, || Ok(binding))?;
-        ensure_config_can_start(&config)?;
+        let config = select_restartable_config(explicit_config, || Ok(binding))?;
         Ok(PreparedRestart {
             config,
             daemon_pid: health.pid,
@@ -2358,14 +2371,11 @@ credential_method = "gh"
             fs::write(&path, text).unwrap();
             path
         };
-        // The same sequence `prepare_restart_for` runs, with the shutdown
+        // The same helper `prepare_restart_for` calls, with the shutdown
         // counted: a refusal must surface in PREPARE, with the old daemon
-        // untouched.
-        let prepare = |config: &Path| {
-            let selected = select_restart_config(Some(config), || unreachable!())?;
-            ensure_config_can_start(&selected)?;
-            Ok(selected)
-        };
+        // untouched. Dropping the `ensure_config_can_start` call inside the
+        // helper makes the negative-weight case below succeed and fail this test.
+        let prepare = |config: &Path| select_restartable_config(Some(config), || unreachable!());
         let mut shutdown_calls = 0;
 
         let ok = restart_prepare_result(Path::new("/tmp/brain.lbug"), prepare(&valid))

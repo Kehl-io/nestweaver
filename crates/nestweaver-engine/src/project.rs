@@ -2398,8 +2398,8 @@ timeout_secs = 5
         }
     }
 
-    /// A watcher that already owns publication needs the write gate to finish.
-    /// Detection must drop that gate before waiting, and a dry run must not take it.
+    /// A vault with one real project and a symlink at each position detection
+    /// must refuse to follow (folder, entry note, dangling folder).
     #[cfg(unix)]
     fn implicit_symlink_fixture() -> (
         tempfile::TempDir,
@@ -2561,6 +2561,8 @@ timeout_secs = 5
         assert!(dry.skipped_missing_entry.is_empty());
     }
 
+    /// A watcher that already owns publication needs the write gate to finish.
+    /// Detection must drop that gate before waiting, and a dry run must not take it.
     #[test]
     fn implicit_detection_yields_the_write_lease_before_waiting_on_publication() {
         let dir = tempfile::tempdir().unwrap();

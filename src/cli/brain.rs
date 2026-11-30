@@ -419,7 +419,7 @@ pub(crate) fn run_brain(
 
             let stats = format!("{} notes in {}", notes_count, format_elapsed(t0.elapsed()));
             if json {
-                finish_vault_refresh(
+                let (code, _) = finish_vault_refresh(
                     true,
                     false,
                     &result.vault_name,
@@ -436,6 +436,9 @@ pub(crate) fn run_brain(
                         .map(RefreshSkipRow::from_engine)
                         .collect::<Vec<_>>(),
                 )?;
+                if code != EXIT_SUCCESS {
+                    return Ok((code, Some(stats)));
+                }
             }
             Ok((EXIT_SUCCESS, Some(stats)))
         }
@@ -1943,13 +1946,16 @@ pub(crate) fn run_brain(
                          Run `nestweaver brain status` to see registered vaults and their instance ids,\n  \
                          then re-run with the correct --instance (or omit --instance to clean up every row at this path)."
                     );
-                    eprintln!("{message}");
+                    // `--json` carries the message in its document on stdout
+                    // only, as `brain context` does.
                     if json {
                         print_brain_json(&brain_remove_not_found_payload(
                             &canon_str,
                             Some(instance_id),
                             &message,
                         ))?;
+                    } else {
+                        eprintln!("{message}");
                     }
                     return Ok((EXIT_NOT_FOUND, None));
                 }
@@ -2005,7 +2011,6 @@ pub(crate) fn run_brain(
                 }
                 if json {
                     let message = format!("No vault found at {canon_str}; 0 row(s) cleaned.");
-                    eprintln!("{message}");
                     print_brain_json(&brain_remove_not_found_payload(&canon_str, None, &message))?;
                 } else {
                     println!("No vault found at {canon_str}; 0 row(s) cleaned.");

@@ -53,7 +53,8 @@ pub(crate) fn run_config(command: ConfigCommands) -> anyhow::Result<(i32, Option
 }
 
 /// What `config validate` checks beyond "it parses": the engine's shared
-/// semantic validator, which daemon start and reload also apply (nw-838).
+/// semantic validator. It refuses every problem it reports; daemon start and
+/// reload apply only the subset whose rule refuses at runtime (nw-838).
 fn config_validate_problems(config: &nestweaver_engine::InstanceConfig) -> Vec<String> {
     config.validate_semantics()
 }

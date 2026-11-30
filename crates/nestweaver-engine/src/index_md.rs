@@ -10217,6 +10217,31 @@ sub b body
         );
     }
 
+    /// nw-957 review: `[[T#Issue #12]]` is the path `Issue` > `12` when those
+    /// headings exist, even though a heading with the literal text
+    /// `Issue #12` exists too: the path wins.
+    #[test]
+    fn heading_path_wins_over_a_literal_hash_heading() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "# T\n\n## Issue\n\n### 12\n\n## Issue #12\n"),
+            ("L.md", "# L\n\n[[T#Issue #12]]\n"),
+        ]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#Issue #12"], ("12".to_string(), 5));
+    }
+
+    /// nw-957 review: a generated duplicate slug is a stored slug, so
+    /// `[[T#notes-1]]` links the second `Notes` heading.
+    #[test]
+    fn a_generated_stored_slug_is_linkable() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "# T\n\n## Notes\n\n## Notes\n"),
+            ("L.md", "# L\n\n[[T#notes-1]]\n"),
+        ]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#notes-1"], ("Notes".to_string(), 5));
+    }
+
     /// nw-957: when a path and a whole-anchor match both exist, the path wins.
     #[test]
     fn heading_path_beats_the_whole_anchor_match() {

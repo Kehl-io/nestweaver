@@ -174,7 +174,7 @@ enum FrameRead {
     /// A complete line, without its `\n` / `\r\n` terminator.
     Line(Vec<u8>),
     /// A line longer than the frame limit; its bytes were discarded. Carries
-    /// the line's full length.
+    /// the payload length, excluding the line terminator.
     Oversized(usize),
 }
 
@@ -192,18 +192,17 @@ fn read_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<O
     // A trailing CR is held back until the next byte shows whether it is the
     // CR of a CRLF terminator (excluded from the frame) or payload.
     let mut pending_cr = false;
-    let mut append =
-        |line: &mut Vec<u8>, length: &mut usize, oversized: &mut bool, bytes: &[u8]| {
-            *length = length.saturating_add(bytes.len());
-            if !*oversized {
-                if *length > max_bytes {
-                    *oversized = true;
-                    *line = Vec::new();
-                } else {
-                    line.extend_from_slice(bytes);
-                }
+    let append = |line: &mut Vec<u8>, length: &mut usize, oversized: &mut bool, bytes: &[u8]| {
+        *length = length.saturating_add(bytes.len());
+        if !*oversized {
+            if *length > max_bytes {
+                *oversized = true;
+                *line = Vec::new();
+            } else {
+                line.extend_from_slice(bytes);
             }
-        };
+        }
+    };
     loop {
         let available = match reader.fill_buf() {
             Ok(available) => available,

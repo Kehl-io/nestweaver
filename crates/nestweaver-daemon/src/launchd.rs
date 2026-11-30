@@ -370,6 +370,18 @@ pub struct AgentGcEntry {
 }
 
 impl AgentGcEntry {
+    /// The verb `daemon gc --dry-run` prints for this agent. Lives here, not
+    /// in the macOS-gated printer, so it is tested on every platform.
+    pub fn dry_run_verb(&self) -> &'static str {
+        match self.verdict {
+            GcVerdict::Reap if self.liveness_checked_at_apply => "would remove unless live",
+            GcVerdict::Reap => "would remove",
+            GcVerdict::Keep => "keep",
+            GcVerdict::Spare => "spare",
+            GcVerdict::Unreadable => "leave alone",
+        }
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -2460,6 +2472,27 @@ mod tests {
                 .iter()
                 .all(|entry| !entry.reason().is_empty())
         );
+    }
+
+    /// nw-930. The dry-run verb for every verdict, including a reap that only
+    /// the apply-time liveness probe can decide. Swapping any pair, or
+    /// ignoring the probe flag, fails it.
+    #[test]
+    fn dry_run_verb_covers_every_verdict() {
+        let verb = |verdict, liveness_checked_at_apply| {
+            AgentGcEntry {
+                label: "io.kehl.nestweaver.aaaaaaaa".to_string(),
+                verdict,
+                reason: "r".to_string(),
+                liveness_checked_at_apply,
+            }
+            .dry_run_verb()
+        };
+        assert_eq!(verb(GcVerdict::Reap, true), "would remove unless live");
+        assert_eq!(verb(GcVerdict::Reap, false), "would remove");
+        assert_eq!(verb(GcVerdict::Keep, false), "keep");
+        assert_eq!(verb(GcVerdict::Spare, false), "spare");
+        assert_eq!(verb(GcVerdict::Unreadable, false), "leave alone");
     }
 
     /// nw-785. One fixture, dry run then real run: the real run's actions are

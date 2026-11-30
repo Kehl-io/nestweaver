@@ -1546,7 +1546,7 @@ The admin API is mounted on the MCP HTTP server (`:9379`) under `/admin/api/` an
 `GET /admin` issues a permanent redirect to `/admin/api/status`.
 
 The OAuth 2.0 Device Authorization Grant (RFC 8628) flow is mounted at `/auth`
-on the same listener. Route these three if NestWeaver is behind a reverse proxy:
+on the same listener. Route these four if NestWeaver is behind a reverse proxy:
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|

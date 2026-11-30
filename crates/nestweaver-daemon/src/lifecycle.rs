@@ -3163,6 +3163,10 @@ pub const AUTHORITY_LEGACY_MIN_AGE: std::time::Duration = std::time::Duration::f
 /// whose scope belongs to that database ([`authority_keys_for_database`]);
 /// unidentifiable legacy records are left alone. Without it the whole
 /// registry is swept.
+///
+/// A dry run removes nothing but still try-locks each candidate record to see
+/// whether a process holds it, so it is not lock-free (unlike the directory and
+/// launch-agent previews).
 pub fn gc_authority_registry(
     registry: Option<&Path>,
     only_db: Option<&Path>,

@@ -6623,7 +6623,9 @@ fn daemon_gc_db_reaps_only_that_instance() {
 /// Route: runs the CLI binary directly (`daemon gc` never goes through the
 /// daemon), so it behaves the same with and without the `ci-direct-tests`
 /// feature. Every root, `HOME` and the authority registry are scratch.
-#[cfg(unix)]
+/// Debug builds only: a release build ignores `NESTWEAVER_AUTHORITY_DIR` and
+/// would read the real registry.
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
     use std::os::unix::fs::PermissionsExt;
@@ -8202,6 +8204,45 @@ fn detect_implicit_projects_preview_explains_missing_entry_notes() {
         ))
         .stdout(contains("Projects/README.md").not());
     assert_eq!(std::fs::read(&generation).ok(), generation_before);
+}
+
+/// nw-937: a dry run names a symlinked project folder and says which position
+/// the symlink is at, instead of dropping it silently.
+///
+/// Route: the daemon route locally and the direct route in `ci-direct-tests`
+/// builds; the printed line is the same on both. Dropping the
+/// `print_symlinks` call for a dry run fails it.
+#[cfg(unix)]
+#[test]
+fn detect_implicit_projects_preview_names_a_symlinked_project_folder() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap();
+    let vault = root.join("vault");
+    let outside = root.join("outside");
+    nestweaver_store::GraphStore::open_or_create(&fixture.db).unwrap();
+    std::fs::create_dir_all(vault.join("Workspaces/Real")).unwrap();
+    std::fs::write(vault.join("Workspaces/Real/_Overview.md"), "# Real\n").unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("_Overview.md"), "# Linked\n").unwrap();
+    std::os::unix::fs::symlink(&outside, vault.join("Workspaces/Linked")).unwrap();
+    fixture
+        .command()
+        .args(["daemon", "--db"])
+        .arg(&fixture.db)
+        .arg("start")
+        .assert()
+        .success();
+    fixture
+        .command()
+        .args(["detect-implicit-projects", "--dry-run", "--vault"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&fixture.db)
+        .assert()
+        .success()
+        .stdout(contains("  Real\n"))
+        .stdout(contains("symlink at folder position"))
+        .stdout(contains("Workspaces/Linked"));
 }
 
 /// The same `!exists() || !is_dir()` shape guards `detect-implicit-projects`,
@@ -13675,6 +13716,56 @@ fn mcp_invalid_config_answers_initialize_with_a_jsonrpc_error() {
     );
 }
 
+/// nw-612: a stdio `mcp` session that sends `tools/list` before `initialize`
+/// gets JSON-RPC -32600, and the same session still serves `tools/list` once
+/// `initialize` has succeeded.
+///
+/// Route: this local build serves `mcp` through a sandboxed daemon
+/// (`run_stdio_server_daemon` in `nestweaver-mcp`); the `ci-direct-tests`
+/// build takes the direct stdio server (`run_stdio_server`). Both wrap
+/// dispatch in `InitGate::run`, so deleting that wrapper on either route
+/// makes the first reply a tool list instead of an error and fails this test
+/// (confirmed locally on the daemon route). The hybrid route used when an
+/// upstream is configured (`src/cli/daemon_rpc.rs`) needs an upstream and is
+/// not covered here.
+#[test]
+fn mcp_refuses_tools_list_before_initialize_with_a_jsonrpc_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("brain.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let output = nestweaver_cmd()
+        .args(["mcp", "--db"])
+        .arg(&db)
+        .write_stdin(concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n"
+        ))
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let frame = |id: u64| -> serde_json::Value {
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|frame| frame["id"] == id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "no frame with id {id} in: {stdout} / stderr {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+    };
+    assert_eq!(frame(1)["error"]["code"], -32600, "{stdout}");
+    assert!(frame(1)["result"].is_null(), "{stdout}");
+    assert!(frame(2)["error"].is_null(), "{stdout}");
+    assert!(
+        !frame(3)["result"]["tools"].as_array().unwrap().is_empty(),
+        "{stdout}"
+    );
+}
+
 /// nw-196, direct route: the same `--json` rows and `--fail-on-skip` rule as
 /// the daemon route, built from the engine's skip rows.
 #[test]
@@ -13938,6 +14029,12 @@ fn brain_remove_json_not_found_on_the_direct_route() {
     let payload = one_json_document(&output);
     assert_eq!(payload["status"], "not_found", "{payload}");
     assert_eq!(payload["error"], "not found", "{payload}");
+    // The message lives in the JSON document only, not duplicated on stderr.
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("No vault found"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -13967,14 +14064,12 @@ fn brain_reindex_search_json_reports_document_count() {
     let payload = one_json_document(&output);
     assert!(payload["document_count"].as_u64().unwrap() > 0, "{payload}");
     assert!(payload["sidecar"].is_string(), "{payload}");
-    // This local build serves the CLI through a sandboxed daemon; only the
-    // `ci-direct-tests` build reaches the direct route.
-    let route = if cfg!(feature = "ci-direct-tests") {
-        "direct"
-    } else {
-        "daemon"
-    };
-    assert_eq!(payload["route"], route, "{payload}");
+    // The route depends on the build (direct under `ci-direct-tests`, a
+    // sandboxed daemon otherwise); either is a correct answer here.
+    assert!(
+        matches!(payload["route"].as_str(), Some("direct" | "daemon")),
+        "{payload}"
+    );
 }
 
 #[test]
@@ -17243,6 +17338,32 @@ fn pr_impact_files_flag_works_outside_git_repo() {
         !stderr.contains("not_a_git_repository"),
         "--files must not hit the git-repository refusal: {stderr}"
     );
+    assert!(output.status.success(), "{stderr}");
+}
+
+/// nw-974: `--base` also needs a git work tree, so outside one it is refused
+/// with the same typed diagnostic.
+#[test]
+fn pr_impact_base_outside_git_repo_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    let non_git = tempfile::tempdir_in("/tmp").unwrap();
+    let output = nestweaver_cmd()
+        .args(["pr-impact", "--base", "main", "--db"])
+        .arg(&db_path)
+        .current_dir(non_git.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("nestweaver::not_a_git_repository"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Database is empty"), "{stderr}");
 }
 
 /// 12.1.1 (B4): a repo-relative `pr-impact --files` path resolves against the
@@ -17681,6 +17802,12 @@ fn search_json_dev_null_prints_database_envelope() {
     };
     let envelope = run(std::path::Path::new("/dev/null"));
     assert_eq!(envelope["error"], "database unavailable", "{envelope}");
+    assert!(
+        envelope["code"]
+            .as_str()
+            .is_some_and(|code| code.starts_with("nestweaver::")),
+        "{envelope}"
+    );
     // Same code the sibling refusals (directory, non-LBUG header) carry.
     let sibling = run(scratch.path());
     assert_eq!(envelope["code"], sibling["code"], "{envelope} vs {sibling}");

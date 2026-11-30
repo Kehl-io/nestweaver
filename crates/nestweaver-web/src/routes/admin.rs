@@ -1443,7 +1443,7 @@ async fn reload_config_owned(
                         tracing::info!(
                             url = %r.url,
                             branch = ?r.branch,
-                            "config reload: branch changed — re-queueing for indexing"
+                            "config reload: branch or settings changed — re-queueing for indexing"
                         );
                         branch_changed_repos += 1;
                     }
@@ -1485,7 +1485,7 @@ async fn reload_config_owned(
                 }
                 if branch_changed_repos > 0 {
                     msg.push_str(&format!(
-                        ", {} repos re-queued (branch changed)",
+                        ", {} repos re-queued (branch or settings changed)",
                         branch_changed_repos
                     ));
                 }
@@ -3354,6 +3354,77 @@ url = "https://example.com/org/kept"
         );
     }
 
+    /// nw-932: the success message names a settings-only re-queue as such; it
+    /// is not a branch change.
+    #[tokio::test]
+    async fn reload_words_a_settings_only_requeue_without_claiming_a_branch_change() {
+        let url = "https://example.com/org/settings-wording";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        indexed_with_succeeded_job(&state, url);
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\ntype = \"vault\"\n"),
+        )
+        .unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("1 repos re-queued (branch or settings changed)"),
+            "{body}"
+        );
+        assert!(!body.contains("(branch changed)"), "{body}");
+    }
+
+    /// nw-932: when the queue opens but the enqueue itself fails (the upsert is
+    /// refused), the reload reports the repo as NOT queued, keeps it owed, and
+    /// pays the debt on the next reload once the enqueue works. Treating the
+    /// `Err` arm as a success clears the debt and fails this test.
+    #[tokio::test]
+    async fn reload_keeps_the_debt_when_the_enqueue_itself_fails() {
+        let url = "https://example.com/org/enqueue-refused";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        indexed_with_succeeded_job(&state, url);
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\ntype = \"vault\"\n"),
+        )
+        .unwrap();
+
+        // The queue file stays openable; only writes to the jobs table fail.
+        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER nw932_refuse_insert BEFORE INSERT ON index_jobs
+                 BEGIN SELECT RAISE(ABORT, 'enqueue refused'); END;
+                 CREATE TRIGGER nw932_refuse_update BEFORE UPDATE ON index_jobs
+                 BEGIN SELECT RAISE(ABORT, 'enqueue refused'); END;",
+            )
+            .unwrap();
+        }
+        let debt = |state: &AdminState| state.reload_enqueue_debt.lock().unwrap().len();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("1 repos could NOT be queued"), "{body}");
+        assert!(!body.contains("re-queued"), "{body}");
+        assert_eq!(debt(&state), 1, "the failed enqueue stays owed");
+        assert_eq!(
+            queue_for(&state).job_for_repo(url).unwrap().unwrap().status,
+            nestweaver_engine::jobs::JobStatus::Succeeded
+        );
+
+        {
+            let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER nw932_refuse_insert; DROP TRIGGER nw932_refuse_update;",
+            )
+            .unwrap();
+        }
+        let (_, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert!(body.contains("1 repos re-queued"), "{body}");
+        assert_eq!(debt(&state), 0, "the owed enqueue is paid");
+    }
+
     /// nw-932: a repo removed from the config no longer owes an enqueue.
     #[tokio::test]
     async fn reload_drops_enqueue_debt_for_a_repo_removed_from_the_config() {
@@ -3444,7 +3515,7 @@ url = "https://example.com/org/kept"
         let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
-            body.contains("1 repos re-queued (branch changed)"),
+            body.contains("1 repos re-queued (branch or settings changed)"),
             "{body}"
         );
         let job = queue_for(&state).job_for_repo(url).unwrap().unwrap();

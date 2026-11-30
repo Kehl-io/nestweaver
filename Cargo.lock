@@ -4213,6 +4213,7 @@ dependencies = [
  "open",
  "prometheus",
  "rmp-serde",
+ "rusqlite",
  "rust-embed",
  "serde",
  "serde_json",

@@ -387,6 +387,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// How long the index watchdog waits to queue its timeout announcement on a
+/// full progress stream before it sets the cancel flag regardless.
+const INDEX_ANNOUNCEMENT_SEND_BOUND: Duration = Duration::from_secs(1);
+
 fn spawn_index_cancel_watchdog(
     tx: &tokio::sync::mpsc::Sender<Result<IndexProgress, Status>>,
     index_timeout: std::time::Duration,
@@ -417,8 +421,11 @@ fn spawn_index_cancel_watchdog(
                     // misreport a committed index as failed. The genuine
                     // terminal event still follows and says whether the run
                     // aborted before writing or committed anyway.
-                    let _ = watch_tx
-                        .send(Ok(IndexProgress {
+                    // Bounded: a client that stopped draining its stream must not
+                    // hold the cancel off. Past the bound the flag is set anyway.
+                    let _ = tokio::time::timeout(
+                        INDEX_ANNOUNCEMENT_SEND_BOUND,
+                        watch_tx.send(Ok(IndexProgress {
                             message: format!(
                                 "index exceeded the {}s timeout and cancellation was requested \
                                  (raise NESTWEAVER_INDEX_TIMEOUT_SECS). Cancellation is \
@@ -429,8 +436,9 @@ fn spawn_index_cancel_watchdog(
                                 index_timeout.as_secs()
                             ),
                             ..Default::default()
-                        }))
-                        .await;
+                        })),
+                    )
+                    .await;
                     // Queue the announcement BEFORE tripping the flag: the
                     // request can only act on the flag once it is set, so its
                     // cancel-caused terminal event can never overtake the
@@ -20343,6 +20351,46 @@ credential_method = "gh"
         assert!(eventually(|| flag.load(Ordering::Acquire)).await);
     }
 
+    /// nw-977: a full progress stream that is never drained cannot hold the
+    /// cancel off: once the bounded announcement send times out the flag is
+    /// set anyway. Removing the timeout (awaiting the send unbounded) leaves
+    /// the flag unset forever and fails this test.
+    #[tokio::test(start_paused = true)]
+    async fn index_watchdog_trips_the_flag_when_the_stream_is_full_and_undrained() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(1);
+        tx.send(Ok(IndexProgress {
+            message: "filler".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let (flag, _done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(async move {
+                let _ = fired.await;
+            }),
+        );
+        fire.send(()).unwrap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "the flag waits for the bounded send, not longer"
+        );
+        // The paused clock jumps past the bound while the stream stays full.
+        tokio::time::sleep(INDEX_ANNOUNCEMENT_SEND_BOUND * 2).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            flag.load(Ordering::Acquire),
+            "a full, undrained stream must not hold the cancel flag off"
+        );
+    }
+
     /// nw-977 (a) + (c): a client that disconnects while its IndexVault waits
     /// for the write gate never takes the gate, writes nothing, leaves no debt,
     /// and the next request proceeds.
@@ -28969,24 +29017,41 @@ repos = ["alpha"]
         drop(clients);
     }
 
-    /// A stand-in `/auth` router: the real per-IP limiter middleware that
-    /// `create_device_flow_router` layers on its public routes, in front of a
-    /// trivial handler (the limiter only reads the request, never the state).
+    /// The real `/auth` router, built exactly as production mounts it: the
+    /// device-flow router `create_device_flow_router` returns (with its own
+    /// per-IP limiter layering) nested under `/auth`.
     fn auth_limiter_router() -> axum::Router {
-        use nestweaver_web::routes::admin;
-        let limiter = std::sync::Arc::new(admin::AuthRateLimiter::new(
-            admin::AUTH_RATE_PER_MIN,
-            admin::AUTH_RATE_MAX_KEYS,
-        ));
-        let public = axum::Router::new()
-            .route("/device", axum::routing::post(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(
-                move |req: axum::extract::Request, next: axum::middleware::Next| {
-                    let limiter = limiter.clone();
-                    admin::auth_rate_limit(limiter, req, next)
-                },
-            ));
-        axum::Router::new().nest("/auth", public)
+        let store = std::sync::Arc::new(nestweaver_store::GraphStore::in_memory().unwrap());
+        let state = std::sync::Arc::new(nestweaver_web::state::AdminState {
+            runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
+            admin_token: "test-admin-token".to_string(),
+            auth_token: None,
+            device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            daemon_store: store,
+            tantivy: None,
+            instance_id: "test".to_string(),
+            start_time: std::time::Instant::now(),
+            active_reads: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            active_writes: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            shutdown_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mcp_sessions: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            drained: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            indexing_queue_depth: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            db_path: std::path::PathBuf::from("unused.lbug"),
+            config_path: None,
+            scheduler_tx: None,
+            webhook_allowed_repos: None,
+            webhook_repo_branches: None,
+            webhook_repo_urls: None,
+            write_gate: None,
+            job_queue: None,
+            resolver: nestweaver_web::state::system_resolver(),
+            advertised_authority: None,
+        });
+        axum::Router::new().nest("/auth", nestweaver_web::create_device_flow_router(state))
     }
 
     /// POST /auth/device with a forged `X-Forwarded-For`; returns the status.
@@ -29010,14 +29075,22 @@ repos = ["alpha"]
         let raw = auth_limiter_router();
         for i in 0..(nestweaver_web::routes::admin::AUTH_RATE_PER_MIN + 1) {
             let status = post_auth_device_with_xff(&raw, &format!("203.0.113.{i}")).await;
-            assert_eq!(status, axum::http::StatusCode::OK, "control request {i}");
+            assert_ne!(
+                status,
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "control request {i}"
+            );
         }
 
         // With the peer injected, the forged header cannot choose the bucket.
         let app = mcp_tls_connection_service(auth_limiter_router(), peer);
         for i in 0..nestweaver_web::routes::admin::AUTH_RATE_PER_MIN {
             let status = post_auth_device_with_xff(&app, &format!("203.0.113.{i}")).await;
-            assert_eq!(status, axum::http::StatusCode::OK, "request {i}");
+            assert_ne!(
+                status,
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "request {i}"
+            );
         }
         let status = post_auth_device_with_xff(&app, "198.51.100.200").await;
         assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
@@ -29030,19 +29103,41 @@ repos = ["alpha"]
             mcp_tls_connection_service(limiter_router.clone(), "127.0.0.1:5000".parse().unwrap());
         let second = mcp_tls_connection_service(limiter_router, "127.0.0.2:5000".parse().unwrap());
         for _ in 0..nestweaver_web::routes::admin::AUTH_RATE_PER_MIN {
-            assert_eq!(
+            assert_ne!(
                 post_auth_device_with_xff(&first, "203.0.113.1").await,
-                axum::http::StatusCode::OK
+                axum::http::StatusCode::TOO_MANY_REQUESTS
             );
         }
         assert_eq!(
             post_auth_device_with_xff(&first, "203.0.113.1").await,
             axum::http::StatusCode::TOO_MANY_REQUESTS
         );
-        assert_eq!(
+        assert_ne!(
             post_auth_device_with_xff(&second, "203.0.113.1").await,
-            axum::http::StatusCode::OK,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
             "a different peer must not be throttled by the first peer's bucket"
+        );
+    }
+
+    /// nw-886: the TLS accept arm must key the `/auth` and MCP limiters on the
+    /// direct peer. The accept loop needs a live listener, so this pins the
+    /// wiring in the source: the router handed to hyper must come from
+    /// `mcp_tls_connection_service` with the stream's peer. The needle is
+    /// built from two literals so this test's own text does not match it;
+    /// removing or bypassing the call in the accept arm leaves no match.
+    #[test]
+    fn the_tls_accept_arm_injects_the_direct_peer() {
+        let source = include_str!("server.rs");
+        let needle = concat!("mcp_tls_connection_service(", "mcp_router.clone(), peer)");
+        assert_eq!(
+            source.matches(needle).count(),
+            1,
+            "the TLS accept arm no longer wraps the MCP router with the direct peer"
+        );
+        let reads_peer = concat!("get_ref().0.", "peer_addr()");
+        assert!(
+            source.contains(reads_peer),
+            "the TLS accept arm no longer reads the peer from the TLS stream"
         );
     }
 
