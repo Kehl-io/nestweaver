@@ -16194,7 +16194,9 @@ pub async fn run_server(
             format!("failed to open snapshot read-only at {}", db_path.display())
         })?;
         require_snapshot_replica_schema(&store, &db_path)?;
-        store
+        // The one place a daemon serves a replica: mark the handle so derived
+        // cache writes (clusters, summary, PageRank) are skipped (nw-888).
+        store.into_snapshot_replica()
     } else {
         let authority = write_authority
             .as_deref()
@@ -29977,10 +29979,29 @@ repos = ["alpha"]
         );
     }
 
+    /// How the store behind `indexed_state_with` is opened.
+    #[derive(Clone, Copy, Debug)]
+    enum TestHandle {
+        /// A read-only handle marked as a snapshot replica, `read_only = true`.
+        Replica,
+        /// A plain read-only handle on a normal database, not a replica.
+        PlainReadOnly,
+        ReadWrite,
+    }
+
     /// nw-888: a daemon state over an indexed on-disk store, either a
     /// read-only snapshot replica (read-only handle, `read_only = true`) or
     /// the writable control.
     fn indexed_state_over(replica: bool) -> (tempfile::TempDir, Arc<DaemonState>) {
+        indexed_state_with(if replica {
+            TestHandle::Replica
+        } else {
+            TestHandle::ReadWrite
+        })
+    }
+
+    fn indexed_state_with(handle: TestHandle) -> (tempfile::TempDir, Arc<DaemonState>) {
+        let replica = matches!(handle, TestHandle::Replica);
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("repo");
         std::fs::create_dir_all(&src).unwrap();
@@ -29992,10 +30013,14 @@ repos = ["alpha"]
         let db_path = dir.path().join("graph.lbug");
         let repo_url = format!("file://{}", src.display());
         nestweaver_engine::index_directory(&src, &db_path, "test", &repo_url, "local").unwrap();
-        let store = Arc::new(if replica {
-            GraphStore::open_read_only_without_migration(&db_path).unwrap()
-        } else {
-            GraphStore::open_or_create(&db_path).unwrap()
+        let store = Arc::new(match handle {
+            TestHandle::Replica => GraphStore::open_read_only_without_migration(&db_path)
+                .unwrap()
+                .into_snapshot_replica(),
+            TestHandle::PlainReadOnly => {
+                GraphStore::open_read_only_without_migration(&db_path).unwrap()
+            }
+            TestHandle::ReadWrite => GraphStore::open_or_create(&db_path).unwrap(),
         });
         let mut state = test_state_with_writer();
         let state_mut = Arc::get_mut(&mut state).expect("sole test-state owner");
@@ -30043,8 +30068,9 @@ repos = ["alpha"]
     }
 
     /// nw-888: `clusters` and `get_summary` through the daemon answer on a
-    /// read-only replica and create no derived sidecar; the writable control
-    /// still persists both.
+    /// snapshot replica and create no derived sidecar. A plain read-only
+    /// handle on a normal database is not a replica and persists both, as does
+    /// the writable control.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replica_clusters_and_summary_answer_without_creating_sidecars() {
         let names = |dir: &std::path::Path| -> std::collections::BTreeSet<String> {
@@ -30053,8 +30079,13 @@ repos = ["alpha"]
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
                 .collect()
         };
-        for replica in [true, false] {
-            let (dir, state) = indexed_state_over(replica);
+        for handle in [
+            TestHandle::Replica,
+            TestHandle::PlainReadOnly,
+            TestHandle::ReadWrite,
+        ] {
+            let replica = matches!(handle, TestHandle::Replica);
+            let (dir, state) = indexed_state_with(handle);
             let service = DaemonService::new(state);
             let before = names(dir.path());
             let clusters = service
@@ -30062,7 +30093,7 @@ repos = ["alpha"]
                     args_json: "{}".to_string(),
                 }))
                 .await
-                .unwrap_or_else(|error| panic!("clusters (replica={replica}): {error}"));
+                .unwrap_or_else(|error| panic!("clusters ({handle:?}): {error}"));
             assert!(
                 serde_json::from_str::<serde_json::Value>(&clusters.into_inner().result_json)
                     .is_ok()
@@ -30072,7 +30103,7 @@ repos = ["alpha"]
                     args_json: r#"{"level":"file"}"#.to_string(),
                 }))
                 .await
-                .unwrap_or_else(|error| panic!("get_summary (replica={replica}): {error}"));
+                .unwrap_or_else(|error| panic!("get_summary ({handle:?}): {error}"));
             assert!(
                 serde_json::from_str::<serde_json::Value>(&summary.into_inner().result_json)
                     .is_ok()
@@ -30084,9 +30115,7 @@ repos = ["alpha"]
                     &tonic::Extensions::new(),
                 )
                 .await
-                .unwrap_or_else(|error| {
-                    panic!("dispatch get_summary (replica={replica}): {error}")
-                });
+                .unwrap_or_else(|error| panic!("dispatch get_summary ({handle:?}): {error}"));
             assert!(dispatched.is_object());
             let created: Vec<String> = names(dir.path()).difference(&before).cloned().collect();
             if replica {
@@ -30094,11 +30123,11 @@ repos = ["alpha"]
             } else {
                 assert!(
                     created.iter().any(|name| name.contains("clusters")),
-                    "control: the clusters sidecar is written: {created:?}"
+                    "{handle:?}: the clusters sidecar is written: {created:?}"
                 );
                 assert!(
                     created.iter().any(|name| name.contains("summar")),
-                    "control: the summary sidecar is written: {created:?}"
+                    "{handle:?}: the summary sidecar is written: {created:?}"
                 );
             }
         }

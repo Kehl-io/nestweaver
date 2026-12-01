@@ -18846,9 +18846,9 @@ fn tool_clusters(
     // MUTATING_TOOLS, so this runs under the daemon's read guard — but it
     // only writes derived cache data to a fixed sidecar path, never graph
     // state, and degrades to warn-only (e.g. on a read-only filesystem).
-    // nw-888: a store that is not read-write (a snapshot replica) writes no
-    // derived sidecar; the tool still answers.
-    if store.is_read_write()
+    // nw-888: a snapshot replica writes no derived sidecar; the tool still
+    // answers. A plain read-only handle on a normal database still persists.
+    if !store.is_snapshot_replica()
         && let Ok(db_path) = current_db_path(store)
         && let Err(e) =
             nestweaver_engine::save_clusters(&db_path, &output, store.graph_generation())
@@ -22224,7 +22224,7 @@ fn tool_get_summary(store: &GraphStore, args: Value) -> Result<Value, anyhow::Er
     // what the generator dropped, so the next reader can say it.
     if !from_cache
         && !explicit_cluster_cap
-        && store.is_read_write()
+        && !store.is_snapshot_replica()
         && let Some(ref db) = db_path
     {
         merge_and_save_summaries(db, store.graph_generation(), level, &summaries, cap_dropped);
@@ -27671,8 +27671,10 @@ mod cache_dispatch_tests {
         assert_eq!(CACHE_HITS.with(|c| c.get()), 0);
     }
 
-    /// nw-888: on a read-only replica a read tool whose only write is a
+    /// nw-888: on a snapshot replica a read tool whose only write is a
     /// best-effort derived sidecar must still answer, but must not persist it.
+    /// A plain read-only handle on a normal database is not a replica and
+    /// persists the clusters and summary sidecars, as a writable handle does.
     #[test]
     fn replica_read_tools_answer_without_persisting_their_sidecars() {
         let names = |dir: &std::path::Path| -> std::collections::BTreeSet<String> {
@@ -27681,25 +27683,34 @@ mod cache_dispatch_tests {
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
                 .collect()
         };
-        for replica in [true, false] {
+        // (label, replica, plain read-only)
+        for (label, replica, plain_read_only) in [
+            ("replica", true, false),
+            ("plain read-only", false, true),
+            ("read-write", false, false),
+        ] {
             reset_session();
             let (dir, db_path) = index_on_disk();
             set_current_db_path(db_path.clone());
             let store = if replica {
+                GraphStore::open_read_only(&db_path)
+                    .unwrap()
+                    .into_snapshot_replica()
+            } else if plain_read_only {
                 GraphStore::open_read_only(&db_path).unwrap()
             } else {
                 GraphStore::open(&db_path).unwrap()
             };
-            assert_eq!(store.is_read_write(), !replica);
+            assert_eq!(store.is_read_write(), !(replica || plain_read_only));
+            assert_eq!(store.is_snapshot_replica(), replica);
             let before = names(dir.path());
             for (tool, args) in [
                 ("clusters", json!({})),
                 ("get_summary", json!({ "level": "file" })),
                 ("get_summary", json!({ "level": "cluster" })),
             ] {
-                let answer = dispatch(&store, None, tool, args, None).unwrap_or_else(|error| {
-                    panic!("{tool} must answer (replica={replica}): {error}")
-                });
+                let answer = dispatch(&store, None, tool, args, None)
+                    .unwrap_or_else(|error| panic!("{tool} must answer ({label}): {error}"));
                 assert!(answer.is_object(), "{tool}: {answer}");
             }
             let created: Vec<_> = names(dir.path()).difference(&before).cloned().collect();
@@ -27711,7 +27722,11 @@ mod cache_dispatch_tests {
             } else {
                 assert!(
                     created.iter().any(|name| name.contains("cluster")),
-                    "control: a writable daemon persists the clusters sidecar: {created:?}"
+                    "{label}: the clusters sidecar is persisted: {created:?}"
+                );
+                assert!(
+                    created.iter().any(|name| name.contains("summar")),
+                    "{label}: the summary sidecar is persisted: {created:?}"
                 );
             }
         }
