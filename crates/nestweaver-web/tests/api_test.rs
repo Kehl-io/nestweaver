@@ -1377,6 +1377,82 @@ async fn brain_notes_by_tag_lists_every_carrier_once_with_the_true_total() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
 }
 
+/// nw-988: the `vault` filter combined with `tag`, the page-size clamp, and an
+/// empty `tag=` (treated as absent, like an empty `vault=`).
+#[tokio::test]
+async fn brain_notes_by_tag_honours_vault_the_limit_clamp_and_an_empty_tag() {
+    let cap = nestweaver_web::routes::brain::LIST_NOTES_LIMIT_MAX;
+    let carriers = cap + 50;
+    let store = GraphStore::in_memory().unwrap();
+    insert_named_vault_notes(&store, "vlt:tagged", "tagged", carriers);
+    insert_named_vault_notes(&store, "vlt:other", "other", 3);
+    let tag_uid = "tag:vlt:tagged:alpha";
+    store
+        .insert_tag(&nestweaver_schema::Tag {
+            uid: tag_uid.to_string(),
+            vault_uid: "vlt:tagged".to_string(),
+            name: "alpha".to_string(),
+        })
+        .unwrap();
+    let uids: Vec<String> = (0..carriers)
+        .map(|i| format!("note:vlt:tagged:{i:04}"))
+        .collect();
+    let direct: Vec<(&str, &str)> = uids.iter().map(|n| (n.as_str(), tag_uid)).collect();
+    store.batch_insert_note_tag_edges(&direct).unwrap();
+    let app = create_router(AppState::new(
+        store,
+        None,
+        std::path::PathBuf::from("/tmp/test.lbug"),
+    ));
+
+    // The tag's own vault is accepted (`vault` and its alias).
+    for param in ["vault", "vault_uid"] {
+        let (status, json, total) = get_json_with_total(
+            &app,
+            &format!("/api/v1/brain/notes?tag={tag_uid}&{param}=vlt:tagged&limit=10"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{param}");
+        assert_eq!(json.as_array().map(Vec::len), Some(10), "{param}");
+        assert_eq!(total, Some(carriers), "{param}");
+    }
+
+    // Another vault, existing or not, is a 404 rather than an empty page.
+    for other in ["vlt:other", "vlt:missing"] {
+        let (status, json, _) = get_json_with_total(
+            &app,
+            &format!("/api/v1/brain/notes?tag={tag_uid}&vault={other}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{other}: {json}");
+    }
+
+    // A page larger than the cap is clamped to it; the total stays the tag's.
+    let (status, json, total) = get_json_with_total(
+        &app,
+        &format!("/api/v1/brain/notes?tag={tag_uid}&limit=5000"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json.as_array().map(Vec::len), Some(cap));
+    assert_eq!(total, Some(carriers));
+
+    // An empty `tag=` is absent: the whole listing (every vault), not a 400
+    // or a 404, and the total is every note.
+    let (status, json, total) =
+        get_json_with_total(&app, "/api/v1/brain/notes?tag=&limit=1000").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(total, Some(carriers + 3));
+    let rows = json.as_array().expect("still a raw array");
+    assert!(rows.iter().any(|row| row["vault_uid"] == "vlt:other"));
+    // ... and with `vault=` it is that vault's plain listing.
+    let (status, json, total) =
+        get_json_with_total(&app, "/api/v1/brain/notes?tag=&vault=vlt:other").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json.as_array().map(Vec::len), Some(3));
+    assert_eq!(total, Some(3));
+}
+
 /// GET returning status, JSON body and the decoded `X-Next-After` cursor.
 async fn get_json_with_next(app: &axum::Router, uri: &str) -> (StatusCode, Value, Option<String>) {
     let response = app

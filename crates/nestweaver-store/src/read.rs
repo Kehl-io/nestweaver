@@ -2089,9 +2089,11 @@ impl GraphStore {
     ///
     /// Cost: a direct read by tag, never a context expansion. Each of the two
     /// queries starts at the one `Tag` node (primary-key match), walks only
-    /// that tag's incoming edges and returns at most `limit` rows, so the work
-    /// depends on how many notes (and tagged sections) carry the tag, and not
-    /// on what those notes link to. The page's `next_after` follows the same
+    /// that tag's incoming edges and returns at most `limit` rows. The work
+    /// is bounded by the number of notes carrying the tag (the tag's carriers
+    /// are read and ordered on every page, so it is proportional to them, not
+    /// to the page size) and never follows links, so it does not depend on
+    /// what those notes link to. The page's `next_after` follows the same
     /// rule as [`Self::list_notes_after`]: it is the last uid reached, `None`
     /// when fewer than `limit` notes were left.
     pub fn list_notes_for_tag_after(
@@ -2108,10 +2110,13 @@ impl GraphStore {
     pub fn count_notes_for_tag(&self, tag_uid: &str) -> Result<usize, StoreError> {
         let conn = self.conn()?;
         let mut uids: HashSet<String> = HashSet::new();
+        // The section path joins to `Note`, as the page does, so a tagged
+        // section whose note row is absent is not counted: the total is
+        // exactly what paging can return.
         for query in [
             "MATCH (n:Note)-[:NOTE_TAGGED_WITH]->(t:Tag {uid: $tid}) RETURN n.uid",
             "MATCH (s:Section)-[:SECTION_TAGGED_WITH]->(t:Tag {uid: $tid}) \
-             RETURN DISTINCT s.note_uid",
+             WITH DISTINCT s.note_uid AS carrier MATCH (n:Note {uid: carrier}) RETURN n.uid",
         ] {
             let mut stmt = conn
                 .prepare(query)
@@ -5979,7 +5984,7 @@ mod tag_listing_tests {
     fn page_through(store: &GraphStore, limit: usize) -> Vec<String> {
         let mut seen = Vec::new();
         let mut after: Option<String> = None;
-        for _ in 0..50 {
+        for _ in 0..400 {
             let page = store
                 .list_notes_for_tag_after(TAG, after.as_deref(), limit)
                 .unwrap();
@@ -6002,6 +6007,56 @@ mod tag_listing_tests {
         assert_eq!(seen.len(), 1200, "every tagged note, once");
         assert_eq!(seen, expected, "uid order, no duplicate, no untagged note");
         assert_eq!(store.count_notes_for_tag(TAG).unwrap(), 1200);
+    }
+
+    /// A page boundary that falls inside the overlap of the two lists (notes
+    /// tagged both directly and through a section) must neither skip nor
+    /// repeat a note, whichever page size is used.
+    #[test]
+    fn page_boundaries_inside_the_overlap_of_direct_and_section_tags_skip_and_repeat_nothing() {
+        // 0..200 direct, 100..300 through a section: 100..200 carry both.
+        let store = store_with_tag(320, 0..200, 100..300);
+        let expected: Vec<String> = (0..300).map(note_uid).collect();
+        for limit in [1, 7, 50, 75, 100, 101, 150, 199, 200, 299, 300, 301] {
+            assert_eq!(
+                page_through(&store, limit),
+                expected,
+                "page size {limit}: every note once, in uid order"
+            );
+        }
+        assert_eq!(store.count_notes_for_tag(TAG).unwrap(), 300);
+    }
+
+    /// A tagged section whose note row is absent (a stale or dangling
+    /// `note_uid`) can never be listed, so it must not be counted either:
+    /// the total must equal what paging returns.
+    #[test]
+    fn a_tagged_section_whose_note_is_absent_is_neither_listed_nor_counted() {
+        let store = store_with_tag(10, 0..2, 5..6);
+        let orphan = Section {
+            uid: format!("sec:{VAULT}:orphan"),
+            note_uid: format!("note:{VAULT}:gone"),
+            heading_uid: None,
+            start_line: 1,
+            end_line: 2,
+            text_hash: "torphan".to_string(),
+            text_content: "body".to_string(),
+            word_count: 1,
+            pagerank_score: None,
+        };
+        store
+            .batch_insert_sections(std::slice::from_ref(&orphan))
+            .unwrap();
+        store
+            .batch_insert_section_tag_edges(&[(orphan.uid.as_str(), TAG)])
+            .unwrap();
+        let listed = page_through(&store, 100);
+        assert_eq!(listed, vec![note_uid(0), note_uid(1), note_uid(5)]);
+        assert_eq!(
+            store.count_notes_for_tag(TAG).unwrap(),
+            listed.len(),
+            "the total counts exactly the notes the listing returns"
+        );
     }
 
     #[test]
