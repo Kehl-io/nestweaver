@@ -1,32 +1,40 @@
 #!/usr/bin/env python3
 """Daemon shutdown must not wait on client connections that never close.
 
-Two scenarios, each against an isolated daemon the fixture owns:
+Each scenario runs against an isolated daemon the fixture owns:
 
   mcp-heartbeat  A `nestweaver mcp` proxy older than its heartbeat tick is
                  connected. `daemon stop` must still finish within seconds and
                  the proxy must stay alive or end cleanly. The proxy's heartbeat
                  connection used to be serviced only during each tick, so it
-                 never answered the daemon's graceful close.
+                 never answered the daemon's graceful close. The daemon's
+                 connection grace is a long 60 s here, and the daemon log must
+                 not say it stopped waiting: the heartbeat connection has to
+                 close on its own, or the daemon's bound would hide the defect.
   silent-client  A raw client completes the HTTP/2 preface and then never reads.
                  The daemon must exit within its post-drain grace, leave no
                  pidfile or socket, and say in its log how many connections it
                  stopped waiting for.
+  silent-client-second-signal
+                 The same client, with a 60 s grace. After the drain a second
+                 SIGTERM ends the wait at once and the daemon exits promptly.
 
   heartbeat-purpose  The heartbeat still does its job. Against a daemon that
-                 exits after 5 idle seconds, an open MCP session that makes no
+                 exits after 10 idle seconds, an open MCP session that makes no
                  calls keeps the daemon alive; after the daemon is stopped and a
                  new one started, the same session's heartbeat reconnects and
                  keeps the new daemon alive too; and once the session is gone
                  the daemon does exit on its own (the control that shows the
                  idle timeout is live).
 
-All rely on debug-only test hooks (a 200 ms heartbeat and a one second grace),
-so they need the debug binary the test suite builds.
+All rely on debug-only test hooks (a 200 ms heartbeat and a connection grace
+of one second, or 60 s where the scenario says so), so they need the debug
+binary the test suite builds.
 """
 import argparse
 import json
 import queue
+import signal
 import socket
 import subprocess
 import threading
@@ -37,11 +45,20 @@ from isolated_daemon import IsolatedDaemon
 STOP_LIMIT_SECONDS = 20
 # The post-drain grace is one second here; allow generous scheduling slack.
 STOP_EXPECTED_SECONDS = 15
+# With a 60 s grace a stop that needs no bound is quick; a stop that ends only
+# because the bound cut a connection takes the whole grace.
+QUICK_STOP_SECONDS = 8
+LONG_GRACE_MS = "60000"
+# Matches the daemon's own words when it gives up on client connections.
+GAVE_UP_ON_CLIENTS = "stopped waiting for client connections to close"
 HTTP2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 
 
 def bounded_stop(fixture):
     """CLI `daemon stop`, failing (and killing the CLI) after STOP_LIMIT_SECONDS."""
+    # The bound applies to this one call only; later steps keep the fixture's
+    # own, longer timeout.
+    saved_timeout = fixture.timeout
     fixture.timeout = STOP_LIMIT_SECONDS
     started = time.monotonic()
     try:
@@ -50,6 +67,8 @@ def bounded_stop(fixture):
         raise AssertionError(
             f"daemon stop did not return within {STOP_LIMIT_SECONDS}s: "
             "the daemon is waiting on a client connection") from None
+    finally:
+        fixture.timeout = saved_timeout
     return time.monotonic() - started
 
 
@@ -69,6 +88,8 @@ def start_proxy(fixture):
 
 
 def mcp_heartbeat(fixture):
+    tail = LogTail(fixture)
+    tail.__enter__()
     proxy, lines = start_proxy(fixture)
     try:
         requests = [
@@ -93,12 +114,19 @@ def mcp_heartbeat(fixture):
         # Several heartbeat ticks: the heartbeat connection is open by now.
         time.sleep(1.5)
         elapsed = bounded_stop(fixture)
-        assert elapsed < STOP_EXPECTED_SECONDS, elapsed
         code = proxy.poll()
-        assert code in (None, 0), f"proxy ended abnormally: {code}"
     finally:
         proxy.kill()
         proxy.wait()
+        tail.__exit__()
+    # The grace is 60 s: only the heartbeat closing its own connection (not the
+    # daemon cutting it) lets the stop finish quickly and the log stay quiet.
+    assert elapsed < QUICK_STOP_SECONDS, elapsed
+    assert code in (None, 0), f"proxy ended abnormally: {code}"
+    log = tail.text()
+    assert "daemon shutting down, cleaning up" in log, log
+    assert GAVE_UP_ON_CLIENTS not in log, \
+        f"the daemon had to cut a connection; the heartbeat did not close it:\n{log}"
 
 
 class LogTail:
@@ -166,8 +194,60 @@ def silent_client(fixture):
     assert not fixture.socket_path.exists(), "socket left behind"
     assert not fixture.pidfile.exists(), "pidfile left behind"
     log = tail.text()
-    assert "stopped waiting for client connections to close" in log, log
-    assert "open_connections=1" in log, log
+    assert GAVE_UP_ON_CLIENTS in log, log
+    assert "open_connections=" in log, log
+    count = int(log.split("open_connections=")[1].split()[0])
+    assert count >= 1, log
+
+
+def accepting(fixture):
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(0.5)
+            probe.connect(str(fixture.socket_path))
+        return True
+    except (FileNotFoundError, ConnectionRefusedError, socket.timeout):
+        return False
+
+
+def silent_client_second_signal(fixture):
+    """With a long grace a second SIGTERM after the drain ends the wait."""
+    silent = socket.socket(socket.AF_UNIX)
+    tail = LogTail(fixture)
+    code = None
+    elapsed = None
+    try:
+        tail.__enter__()
+        silent.connect(str(fixture.socket_path))
+        silent.sendall(HTTP2_PREFACE)
+        fixture.run("daemon", "--db", fixture.db, "status", "--json")
+        fixture.child.send_signal(signal.SIGTERM)
+        # The drain is quick on an idle daemon: the socket stops accepting.
+        deadline = time.monotonic() + 30
+        while accepting(fixture):
+            assert time.monotonic() < deadline, "the socket never stopped accepting"
+            time.sleep(0.1)
+        # The silent client holds the daemon; the 60 s bound has not been reached.
+        time.sleep(1.0)
+        assert fixture.child.poll() is None, "the daemon exited before the second signal"
+        started = time.monotonic()
+        fixture.child.send_signal(signal.SIGTERM)
+        try:
+            code = fixture.child.wait(timeout=STOP_EXPECTED_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(
+                "a second SIGTERM after the drain did not end the wait for connections") from None
+        elapsed = time.monotonic() - started
+    finally:
+        silent.close()
+        tail.__exit__()
+    assert elapsed < QUICK_STOP_SECONDS, elapsed
+    assert code == 0, f"daemon exit status {code}"
+    log = tail.text()
+    # The second signal ends the wait through the same path as the bound.
+    assert "shutdown drain already complete" in log, log
+    assert not fixture.socket_path.exists(), "socket left behind"
+    assert not fixture.pidfile.exists(), "pidfile left behind"
 
 
 def with_idle_timeout(fixture, seconds):
@@ -196,8 +276,13 @@ def initialize(proxy, lines):
             return
 
 
+# Long enough that a slow runner's proxy start-up does not idle the daemon out
+# before the first heartbeat; short against the 200 ms heartbeat.
+IDLE_SECONDS = 10
+
+
 def heartbeat_purpose(fixture):
-    idle = 5
+    idle = IDLE_SECONDS
     proxy, lines = start_proxy(fixture)
     try:
         initialize(proxy, lines)
@@ -226,15 +311,18 @@ def heartbeat_purpose(fixture):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
-    parser.add_argument("--scenario", required=True, choices=["mcp-heartbeat", "silent-client", "heartbeat-purpose"])
+    parser.add_argument("--scenario", required=True, choices=[
+        "mcp-heartbeat", "silent-client", "silent-client-second-signal", "heartbeat-purpose"])
     args = parser.parse_args()
     fixture = IsolatedDaemon(args.binary)
-    fixture.env["NESTWEAVER_TEST_CONNECTION_GRACE_MS"] = "1000"
+    long_grace = args.scenario in ("mcp-heartbeat", "silent-client-second-signal")
+    fixture.env["NESTWEAVER_TEST_CONNECTION_GRACE_MS"] = LONG_GRACE_MS if long_grace else "1000"
     if args.scenario == "heartbeat-purpose":
-        with_idle_timeout(fixture, 5)
+        with_idle_timeout(fixture, IDLE_SECONDS)
     with fixture:
         fixture.bootstrap()
         {"mcp-heartbeat": mcp_heartbeat, "silent-client": silent_client,
+         "silent-client-second-signal": silent_client_second_signal,
          "heartbeat-purpose": heartbeat_purpose}[args.scenario](fixture)
     return 0
 

@@ -18014,7 +18014,10 @@ pub async fn run_server(
                 // Handshakes have not entered application code, so cancellation
                 // is safe; nevertheless await every aborted task before dropping
                 // the listener. Existing HTTP work receives a graceful signal and
-                // is fully awaited so its router/GraphStore Arc cannot escape.
+                // is awaited here, so its router/GraphStore Arc cannot escape,
+                // unless the bounded connection wait (`CONNECTION_CLOSE_GRACE`)
+                // aborts this whole task first; dropping the task drops its
+                // `JoinSet`, which cancels the connection futures.
                 handshakes.abort_all();
                 while handshakes.join_next().await.is_some() {}
                 drop(handshake_tx);
@@ -18790,9 +18793,10 @@ pub async fn run_server(
     // The bare `uds_serve.await` this replaced parked the main thread until
     // shutdown with no way to service anything else on it. The main-thread
     // reload channel (nw-484) needs exactly that thread — biased so a
-    // finished/failed serve always wins a simultaneous poll, and shutdown
-    // still terminates the loop promptly because `uds_serve` completes on
-    // the shutdown broadcast (`serve_with_incoming_shutdown`).
+    // finished/failed serve always wins a simultaneous poll. After the
+    // shutdown broadcast `uds_serve` completes once every connection has
+    // closed; a connection that never closes is cut by the bounded wait
+    // below (`CONNECTION_CLOSE_GRACE`), which aborts `uds_serve`.
     // Only the two `feature = "embed"` branches of the reload-servicer arm
     // below borrow this; without the gate it's a `mut`-not-needed AND an
     // unused-variable warning under `--no-default-features --features
@@ -18882,7 +18886,22 @@ pub async fn run_server(
     // The shutdown broadcast has stopped accepts and initiated each server's
     // graceful drain. Await the retained roots before any filesystem/lease
     // cleanup: their complete task trees own the public service clones, and a
-    // dropped JoinHandle would merely detach those GraphStore Arcs.
+    // dropped JoinHandle would merely detach those GraphStore Arcs. That holds
+    // until the bounded wait (`CONNECTION_CLOSE_GRACE`) gives up on a client
+    // that never closes its connection: aborting the serve future does not
+    // cancel tonic's per-connection tasks, which are separate spawns. They are
+    // detached from here on and end when the runtime is dropped, so a read
+    // still running at that point can outlive the socket, pidfile and config
+    // binding removed below and then lose its answer. Writes are unaffected:
+    // they are drained before the bound starts and stay counted until their
+    // blocking thread ends.
+    //
+    // KNOWN CONSEQUENCE (follow-up card): the instance lock is released when
+    // this function returns, before the runtime drop joins those lingering
+    // blocking reads and any derived-cache file writes they perform. A
+    // successor started in that window can fail once to open the database
+    // (the old process still holds its lock) and succeeds on retry. The exit
+    // path is deliberately not reordered here.
     for (label, mut task) in network_tasks {
         tracing::info!(server = label, "draining public network server before exit");
         tokio::select! {

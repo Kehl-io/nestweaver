@@ -132,6 +132,13 @@ fn daemon_exits_within_the_grace_when_a_client_never_answers_the_close() {
     run_shutdown_connections("silent-client");
 }
 
+// With a long connection grace, a second SIGTERM after the drain ends the wait
+// for a client that never closes. Same route as above.
+#[test]
+fn daemon_exits_promptly_on_a_second_sigterm_while_a_client_never_answers() {
+    run_shutdown_connections("silent-client-second-signal");
+}
+
 // The heartbeat's purpose is unchanged: it keeps an idle daemon alive for an
 // open session, and it finds a successor daemon after a stop. Same route.
 #[test]

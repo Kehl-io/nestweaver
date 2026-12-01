@@ -11995,6 +11995,23 @@ const FORCE_STOP_GRACE_SECS: u64 = 10;
 /// How often `daemon stop` prints a "still draining" line while waiting.
 const STOP_WAIT_NOTICE_SECS: u64 = 60;
 
+/// The periodic progress line of `daemon stop`. Once the "stopped accepting"
+/// notice has been printed, "draining" would contradict it, so the line says
+/// what is known instead.
+fn stop_wait_progress_line(waited_secs: u64, stopped_accepting_notice_printed: bool) -> String {
+    if stopped_accepting_notice_printed {
+        format!(
+            "  still waiting after {waited_secs}s — the daemon has stopped accepting \
+             connections and has not exited; check the daemon log for what it is waiting on"
+        )
+    } else {
+        format!(
+            "  still draining after {waited_secs}s — new writes are being refused; \
+             check the daemon log for what it is waiting on"
+        )
+    }
+}
+
 /// What `daemon stop` prints when the grace expires with the daemon still
 /// draining — still alive, and, if `serving_reads`, still reachable.
 ///
@@ -30485,7 +30502,14 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         )
                     };
                     let mut waited_ms: u64 = 0;
-                    let mut drained_notice = nestweaver_client::DrainedDaemonNotice::default();
+                    // The "stopped accepting" notice needs a socket this wait has
+                    // SEEN accepting. When the stop target came from the socket's
+                    // own peer (not the pidfile or the write-lock holder) that
+                    // was just observed; otherwise the wait must observe it.
+                    let mut drained_notice = nestweaver_client::DrainedDaemonNotice::new(&db_path);
+                    if socket_pid == Some(pid) {
+                        drained_notice.note_accepting();
+                    }
                     // Saturating: a huge NESTWEAVER_STOP_GRACE_SECS overflowed
                     // `grace_secs * 10` (a panic in debug, a wrapped — possibly
                     // zero — wait in release).
@@ -30502,11 +30526,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             ));
                             return Ok((EXIT_SUCCESS, None));
                         }
-                        // A daemon whose socket has closed but which has not
-                        // exited is waiting on a client, not draining work.
+                        // A daemon whose socket this wait saw accepting and that
+                        // has since stopped accepting without exiting: say so
+                        // once, with the usual cause.
                         if !force {
-                            drained_notice
-                                .announce(std::time::Duration::from_millis(waited_ms), &db_path);
+                            drained_notice.announce(std::time::Duration::from_millis(waited_ms));
                         }
                         // Keep the operator informed during a long drain rather
                         // than showing a silent terminal for eleven minutes.
@@ -30519,9 +30543,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             && waited_ms.is_multiple_of(STOP_WAIT_NOTICE_SECS * 1000)
                         {
                             eprintln!(
-                                "  still draining after {}s — new writes are being refused; \
-                                 check the daemon log for what it is waiting on",
-                                waited_ms / 1000
+                                "{}",
+                                stop_wait_progress_line(waited_ms / 1000, drained_notice.printed())
                             );
                         }
                     }
@@ -41056,6 +41079,17 @@ mod server_status_tests {
 #[cfg(test)]
 mod stop_grace_tests {
     use super::*;
+
+    /// After the "stopped accepting" notice the periodic line must not say the
+    /// daemon is draining.
+    #[test]
+    fn stop_progress_line_does_not_contradict_the_stopped_accepting_notice() {
+        let before = stop_wait_progress_line(60, false);
+        assert!(before.contains("still draining after 60s"), "{before}");
+        let after = stop_wait_progress_line(60, true);
+        assert!(!after.contains("draining"), "{after}");
+        assert!(after.contains("stopped accepting"), "{after}");
+    }
 
     /// The contract change, stated as a test on the message that carries it.
     ///
