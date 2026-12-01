@@ -148,6 +148,39 @@ pub struct ReadSymbolsResult {
     pub did_you_mean_by_target: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+impl ReadSymbolsResult {
+    /// Fold one per-repo `partial` into this result. The single merge used by
+    /// every multi-repo read (filesystem roots and server-mode bare clones),
+    /// so a field added to the result cannot be dropped by one of them
+    /// (nw-938). The first overrun wins: only the overall first returned
+    /// symbol is exempt from the budget.
+    pub fn absorb(&mut self, partial: ReadSymbolsResult) {
+        // Exhaustive on purpose: a new field is a compile error here until it
+        // is merged. `did_you_mean` and `did_you_mean_by_target` are attached
+        // by the callers after merging, so they are deliberately not carried.
+        let ReadSymbolsResult {
+            symbols,
+            not_found,
+            ambiguous,
+            dropped,
+            truncated,
+            budget_exceeded_by_first_symbol,
+            qualifier_ignored,
+            did_you_mean: _,
+            did_you_mean_by_target: _,
+        } = partial;
+        self.symbols.extend(symbols);
+        self.not_found.extend(not_found);
+        self.ambiguous.extend(ambiguous);
+        self.qualifier_ignored.extend(qualifier_ignored);
+        self.dropped.extend(dropped);
+        self.truncated = self.truncated || truncated;
+        if self.budget_exceeded_by_first_symbol.is_none() {
+            self.budget_exceeded_by_first_symbol = budget_exceeded_by_first_symbol;
+        }
+    }
+}
+
 /// How far the mandatory first symbol overran the requested budget.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BudgetOverrun {
@@ -960,6 +993,14 @@ pub fn read_symbols_budgeted(
                 .read_file(Path::new(&sym.file_path))
                 .ok()
                 .map(|text| {
+                    // nw-965: a UTF-8 BOM would prefix the first line's body.
+                    // Allocate only when a BOM is actually present.
+                    let stripped_len = nestweaver_parser::strip_bom(&text).len();
+                    let text = if stripped_len == text.len() {
+                        text
+                    } else {
+                        nestweaver_parser::strip_bom(&text).to_owned()
+                    };
                     let parsed =
                         nestweaver_parser::parse_source(Path::new(&sym.file_path), &text).ok();
                     (text, parsed)
@@ -1125,15 +1166,7 @@ pub fn read_symbols_from_repo_roots(
             let used: usize = partial.symbols.iter().map(|s| s.body.len() / 4 + 16).sum();
             remaining_budget = Some(budget.saturating_sub(used));
         }
-        merged.symbols.extend(partial.symbols);
-        merged.not_found.extend(partial.not_found);
-        merged.ambiguous.extend(partial.ambiguous);
-        merged.qualifier_ignored.extend(partial.qualifier_ignored);
-        merged.dropped.extend(partial.dropped);
-        merged.truncated = merged.truncated || partial.truncated;
-        if merged.budget_exceeded_by_first_symbol.is_none() {
-            merged.budget_exceeded_by_first_symbol = partial.budget_exceeded_by_first_symbol;
-        }
+        merged.absorb(partial);
     }
     attach_not_found_suggestions(store, &mut merged);
     merged
@@ -1241,6 +1274,48 @@ mod tests {
         let (_r, store) =
             index_directory_in_memory(&src, "test", "https://example.com/repo", "abc123").unwrap();
         (dir, src, store)
+    }
+
+    #[test]
+    fn absorb_carries_first_symbol_overrun() {
+        let overrun = |requested: usize| BudgetOverrun {
+            requested_tokens: requested,
+            returned_tokens: 99,
+            note: "EXCEEDS".to_string(),
+        };
+        let mut merged = ReadSymbolsResult::default();
+        merged.absorb(ReadSymbolsResult {
+            budget_exceeded_by_first_symbol: Some(overrun(1)),
+            dropped: vec!["a".into()],
+            truncated: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            merged
+                .budget_exceeded_by_first_symbol
+                .as_ref()
+                .map(|o| o.requested_tokens),
+            Some(1)
+        );
+        merged.absorb(ReadSymbolsResult {
+            budget_exceeded_by_first_symbol: Some(overrun(2)),
+            dropped: vec!["b".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            merged
+                .budget_exceeded_by_first_symbol
+                .as_ref()
+                .map(|o| o.requested_tokens),
+            Some(1),
+            "a later partial must not overwrite the first overrun"
+        );
+        assert_eq!(merged.dropped, vec!["a".to_string(), "b".to_string()]);
+        assert!(merged.truncated);
+
+        let mut clean = ReadSymbolsResult::default();
+        clean.absorb(ReadSymbolsResult::default());
+        assert!(clean.budget_exceeded_by_first_symbol.is_none());
     }
 
     #[test]
@@ -2103,6 +2178,19 @@ app();
         assert!(w.body.ends_with("}"), "{w:?}");
         assert!(w.body.contains("x + y"), "{w:?}");
         assert_eq!((w.start_line, w.end_line), (2, 6), "{w:?}");
+    }
+
+    /// nw-965: a file that starts with a UTF-8 BOM must not leak U+FEFF into
+    /// the first line of a symbol body read from it.
+    #[test]
+    fn body_of_a_symbol_on_the_first_line_has_no_bom() {
+        let src = "class Api {\n    void run() {}\n}\n";
+        let (dir, store) = fixture_file("src/Api.java", src);
+        fs::write(dir.path().join("src/Api.java"), format!("\u{feff}{src}")).unwrap();
+        let w = read_one(&dir, &store, "Api");
+        assert!(w.body_available && !w.stale_span, "{w:?}");
+        assert!(!w.body.contains('\u{feff}'), "{w:?}");
+        assert!(w.body.starts_with("class Api"), "{w:?}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use nestweaver_store::{GraphStore, SymbolBasic};
 
-use crate::clustering::{self, Graph};
+use crate::clustering;
 
 /// Top-level clustering output, persisted to the sidecar JSON file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,40 +135,26 @@ pub fn compute_clusters(store: &GraphStore, resolution: f64) -> Result<Clusterin
         });
     }
 
-    // Build UID -> index mapping.
-    let uid_to_idx: HashMap<&str, usize> = symbols
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.uid.as_str(), i))
-        .collect();
-
-    let n = symbols.len();
-
-    // Build adjacency list (undirected, confidence as weight).
-    let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
-    let mut total_weight = 0.0;
-
-    for (src, dst, confidence) in &edges {
-        if let (Some(&si), Some(&di)) = (uid_to_idx.get(src.as_str()), uid_to_idx.get(dst.as_str()))
-        {
-            neighbors[si].push((di, *confidence));
-            neighbors[di].push((si, *confidence));
-            total_weight += *confidence;
-        }
-    }
-
-    let graph = Graph {
-        n,
-        neighbors,
-        total_weight,
-    };
+    // nw-958: canonical (uid-sorted) node order and order-independent edge
+    // folding, so store row order cannot change the partition or its ids.
+    let uids: Vec<&str> = symbols.iter().map(|s| s.uid.as_str()).collect();
+    let canon = clustering::canonical_graph(
+        &uids,
+        edges
+            .iter()
+            .map(|(src, dst, confidence)| (src.as_str(), dst.as_str(), *confidence)),
+    );
 
     // Run Louvain-style local-moving clustering.
-    let result = clustering::leiden(&graph, resolution, 100);
+    let result = clustering::leiden(&canon.graph, resolution, 100);
 
-    // Build community output from the result. Local member index == index
-    // into `symbols` here, since the graph was built over the WHOLE corpus.
-    let communities = build_community_infos(&symbols, |local_idx| local_idx, &result.communities);
+    // Local member index is a canonical index; `order` maps it back into
+    // `symbols`.
+    let communities = build_community_infos(
+        &symbols,
+        |local_idx| canon.order[local_idx],
+        &result.communities,
+    );
 
     Ok(ClusteringOutput {
         resolution,
@@ -187,7 +173,9 @@ pub struct ClusterScope {
     /// that touch the scope but were cut because the graph is induced, not
     /// filtered. An edge with BOTH endpoints outside `repos` is unrelated to
     /// this scope and is not counted; an edge with both endpoints inside is
-    /// part of the subgraph and is not "excluded".
+    /// part of the subgraph and is not "excluded". For a restricted caller
+    /// (nw-502) an edge whose outside endpoint is in a repo it cannot see is
+    /// not counted either.
     pub cross_repo_edges_excluded: usize,
     /// Always `"repo_scoped"`. Community `id`s in a scoped run are assigned
     /// by a Louvain run over a DIFFERENT graph than the global one `clusters`
@@ -253,6 +241,26 @@ pub fn compute_clusters_scoped(
     repo_selectors: &[String],
     resolution: Option<f64>,
 ) -> Result<ScopedClusteringOutput> {
+    compute_clusters_scoped_visible(store, repo_selectors, resolution, None)
+}
+
+/// [`compute_clusters_scoped`] for a caller whose repository visibility is
+/// restricted (nw-502). `None` and `Some(VisibleRepos::All)` are exactly
+/// [`compute_clusters_scoped`].
+///
+/// Under `VisibleRepos::Only`, a repo the caller cannot see is removed BEFORE
+/// anything is computed: selectors resolve against the visible repos only, so
+/// an invisible repo fails with the same typed error as one that was never
+/// indexed, and its symbols are dropped from the population, so an edge to
+/// one is skipped like any edge to an unindexed endpoint. Nothing in the
+/// result — membership, ids, cohesion, key files, modularity, the default
+/// resolution, `cross_repo_edges_excluded` — can then depend on it.
+pub fn compute_clusters_scoped_visible(
+    store: &GraphStore,
+    repo_selectors: &[String],
+    resolution: Option<f64>,
+    visible: Option<&crate::authz::VisibleRepos>,
+) -> Result<ScopedClusteringOutput> {
     if repo_selectors.is_empty() {
         return Err(anyhow::anyhow!(
             "compute_clusters_scoped requires at least one repo selector; \
@@ -262,13 +270,17 @@ pub fn compute_clusters_scoped(
 
     // No `.context()`: it would become the message a client renders and hide
     // the typed failure's class and candidates.
-    let resolved_repos = crate::node_scope::resolve_repo_filter(store, repo_selectors, None)?;
+    let resolved_repos = crate::node_scope::resolve_repo_filter(store, repo_selectors, visible)?;
 
     let (mut symbols, edges) = store
         .load_code_symbols_and_edges()
         .map_err(|e| anyhow::anyhow!(e))
         .context("failed to load graph data for scoped clustering")?;
     retain_cluster_candidates(&mut symbols);
+    // nw-502: a no-op unless visibility is restricted. Dropping an invisible
+    // repo's symbols here makes the edge loop below skip every edge that
+    // touches one, so it is never counted as a cut edge.
+    symbols.retain(|symbol| crate::authz::repo_is_visible(&symbol.repo_uid, visible));
 
     let mut scope_repos: Vec<String> = resolved_repos.iter().cloned().collect();
     scope_repos.sort();
@@ -299,20 +311,13 @@ pub fn compute_clusters_scoped(
         .collect();
     let in_scope = |global_idx: usize| resolved_repos.contains(&symbols[global_idx].repo_uid);
 
-    // The induced subgraph's node set: only in-scope symbols, reindexed to a
-    // dense local `0..n` range so `Graph`/`leiden` never allocate or iterate
-    // over out-of-scope nodes.
+    // The induced subgraph's node set: only in-scope symbols. The graph is
+    // built canonically (uid order, nw-958), over the in-scope uids only, so
+    // `Graph`/`leiden` never allocate or iterate over out-of-scope nodes.
     let scoped_indices: Vec<usize> = (0..symbols.len()).filter(|&i| in_scope(i)).collect();
-    let global_to_local: HashMap<usize, usize> = scoped_indices
-        .iter()
-        .enumerate()
-        .map(|(local, &global)| (global, local))
-        .collect();
-
     let n = scoped_indices.len();
-    let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
-    let mut total_weight = 0.0;
     let mut cross_repo_edges_excluded: usize = 0;
+    let mut induced_edges: Vec<(&str, &str, f64)> = Vec::new();
 
     for (src, dst, confidence) in &edges {
         let (Some(&sg), Some(&dg)) = (
@@ -322,20 +327,8 @@ pub fn compute_clusters_scoped(
             continue;
         };
         match (in_scope(sg), in_scope(dg)) {
-            // `.get()`, not indexing: `sg`/`dg` are in scope by construction
-            // here (every in-scope global index was inserted into
-            // `global_to_local` above), so this should always hit -- but a
-            // future edit to either construction site must not be able to
-            // turn that invariant into a panic. A miss is treated the same
-            // as "not part of the induced subgraph" rather than crashing.
-            (true, true) => {
-                if let (Some(&sl), Some(&dl)) = (global_to_local.get(&sg), global_to_local.get(&dg))
-                {
-                    neighbors[sl].push((dl, *confidence));
-                    neighbors[dl].push((sl, *confidence));
-                    total_weight += *confidence;
-                }
-            }
+            // Both endpoints in scope: part of the induced subgraph.
+            (true, true) => induced_edges.push((src.as_str(), dst.as_str(), *confidence)),
             // Exactly one endpoint is in scope: this edge touches the scope
             // but is cut by the induced-subgraph boundary.
             (true, false) | (false, true) => cross_repo_edges_excluded += 1,
@@ -344,23 +337,24 @@ pub fn compute_clusters_scoped(
         }
     }
 
-    let graph = Graph {
-        n,
-        neighbors,
-        total_weight,
-    };
+    let scoped_uids: Vec<&str> = scoped_indices
+        .iter()
+        .map(|&i| symbols[i].uid.as_str())
+        .collect();
+    let canon = clustering::canonical_graph(&scoped_uids, induced_edges);
+    let graph = &canon.graph;
 
     let resolution = sanitize_resolution(
         resolution.unwrap_or_else(|| default_cluster_resolution_for_symbol_count(n)),
     );
 
-    let result = clustering::leiden(&graph, resolution, 100);
+    let result = clustering::leiden(graph, resolution, 100);
 
-    // Local member index -> index into the FULL `symbols` slice, via the
-    // subgraph's own node list.
+    // Canonical member index -> index into the FULL `symbols` slice, via the
+    // canonical order and then the subgraph's own node list.
     let communities = build_community_infos(
         &symbols,
-        |local_idx| scoped_indices[local_idx],
+        |local_idx| scoped_indices[canon.order[local_idx]],
         &result.communities,
     );
 
@@ -430,8 +424,13 @@ fn build_community_infos(
         });
     }
 
-    // Sort communities by size descending.
-    out.sort_by_key(|c| std::cmp::Reverse(c.member_count));
+    // Size descending, then id: ids already run (size desc, lowest member uid
+    // asc) from `leiden`, so this is the same order made explicit (nw-958).
+    out.sort_by(|a, b| {
+        b.member_count
+            .cmp(&a.member_count)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     out
 }
 
@@ -658,6 +657,63 @@ pub fn load_clusters_for_resolution(
     resolution: f64,
 ) -> Result<Option<ClusteringOutput>> {
     Ok(load_clusters_from(&sidecar_path_for_resolution(db_path, resolution))?.map(|f| f.output))
+}
+
+/// A clusters sidecar that does not describe the current graph (nw-662).
+///
+/// The sidecar's ids are pinned: they are what `cluster <id>`, `hubs` and
+/// `bridges` hand out, and recomputing on a mismatch would renumber them. So
+/// a stale sidecar is still served; this value is how a reader says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterStaleness {
+    /// The generation the sidecar was computed at; `None` for a sidecar
+    /// written before the generation marker existed (unknown provenance).
+    pub sidecar_generation: Option<u64>,
+    /// The graph generation the reader compared against.
+    pub current_generation: u64,
+}
+
+/// Compare a sidecar's recorded generation with the current graph.
+///
+/// `None` means fresh. A missing recorded generation is stale, not fresh:
+/// unknown provenance is not evidence of freshness (nw-646).
+pub fn cluster_sidecar_staleness(
+    sidecar_generation: Option<u64>,
+    current_generation: u64,
+) -> Option<ClusterStaleness> {
+    (sidecar_generation != Some(current_generation)).then_some(ClusterStaleness {
+        sidecar_generation,
+        current_generation,
+    })
+}
+
+/// [`load_clusters`] plus a staleness verdict against `current_generation`.
+///
+/// The output is returned unchanged either way: staleness is disclosed, never
+/// repaired here, so ids stay what the sidecar stored.
+pub fn load_clusters_checked(
+    db_path: &Path,
+    current_generation: u64,
+) -> Result<Option<(ClusteringOutput, Option<ClusterStaleness>)>> {
+    Ok(load_clusters_from(&sidecar_path(db_path))?.map(|f| {
+        let staleness = cluster_sidecar_staleness(f.graph_generation, current_generation);
+        (f.output, staleness)
+    }))
+}
+
+/// [`load_clusters_for_resolution`] plus a staleness verdict, as
+/// [`load_clusters_checked`] does for the canonical sidecar.
+pub fn load_clusters_for_resolution_checked(
+    db_path: &Path,
+    resolution: f64,
+    current_generation: u64,
+) -> Result<Option<(ClusteringOutput, Option<ClusterStaleness>)>> {
+    Ok(
+        load_clusters_from(&sidecar_path_for_resolution(db_path, resolution))?.map(|f| {
+            let staleness = cluster_sidecar_staleness(f.graph_generation, current_generation);
+            (f.output, staleness)
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -971,6 +1027,82 @@ mod tests {
         assert_eq!(plain.resolution, 0.5);
     }
 
+    fn empty_output(resolution: f64) -> ClusteringOutput {
+        ClusteringOutput {
+            resolution,
+            modularity: 0.1,
+            communities: vec![],
+        }
+    }
+
+    /// nw-662: the checked loaders report fresh only on an exact generation
+    /// match, and hand back the stored output unchanged either way.
+    #[test]
+    fn checked_loaders_report_fresh_stale_and_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.lbug");
+        save_clusters(&db_path, &empty_output(0.5), 7).unwrap();
+
+        let (out, fresh) = load_clusters_checked(&db_path, 7).unwrap().unwrap();
+        assert_eq!(out.resolution, 0.5);
+        assert_eq!(fresh, None, "generation == current is fresh");
+
+        let (out, stale) = load_clusters_checked(&db_path, 8).unwrap().unwrap();
+        assert_eq!(out.resolution, 0.5, "stale data is still served");
+        assert_eq!(
+            stale,
+            Some(ClusterStaleness {
+                sidecar_generation: Some(7),
+                current_generation: 8
+            })
+        );
+
+        // A sidecar NEWER than the graph (a restored database) is stale too.
+        let (_, newer) = load_clusters_checked(&db_path, 6).unwrap().unwrap();
+        assert_eq!(
+            newer,
+            Some(ClusterStaleness {
+                sidecar_generation: Some(7),
+                current_generation: 6
+            })
+        );
+
+        let (_, keyed_fresh) = load_clusters_for_resolution_checked(&db_path, 0.5, 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(keyed_fresh, None);
+        let (_, keyed_stale) = load_clusters_for_resolution_checked(&db_path, 0.5, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(keyed_stale.and_then(|s| s.sidecar_generation), Some(7));
+        assert!(
+            load_clusters_for_resolution_checked(&db_path, 2.5, 7)
+                .unwrap()
+                .is_none()
+        );
+
+        // A pre-nw-646 sidecar has no generation: stale, never fresh.
+        fs::write(
+            sidecar_path(&db_path),
+            serde_json::to_string_pretty(&empty_output(0.5)).unwrap(),
+        )
+        .unwrap();
+        let (_, legacy) = load_clusters_checked(&db_path, 7).unwrap().unwrap();
+        assert_eq!(
+            legacy,
+            Some(ClusterStaleness {
+                sidecar_generation: None,
+                current_generation: 7
+            })
+        );
+        let dir2 = tempfile::tempdir().unwrap();
+        assert!(
+            load_clusters_checked(&dir2.path().join("none.lbug"), 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     // ── Task 4.7b (nw-479): `clusters --repo` on the repo-induced subgraph ──
 
     mod repo_scope {
@@ -1128,6 +1260,186 @@ mod tests {
                     );
                 }
             }
+        }
+
+        fn make_edge_of(
+            src: &str,
+            tgt: &str,
+            edge_type: EdgeType,
+            confidence: f32,
+        ) -> ResolvedEdge {
+            ResolvedEdge {
+                source_uid: src.to_string(),
+                target_uid: tgt.to_string(),
+                edge_type,
+                confidence,
+                link_type: None,
+                evidence: vec![],
+            }
+        }
+
+        /// Deterministic Fisher-Yates over a fixed LCG.
+        fn shuffled<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
+            let mut v = items.to_vec();
+            let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            for i in (1..v.len()).rev() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                v.swap(i, ((state >> 33) as usize) % (i + 1));
+            }
+            v
+        }
+
+        /// The fixture content, as plain data: 3 repos x 16 symbols in four
+        /// loose groups each, varied confidences, CALLS plus IMPORTS between
+        /// the same pair (parallel edges), cross-repo edges and bridges.
+        fn reproducibility_content() -> (Vec<Symbol>, Vec<ResolvedEdge>) {
+            let repos = ["repo-a", "repo-b", "repo-c"];
+            let mut symbols = Vec::new();
+            let mut edges = Vec::new();
+            let mut state = 99u64;
+            for (r, repo) in repos.iter().enumerate() {
+                for i in 0..16 {
+                    let mut sym = make_symbol_in_repo(
+                        &format!("{}{:02}", &repo[5..], i),
+                        &format!("fn_{r}_{i}"),
+                        repo,
+                    );
+                    sym.file_path = format!("src/m{}/f{}.rs", i % 4, i % 3);
+                    symbols.push(sym);
+                }
+            }
+            let uid = |r: usize, i: usize| format!("{}{:02}", &repos[r][5..], i);
+            for r in 0..3 {
+                for a in 0..16 {
+                    for b in 0..16 {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(13);
+                        let same_group = a / 4 == b / 4;
+                        if a != b && same_group && (state >> 40).is_multiple_of(2) {
+                            let conf = 0.5 + ((state >> 20) % 6) as f32 * 0.1;
+                            edges.push(make_edge_of(&uid(r, a), &uid(r, b), EdgeType::Calls, conf));
+                            if (state >> 10).is_multiple_of(3) {
+                                edges.push(make_edge_of(
+                                    &uid(r, a),
+                                    &uid(r, b),
+                                    EdgeType::Imports,
+                                    0.7,
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Equal-weight bridges between groups, and to the next repo.
+                for g in 0..4 {
+                    edges.push(make_edge_of(
+                        &uid(r, g * 4),
+                        &uid(r, ((g + 1) % 4) * 4 + 1),
+                        EdgeType::Calls,
+                        0.6,
+                    ));
+                    edges.push(make_edge_of(
+                        &uid(r, g * 4 + 2),
+                        &uid((r + 1) % 3, g * 4 + 2),
+                        EdgeType::Calls,
+                        0.6,
+                    ));
+                }
+            }
+            (symbols, edges)
+        }
+
+        fn store_from(symbols: &[Symbol], edges: &[ResolvedEdge]) -> GraphStore {
+            let store = GraphStore::in_memory().unwrap();
+            for repo in ["repo-a", "repo-b", "repo-c"] {
+                insert_test_repo(&store, repo);
+            }
+            for s in symbols {
+                store.insert_symbol(s).unwrap();
+            }
+            for e in edges {
+                store.insert_edge(e).unwrap();
+            }
+            store
+        }
+
+        /// nw-958: identical content built into stores with different
+        /// insertion orders (reversed, plus seeded shuffles) must give a
+        /// byte-identical clusters payload, global and scoped, including the
+        /// community ids, member order, names, cohesion and modularity.
+        #[test]
+        fn clusters_are_identical_for_any_insertion_order() {
+            let (symbols, edges) = reproducibility_content();
+            let render = |store: &GraphStore| {
+                let global = compute_clusters(store, 0.8).unwrap();
+                let one =
+                    compute_clusters_scoped(store, &["repo-a".to_string()], Some(0.8)).unwrap();
+                let two = compute_clusters_scoped(
+                    store,
+                    &["repo-b".to_string(), "repo-c".to_string()],
+                    None,
+                )
+                .unwrap();
+                assert!(global.communities.len() > 2, "fixture must split");
+                (
+                    serde_json::to_string(&global).unwrap(),
+                    serde_json::to_string(&one).unwrap(),
+                    serde_json::to_string(&two).unwrap(),
+                )
+            };
+            let base_store = store_from(&symbols, &edges);
+            let baseline = render(&base_store);
+            let base_raw = base_store.load_code_symbols_and_edges().unwrap();
+
+            let mut orders: Vec<(Vec<Symbol>, Vec<ResolvedEdge>)> = vec![(
+                symbols.iter().rev().cloned().collect(),
+                edges.iter().rev().cloned().collect(),
+            )];
+            for seed in [5u64, 17, 31] {
+                orders.push((shuffled(&symbols, seed), shuffled(&edges, seed + 500)));
+            }
+            let mut raw_order_differed = false;
+            for (i, (s, e)) in orders.iter().enumerate() {
+                let store = store_from(s, e);
+                let raw = store.load_code_symbols_and_edges().unwrap();
+                let same_raw = raw
+                    .0
+                    .iter()
+                    .map(|x| &x.uid)
+                    .eq(base_raw.0.iter().map(|x| &x.uid))
+                    && raw
+                        .1
+                        .iter()
+                        .map(|x| (&x.0, &x.1))
+                        .eq(base_raw.1.iter().map(|x| (&x.0, &x.1)));
+                raw_order_differed |= !same_raw;
+                let got = render(&store);
+                assert_eq!(got.0, baseline.0, "order {i}: global clusters");
+                assert_eq!(got.1, baseline.1, "order {i}: scoped (one repo)");
+                assert_eq!(got.2, baseline.2, "order {i}: scoped (two repos)");
+            }
+            assert!(
+                raw_order_differed,
+                "premise: the store must hand rows back in insertion-dependent order"
+            );
+        }
+
+        /// Community ids run (size desc, lowest member uid asc).
+        #[test]
+        fn cluster_ids_follow_size_then_lowest_member_uid() {
+            let (symbols, edges) = reproducibility_content();
+            let store = store_from(&symbols, &edges);
+            let out = compute_clusters(&store, 0.8).unwrap();
+            for (i, c) in out.communities.iter().enumerate() {
+                assert_eq!(c.id as usize, i, "ids are dense in output order");
+                let uids: Vec<&str> = c.members.iter().map(|m| m.uid.as_str()).collect();
+                assert!(uids.windows(2).all(|w| w[0] < w[1]), "members by uid");
+            }
+            assert!(out.communities.windows(2).all(|w| {
+                w[0].member_count > w[1].member_count
+                    || (w[0].member_count == w[1].member_count
+                        && w[0].members[0].uid < w[1].members[0].uid)
+            }));
         }
 
         /// The disclosed count must equal exactly the edges that TOUCH the
@@ -1322,6 +1634,156 @@ mod tests {
                 "an unknown repo selector must surface as a typed \
                  RepoFilterUnresolved, got: {err:#}"
             );
+        }
+
+        /// a0-a1, a1-b0 (a visible neighbour), a0-c0 and c0-a1 (a hidden
+        /// neighbour), plus b0-b1 and c0-c1 inside their own repos.
+        fn visibility_store(with_c: bool) -> GraphStore {
+            let store = GraphStore::in_memory().unwrap();
+            let repos: &[&str] = if with_c {
+                &["repo-a", "repo-b", "repo-c"]
+            } else {
+                &["repo-a", "repo-b"]
+            };
+            for repo in repos {
+                insert_test_repo(&store, repo);
+            }
+            for (uid, repo) in [
+                ("a0", "repo-a"),
+                ("a1", "repo-a"),
+                ("b0", "repo-b"),
+                ("b1", "repo-b"),
+                ("c0", "repo-c"),
+                ("c1", "repo-c"),
+            ] {
+                if with_c || repo != "repo-c" {
+                    store
+                        .insert_symbol(&make_symbol_in_repo(uid, uid, repo))
+                        .unwrap();
+                }
+            }
+            for (src, dst) in [
+                ("a0", "a1"),
+                ("a1", "b0"),
+                ("b0", "b1"),
+                ("a0", "c0"),
+                ("c0", "a1"),
+                ("c0", "c1"),
+            ] {
+                if with_c || !(src.starts_with('c') || dst.starts_with('c')) {
+                    store.insert_edge(&make_edge(src, dst)).unwrap();
+                }
+            }
+            store
+        }
+
+        fn visible_ab() -> crate::authz::VisibleRepos {
+            crate::authz::VisibleRepos::Only(
+                ["repo-a".to_string(), "repo-b".to_string()]
+                    .into_iter()
+                    .collect(),
+            )
+        }
+
+        /// nw-502: under a restricted visible set an invisible repo resolves
+        /// exactly like a repo that was never indexed.
+        #[test]
+        fn clusters_restricted_scope_treats_an_invisible_repo_as_absent() {
+            let with_c = visibility_store(true);
+            let without_c = visibility_store(false);
+            let visible = visible_ab();
+            let selectors = ["repo-c".to_string()];
+            let hidden = compute_clusters_scoped_visible(&with_c, &selectors, None, Some(&visible))
+                .unwrap_err();
+            let absent =
+                compute_clusters_scoped_visible(&without_c, &selectors, None, Some(&visible))
+                    .unwrap_err();
+            assert!(
+                hidden.chain().any(|cause| cause
+                    .downcast_ref::<crate::node_scope::RepoFilterUnresolved>()
+                    .is_some()),
+                "{hidden:#}"
+            );
+            assert_eq!(format!("{hidden:#}"), format!("{absent:#}"));
+            // COUNTERWEIGHT: unrestricted, the same selector resolves.
+            assert!(compute_clusters_scoped_visible(&with_c, &selectors, None, None).is_ok());
+        }
+
+        /// nw-502: the excluded-edge count drops edges whose outside endpoint
+        /// is invisible, and the partition ignores the hidden repo entirely.
+        #[test]
+        fn clusters_restricted_scope_ignores_edges_to_invisible_repos() {
+            let with_c = visibility_store(true);
+            let without_c = visibility_store(false);
+            let visible = visible_ab();
+            let selectors = ["repo-a".to_string()];
+            let restricted =
+                compute_clusters_scoped_visible(&with_c, &selectors, Some(1.0), Some(&visible))
+                    .unwrap();
+            assert_eq!(restricted.scope.cross_repo_edges_excluded, 1, "a1-b0 only");
+            assert_eq!(restricted.scope.repos, vec!["repo-a".to_string()]);
+            let baseline =
+                compute_clusters_scoped_visible(&without_c, &selectors, Some(1.0), Some(&visible))
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(&restricted).unwrap(),
+                serde_json::to_value(&baseline).unwrap(),
+                "a hidden repo changed a restricted scoped result"
+            );
+            // COUNTERWEIGHT: unrestricted, all three cut edges are counted.
+            for visible in [None, Some(crate::authz::VisibleRepos::All)] {
+                let unrestricted = compute_clusters_scoped_visible(
+                    &with_c,
+                    &selectors,
+                    Some(1.0),
+                    visible.as_ref(),
+                )
+                .unwrap();
+                assert_eq!(unrestricted.scope.cross_repo_edges_excluded, 3);
+            }
+        }
+
+        /// nw-502 COUNTERWEIGHT: with no restriction the visibility-aware
+        /// entry point answers exactly what the pre-nw-502 semantics promised.
+        /// The expectation is written out by hand from the fixture (not
+        /// computed by the code under test): selecting `repo-a` cuts a1-b0,
+        /// a0-c0 and c0-a1 (three edges to repos outside the scope, hidden or
+        /// not); selecting `repo-a` and `repo-c` cuts only a1-b0.
+        #[test]
+        fn clusters_scoped_without_a_restriction_is_unchanged() {
+            let store = visibility_store(true);
+            for (selectors, repos, members, excluded) in [
+                (vec!["repo-a"], vec!["repo-a"], vec!["a0", "a1"], 3),
+                (
+                    vec!["repo-a", "repo-c"],
+                    vec!["repo-a", "repo-c"],
+                    vec!["a0", "a1", "c0", "c1"],
+                    1,
+                ),
+            ] {
+                let selectors: Vec<String> = selectors.iter().map(|s| s.to_string()).collect();
+                let all = Some(crate::authz::VisibleRepos::All);
+                let entry_points = [
+                    compute_clusters_scoped(&store, &selectors, Some(1.0)).unwrap(),
+                    compute_clusters_scoped_visible(&store, &selectors, Some(1.0), None).unwrap(),
+                    compute_clusters_scoped_visible(&store, &selectors, Some(1.0), all.as_ref())
+                        .unwrap(),
+                ];
+                for out in entry_points {
+                    assert_eq!(out.scope.repos, repos, "{selectors:?}");
+                    assert_eq!(
+                        out.scope.cross_repo_edges_excluded, excluded,
+                        "{selectors:?}"
+                    );
+                    let mut found: Vec<&str> = out
+                        .communities
+                        .iter()
+                        .flat_map(|c| c.members.iter().map(|m| m.uid.as_str()))
+                        .collect();
+                    found.sort_unstable();
+                    assert_eq!(found, members, "{selectors:?}");
+                }
+            }
         }
 
         /// COUNTERWEIGHT: `compute_clusters_scoped` requires a non-empty

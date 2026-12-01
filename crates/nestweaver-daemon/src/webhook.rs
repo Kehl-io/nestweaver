@@ -52,8 +52,11 @@ pub struct WebhookState {
 ///
 /// 1. Verifies the HMAC-SHA256 signature against configured secret(s).
 /// 2. Extracts the repo URL from the JSON payload.
-/// 3. Enqueues a job with webhook priority (the worker discovers HEAD itself).
-/// 4. Returns 200 immediately.
+/// 3. Enqueues a job with webhook priority (the worker discovers HEAD itself),
+///    but only for a push worth a reindex: non-push events, tag pushes, branch
+///    deletions and pushes to a branch other than the configured one are
+///    answered `200 ignored` and queue nothing (see `classify_webhook_event`).
+/// 4. Returns 200 immediately (`accepted` or `ignored`).
 pub async fn handle_webhook(
     State(state): State<Arc<WebhookState>>,
     headers: HeaderMap,
@@ -143,12 +146,17 @@ pub async fn handle_webhook(
         }
     }
 
-    // 3. Enqueue job with the configured branch (if any).
+    // 3. Enqueue job with the configured branch (if any), but only for a push
+    // that is worth a reindex (nw-920).
     let branch: Option<String> = state
         .repo_branches
         .read()
         .ok()
         .and_then(|g| g.get(&repo_id).cloned());
+    if let Err(reason) = classify_webhook_event(&headers, &payload, branch.as_deref()) {
+        tracing::info!(%repo_id, reason, "webhook ignored: not a reindexable push");
+        return (StatusCode::OK, "ignored");
+    }
     let enqueue_result = {
         let queue = state.job_queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.upsert(&repo_id, &url, JobTrigger::Webhook, branch.as_deref())
@@ -161,6 +169,77 @@ pub async fn handle_webhook(
 
     tracing::info!(%repo_id, %url, "webhook enqueued job");
     (StatusCode::OK, "accepted")
+}
+
+/// Decide whether a verified webhook delivery should enqueue a reindex.
+///
+/// `Ok(())` means process it; `Err(reason)` means ignore it (the handler
+/// answers 200 "ignored"). Fails open: an absent event header, an absent
+/// `ref`, or an unconfigured branch never causes an ignore on their own.
+///
+/// - GitLab is classified by the payload `object_kind` (else `event_name`)
+///   first: `push` is a push, anything else is not. Only when both are absent
+///   is `X-Gitlab-Event` used (`Push Hook` push, `Tag Push Hook` not, and
+///   `System Hook` falls through to the payload rules).
+/// - Otherwise `X-Gitea-Event`, `X-Gogs-Event`, then `X-GitHub-Event` (Gitea
+///   sends both its own and GitHub's) must equal `push`, case-insensitively.
+/// - Tag refs and branch deletions (`deleted: true`, an all-zero `after`, or a
+///   null `checkout_sha` when `after` is absent or all zeros) are ignored for
+///   every forge. A null `checkout_sha` next to a real `after` is a push.
+/// - When a branch is configured, a present `ref` that is not under
+///   `refs/heads/` (notes, changes, pull refs) is ignored, and a
+///   `refs/heads/<name>` ref is ignored when `<name>` differs. With no
+///   configured branch, refs are not compared (fail open).
+fn classify_webhook_event(
+    headers: &HeaderMap,
+    payload: &serde_json::Value,
+    configured_branch: Option<&str>,
+) -> Result<(), &'static str> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+
+    let payload_kind = payload["object_kind"]
+        .as_str()
+        .or_else(|| payload["event_name"].as_str());
+    if let Some(kind) = payload_kind {
+        if !kind.eq_ignore_ascii_case("push") {
+            return Err("non-push event");
+        }
+    } else if let Some(gitlab) = header("x-gitlab-event") {
+        let gitlab = gitlab.trim();
+        if gitlab.eq_ignore_ascii_case("system hook") {
+            // Carries many event kinds; judge by the payload rules below.
+        } else if !gitlab.eq_ignore_ascii_case("push hook") {
+            return Err("non-push event");
+        }
+    } else if let Some(event) = header("x-gitea-event")
+        .or_else(|| header("x-gogs-event"))
+        .or_else(|| header("x-github-event"))
+        && !event.trim().eq_ignore_ascii_case("push")
+    {
+        return Err("non-push event");
+    }
+
+    let git_ref = payload["ref"].as_str();
+    if git_ref.is_some_and(|r| r.starts_with("refs/tags/")) {
+        return Err("tag push");
+    }
+    let all_zero = |sha: &str| !sha.is_empty() && sha.bytes().all(|b| b == b'0');
+    let after = payload["after"].as_str();
+    let null_checkout = payload.get("checkout_sha").is_some_and(|v| v.is_null());
+    if payload["deleted"].as_bool() == Some(true)
+        || after.is_some_and(all_zero)
+        || (null_checkout && after.is_none())
+    {
+        return Err("branch deletion");
+    }
+    if let (Some(git_ref), Some(configured)) = (git_ref, configured_branch) {
+        match git_ref.strip_prefix("refs/heads/") {
+            Some(pushed) if pushed != configured => return Err("untracked branch"),
+            Some(_) => {}
+            None => return Err("untracked ref"),
+        }
+    }
+    Ok(())
 }
 
 /// Find the configured repo id (an element of `allowed`) that `url` names.
@@ -608,6 +687,574 @@ mod tests {
             "{clone_url}: {status} {text}"
         );
         text
+    }
+
+    /// Post a signed GitHub-style push with extra headers and payload fields.
+    async fn post_event(
+        state: &Arc<WebhookState>,
+        secret: &str,
+        clone_url: &str,
+        extra_headers: &[(&str, &str)],
+        extra_fields: serde_json::Value,
+    ) -> (StatusCode, String) {
+        use axum::response::IntoResponse;
+        let mut payload = serde_json::json!({"repository": {"clone_url": clone_url}});
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra_fields.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let body = payload.to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-hub-signature-256",
+            sign(body.as_bytes(), secret).parse().unwrap(),
+        );
+        for (k, v) in extra_headers {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        let resp = handle_webhook(State(state.clone()), headers, Bytes::from(body))
+            .await
+            .into_response();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn pending_jobs(state: &Arc<WebhookState>) -> i64 {
+        state
+            .job_queue
+            .lock()
+            .unwrap()
+            .queue_depth()
+            .unwrap()
+            .pending
+    }
+
+    const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+
+    /// nw-920: non-push events, tags, deletions and untracked branches answer
+    /// 200 "ignored" and leave the queue empty.
+    #[tokio::test]
+    async fn webhook_ignores_non_reindexable_events() {
+        let url = "https://github.com/Org/repo.git";
+        type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, serde_json::Value);
+        let cases: Vec<Case> = vec![
+            (
+                "ping",
+                vec![("x-github-event", "ping")],
+                serde_json::json!({}),
+            ),
+            (
+                "issues",
+                vec![("x-github-event", "issues")],
+                serde_json::json!({}),
+            ),
+            (
+                "tag",
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/tags/v1"}),
+            ),
+            (
+                "deleted",
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/heads/main", "deleted": true}),
+            ),
+            (
+                "zero after",
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/heads/main", "after": ZERO_SHA}),
+            ),
+            (
+                "other branch",
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/heads/feature"}),
+            ),
+            (
+                "other branch, no header",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/feature"}),
+            ),
+            (
+                "gitlab tag hook",
+                vec![("x-gitlab-event", "Tag Push Hook")],
+                serde_json::json!({}),
+            ),
+            (
+                "gitlab tag_push kind",
+                vec![("x-gitlab-event", "System Hook")],
+                serde_json::json!({"object_kind": "tag_push"}),
+            ),
+            (
+                "gitea issues",
+                vec![("x-gitea-event", "issues"), ("x-github-event", "push")],
+                serde_json::json!({}),
+            ),
+        ];
+        for (name, headers, fields) in cases {
+            let (state, _tmp) = state_with_configured("s", &[(url, Some("main"))]);
+            let (status, text) = post_event(&state, "s", url, &headers, fields).await;
+            assert_eq!(
+                (status, text.as_str()),
+                (StatusCode::OK, "ignored"),
+                "{name}"
+            );
+            assert_eq!(pending_jobs(&state), 0, "{name}: no job row");
+        }
+    }
+
+    /// nw-920: a tracked-branch push and legacy payloads still enqueue one job.
+    #[tokio::test]
+    async fn webhook_accepts_tracked_push_and_legacy_payloads() {
+        let url = "https://github.com/Org/repo.git";
+        type Case<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Vec<(&'a str, &'a str)>,
+            serde_json::Value,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "tracked push",
+                Some("main"),
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/heads/main", "after": "abc123"}),
+            ),
+            (
+                "no event header",
+                Some("main"),
+                vec![],
+                serde_json::json!({"ref": "refs/heads/main"}),
+            ),
+            (
+                "no ref (legacy)",
+                Some("main"),
+                vec![],
+                serde_json::json!({}),
+            ),
+            (
+                "no configured branch",
+                None,
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/heads/anything"}),
+            ),
+            (
+                "gitea push",
+                Some("main"),
+                vec![("x-gitea-event", "push"), ("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/heads/main"}),
+            ),
+            (
+                "gitlab push hook",
+                Some("main"),
+                vec![("x-gitlab-event", "Push Hook")],
+                serde_json::json!({"object_kind": "push", "ref": "refs/heads/main"}),
+            ),
+            (
+                "gitlab system hook push",
+                Some("main"),
+                vec![("x-gitlab-event", "System Hook")],
+                serde_json::json!({"event_name": "push", "ref": "refs/heads/main"}),
+            ),
+            (
+                "gitlab system hook, no kind",
+                Some("main"),
+                vec![("x-gitlab-event", "System Hook")],
+                serde_json::json!({"ref": "refs/heads/main"}),
+            ),
+        ];
+        for (name, branch, headers, fields) in cases {
+            let (state, _tmp) = state_with_configured("s", &[(url, branch)]);
+            let (status, text) = post_event(&state, "s", url, &headers, fields).await;
+            assert_eq!(
+                (status, text.as_str()),
+                (StatusCode::OK, "accepted"),
+                "{name}"
+            );
+            assert_eq!(pending_jobs(&state), 1, "{name}: one job");
+            let id = nestweaver_engine::jobs::canonical_repo_id(url);
+            let job = state
+                .job_queue
+                .lock()
+                .unwrap()
+                .job_for_repo(&id)
+                .unwrap()
+                .expect("job");
+            assert_eq!(job.repo_url, url, "{name}");
+            assert_eq!(job.branch.as_deref(), branch, "{name}");
+        }
+    }
+
+    /// nw-920: the branch filter also applies with no allowlist (compat mode).
+    #[tokio::test]
+    async fn webhook_branch_filter_applies_without_allowlist() {
+        let url = "https://github.com/Org/repo.git";
+        let (state, _tmp) = state_with_configured("s", &[(url, Some("main"))]);
+        *state.allowed_repos.write().unwrap() = None;
+        let (_, text) = post_event(
+            &state,
+            "s",
+            url,
+            &[],
+            serde_json::json!({"ref": "refs/heads/feature"}),
+        )
+        .await;
+        assert_eq!(text, "ignored");
+        assert_eq!(pending_jobs(&state), 0);
+    }
+
+    /// nw-920: a bad signature is rejected before any classification.
+    #[tokio::test]
+    async fn webhook_bad_signature_still_401_for_ignorable_event() {
+        use axum::response::IntoResponse;
+        let url = "https://github.com/Org/repo.git";
+        let (state, _tmp) = state_with_configured("s", &[(url, Some("main"))]);
+        let body = serde_json::json!({"repository": {"clone_url": url}}).to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-hub-signature-256",
+            sign(body.as_bytes(), "wrong").parse().unwrap(),
+        );
+        headers.insert("x-github-event", "ping".parse().unwrap());
+        let resp = handle_webhook(State(state.clone()), headers, Bytes::from(body))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"invalid signature");
+    }
+
+    /// nw-920: a bad GitLab token is rejected before a Tag Push Hook is
+    /// classified.
+    #[tokio::test]
+    async fn webhook_bad_gitlab_token_still_401_for_tag_push_hook() {
+        use axum::response::IntoResponse;
+        let url = "https://github.com/Org/repo.git";
+        let (state, _tmp) = state_with_configured("s", &[(url, Some("main"))]);
+        let body = serde_json::json!({
+            "repository": {"clone_url": url},
+            "object_kind": "tag_push",
+            "ref": "refs/tags/v1"
+        })
+        .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-gitlab-token", "wrong".parse().unwrap());
+        headers.insert("x-gitlab-event", "Tag Push Hook".parse().unwrap());
+        let resp = handle_webhook(State(state.clone()), headers, Bytes::from(body))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"invalid token");
+        assert_eq!(pending_jobs(&state), 0);
+    }
+
+    /// nw-920: a ping carrying an internal repo URL is still rejected 400 by
+    /// the SSRF gate, proving classification runs after it.
+    #[tokio::test]
+    async fn webhook_bad_repo_url_with_ping_still_400() {
+        let (state, _tmp) = state_with_configured("s", &[]);
+        let (status, text) = post_event(
+            &state,
+            "s",
+            "http://169.254.169.254/latest/meta-data",
+            &[("x-github-event", "ping")],
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(text, "rejected repo URL");
+        assert_eq!(pending_jobs(&state), 0);
+    }
+
+    /// nw-920: branch matching is exact: slash branches match, a case
+    /// difference and a `main/x` prefix do not match `main`.
+    #[tokio::test]
+    async fn webhook_branch_match_is_exact() {
+        let url = "https://github.com/Org/repo.git";
+        let cases: Vec<(&str, &str, &str, &str)> = vec![
+            ("slash branch", "rel/1", "refs/heads/rel/1", "accepted"),
+            ("case mismatch", "main", "refs/heads/Main", "ignored"),
+            ("prefix trap", "main", "refs/heads/main/x", "ignored"),
+            ("notes ref", "main", "refs/notes/commits", "ignored"),
+        ];
+        for (name, branch, git_ref, expected) in cases {
+            let (state, _tmp) = state_with_configured("s", &[(url, Some(branch))]);
+            let (status, text) = post_event(
+                &state,
+                "s",
+                url,
+                &[("x-github-event", "push")],
+                serde_json::json!({"ref": git_ref}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(text, expected, "{name}");
+            let jobs = if expected == "accepted" { 1 } else { 0 };
+            assert_eq!(pending_jobs(&state), jobs, "{name}");
+        }
+    }
+
+    /// nw-920: table test of the pure classifier, one row per forge shape.
+    #[test]
+    fn classify_webhook_event_table() {
+        type Case<'a> = (
+            &'a str,
+            Vec<(&'a str, &'a str)>,
+            serde_json::Value,
+            Option<&'a str>,
+            bool,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "github push",
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/heads/main"}),
+                Some("main"),
+                true,
+            ),
+            (
+                "github Push case",
+                vec![("x-github-event", "Push")],
+                serde_json::json!({}),
+                None,
+                true,
+            ),
+            (
+                "github ping",
+                vec![("x-github-event", "ping")],
+                serde_json::json!({}),
+                None,
+                false,
+            ),
+            (
+                "github create",
+                vec![("x-github-event", "create")],
+                serde_json::json!({}),
+                None,
+                false,
+            ),
+            (
+                "github tag",
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/tags/v1"}),
+                None,
+                false,
+            ),
+            (
+                "github delete",
+                vec![("x-github-event", "push")],
+                serde_json::json!({"ref": "refs/heads/x", "deleted": true}),
+                None,
+                false,
+            ),
+            (
+                "deleted false",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/x", "deleted": false}),
+                None,
+                true,
+            ),
+            (
+                "zero after",
+                vec![],
+                serde_json::json!({"after": ZERO_SHA}),
+                None,
+                false,
+            ),
+            (
+                "real after",
+                vec![],
+                serde_json::json!({"after": "0a0"}),
+                None,
+                true,
+            ),
+            (
+                "gitlab null checkout_sha",
+                vec![("x-gitlab-event", "Push Hook")],
+                serde_json::json!({"object_kind": "push", "checkout_sha": null}),
+                None,
+                false,
+            ),
+            (
+                "null checkout_sha with real after",
+                vec![],
+                serde_json::json!({"after": "abc123", "checkout_sha": null}),
+                None,
+                true,
+            ),
+            (
+                "gitlab push with checkout_sha",
+                vec![("x-gitlab-event", "Push Hook")],
+                serde_json::json!({
+                    "object_kind": "push",
+                    "after": "abc123",
+                    "checkout_sha": "abc123"
+                }),
+                None,
+                true,
+            ),
+            (
+                "null checkout_sha with zero after",
+                vec![],
+                serde_json::json!({"after": ZERO_SHA, "checkout_sha": null}),
+                None,
+                false,
+            ),
+            (
+                "gitlab push hook",
+                vec![("x-gitlab-event", "Push Hook")],
+                serde_json::json!({}),
+                None,
+                true,
+            ),
+            (
+                "gitlab tag hook",
+                vec![("x-gitlab-event", "Tag Push Hook")],
+                serde_json::json!({}),
+                None,
+                false,
+            ),
+            (
+                "gitlab merge request",
+                vec![("x-gitlab-event", "Merge Request Hook")],
+                serde_json::json!({"object_kind": "merge_request"}),
+                None,
+                false,
+            ),
+            (
+                "gitlab kind beats header",
+                vec![("x-gitlab-event", "System Hook")],
+                serde_json::json!({"object_kind": "push"}),
+                None,
+                true,
+            ),
+            (
+                "gitlab system hook alone",
+                vec![("x-gitlab-event", "System Hook")],
+                serde_json::json!({}),
+                None,
+                true,
+            ),
+            (
+                "gitea push",
+                vec![("x-gitea-event", "push"), ("x-github-event", "push")],
+                serde_json::json!({}),
+                None,
+                true,
+            ),
+            (
+                "gitea non-push wins",
+                vec![
+                    ("x-gitea-event", "pull_request"),
+                    ("x-github-event", "push"),
+                ],
+                serde_json::json!({}),
+                None,
+                false,
+            ),
+            (
+                "gogs release",
+                vec![("x-gogs-event", "release")],
+                serde_json::json!({}),
+                None,
+                false,
+            ),
+            (
+                "no headers",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/main"}),
+                Some("main"),
+                true,
+            ),
+            ("no ref", vec![], serde_json::json!({}), Some("main"), true),
+            (
+                "mismatch",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/dev"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "no configured",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/dev"}),
+                None,
+                true,
+            ),
+            (
+                "notes ref with configured branch",
+                vec![],
+                serde_json::json!({"ref": "refs/notes/commits"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "changes ref with configured branch",
+                vec![],
+                serde_json::json!({"ref": "refs/changes/12/1"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "pull ref with configured branch",
+                vec![],
+                serde_json::json!({"ref": "refs/pull/3/head"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "notes ref without configured branch",
+                vec![],
+                serde_json::json!({"ref": "refs/notes/commits"}),
+                None,
+                true,
+            ),
+            (
+                "branch case differs",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/Main"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "branch prefix trap",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/main/x"}),
+                Some("main"),
+                false,
+            ),
+            (
+                "branch with slash",
+                vec![],
+                serde_json::json!({"ref": "refs/heads/rel/1"}),
+                Some("rel/1"),
+                true,
+            ),
+        ];
+        for (name, hdrs, payload, branch, ok) in cases {
+            let mut headers = HeaderMap::new();
+            for (k, v) in hdrs {
+                headers.insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            assert_eq!(
+                classify_webhook_event(&headers, &payload, branch).is_ok(),
+                ok,
+                "{name}"
+            );
+        }
     }
 
     /// nw-909: a forge's clone URL in any ssh/scp/https spelling must reach the

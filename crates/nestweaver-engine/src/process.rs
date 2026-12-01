@@ -59,6 +59,28 @@ pub struct ChangeImpact {
     pub traversal_steps: usize,
     #[serde(default)]
     pub phase_millis: std::collections::BTreeMap<String, u64>,
+    /// nw-698: true iff the ONLY thing that made the process leg incomplete
+    /// was the traversal work budget (the leg was `Complete` until the budget
+    /// ran out). The overrun is still disclosed (`status` stays `Partial`, a
+    /// `change-impact-work-budget` warning is present), but it is process
+    /// detail, not evidence the shared blast verdict depended on, so it does
+    /// not downgrade the gate. Never set for a deadline, a store read
+    /// failure, an incomplete symbol scan, resolver staleness or an
+    /// unassessed changed file.
+    #[serde(default)]
+    pub budget_only_incomplete: bool,
+    /// nw-698: transitive dependents of the changed symbols, the population
+    /// `blast-radius` calls `affected_symbol_count` (copied from the shared
+    /// blast verdict). Distinct from `affected_symbols`, which is the symbols
+    /// DEFINED IN the changed files. `None` means blast radius produced no
+    /// verdict (the read deadline failed the run).
+    #[serde(default)]
+    pub dependent_symbol_count: Option<usize>,
+    /// nw-698: true when `dependent_symbol_count` is a floor: the blast
+    /// verdict was not `Complete` (depth-bounded, cancelled, degraded, or a
+    /// changed file it could not assess) or the read deadline expired.
+    #[serde(default)]
+    pub dependent_symbol_count_lower_bound: bool,
 }
 
 /// A symbol affected by a file change.
@@ -375,6 +397,27 @@ fn detect_changes_impact_until(
     db_path: Option<&std::path::Path>,
     deadline: std::time::Instant,
 ) -> Result<ChangeImpact> {
+    detect_changes_impact_bounded(
+        store,
+        changed_files,
+        max_depth,
+        db_path,
+        deadline,
+        PROCESS_WORK_BUDGET,
+    )
+}
+
+/// Process traversal step budget for one `detect_changes` call.
+const PROCESS_WORK_BUDGET: usize = 2_000_000;
+
+fn detect_changes_impact_bounded(
+    store: &GraphStore,
+    changed_files: &[String],
+    max_depth: u32,
+    db_path: Option<&std::path::Path>,
+    deadline: std::time::Instant,
+    work_budget: usize,
+) -> Result<ChangeImpact> {
     // Validate before entering the timed operation so expiry never turns an
     // invalid/empty request into a successful partial response.
     let paths: Vec<std::path::PathBuf> =
@@ -387,7 +430,7 @@ fn detect_changes_impact_until(
             store,
             changed_files,
             max_depth,
-            2_000_000,
+            work_budget,
             deadline,
         )?;
         let verdict = crate::blast_radius::analyze_blast_radius(
@@ -404,6 +447,8 @@ fn detect_changes_impact_until(
     match result {
         Ok(mut result) if std::time::Instant::now() >= deadline => {
             result.deadline_exceeded = true;
+            result.budget_only_incomplete = false;
+            result.dependent_symbol_count_lower_bound = true;
             result.status = result.status.max(AnalysisStatus::Partial);
             result.gate_state = GateState::DegradedUnknown;
             result.notifications.push(deadline_notification());
@@ -429,6 +474,9 @@ fn detect_changes_impact_until(
             deadline_exceeded: true,
             traversal_steps: 0,
             phase_millis: std::collections::BTreeMap::new(),
+            budget_only_incomplete: false,
+            dependent_symbol_count: None,
+            dependent_symbol_count_lower_bound: false,
         }),
         other => other,
     }
@@ -447,27 +495,33 @@ fn detect_changes_impact_until(
 ///   notifications are merged in (deduplicated), so every input the verdict
 ///   depended on is disclosed.
 /// * `gate_state` is blast radius's, except that an incomplete PROCESS
-///   analysis (work budget, unreadable symbol rows, unassessed files) forces
-///   `DegradedUnknown`: this report may never read safer than its own
-///   evidence. On every path where both analyses finish, the two gates agree.
+///   analysis (unreadable symbol rows, resolver staleness, unassessed files)
+///   forces `DegradedUnknown`: this report may never read safer than its own
+///   evidence. The one exception (nw-698, recorded 2026-09-27) is a pure
+///   traversal WORK-budget overrun (`budget_only_incomplete`): it bounds only
+///   the process detail, not blast radius's evidence, so it is disclosed
+///   (`status` partial, `change-impact-work-budget`) and the gate follows the
+///   shared verdict. The 60-second read deadline is not that exception.
 fn adopt_blast_verdict(
     impact: &mut ChangeImpact,
     verdict: &crate::blast_radius::BlastRadiusResult,
 ) {
     let process_status = impact.status;
+    impact.dependent_symbol_count = Some(verdict.affected_symbol_count);
+    impact.dependent_symbol_count_lower_bound = verdict.status != AnalysisStatus::Complete;
     impact.risk = verdict.risk_level;
     impact.status = impact.status.max(verdict.status);
     for notification in &verdict.notifications {
-        if notification.descriptor == "changed-file-no-symbols"
-            && let Some(path) = changed_file_no_symbols_path(&notification.message)
-            && let Some(existing) = impact.notifications.iter_mut().find(|existing| {
-                existing.descriptor == notification.descriptor
-                    && changed_file_no_symbols_path(&existing.message) == Some(path)
-            })
+        if let Some(key) = changed_file_notification_key(notification)
+            && let Some(existing) = impact
+                .notifications
+                .iter_mut()
+                .find(|existing| changed_file_notification_key(existing).as_ref() == Some(&key))
         {
             // The process pass has the generic coverage warning; blast radius
             // has the user-facing diagnostic for the same file. Keep the more
-            // specific version for that file instead of printing both.
+            // specific version for that (descriptor, path) instead of
+            // printing both.
             *existing = notification.clone();
             continue;
         }
@@ -479,20 +533,47 @@ fn adopt_blast_verdict(
             impact.notifications.push(notification.clone());
         }
     }
-    impact.gate_state = if process_status == AnalysisStatus::Complete {
+    // Only a pure traversal work-budget overrun is supplementary (nw-698); it
+    // stays disclosed through `status` and the `change-impact-work-budget`
+    // warning. Every other incomplete cause keeps the gate degraded.
+    // Clamped like `derive_gate_state`'s `bounded_only`: the flag can only
+    // excuse Partial.
+    impact.gate_state = if process_status == AnalysisStatus::Complete
+        || (impact.budget_only_incomplete && process_status <= AnalysisStatus::Partial)
+    {
         verdict.gate_state
     } else {
         GateState::DegradedUnknown
     };
 }
 
-fn changed_file_no_symbols_path(message: &str) -> Option<&str> {
+/// Identity of a per-file changed-file notification: its descriptor and the
+/// normalised path it names. `None` for any other descriptor or an unparsable
+/// message, which then dedupe by exact (descriptor, message).
+fn changed_file_notification_key(notification: &Notification) -> Option<(String, String)> {
+    if !notification.descriptor.starts_with("changed-file-") {
+        return None;
+    }
+    let message = notification.message.as_str();
     let message = message
         .strip_prefix("changed source file ")
+        .or_else(|| message.strip_prefix("changed file "))
         .unwrap_or(message);
-    message
-        .split_once(" has no indexed symbols (new file, stale index, or path drift)")
-        .map(|(path, _)| path)
+    const MARKERS: [&str; 5] = [
+        " has no indexed symbols",
+        " is an execution/build/configuration dependency",
+        " has an unsupported or unknown file type",
+        " is only top-level code",
+        " has no indexed symbols in the requested repo",
+    ];
+    let path = MARKERS
+        .iter()
+        .filter_map(|marker| message.find(marker))
+        .min()
+        .map(|at| &message[..at])?;
+    let path = path.replace('\\', "/");
+    let path = path.trim_start_matches("./");
+    Some((notification.descriptor.clone(), path.to_string()))
 }
 
 fn deadline_notification() -> Notification {
@@ -587,6 +668,9 @@ fn detect_changes_impact_with_work_budget(
             deadline_exceeded: false,
             traversal_steps: 0,
             phase_millis,
+            budget_only_incomplete: false,
+            dependent_symbol_count: None,
+            dependent_symbol_count_lower_bound: false,
         });
     }
 
@@ -709,6 +793,11 @@ fn detect_changes_impact_with_work_budget(
     let sort_started = std::time::Instant::now();
     affected_processes.sort_by(|a, b| (&a.name, &a.uid).cmp(&(&b.name, &b.uid)));
     phase_millis.insert("sorting".into(), sort_started.elapsed().as_millis() as u64);
+    // nw-698: decided BEFORE the bump, so a leg that was already incomplete
+    // for a real reason (unreadable rows, staleness, unassessed files) never
+    // counts as a pure budget overrun.
+    let budget_only_incomplete =
+        work_budget_exceeded && remaining_steps == 0 && status == AnalysisStatus::Complete;
     if work_budget_exceeded {
         status = status.max(AnalysisStatus::Partial);
     }
@@ -716,7 +805,7 @@ fn detect_changes_impact_with_work_budget(
         notifications.push(Notification {
             level: NotificationLevel::Warning,
             descriptor: "change-impact-work-budget".into(),
-            message: format!("process analysis reached its {work_budget}-step traversal budget; process counts and risk are lower bounds. Split the changed-file request or run the full test suite; raising the display limit does not raise this budget."),
+            message: format!("process analysis reached its {work_budget}-step traversal budget; the affected-process list and process counts are lower bounds. Risk and gate_state come from the blast-radius verdict, which this budget does not bound. Split the changed-file request to list every affected process; raising the display limit does not raise this budget."),
         });
     }
 
@@ -741,6 +830,9 @@ fn detect_changes_impact_with_work_budget(
         deadline_exceeded: std::time::Instant::now() >= deadline,
         traversal_steps: work_budget - remaining_steps,
         phase_millis,
+        budget_only_incomplete,
+        dependent_symbol_count: None,
+        dependent_symbol_count_lower_bound: false,
     })
 }
 
@@ -996,26 +1088,24 @@ mod tests {
         // nw-544: `status` now also carries blast radius's depth-bounded
         // `partial`; the process leg finishing is what keeps the gate `ok`.
         assert_eq!(complete.gate_state, GateState::Ok);
-        let limited = detect_changes_impact_with_work_budget(
-            &store,
-            &files,
-            10,
-            150,
-            std::time::Instant::now() + std::time::Duration::from_secs(60),
-        )
-        .unwrap();
-        let repeated = detect_changes_impact_with_work_budget(
-            &store,
-            &files,
-            10,
-            150,
-            std::time::Instant::now() + std::time::Duration::from_secs(60),
-        )
-        .unwrap();
+        let far = || std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let limited = detect_changes_impact_bounded(&store, &files, 10, None, far(), 150).unwrap();
+        let repeated = detect_changes_impact_bounded(&store, &files, 10, None, far(), 150).unwrap();
         assert!(limited.work_budget_exceeded);
         assert_eq!(limited.traversal_steps, 150);
         assert_eq!(limited.status, AnalysisStatus::Partial);
-        assert_ne!(limited.gate_state, GateState::Ok);
+        // nw-698: a pure work-budget overrun is disclosed, not a gate downgrade.
+        assert!(limited.budget_only_incomplete);
+        assert_eq!(limited.gate_state, complete.gate_state);
+        assert_eq!(limited.gate_state, GateState::Ok);
+        assert!(
+            limited
+                .notifications
+                .iter()
+                .any(|n| n.descriptor == "change-impact-work-budget"),
+            "{:?}",
+            limited.notifications
+        );
         assert_eq!(
             serde_json::to_value(&limited.affected_processes).unwrap(),
             serde_json::to_value(&repeated.affected_processes).unwrap()
@@ -1676,5 +1766,414 @@ mod tests {
         let leaf = detect_changes_impact(&store, &["src/leaf.js".into()], 10, None).expect("leaf");
         assert_eq!(leaf.risk, RiskLevel::Low);
         assert_eq!(leaf.gate_state, GateState::Ok);
+    }
+    /// nw-698 fixture: `src/a.js` has five root callers (five processes and
+    /// five transitive dependents); `src/leaf.js` is isolated.
+    fn nw698_store() -> GraphStore {
+        let store = GraphStore::in_memory().expect("in_memory store");
+        nw698_populate(&store);
+        store
+    }
+
+    fn nw698_populate(store: &GraphStore) {
+        use nestweaver_schema::{EdgeType, Repo, ResolvedEdge, Symbol, SymbolKind, Visibility};
+        store
+            .insert_repo(&Repo {
+                uid: "repo:1".into(),
+                url: "file:///fixture".into(),
+                indexed_sha: "local".into(),
+                staleness_commits_behind: 0,
+                instance_id: "default".into(),
+                name: None,
+                root_path: None,
+            })
+            .expect("insert repo");
+        let function = |uid: &str, name: &str, file_path: &str| Symbol {
+            uid: uid.to_string(),
+            name: name.to_string(),
+            kind: SymbolKind::Function,
+            repo_uid: "repo:1".to_string(),
+            file_path: file_path.to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: format!("function {name}()"),
+            summary: None,
+            content_hash: format!("h-{uid}"),
+            embedding: None,
+            pagerank_score: None,
+            is_entry_point: false,
+            entry_point_kind: None,
+            visibility: Visibility::Inferred,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        store
+            .insert_symbol(&function("sym:target", "target", "src/a.js"))
+            .expect("insert target");
+        for n in 0..5 {
+            let uid = format!("sym:caller{n}");
+            store
+                .insert_symbol(&function(&uid, &format!("caller{n}"), "src/callers.js"))
+                .expect("insert caller");
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: uid,
+                    target_uid: "sym:target".into(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 1.0,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .expect("insert edge");
+        }
+        store
+            .insert_symbol(&function("sym:leaf", "leafHelper", "src/leaf.js"))
+            .expect("insert leaf");
+    }
+
+    fn far_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    /// nw-698: a pure work-budget overrun follows the shared blast verdict and
+    /// is disclosed; the same overrun on top of real missing evidence does not.
+    #[test]
+    fn work_budget_overrun_follows_blast_gate_only_when_nothing_else_is_incomplete() {
+        use crate::blast_radius::{BlastRadiusOptions, analyze_blast_radius};
+        let store = nw698_store();
+        let paths = [std::path::PathBuf::from("src/a.js")];
+        let blast =
+            analyze_blast_radius(&store, &paths, &BlastRadiusOptions::default(), None, None)
+                .expect("blast");
+        let files = vec!["src/a.js".to_string()];
+        let complete =
+            detect_changes_impact_bounded(&store, &files, 10, None, far_deadline(), 2_000_000)
+                .expect("complete");
+        assert!(!complete.work_budget_exceeded);
+        assert!(!complete.budget_only_incomplete);
+        assert_eq!(complete.gate_state, blast.gate_state);
+        assert_eq!(
+            complete.dependent_symbol_count,
+            Some(blast.affected_symbol_count)
+        );
+        assert_eq!(
+            complete.dependent_symbol_count_lower_bound,
+            blast.status != AnalysisStatus::Complete
+        );
+        assert_eq!(blast.affected_symbol_count, 5);
+        assert_eq!(complete.affected_symbols.len(), 1);
+
+        let limited = detect_changes_impact_bounded(&store, &files, 10, None, far_deadline(), 3)
+            .expect("limited");
+        assert!(limited.work_budget_exceeded);
+        assert!(limited.budget_only_incomplete);
+        assert_eq!(limited.status, AnalysisStatus::Partial);
+        assert_eq!(limited.gate_state, blast.gate_state);
+        assert_eq!(limited.gate_state, complete.gate_state);
+        assert_eq!(
+            limited.dependent_symbol_count,
+            Some(blast.affected_symbol_count)
+        );
+        assert!(limited.notifications.iter().any(|n| {
+            n.descriptor == "change-impact-work-budget"
+                && n.message
+                    .contains("Risk and gate_state come from the blast-radius verdict")
+        }));
+
+        // COUNTERWEIGHT: an unassessed Makefile makes the process leg
+        // incomplete BEFORE the budget runs out, so the overrun is not "only"
+        // the budget and the gate stays degraded.
+        let mixed_files = vec!["Makefile".to_string(), "src/a.js".to_string()];
+        let mixed =
+            detect_changes_impact_bounded(&store, &mixed_files, 10, None, far_deadline(), 3)
+                .expect("mixed");
+        assert!(mixed.work_budget_exceeded);
+        assert!(!mixed.budget_only_incomplete);
+        assert_eq!(mixed.gate_state, GateState::DegradedUnknown);
+    }
+
+    /// nw-698: a budget overrun on top of a stale resolver is NOT budget-only;
+    /// the gate stays degraded. Recording the generation removes the
+    /// staleness and the gate then follows the blast verdict, proving
+    /// staleness was the only thing holding it down.
+    #[test]
+    fn work_budget_overrun_on_a_stale_resolver_stays_degraded() {
+        use crate::blast_radius::{BlastRadiusOptions, analyze_blast_radius};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("g.lbug");
+        let store = GraphStore::open_or_create(&db).expect("open store");
+        nw698_populate(&store);
+        let files = vec!["src/a.js".to_string()];
+
+        let stale = detect_changes_impact_bounded(&store, &files, 10, Some(&db), far_deadline(), 3)
+            .expect("stale");
+        assert!(stale.work_budget_exceeded);
+        assert!(!stale.budget_only_incomplete);
+        assert_eq!(stale.resolver_stale_repos, vec!["repo:1".to_string()]);
+        assert!(stale.status >= AnalysisStatus::Degraded);
+        assert_eq!(stale.gate_state, GateState::DegradedUnknown);
+
+        crate::resolver_generation::record(&db, "repo:1").expect("record generation");
+        let fresh = detect_changes_impact_bounded(&store, &files, 10, Some(&db), far_deadline(), 3)
+            .expect("fresh");
+        assert!(fresh.work_budget_exceeded);
+        assert!(fresh.budget_only_incomplete);
+        let blast = analyze_blast_radius(
+            &store,
+            &[std::path::PathBuf::from("src/a.js")],
+            &BlastRadiusOptions::default(),
+            None,
+            Some(&db),
+        )
+        .expect("blast");
+        assert_eq!(fresh.gate_state, blast.gate_state);
+    }
+
+    /// nw-698: a budget overrun on top of an incomplete symbol scan is not
+    /// budget-only either; the gate stays degraded.
+    #[test]
+    fn work_budget_overrun_on_an_incomplete_symbol_scan_stays_degraded() {
+        use nestweaver_schema::{EdgeType, ResolvedEdge, Symbol, SymbolKind, Visibility};
+
+        let store = GraphStore::in_memory().expect("in_memory store");
+        let mk = |uid: &str, name: &str, file: &str, sig: &str, entry: bool| Symbol {
+            uid: uid.to_string(),
+            name: name.to_string(),
+            kind: SymbolKind::Function,
+            repo_uid: "repo:1".to_string(),
+            file_path: file.to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: sig.to_string(),
+            summary: None,
+            content_hash: uid.to_string(),
+            embedding: None,
+            pagerank_score: None,
+            is_entry_point: entry,
+            entry_point_kind: None,
+            visibility: Visibility::Inferred,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        for s in [
+            mk(
+                "sym:target",
+                "target",
+                "src/target.rs",
+                "fn target()",
+                false,
+            ),
+            mk("sym:e0", "e0", "src/e0.rs", "fn e0()", true),
+            mk("sym:e1", "e1", "src/e1.rs", "fn e1()", true),
+            mk("sym:e2", "e2", "src/e2.rs", "fn e2()", true),
+            mk("sym:e3", "e3", "src/e3.rs", "fn e\u{0}3()", true),
+        ] {
+            store.insert_symbol(&s).unwrap();
+        }
+        for src in ["sym:e0", "sym:e1", "sym:e2", "sym:e3"] {
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: src.to_string(),
+                    target_uid: "sym:target".to_string(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+        let impact = detect_changes_impact_bounded(
+            &store,
+            &["src/target.rs".to_string()],
+            10,
+            None,
+            far_deadline(),
+            3,
+        )
+        .expect("impact");
+        assert!(impact.work_budget_exceeded);
+        assert!(!impact.budget_only_incomplete);
+        assert_eq!(impact.status, AnalysisStatus::Degraded);
+        assert!(
+            impact
+                .notifications
+                .iter()
+                .any(|n| n.descriptor == "store.list-symbols-incomplete"),
+            "{:?}",
+            impact.notifications
+        );
+        assert_eq!(impact.gate_state, GateState::DegradedUnknown);
+    }
+
+    /// nw-698: the 60-second read deadline is not a work-budget overrun; the
+    /// gate stays degraded and no budget-only relaxation applies.
+    #[test]
+    fn deadline_overrun_stays_degraded_even_with_a_complete_process_leg() {
+        let store = nw698_store();
+        let impact = detect_changes_impact_until(
+            &store,
+            &["src/a.js".to_string()],
+            10,
+            None,
+            std::time::Instant::now(),
+        )
+        .expect("expired");
+        assert!(impact.deadline_exceeded);
+        assert_eq!(impact.gate_state, GateState::DegradedUnknown);
+        assert!(!impact.budget_only_incomplete);
+        assert!(
+            impact.dependent_symbol_count.is_none() || impact.dependent_symbol_count_lower_bound
+        );
+    }
+
+    /// nw-698: any non-budget incompleteness (unreadable rows, resolver
+    /// staleness, unassessed files) forces degraded-unknown even when blast
+    /// radius's own gate is ok.
+    #[test]
+    fn adopt_blast_verdict_degrades_for_every_non_budget_incompleteness() {
+        use crate::blast_radius::{BlastRadiusOptions, analyze_blast_radius};
+        let store = nw698_store();
+        let verdict = analyze_blast_radius(
+            &store,
+            &[std::path::PathBuf::from("src/leaf.js")],
+            &BlastRadiusOptions::default(),
+            None,
+            None,
+        )
+        .expect("blast");
+        assert_eq!(verdict.gate_state, GateState::Ok);
+        let base = detect_changes_impact_bounded(
+            &store,
+            &["src/leaf.js".to_string()],
+            10,
+            None,
+            far_deadline(),
+            2_000_000,
+        )
+        .expect("base");
+        for status in [
+            AnalysisStatus::Partial,
+            AnalysisStatus::Degraded,
+            AnalysisStatus::Failed,
+        ] {
+            let mut impact = base.clone();
+            impact.status = status;
+            impact.budget_only_incomplete = false;
+            adopt_blast_verdict(&mut impact, &verdict);
+            assert_eq!(impact.gate_state, GateState::DegradedUnknown, "{status:?}");
+        }
+        // The flag must not launder a Degraded or Failed leg.
+        for status in [AnalysisStatus::Degraded, AnalysisStatus::Failed] {
+            let mut impact = base.clone();
+            impact.status = status;
+            impact.budget_only_incomplete = true;
+            adopt_blast_verdict(&mut impact, &verdict);
+            assert_eq!(impact.gate_state, GateState::DegradedUnknown, "{status:?}");
+        }
+        let mut complete = base.clone();
+        adopt_blast_verdict(&mut complete, &verdict);
+        assert_eq!(complete.gate_state, GateState::Ok);
+        // A changed file with no indexed symbols still follows the blast verdict.
+        let unindexed = detect_changes_impact_bounded(
+            &store,
+            &["src/missing.js".to_string()],
+            10,
+            None,
+            far_deadline(),
+            2_000_000,
+        )
+        .expect("unindexed");
+        let blast = analyze_blast_radius(
+            &store,
+            &[std::path::PathBuf::from("src/missing.js")],
+            &BlastRadiusOptions::default(),
+            None,
+            None,
+        )
+        .expect("blast");
+        assert_eq!(unindexed.gate_state, blast.gate_state);
+        assert_eq!(unindexed.gate_state, GateState::DegradedUnknown);
+    }
+
+    /// nw-698: changed-file notifications dedupe on (descriptor, path):
+    /// distinct paths both survive, wording differences for one path collapse
+    /// to the more specific blast-radius message.
+    #[test]
+    fn changed_file_notifications_dedupe_by_descriptor_and_path() {
+        let store = nw698_store();
+        let verdict = crate::blast_radius::analyze_blast_radius(
+            &store,
+            &[std::path::PathBuf::from("src/leaf.js")],
+            &crate::blast_radius::BlastRadiusOptions::default(),
+            None,
+            None,
+        )
+        .expect("blast");
+        let note = |descriptor: &str, message: &str| Notification {
+            level: NotificationLevel::Warning,
+            descriptor: descriptor.into(),
+            message: message.into(),
+        };
+        let mut impact = detect_changes_impact_bounded(
+            &store,
+            &["src/leaf.js".to_string()],
+            10,
+            None,
+            far_deadline(),
+            2_000_000,
+        )
+        .expect("impact");
+        impact.notifications = vec![
+            note(
+                "changed-file-unassessed",
+                "Makefile is an execution/build/configuration dependency whose effects are not covered",
+            ),
+            note(
+                "changed-file-unassessed",
+                "build/Other.mk is an execution/build/configuration dependency whose effects are not covered",
+            ),
+        ];
+        let mut verdict = verdict;
+        verdict.notifications = vec![
+            note(
+                "changed-file-unassessed",
+                "Makefile has an unsupported or unknown file type; its impact was not assessed",
+            ),
+            note(
+                "changed-file-unassessed",
+                "build/Other.mk is an execution/build/configuration dependency whose effects are not covered",
+            ),
+            note(
+                "changed-file-top-level-only",
+                "changed file src/x.js is only top-level code (src/x.js::<module>); it calls y",
+            ),
+            note(
+                "changed-file-top-level-only",
+                "changed file src/z.js is only top-level code (src/z.js::<module>); it calls y",
+            ),
+        ];
+        adopt_blast_verdict(&mut impact, &verdict);
+        let unassessed: Vec<_> = impact
+            .notifications
+            .iter()
+            .filter(|n| n.descriptor == "changed-file-unassessed")
+            .collect();
+        assert_eq!(unassessed.len(), 2, "{unassessed:?}");
+        assert!(
+            unassessed
+                .iter()
+                .any(|n| n.message.starts_with("Makefile has an unsupported")),
+            "the blast-radius wording replaces the generic one: {unassessed:?}"
+        );
+        assert_eq!(
+            impact
+                .notifications
+                .iter()
+                .filter(|n| n.descriptor == "changed-file-top-level-only")
+                .count(),
+            2
+        );
     }
 }

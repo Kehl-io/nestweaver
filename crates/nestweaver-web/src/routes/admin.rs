@@ -1257,11 +1257,19 @@ async fn reload_config_owned(
     let db_path = state.db_path.clone();
     let job_queue = state.job_queue.clone();
     let runtime_repos = state.runtime_repo_configs.clone();
+    let enqueue_debt = state.reload_enqueue_debt.clone();
     let write_gate = state.write_gate.clone();
     let (message, reloaded_cfg) = tokio::task::spawn_blocking(move || {
         let _guard = write_gate.as_ref().map(|gate| gate.blocking_lock("config_reload"));
-        match nestweaver_engine::InstanceConfig::from_file(&path) {
-            Ok(cfg) => {
+        match nestweaver_engine::InstanceConfig::from_file_validated(&path) {
+            Ok((cfg, warnings)) => {
+                for warning in &warnings {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %warning,
+                        "config reload: config validate rejects this; applied anyway"
+                    );
+                }
                 let next_runtime = nestweaver_engine::worker::runtime_repo_configs(&cfg);
                 let previous_runtime = std::mem::replace(
                     &mut *runtime_repos.write().unwrap_or_else(|e| e.into_inner()),
@@ -1302,6 +1310,13 @@ async fn reload_config_owned(
                     .iter()
                     .map(|u| nestweaver_engine::jobs::canonical_repo_id(u))
                     .collect();
+
+                // nw-932: the settings swap above is not retried by an
+                // identical reload (previous == next), so a repo whose enqueue
+                // failed stays owed until an enqueue succeeds. Repos no longer
+                // declared owe nothing.
+                let mut debt = enqueue_debt.lock().unwrap_or_else(|e| e.into_inner());
+                debt.retain(|id| declared_ids.contains(id));
 
                 let mut new_repos = 0usize;
                 let mut not_queued_repos = 0usize;
@@ -1344,7 +1359,9 @@ async fn reload_config_owned(
                     // holds the last configured branch, including the default
                     // branch represented by None.
                     let branch_changed = existing.as_ref().is_some_and(|j| j.branch != r.branch);
-                    let settings_changed = previous_runtime.get(&repo_id) != next_runtime.get(&repo_id);
+                    let settings_changed = previous_runtime.get(&repo_id)
+                        != next_runtime.get(&repo_id)
+                        || debt.contains(&repo_id);
                     let is_new = !indexed_ids.contains(&repo_id);
 
                     if !quarantined && !is_new && !branch_changed && !settings_changed {
@@ -1364,6 +1381,8 @@ async fn reload_config_owned(
                             "config reload: skipping repo — URL rejected by SSRF guard"
                         );
                         skipped_repos += 1;
+                        // A refused repo owes no enqueue.
+                        debt.remove(&repo_id);
                         continue;
                     }
                     let trigger = if is_new {
@@ -1392,6 +1411,7 @@ async fn reload_config_owned(
                             ) {
                                 Ok(enqueued) => {
                                     enqueue_failed = false;
+                                    debt.remove(&repo_id);
                                     enqueued
                                 }
                                 Err(error) => {
@@ -1406,6 +1426,9 @@ async fn reload_config_owned(
                             false
                         }
                     };
+                    if enqueue_failed {
+                        debt.insert(repo_id.clone());
+                    }
                     if quarantined {
                         tracing::warn!(
                             url = %r.url,
@@ -1422,7 +1445,7 @@ async fn reload_config_owned(
                         tracing::info!(
                             url = %r.url,
                             branch = ?r.branch,
-                            "config reload: branch changed — re-queueing for indexing"
+                            "config reload: branch or settings changed — re-queueing for indexing"
                         );
                         branch_changed_repos += 1;
                     }
@@ -1464,7 +1487,7 @@ async fn reload_config_owned(
                 }
                 if branch_changed_repos > 0 {
                     msg.push_str(&format!(
-                        ", {} repos re-queued (branch changed)",
+                        ", {} repos re-queued (branch or settings changed)",
                         branch_changed_repos
                     ));
                 }
@@ -1767,11 +1790,13 @@ impl AuthRateLimiter {
 
 /// Derive the rate-limit key for an inbound `/auth` request.
 ///
-/// Prefers the direct peer address (`ConnectInfo`, unspoofable) when the server
-/// wired it; otherwise falls back to a reverse-proxy-supplied client IP
-/// (`X-Forwarded-For`/`X-Real-IP`); if neither is available the key collapses to
-/// a single global bucket, which degrades the per-IP limit to a global rate cap
-/// on `/auth` (the documented fallback when no peer-addr source exists).
+/// Prefers the direct peer address (`ConnectInfo`, unspoofable). The daemon
+/// supplies it on both the plaintext listener and the daemon-terminated TLS
+/// listener, so in server mode the key is always the direct TCP peer IP and
+/// forwarded-for headers never choose the bucket. Only when a caller mounts this
+/// router without peer info (embedders, unit tests) does it fall back to
+/// `X-Forwarded-For`/`X-Real-IP`, which a client can forge; if neither is
+/// present the key collapses to a single global bucket.
 fn auth_rate_limit_key(req: &axum::extract::Request) -> String {
     if let Some(ci) = req
         .extensions()
@@ -2437,6 +2462,7 @@ mod tests {
         let db_path_clone = db_path.clone();
         Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token,
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -2761,6 +2787,7 @@ url = "https://github.com/example/existing"
             nestweaver_store::GraphStore::open_or_create(&db_path).expect("open test store");
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3222,6 +3249,251 @@ url = "https://example.com/org/kept"
         assert!(body.contains("1 repos could NOT be queued"), "{body}");
     }
 
+    /// nw-838: the operator reload shares the daemon's validator. A config the
+    /// validator refuses (here a url declared twice, next to a genuinely new
+    /// repo) takes the error arm and leaves the running config untouched.
+    #[tokio::test]
+    async fn reload_refuses_a_duplicate_repo_url_and_keeps_the_running_config() {
+        let url = "https://example.com/org/kept";
+        let fresh = "https://example.com/org/fresh";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        let keys = |state: &AdminState| {
+            let mut keys: Vec<String> = state
+                .runtime_repo_configs
+                .read()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        let before = keys(&state);
+        assert_eq!(before.len(), 1);
+        std::fs::write(
+            &config_path,
+            format!(
+                "{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\n[[repos]]\nurl = \"{fresh}\"\n\
+                 [[repos]]\nurl = \"{url}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("duplicate [[repos]] url"), "{body}");
+        assert_eq!(keys(&state), before, "the running config must not change");
+    }
+
+    /// Index `url` for the reload tests below: a node in the graph and a
+    /// succeeded job row, so only a settings change can make it eligible.
+    fn indexed_with_succeeded_job(state: &AdminState, url: &str) {
+        insert_indexed_repo(state, url);
+        let q = queue_for(state);
+        q.upsert(url, url, nestweaver_engine::jobs::JobTrigger::Poll, None)
+            .unwrap();
+        let job = q.claim_next(0).unwrap().unwrap();
+        q.complete(job.id, &job.repo_id, job.claimed_by.as_deref())
+            .unwrap();
+    }
+
+    /// Put a directory where the jobs sidecar belongs (the file moves to
+    /// `.aside`), so the queue cannot be opened.
+    fn break_job_queue(state: &AdminState) {
+        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
+        std::fs::rename(&jobs_path, jobs_path.with_extension("aside")).unwrap();
+        std::fs::create_dir_all(&jobs_path).unwrap();
+    }
+
+    fn repair_job_queue(state: &AdminState) {
+        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
+        std::fs::remove_dir_all(&jobs_path).unwrap();
+        std::fs::rename(jobs_path.with_extension("aside"), &jobs_path).unwrap();
+    }
+
+    /// nw-932: a settings-only change whose enqueue failed is retried by the
+    /// next reload even though the config file is unchanged, and a third
+    /// identical reload does not queue it again.
+    #[tokio::test]
+    async fn reload_retries_settings_only_change_after_failed_enqueue() {
+        let url = "https://example.com/org/settings-only";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        indexed_with_succeeded_job(&state, url);
+        // Only a runtime setting changes: the repo type.
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\ntype = \"vault\"\n"),
+        )
+        .unwrap();
+
+        break_job_queue(&state);
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("1 repos could NOT be queued"), "{body}");
+        repair_job_queue(&state);
+
+        // Identical file, repaired queue: the owed enqueue happens.
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("could NOT be queued"), "{body}");
+        assert!(body.contains("1 repos re-queued"), "{body}");
+        let job = queue_for(&state).job_for_repo(url).unwrap().unwrap();
+        assert_eq!(job.status, nestweaver_engine::jobs::JobStatus::Pending);
+
+        // Debt paid: a third identical reload queues nothing.
+        {
+            let q = queue_for(&state);
+            let job = q.claim_next(0).unwrap().unwrap();
+            q.complete(job.id, &job.repo_id, job.claimed_by.as_deref())
+                .unwrap();
+        }
+        let (_, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert!(!body.contains("re-queued"), "{body}");
+        assert!(!body.contains("could NOT be queued"), "{body}");
+        assert_eq!(
+            queue_for(&state).job_for_repo(url).unwrap().unwrap().status,
+            nestweaver_engine::jobs::JobStatus::Succeeded
+        );
+    }
+
+    /// nw-932: the success message names a settings-only re-queue as such; it
+    /// is not a branch change.
+    #[tokio::test]
+    async fn reload_words_a_settings_only_requeue_without_claiming_a_branch_change() {
+        let url = "https://example.com/org/settings-wording";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        indexed_with_succeeded_job(&state, url);
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\ntype = \"vault\"\n"),
+        )
+        .unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("1 repos re-queued (branch or settings changed)"),
+            "{body}"
+        );
+        assert!(!body.contains("(branch changed)"), "{body}");
+    }
+
+    /// nw-932: when the queue opens but the enqueue itself fails (the upsert is
+    /// refused), the reload reports the repo as NOT queued, keeps it owed, and
+    /// pays the debt on the next reload once the enqueue works. Treating the
+    /// `Err` arm as a success clears the debt and fails this test.
+    #[tokio::test]
+    async fn reload_keeps_the_debt_when_the_enqueue_itself_fails() {
+        let url = "https://example.com/org/enqueue-refused";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        indexed_with_succeeded_job(&state, url);
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\ntype = \"vault\"\n"),
+        )
+        .unwrap();
+
+        // The queue file stays openable; only writes to the jobs table fail.
+        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER nw932_refuse_insert BEFORE INSERT ON index_jobs
+                 BEGIN SELECT RAISE(ABORT, 'enqueue refused'); END;
+                 CREATE TRIGGER nw932_refuse_update BEFORE UPDATE ON index_jobs
+                 BEGIN SELECT RAISE(ABORT, 'enqueue refused'); END;",
+            )
+            .unwrap();
+        }
+        let debt = |state: &AdminState| state.reload_enqueue_debt.lock().unwrap().len();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("1 repos could NOT be queued"), "{body}");
+        assert!(!body.contains("re-queued"), "{body}");
+        assert_eq!(debt(&state), 1, "the failed enqueue stays owed");
+        assert_eq!(
+            queue_for(&state).job_for_repo(url).unwrap().unwrap().status,
+            nestweaver_engine::jobs::JobStatus::Succeeded
+        );
+
+        {
+            let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER nw932_refuse_insert; DROP TRIGGER nw932_refuse_update;",
+            )
+            .unwrap();
+        }
+        let (_, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert!(body.contains("1 repos re-queued"), "{body}");
+        assert_eq!(debt(&state), 0, "the owed enqueue is paid");
+    }
+
+    /// nw-932: a repo removed from the config no longer owes an enqueue.
+    #[tokio::test]
+    async fn reload_drops_enqueue_debt_for_a_repo_removed_from_the_config() {
+        let url = "https://example.com/org/owes-then-removed";
+        let kept = "https://example.com/org/kept-around";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        indexed_with_succeeded_job(&state, url);
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{url}\"\ntype = \"vault\"\n"),
+        )
+        .unwrap();
+        break_job_queue(&state);
+        let (_, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert!(body.contains("could NOT be queued"), "{body}");
+        let debt = |state: &AdminState| state.reload_enqueue_debt.lock().unwrap().len();
+        assert_eq!(debt(&state), 1);
+        repair_job_queue(&state);
+
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[[repos]]\nurl = \"{kept}\"\n"),
+        )
+        .unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(debt(&state), 0, "the removed repo's debt must be dropped");
+    }
+
+    /// A repo whose enqueue failed (debt set) and which the URL guard then
+    /// refuses must not keep owing an enqueue: the refusal ends the debt.
+    /// Here the repo is quarantined when the debt is created (the guard is
+    /// skipped for a quarantined repo), then released and refused.
+    #[tokio::test]
+    async fn reload_clears_the_debt_of_a_repo_the_url_guard_later_refuses() {
+        let url = "http://localhost/org/internal";
+        let (state, config_path) =
+            state_with_config(&format!("[[repos]]\nurl = \"{url}\"\nbranch = \"new\"\n"));
+        dead_letter(&queue_for(&state), url, Some("old"));
+        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_update BEFORE UPDATE ON index_jobs
+                 BEGIN SELECT RAISE(ABORT, 'enqueue refused'); END;",
+            )
+            .unwrap();
+        }
+        let debt = |state: &AdminState| state.reload_enqueue_debt.lock().unwrap().len();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(debt(&state), 1, "the refused write stays owed: {body}");
+
+        {
+            let conn = rusqlite::Connection::open(&jobs_path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER refuse_update;
+                 UPDATE index_jobs SET status = 'pending';",
+            )
+            .unwrap();
+        }
+        assert!(config_path.exists());
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(debt(&state), 0, "a refused repo owes nothing: {body}");
+    }
+
     /// nw-913: reload leaves a dead-lettered repo quarantined (status and
     /// attempt budget untouched) but records a corrected branch for the
     /// explicit retry.
@@ -3283,7 +3555,7 @@ url = "https://example.com/org/kept"
         let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
-            body.contains("1 repos re-queued (branch changed)"),
+            body.contains("1 repos re-queued (branch or settings changed)"),
             "{body}"
         );
         let job = queue_for(&state).job_for_repo(url).unwrap().unwrap();
@@ -3437,6 +3709,7 @@ credential_method = "ssh"
             nestweaver_store::GraphStore::open_or_create(&db_path).expect("open test store");
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3595,6 +3868,7 @@ credential_method = "ssh"
         let generation_before = store.graph_generation();
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),

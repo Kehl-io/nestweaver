@@ -1164,10 +1164,43 @@ pub fn resolve_selected_database_allowing_legacy_engine(
     resolve_selected_database_inner(base_db_path, true).map(|(path, _)| path)
 }
 
+/// nw-838: refuse a FIFO, socket or device handed over as the database anchor,
+/// which would block (or misbehave) in the native store open. Callers run it
+/// before creating any publication root or lock. This is metadata-before-open
+/// because the native open cannot take an fd, so a path swapped for a special
+/// file after this check is not caught; that residual TOCTOU is accepted.
+/// Directories stay valid anchors.
+pub fn refuse_special_database_anchor(path: &Path) -> anyhow::Result<()> {
+    if let Ok(metadata) = std::fs::metadata(path)
+        && !metadata.is_file()
+        && !metadata.is_dir()
+    {
+        return Err(SpecialDatabaseAnchor {
+            path: path.display().to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// nw-980: the typed refusal behind [`refuse_special_database_anchor`], so a
+/// caller can tell "this `--db` cannot be a database" from other failures
+/// without matching on the message (the CLI uses it to emit its `--json`
+/// database envelope).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "database path {path} is not a regular file or directory (FIFO, socket or device); \
+     refusing to open it"
+)]
+pub struct SpecialDatabaseAnchor {
+    pub path: String,
+}
+
 fn resolve_selected_database_inner(
     base_db_path: &Path,
     allow_legacy_engine: bool,
 ) -> anyhow::Result<(PathBuf, Option<nestweaver_store::PublicationIdentity>)> {
+    refuse_special_database_anchor(base_db_path)?;
     let publication_root = default_publication_root(base_db_path);
     let Some(pointer) = read_current(&publication_root)? else {
         return Ok((base_db_path.to_path_buf(), None));
@@ -1691,6 +1724,51 @@ use anyhow::Context;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nw-838: a FIFO database anchor is refused before any open; a directory
+    /// anchor stays valid.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_database_anchor_is_refused_promptly() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("brain.lbug");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve_selected_database(&probe));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("resolve blocked on a FIFO database anchor");
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:#}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "no runtime files may appear: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn regular_and_missing_database_anchors_resolve_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("brain.lbug");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(resolve_selected_database(&file).unwrap(), file);
+        let missing = dir.path().join("missing.lbug");
+        assert_eq!(resolve_selected_database(&missing).unwrap(), missing);
+        assert!(refuse_special_database_anchor(dir.path()).is_ok());
+    }
 
     /// nw-263, the CROSS-CRATE half — and the one no single reviewer could see,
     /// because the two halves live in different crates.

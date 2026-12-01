@@ -187,6 +187,7 @@ pub fn agent_program(instance_id: &str) -> AgentProgram {
 }
 
 /// Result of a [`gc_orphaned_agents`] pass.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct GcReport {
     /// Labels whose plist was booted out and deleted.
     pub removed: Vec<String>,
@@ -196,13 +197,20 @@ pub struct GcReport {
     /// pidfile flock (e.g. the DB volume is transiently unmounted), so reaping
     /// would kill a healthy daemon and delete its plist.
     pub spared: Vec<String>,
+    /// Labels whose plist could not be read (at planning, or when re-read just
+    /// before the bootout). The re-check fails toward not acting: these agents
+    /// are left alone.
+    pub unreadable: Vec<String>,
 }
 
 /// What to do with a launch agent, from the facts about its `--db`.
-enum GcVerdict {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcVerdict {
     Reap,
     Keep,
     Spare,
+    /// The plist could not be read, so nothing is known; leave the agent alone.
+    Unreadable,
 }
 
 /// Decide an agent's fate. Reaping a LIVE daemon is the catastrophic direction —
@@ -211,19 +219,44 @@ enum GcVerdict {
 /// daemon holds the pidfile flock (a crash-looper dies at DB-open before ever
 /// taking the lock). Temp/unparseable DBs are always ephemeral cruft. Probe
 /// errors resolve to `daemon_live = true` upstream, biasing toward Spare.
-fn gc_verdict(db_parsed: bool, is_temp: bool, db_exists: bool, daemon_live: bool) -> GcVerdict {
-    if !db_parsed || is_temp {
-        return GcVerdict::Reap;
+/// The verdict plus the sentence the sweep reports for it: one decision
+/// function feeds the dry-run preview and the real run, so they cannot word
+/// (or reach) different answers.
+///
+/// `daemon_live` is `None` when liveness was not probed (a dry run takes no
+/// lock): only the database-gone, non-temp branch depends on it.
+fn gc_verdict_with_reason(
+    db_parsed: bool,
+    is_temp: bool,
+    db_exists: bool,
+    daemon_live: Option<bool>,
+) -> (GcVerdict, &'static str) {
+    if !db_parsed {
+        return (GcVerdict::Reap, "plist names no --db path");
+    }
+    if is_temp {
+        return (GcVerdict::Reap, "database is under a temp directory");
     }
     if db_exists {
-        return GcVerdict::Keep;
+        return (GcVerdict::Keep, "database still present");
     }
-    if daemon_live {
-        GcVerdict::Spare
-    } else {
-        GcVerdict::Reap
+    match daemon_live {
+        Some(true) => (
+            GcVerdict::Spare,
+            "database path missing, but a live daemon holds the pidfile lock",
+        ),
+        Some(false) => (
+            GcVerdict::Reap,
+            "database gone and no live daemon holds the pidfile lock",
+        ),
+        None => (GcVerdict::Reap, LIVENESS_NOT_PROBED_REASON),
     }
 }
+
+/// The reason for a reap that depends on a liveness probe a dry run did not
+/// make.
+const LIVENESS_NOT_PROBED_REASON: &str = "database gone; pidfile lock not probed by a dry run, \
+the real run spares the agent if a live daemon holds it";
 
 /// Is a live daemon holding the pidfile flock for `label`'s instance? The daemon
 /// opens the DB *before* it takes the pidfile `flock(LOCK_EX)` and holds it for
@@ -279,8 +312,18 @@ fn daemon_agent_instance_id(label: &str) -> Option<&str> {
 fn agent_gc_verdict(
     label: &str,
     plist: &str,
-    daemon_is_live: impl Fn(&str) -> bool,
+    daemon_is_live: impl Fn(&str) -> Option<bool>,
 ) -> Option<GcVerdict> {
+    agent_gc_decision(label, plist, daemon_is_live).map(|(verdict, _)| verdict)
+}
+
+/// [`agent_gc_verdict`] with the reason. The single decision function behind
+/// both the plan and the revalidation done at apply time.
+fn agent_gc_decision(
+    label: &str,
+    plist: &str,
+    daemon_is_live: impl Fn(&str) -> Option<bool>,
+) -> Option<(GcVerdict, &'static str)> {
     daemon_agent_instance_id(label)?;
     let db = parse_db_path_from_plist(plist);
     let (db_parsed, is_temp, db_exists) = match &db {
@@ -293,8 +336,17 @@ fn agent_gc_verdict(
     };
     // Only probe liveness when it actually decides the outcome (DB gone,
     // non-temp) — avoids a flock syscall on every kept/temp agent.
-    let daemon_live = db_parsed && !is_temp && !db_exists && daemon_is_live(label);
-    Some(gc_verdict(db_parsed, is_temp, db_exists, daemon_live))
+    let daemon_live = if db_parsed && !is_temp && !db_exists {
+        daemon_is_live(label)
+    } else {
+        Some(false)
+    };
+    Some(gc_verdict_with_reason(
+        db_parsed,
+        is_temp,
+        db_exists,
+        daemon_live,
+    ))
 }
 
 /// Remove orphaned nestweaver launch agents. Only per-instance daemon agents
@@ -307,26 +359,125 @@ pub fn gc_orphaned_agents() -> Result<GcReport> {
     gc_orphaned_agents_for(None)
 }
 
-/// Sweep orphaned launch agents, optionally limited to one database instance.
-pub fn gc_orphaned_agents_for(only_db: Option<&std::path::Path>) -> Result<GcReport> {
-    let only_instance = only_db.map(lifecycle::instance_id_from_db_path);
-    let dir = launchd_agents_dir();
-    let uid = unsafe { libc::getuid() };
-    let mut removed = Vec::new();
-    let mut kept = Vec::new();
-    let mut spared = Vec::new();
+/// One launch agent the sweep looked at, with what it would do and why.
+/// Fields are private; a plan can only come from [`plan_orphaned_agents_in`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentGcEntry {
+    label: String,
+    verdict: GcVerdict,
+    reason: String,
+    liveness_checked_at_apply: bool,
+}
 
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(_) => {
-            return Ok(GcReport {
-                removed,
-                kept,
-                spared,
-            });
+impl AgentGcEntry {
+    /// The verb `daemon gc --dry-run` prints for this agent. Lives here, not
+    /// in the macOS-gated printer, so it is tested on every platform.
+    pub fn dry_run_verb(&self) -> &'static str {
+        match self.verdict {
+            GcVerdict::Reap if self.liveness_checked_at_apply => "would remove unless live",
+            GcVerdict::Reap => "would remove",
+            GcVerdict::Keep => "keep",
+            GcVerdict::Spare => "spare",
+            GcVerdict::Unreadable => "leave alone",
         }
-    };
+    }
 
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub fn verdict(&self) -> GcVerdict {
+        self.verdict
+    }
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+    /// True when the planned reap still depends on a pidfile lock that only
+    /// the real run probes.
+    pub fn liveness_checked_at_apply(&self) -> bool {
+        self.liveness_checked_at_apply
+    }
+}
+
+/// What a sweep would do to the launch agents, decided without doing any of
+/// it and without taking any lock. [`apply_agent_gc_plan`] executes it;
+/// `daemon gc --dry-run` only prints it, so the preview and the real run share
+/// one decision. Apply derives each plist path from the stored directory and
+/// the label, and re-judges every planned reap from a fresh read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AgentGcPlan {
+    dir: PathBuf,
+    entries: Vec<AgentGcEntry>,
+}
+
+impl AgentGcPlan {
+    pub fn entries(&self) -> &[AgentGcEntry] {
+        &self.entries
+    }
+
+    /// The report a run would produce if nothing changed between planning and
+    /// applying.
+    pub fn predicted_report(&self) -> GcReport {
+        let mut report = GcReport::default();
+        for entry in &self.entries {
+            let label = entry.label.clone();
+            match entry.verdict {
+                GcVerdict::Reap => report.removed.push(label),
+                GcVerdict::Keep => report.kept.push(label),
+                GcVerdict::Spare => report.spared.push(label),
+                GcVerdict::Unreadable => report.unreadable.push(label),
+            }
+        }
+        report
+    }
+}
+
+/// Largest plist gc will read.
+const AGENT_PLIST_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Read a launch-agent plist without following a symlink or blocking on a
+/// special file: a regular file of at most 1 MiB, valid UTF-8.
+fn read_agent_plist(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "plist is not a regular file",
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(AGENT_PLIST_MAX_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > AGENT_PLIST_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "plist is too large",
+        ));
+    }
+    String::from_utf8(raw)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Decide the fate of every launch agent in `dir` (optionally only
+/// `only_instance`'s) without changing anything and without taking any lock:
+/// plists are read, and liveness is never probed. A reap that depends on
+/// liveness is flagged, with the PID the instance's pidfile records (from
+/// `pidfile_for`) printed as a hint only.
+pub fn plan_orphaned_agents_in(
+    dir: &Path,
+    only_instance: Option<&str>,
+    pidfile_for: impl Fn(&str) -> PathBuf,
+) -> AgentGcPlan {
+    let mut plan = AgentGcPlan {
+        dir: dir.to_path_buf(),
+        entries: Vec::new(),
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return plan;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(fname) = path.file_name().and_then(|f| f.to_str()) else {
@@ -335,7 +486,7 @@ pub fn gc_orphaned_agents_for(only_db: Option<&std::path::Path>) -> Result<GcRep
         let Some(label) = fname.strip_suffix(".plist") else {
             continue;
         };
-        if let Some(want) = only_instance.as_deref() {
+        if let Some(want) = only_instance {
             let label_id = label.strip_prefix("io.kehl.nestweaver.");
             if label_id != Some(want) {
                 continue;
@@ -344,32 +495,113 @@ pub fn gc_orphaned_agents_for(only_db: Option<&std::path::Path>) -> Result<GcRep
 
         // Decide ownership from the label before reading anything: other
         // agents in this directory are not ours to open.
-        if daemon_agent_instance_id(label).is_none() {
-            continue;
-        }
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let Some(verdict) = agent_gc_verdict(label, &content, agent_daemon_is_live) else {
+        let Some(instance_id) = daemon_agent_instance_id(label) else {
             continue;
         };
+        let content = match read_agent_plist(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                plan.entries.push(AgentGcEntry {
+                    label: label.to_string(),
+                    verdict: GcVerdict::Unreadable,
+                    reason: "plist could not be read; left alone".to_string(),
+                    liveness_checked_at_apply: false,
+                });
+                continue;
+            }
+        };
+        let Some((verdict, reason)) = agent_gc_decision(label, &content, |_| None) else {
+            continue;
+        };
+        let liveness_checked_at_apply = reason == LIVENESS_NOT_PROBED_REASON;
+        let mut reason = reason.to_string();
+        if liveness_checked_at_apply {
+            let recorded = lifecycle::recorded_pid_status(&pidfile_for(instance_id));
+            reason.push_str("; ");
+            reason.push_str(&recorded.describe());
+        }
+        plan.entries.push(AgentGcEntry {
+            label: label.to_string(),
+            verdict,
+            reason,
+            liveness_checked_at_apply,
+        });
+    }
+    plan.entries.sort_by(|a, b| a.label.cmp(&b.label));
+    plan
+}
 
+/// Plan the sweep over `~/Library/LaunchAgents`, optionally limited to one
+/// database instance.
+pub fn plan_orphaned_agents_for(only_db: Option<&Path>) -> AgentGcPlan {
+    let only_instance = only_db.map(lifecycle::instance_id_from_db_path);
+    plan_orphaned_agents_in(
+        &launchd_agents_dir(),
+        only_instance.as_deref(),
+        lifecycle::pidfile_path,
+    )
+}
+
+/// Execute `plan`. Every agent the plan would reap is judged again from a
+/// fresh read of its plist and a fresh liveness probe immediately before it is
+/// booted out, so a daemon that came alive since planning is spared rather
+/// than killed. A plist that can no longer be read is left alone. `bootout` is
+/// the only side effect besides deleting the plist.
+pub fn apply_agent_gc_plan_with(
+    plan: &AgentGcPlan,
+    daemon_is_live: impl Fn(&str) -> bool,
+    mut bootout: impl FnMut(&str),
+) -> GcReport {
+    let mut report = GcReport::default();
+    for entry in &plan.entries {
+        let label = entry.label.clone();
+        // The path is derived, never stored: only a per-instance daemon label
+        // names a file this sweep may touch.
+        if daemon_agent_instance_id(&entry.label).is_none() {
+            continue;
+        }
+        let plist = plan.dir.join(format!("{}.plist", entry.label));
+        let verdict = match entry.verdict {
+            GcVerdict::Reap => {
+                let Ok(content) = read_agent_plist(&plist) else {
+                    report.unreadable.push(label);
+                    continue;
+                };
+                match agent_gc_verdict(&entry.label, &content, |l| Some(daemon_is_live(l))) {
+                    Some(verdict) => verdict,
+                    None => continue,
+                }
+            }
+            planned => planned,
+        };
         match verdict {
             GcVerdict::Reap => {
-                let _ = Command::new("launchctl")
-                    .args(["bootout", &format!("gui/{uid}/{label}")])
-                    .output();
-                let _ = std::fs::remove_file(&path);
-                removed.push(label.to_string());
+                bootout(&entry.label);
+                let _ = std::fs::remove_file(&plist);
+                report.removed.push(label);
             }
-            GcVerdict::Keep => kept.push(label.to_string()),
-            GcVerdict::Spare => spared.push(label.to_string()),
+            GcVerdict::Keep => report.kept.push(label),
+            GcVerdict::Spare => report.spared.push(label),
+            GcVerdict::Unreadable => report.unreadable.push(label),
         }
     }
+    report
+}
 
-    Ok(GcReport {
-        removed,
-        kept,
-        spared,
+/// [`apply_agent_gc_plan_with`] against the real `launchctl`.
+pub fn apply_agent_gc_plan(plan: &AgentGcPlan) -> GcReport {
+    let uid = unsafe { libc::getuid() };
+    apply_agent_gc_plan_with(plan, agent_daemon_is_live, |label| {
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("gui/{uid}/{label}")])
+            .output();
     })
+}
+
+/// Sweep orphaned launch agents, optionally limited to one database instance.
+pub fn gc_orphaned_agents_for(only_db: Option<&std::path::Path>) -> Result<GcReport> {
+    Ok(apply_agent_gc_plan(&plan_orphaned_agents_for(only_db)))
 }
 
 pub fn generate_plist(
@@ -655,58 +887,360 @@ pub fn install_and_start(instance_id: &str, plist_content: &str) -> Result<()> {
 /// cannot confirm absence within the bound, so every caller's `?` (or an
 /// explicit check) surfaces it instead of silently discarding it.
 pub fn stop_and_uninstall(instance_id: &str) -> Result<()> {
-    let plist_path = lifecycle::launchd_plist_path(instance_id);
-    let label = lifecycle::launchd_label(instance_id);
-    let uid = unsafe { libc::getuid() };
+    // No status client is reachable from this crate, so the default probe can
+    // only tell whether the supervised socket still accepts. Callers that can
+    // read the in-flight writer use `stop_and_uninstall_observed`.
+    let socket = lifecycle::launchd_socket_path(instance_id);
+    let mut drain_state = move || {
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            DrainState::Reachable {
+                write_holder: String::new(),
+                holder_seconds: 0,
+            }
+        } else {
+            DrainState::Unreachable
+        }
+    };
+    stop_and_uninstall_observed(
+        instance_id,
+        "nestweaver daemon --db <db> stop",
+        &mut drain_state,
+    )
+}
 
-    let _ = Command::new("launchctl")
-        .args(["bootout", &format!("gui/{uid}/{label}")])
-        .output();
+/// nw-659. Longest `daemon stop` and the reinstall path wait for launchd to
+/// confirm absence. A healthy daemon drains an in-flight write before it
+/// exits (such writes have run for minutes), so the old fixed five seconds
+/// reported an ordinary drain as a wedge.
+pub const LAUNCHD_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-    // nw-417. `bootout`'s subprocess exiting only means launchd ACCEPTED the
-    // teardown request, not that the job is gone: reproduced live, an
-    // immediate `launchctl print` on the SAME label right after `bootout`
-    // returns exit 0, `state = SIGTERMed` — the job is still tearing down. A
-    // poll confirmed it clears within about a second. `is_running` used to be
-    // a single, unretried `print`, so every caller of this function —
-    // including this one's own test — was asserting on kernel state the
-    // instant after releasing it, which is a race, not a flake. Waiting HERE,
-    // in the product, means every caller downstream (the plist removal right
-    // below, `daemon start`'s reinstall-over-an-incumbent path, `daemon
-    // stop`) observes a genuinely absent job instead of a launchd job mid-exit
-    // — fixing the teardown's correctness rather than adding a retry to each
-    // caller separately.
-    let confirmed_absent = wait_for_launchd_absence(instance_id, std::time::Duration::from_secs(5));
+/// How often the wait re-reads the daemon's status and prints a progress line.
+const DRAIN_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Delay between launchd absence probes.
+const DRAIN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What the daemon's status RPC said when asked. `Unreachable` covers every
+/// failure to get an answer (no socket, timeout, malformed reply): it proves
+/// uncertainty, not a wedge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainState {
+    /// The daemon answered. `write_holder` is the RPC holding the write gate
+    /// (empty when none, which includes index work that bumps the indexing
+    /// counter instead of taking the gate).
+    Reachable {
+        write_holder: String,
+        holder_seconds: i64,
+    },
+    Unreachable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// launchd confirmed the job is gone.
+    Stopped,
+    /// Still inside the bound; keep polling.
+    KeepWaiting,
+    /// Bound reached, daemon still answering status: busy or draining.
+    /// `writer` is empty when it reported no write holder.
+    Draining { writer: String, seconds: i64 },
+    /// Bound reached and the daemon did not answer status.
+    UnreachableNotAbsent,
+    /// `bootout` itself failed and the job is still loaded: the daemon was
+    /// never asked to stop, so neither the drain nor the wedged wording
+    /// applies.
+    StopRequestFailed { error: String },
+}
+
+/// Interprets a finished `launchctl bootout`. A job that was already gone
+/// ("No such process", "Could not find service") counts as success, the same
+/// tolerance `install_and_start` applies; anything else is the error text.
+fn bootout_result(success: bool, stderr: &str) -> Result<(), String> {
+    if success || stderr.contains("No such process") || stderr.contains("Could not find service") {
+        return Ok(());
+    }
+    let text = stderr.trim();
+    Err(if text.is_empty() {
+        "launchctl bootout failed".to_string()
+    } else {
+        text.to_string()
+    })
+}
+
+/// Pure decision for the stop wait. `waited` is time since `bootout`.
+/// `bootout_error` is the failure `bootout` reported, if any; it only matters
+/// while the job is still present.
+pub fn classify_stop_outcome(
+    absent: bool,
+    drain: &DrainState,
+    waited: std::time::Duration,
+    deadline: std::time::Duration,
+    bootout_error: Option<&str>,
+) -> StopOutcome {
+    if absent {
+        return StopOutcome::Stopped;
+    }
+    if let Some(error) = bootout_error {
+        return StopOutcome::StopRequestFailed {
+            error: error.to_string(),
+        };
+    }
+    if waited < deadline {
+        return StopOutcome::KeepWaiting;
+    }
+    match drain {
+        DrainState::Reachable {
+            write_holder,
+            holder_seconds,
+        } => StopOutcome::Draining {
+            writer: write_holder.clone(),
+            seconds: *holder_seconds,
+        },
+        DrainState::Unreachable => StopOutcome::UnreachableNotAbsent,
+    }
+}
+
+/// Names the job for messages. `rerun_hint` is the command to re-run to keep
+/// waiting (it names the database, which this crate does not know).
+pub struct StopTarget {
+    pub label: String,
+    pub launchctl_target: String,
+    pub rerun_hint: String,
+}
+
+/// Side effects and clocks of the stop wait, injected so tests never sleep
+/// and never touch launchd.
+pub struct StopProbes<'a> {
+    /// `Err` carries launchd's refusal; "already gone" is `Ok`.
+    pub bootout: &'a mut dyn FnMut() -> Result<(), String>,
+    pub is_present: &'a mut dyn FnMut() -> bool,
+    pub drain_state: &'a mut dyn FnMut() -> DrainState,
+    /// Monotonic time since an arbitrary origin.
+    pub now: &'a mut dyn FnMut() -> std::time::Duration,
+    pub sleep: &'a mut dyn FnMut(std::time::Duration),
+    pub progress: &'a mut dyn FnMut(&str),
+    /// Best-effort plist removal; runs whether or not absence was confirmed,
+    /// except when launchd refused the stop request (the job is still loaded).
+    pub cleanup: &'a mut dyn FnMut(),
+}
+
+fn held_phrase(writer: &str, seconds: i64) -> String {
+    format!("`{writer}` has held the write gate for {}s", seconds.max(0))
+}
+
+/// Progress line for one poll.
+fn progress_line(
+    drain: &DrainState,
+    waited: std::time::Duration,
+    deadline: std::time::Duration,
+) -> String {
+    let clock = format!("{}s of {}s", waited.as_secs(), deadline.as_secs());
+    match drain {
+        DrainState::Reachable {
+            write_holder,
+            holder_seconds,
+        } if !write_holder.is_empty() => format!(
+            "Waiting for the daemon to drain: {} ({clock})",
+            held_phrase(write_holder, *holder_seconds)
+        ),
+        DrainState::Reachable { .. } => format!(
+            "Waiting for the daemon to stop: still answering status, no write holder reported ({clock})"
+        ),
+        DrainState::Unreachable => format!(
+            "Waiting for launchd to confirm stop: the daemon is not answering status ({clock})"
+        ),
+    }
+}
+
+fn render_stop_failure(
+    outcome: &StopOutcome,
+    target: &StopTarget,
+    deadline: std::time::Duration,
+    last_writer: Option<(&str, i64)>,
+) -> String {
+    let secs = deadline.as_secs();
+    let StopTarget {
+        label,
+        launchctl_target,
+        rerun_hint,
+    } = target;
+    match outcome {
+        StopOutcome::StopRequestFailed { error } => format!(
+            "launchd refused the stop request: {error}; the daemon was not asked to stop. Check \
+             `launchctl print {launchctl_target}` and retry."
+        ),
+        StopOutcome::Draining { writer, seconds } if !writer.is_empty() => format!(
+            "still draining: {} and launchd has not confirmed {label} stopped within {secs}s of \
+             `bootout`. The daemon is still answering status. Re-run `{rerun_hint}` to keep \
+             waiting, or check `launchctl print {launchctl_target}`.",
+            held_phrase(writer, *seconds)
+        ),
+        StopOutcome::Draining { .. } => format!(
+            "still draining or busy: launchd has not confirmed {label} stopped within {secs}s of \
+             `bootout`. The daemon is still answering status but reports no write holder (it may \
+             be finishing index work). Re-run `{rerun_hint}` to keep waiting, or check \
+             `launchctl print {launchctl_target}`."
+        ),
+        _ => {
+            let seen = last_writer
+                .map(|(w, s)| format!(" Last write holder seen: {}.", held_phrase(w, s)))
+                .unwrap_or_default();
+            format!(
+                "launchd did not confirm {label} stopped within {secs}s of `bootout`, and the \
+                 daemon did not answer status — it may be genuinely wedged.{seen} Do not treat it \
+                 as stopped: check with `launchctl print {launchctl_target}` before retrying."
+            )
+        }
+    }
+}
+
+/// The wait itself, over injected probes. Returns `Ok` only when `is_present`
+/// reports the job gone.
+pub fn stop_and_uninstall_with(
+    target: &StopTarget,
+    deadline: std::time::Duration,
+    probes: &mut StopProbes<'_>,
+) -> Result<()> {
+    // Read the daemon BEFORE bootout: this is the last moment it is certain to
+    // be serving, and tells the operator up front what the stop is waiting on.
+    // Only when launchd still has the job: otherwise no wait follows.
+    let loaded = (probes.is_present)();
+    let mut drain = if loaded {
+        (probes.drain_state)()
+    } else {
+        DrainState::Unreachable
+    };
+    let mut last_writer: Option<(String, i64)> = None;
+    if loaded
+        && let DrainState::Reachable {
+            write_holder,
+            holder_seconds,
+        } = &drain
+        && !write_holder.is_empty()
+    {
+        last_writer = Some((write_holder.clone(), *holder_seconds));
+        (probes.progress)(&format!(
+            "Daemon is busy: {}; stop will wait up to {}s for it to drain.",
+            held_phrase(write_holder, *holder_seconds),
+            deadline.as_secs()
+        ));
+    }
+
+    let bootout_error = (probes.bootout)().err();
+    let start = (probes.now)();
+    let mut last_progress = std::time::Duration::ZERO;
+
+    let outcome = loop {
+        let waited = (probes.now)().saturating_sub(start);
+        let absent = !(probes.is_present)();
+        if absent {
+            break StopOutcome::Stopped;
+        }
+        if waited >= deadline {
+            drain = (probes.drain_state)();
+        } else if waited.saturating_sub(last_progress) >= DRAIN_PROGRESS_INTERVAL {
+            drain = (probes.drain_state)();
+            last_progress = waited;
+            (probes.progress)(&progress_line(&drain, waited, deadline));
+        }
+        if let DrainState::Reachable {
+            write_holder,
+            holder_seconds,
+        } = &drain
+            && !write_holder.is_empty()
+        {
+            last_writer = Some((write_holder.clone(), *holder_seconds));
+        }
+        let outcome =
+            classify_stop_outcome(false, &drain, waited, deadline, bootout_error.as_deref());
+        if outcome != StopOutcome::KeepWaiting {
+            break outcome;
+        }
+        (probes.sleep)(DRAIN_POLL_INTERVAL);
+    };
 
     // Best-effort regardless of confirmation: a stale plist left behind is
     // its own hazard (it would make a later `install_and_start` think an
-    // update needs bootstrapping over a job that never existed), and
-    // removing it does not itself claim the JOB is gone — that claim is the
-    // `anyhow::ensure!` below, which fires independently of this cleanup.
-    let _ = std::fs::remove_file(&plist_path);
+    // update needs bootstrapping over a job that never existed), and removing
+    // it does not itself claim the JOB is gone. The one exception is a refused
+    // stop request: the job is still loaded and the daemon still running, so
+    // its plist stays and the daemon returns at the next login.
+    if !matches!(outcome, StopOutcome::StopRequestFailed { .. }) {
+        (probes.cleanup)();
+    }
 
-    anyhow::ensure!(
-        confirmed_absent,
-        "launchd did not confirm {label} stopped within 5s of `bootout` — it may still be \
-         tearing down, or genuinely wedged. Do not treat it as stopped: check with \
-         `launchctl print gui/{uid}/{label}` before retrying."
-    );
-    Ok(())
+    match outcome {
+        StopOutcome::Stopped => Ok(()),
+        other => anyhow::bail!(
+            "{}",
+            render_stop_failure(
+                &other,
+                target,
+                deadline,
+                last_writer.as_ref().map(|(w, s)| (w.as_str(), *s))
+            )
+        ),
+    }
 }
 
-/// Bounded poll for `is_running(instance_id)` to report the job truly gone.
-///
-/// Returns `true` once absence is confirmed, `false` if `timeout` elapsed
-/// with the job still reporting present — never blocks past the bound
-/// either way. The caller decides what a timeout means; this function only
-/// answers the yes/no question honestly instead of returning early as if it
-/// had.
-fn wait_for_launchd_absence(instance_id: &str, timeout: std::time::Duration) -> bool {
-    wait_for_absence_with_probe(timeout, || !is_running(instance_id))
+/// [`stop_and_uninstall`] with a caller-supplied status probe, so the root
+/// binary can read the in-flight writer through the client crate (which this
+/// crate cannot depend on). `rerun_hint` is the command named in the
+/// "still draining" error.
+pub fn stop_and_uninstall_observed(
+    instance_id: &str,
+    rerun_hint: &str,
+    drain_state: &mut dyn FnMut() -> DrainState,
+) -> Result<()> {
+    let plist_path = lifecycle::launchd_plist_path(instance_id);
+    let label = lifecycle::launchd_label(instance_id);
+    let uid = unsafe { libc::getuid() };
+    let launchctl_target = format!("gui/{uid}/{label}");
+    let target = StopTarget {
+        label,
+        launchctl_target: launchctl_target.clone(),
+        rerun_hint: rerun_hint.to_string(),
+    };
+
+    // nw-417. `bootout`'s subprocess exiting only means launchd ACCEPTED the
+    // teardown request, not that the job is gone (an immediate `launchctl
+    // print` returns exit 0, `state = SIGTERMed`). The wait below, in the
+    // product, means every caller observes a genuinely absent job.
+    let mut bootout = || match Command::new("launchctl")
+        .args(["bootout", &launchctl_target])
+        .output()
+    {
+        Ok(output) => bootout_result(
+            output.status.success(),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(error) => Err(format!("failed to run launchctl bootout: {error}")),
+    };
+    let mut is_present = || is_running(instance_id);
+    let origin = std::time::Instant::now();
+    let mut now = move || origin.elapsed();
+    let mut sleep = |d: std::time::Duration| std::thread::sleep(d);
+    let mut progress = |line: &str| eprintln!("{line}");
+    let mut cleanup = || {
+        let _ = std::fs::remove_file(&plist_path);
+    };
+    stop_and_uninstall_with(
+        &target,
+        LAUNCHD_DRAIN_WAIT,
+        &mut StopProbes {
+            bootout: &mut bootout,
+            is_present: &mut is_present,
+            drain_state,
+            now: &mut now,
+            sleep: &mut sleep,
+            progress: &mut progress,
+            cleanup: &mut cleanup,
+        },
+    )
 }
 
-/// The bounded-poll core of [`wait_for_launchd_absence`], parameterized over
-/// the presence probe so a test can drive the TIMEOUT path deterministically.
+/// Wall-clock bounded poll over an injected presence probe (nw-417). Superseded
+/// in the product by [`stop_and_uninstall_with`]; kept for its tests.
 ///
 /// A real launchd job wedged for the whole bound is not something a test can
 /// safely manufacture — this repo's own shared launchd domain holds ~15-20
@@ -714,6 +1248,7 @@ fn wait_for_launchd_absence(instance_id: &str, timeout: std::time::Duration) -> 
 /// is the wrong kind of risk for a unit test. A fake probe closure exercises
 /// the identical bounded-loop logic (poll, check deadline, sleep) with zero
 /// real launchd interaction and zero timing flakiness.
+#[cfg(test)]
 fn wait_for_absence_with_probe(
     timeout: std::time::Duration,
     mut probe: impl FnMut() -> bool,
@@ -851,6 +1386,324 @@ mod tests {
         });
         assert!(result);
         assert_eq!(calls.get(), 3);
+    }
+
+    // ── nw-659: bounded drain wait and honest classification ──────────────
+
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    fn draining(writer: &str, seconds: i64) -> DrainState {
+        DrainState::Reachable {
+            write_holder: writer.to_string(),
+            holder_seconds: seconds,
+        }
+    }
+
+    #[test]
+    fn classify_stop_outcome_covers_every_arm() {
+        let deadline = Duration::from_secs(60);
+        let past = Duration::from_secs(60);
+        let within = Duration::from_secs(7);
+        // Confirmed absence wins over everything else.
+        assert_eq!(
+            classify_stop_outcome(true, &DrainState::Unreachable, past, deadline, None),
+            StopOutcome::Stopped
+        );
+        // Already absent stays success even when bootout complained.
+        assert_eq!(
+            classify_stop_outcome(
+                true,
+                &DrainState::Unreachable,
+                within,
+                deadline,
+                Some("boom")
+            ),
+            StopOutcome::Stopped
+        );
+        // A refused stop request, job still loaded: its own outcome at once,
+        // never the drain or wedged wording.
+        assert_eq!(
+            classify_stop_outcome(
+                false,
+                &draining("index_repo", 40),
+                Duration::ZERO,
+                deadline,
+                Some("Operation not permitted")
+            ),
+            StopOutcome::StopRequestFailed {
+                error: "Operation not permitted".to_string()
+            }
+        );
+        // Present inside the bound: keep waiting, whatever the daemon says.
+        assert_eq!(
+            classify_stop_outcome(false, &DrainState::Unreachable, within, deadline, None),
+            StopOutcome::KeepWaiting
+        );
+        assert_eq!(
+            classify_stop_outcome(false, &draining("index_repo", 40), within, deadline, None),
+            StopOutcome::KeepWaiting
+        );
+        // Past the bound and still answering: draining, naming the writer.
+        assert_eq!(
+            classify_stop_outcome(false, &draining("index_repo", 40), past, deadline, None),
+            StopOutcome::Draining {
+                writer: "index_repo".to_string(),
+                seconds: 40
+            }
+        );
+        // Reachable with no write holder is busy-but-unconfirmed, not wedged.
+        assert_eq!(
+            classify_stop_outcome(false, &draining("", 0), past, deadline, None),
+            StopOutcome::Draining {
+                writer: String::new(),
+                seconds: 0
+            }
+        );
+        // Past the bound and silent: the only wedged arm.
+        assert_eq!(
+            classify_stop_outcome(false, &DrainState::Unreachable, past, deadline, None),
+            StopOutcome::UnreachableNotAbsent
+        );
+    }
+
+    /// Scripted probes over a fake clock: `present_until` is when launchd
+    /// stops reporting the job, `drain` is what the status probe answers.
+    struct Fake {
+        clock: Cell<Duration>,
+        present_until: Option<Duration>,
+        drain: DrainState,
+        lines: RefCell<Vec<String>>,
+        booted_out: Cell<bool>,
+        cleaned: Cell<bool>,
+        bootout_error: Option<String>,
+    }
+
+    impl Fake {
+        fn new(present_until: Option<Duration>, drain: DrainState) -> Self {
+            Self {
+                clock: Cell::new(Duration::ZERO),
+                present_until,
+                drain,
+                lines: RefCell::new(Vec::new()),
+                booted_out: Cell::new(false),
+                cleaned: Cell::new(false),
+                bootout_error: None,
+            }
+        }
+
+        fn with_bootout_error(mut self, error: &str) -> Self {
+            self.bootout_error = Some(error.to_string());
+            self
+        }
+
+        fn run(&self) -> Result<()> {
+            let target = StopTarget {
+                label: "io.example.nw.test".to_string(),
+                launchctl_target: "gui/501/io.example.nw.test".to_string(),
+                rerun_hint: "nestweaver daemon --db <db> stop".to_string(),
+            };
+            let mut bootout = || {
+                self.booted_out.set(true);
+                match &self.bootout_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                }
+            };
+            let mut is_present = || match self.present_until {
+                Some(until) => self.clock.get() < until,
+                None => true,
+            };
+            let mut drain_state = || self.drain.clone();
+            let mut now = || self.clock.get();
+            let mut sleep = |d: Duration| self.clock.set(self.clock.get() + d);
+            let mut progress = |line: &str| self.lines.borrow_mut().push(line.to_string());
+            let mut cleanup = || self.cleaned.set(true);
+            stop_and_uninstall_with(
+                &target,
+                LAUNCHD_DRAIN_WAIT,
+                &mut StopProbes {
+                    bootout: &mut bootout,
+                    is_present: &mut is_present,
+                    drain_state: &mut drain_state,
+                    now: &mut now,
+                    sleep: &mut sleep,
+                    progress: &mut progress,
+                    cleanup: &mut cleanup,
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn drain_bound_is_sixty_seconds() {
+        assert_eq!(LAUNCHD_DRAIN_WAIT, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_seven_second_drain_is_waited_out_not_reported_as_wedged() {
+        let fake = Fake::new(Some(Duration::from_secs(7)), draining("index_repo", 30));
+        fake.run().expect("absence at 7s is success");
+        assert!(fake.booted_out.get());
+        assert!(fake.cleaned.get());
+        let lines = fake.lines.borrow();
+        // The pre-bootout line alone must not satisfy this: a progress line
+        // emitted by the wait loop has to name the writer too.
+        let loop_lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.starts_with("Waiting for the daemon to drain"))
+            .collect();
+        assert!(
+            !loop_lines.is_empty() && loop_lines.iter().all(|l| l.contains("index_repo")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn busy_line_is_printed_only_when_the_job_is_loaded() {
+        // Loaded and a writer: the up-front line promises a wait.
+        let loaded = Fake::new(Some(Duration::from_secs(1)), draining("index_repo", 30));
+        loaded.run().expect("absent at 1s");
+        assert!(
+            loaded
+                .lines
+                .borrow()
+                .iter()
+                .any(|l| l.starts_with("Daemon is busy") && l.contains("index_repo")),
+            "{:?}",
+            loaded.lines.borrow()
+        );
+        // No job loaded: nothing to wait for, so no promise of a wait.
+        let absent = Fake::new(Some(Duration::ZERO), draining("index_repo", 30));
+        absent.run().expect("already absent is success");
+        assert!(
+            absent.lines.borrow().is_empty(),
+            "{:?}",
+            absent.lines.borrow()
+        );
+    }
+
+    #[test]
+    fn a_refused_stop_request_is_its_own_failure_and_does_not_wait() {
+        let fake =
+            Fake::new(None, draining("index_repo", 75)).with_bootout_error("Input/output error");
+        let err = fake
+            .run()
+            .expect_err("refused stop is an error")
+            .to_string();
+        assert!(
+            err.contains("launchd refused the stop request: Input/output error"),
+            "{err}"
+        );
+        assert!(err.contains("the daemon was not asked to stop"), "{err}");
+        let lower = err.to_lowercase();
+        assert!(
+            !lower.contains("wedged") && !lower.contains("draining"),
+            "{err}"
+        );
+        assert!(
+            !fake.cleaned.get(),
+            "the daemon is still loaded, so its plist must stay for the next login"
+        );
+        assert!(
+            fake.clock.get() < LAUNCHD_DRAIN_WAIT,
+            "a refused request must not wait out the bound"
+        );
+    }
+
+    #[test]
+    fn a_failed_bootout_on_an_already_absent_job_is_success() {
+        let fake = Fake::new(Some(Duration::ZERO), DrainState::Unreachable)
+            .with_bootout_error("No such process");
+        fake.run().expect("absent job is a successful stop");
+    }
+
+    #[test]
+    fn bootout_result_tolerates_only_the_already_gone_messages() {
+        assert_eq!(bootout_result(true, ""), Ok(()));
+        assert_eq!(bootout_result(false, "No such process"), Ok(()));
+        assert_eq!(
+            bootout_result(false, "Could not find service \"x\" in domain"),
+            Ok(())
+        );
+        assert_eq!(
+            bootout_result(false, "Operation not permitted\n"),
+            Err("Operation not permitted".to_string())
+        );
+        assert_eq!(
+            bootout_result(false, "  "),
+            Err("launchctl bootout failed".to_string())
+        );
+    }
+
+    #[test]
+    fn idle_stop_prints_no_progress() {
+        let fake = Fake::new(Some(Duration::from_secs(1)), draining("", 0));
+        fake.run().expect("idle stop succeeds");
+        assert!(fake.lines.borrow().is_empty(), "{:?}", fake.lines.borrow());
+    }
+
+    #[test]
+    fn never_absent_with_a_writer_says_draining_never_wedged() {
+        let fake = Fake::new(None, draining("index_repo", 75));
+        let err = fake
+            .run()
+            .expect_err("never absent is an error")
+            .to_string();
+        assert!(err.contains("still draining"), "{err}");
+        assert!(err.contains("`index_repo`") && err.contains("75s"), "{err}");
+        assert!(err.contains("nestweaver daemon --db <db> stop"), "{err}");
+        assert!(!err.to_lowercase().contains("wedged"), "{err}");
+        assert!(
+            !err.contains("--force") && !err.to_lowercase().contains("kill"),
+            "{err}"
+        );
+        assert!(
+            fake.cleaned.get(),
+            "plist cleanup is best-effort and still runs"
+        );
+        assert!(fake.clock.get() >= LAUNCHD_DRAIN_WAIT);
+    }
+
+    #[test]
+    fn never_absent_and_reachable_without_a_writer_is_unconfirmed_not_wedged() {
+        let fake = Fake::new(None, draining("", 0));
+        let err = fake
+            .run()
+            .expect_err("never absent is an error")
+            .to_string();
+        assert!(err.contains("still draining"), "{err}");
+        assert!(err.contains("no write holder"), "{err}");
+        assert!(!err.to_lowercase().contains("wedged"), "{err}");
+    }
+
+    #[test]
+    fn never_absent_and_silent_is_the_only_wedged_report() {
+        let fake = Fake::new(None, DrainState::Unreachable);
+        let err = fake
+            .run()
+            .expect_err("never absent is an error")
+            .to_string();
+        assert!(err.contains("wedged"), "{err}");
+        assert!(err.contains("did not answer status"), "{err}");
+        assert!(
+            err.contains("launchctl print gui/501/io.example.nw.test"),
+            "{err}"
+        );
+        assert!(!err.contains("still draining"), "{err}");
+    }
+
+    #[test]
+    fn progress_lines_arrive_about_every_five_seconds() {
+        let fake = Fake::new(Some(Duration::from_secs(23)), draining("embed", 9));
+        fake.run().expect("absent at 23s");
+        let count = fake
+            .lines
+            .borrow()
+            .iter()
+            .filter(|l| l.contains("embed"))
+            .count();
+        assert!((3..=5).contains(&count), "{:?}", fake.lines.borrow());
     }
 
     /// nw-729. The decision to attach, refuse, or reinstall is a pure function
@@ -1366,7 +2219,7 @@ mod tests {
     /// as cruft. Neither is a per-instance daemon agent, so gc has no opinion.
     #[test]
     fn gc_never_judges_an_agent_that_is_not_a_per_instance_daemon_agent() {
-        let never_live = |_: &str| false;
+        let never_live = |_: &str| Some(false);
         let app = foreign_plist(
             "io.kehl.nestweaver.app",
             &["/usr/bin/open", "-g", "/Applications/NestWeaver.app"],
@@ -1428,7 +2281,7 @@ mod tests {
         if verdict_observable {
             assert!(
                 matches!(
-                    agent_gc_verdict(label, &render(&anchor), |_| false),
+                    agent_gc_verdict(label, &render(&anchor), |_| Some(false)),
                     Some(GcVerdict::Reap)
                 ),
                 "an anchor with nothing behind it and no live daemon is an orphan"
@@ -1451,7 +2304,7 @@ mod tests {
         }
         assert!(
             matches!(
-                agent_gc_verdict(label, &render(&anchor), |_| false),
+                agent_gc_verdict(label, &render(&anchor), |_| Some(false)),
                 Some(GcVerdict::Keep)
             ),
             "CURRENT selects a graph, so the agent's database is present"
@@ -1460,7 +2313,7 @@ mod tests {
         // still names a present database.
         let pruned_slot = root.join("slots/00000000-0000-4000-8000-000000000001/graph.lbug");
         assert!(matches!(
-            agent_gc_verdict(label, &render(&pruned_slot), |_| false),
+            agent_gc_verdict(label, &render(&pruned_slot), |_| Some(false)),
             Some(GcVerdict::Keep)
         ));
     }
@@ -1481,51 +2334,382 @@ mod tests {
             )
         };
         assert!(matches!(
-            agent_gc_verdict(label, &render("/tmp/scratch/test.lbug"), |_| true),
+            agent_gc_verdict(label, &render("/tmp/scratch/test.lbug"), |_| Some(true)),
             Some(GcVerdict::Reap)
         ));
         assert!(matches!(
-            agent_gc_verdict(label, "not a plist", |_| true),
+            agent_gc_verdict(label, "not a plist", |_| Some(true)),
             Some(GcVerdict::Reap)
         ));
         let gone = "/nonexistent-root-13579/definitely/not/here/brain.lbug";
         assert!(matches!(
-            agent_gc_verdict(label, &render(gone), |_| false),
+            agent_gc_verdict(label, &render(gone), |_| Some(false)),
             Some(GcVerdict::Reap)
         ));
         assert!(matches!(
-            agent_gc_verdict(label, &render(gone), |_| true),
+            agent_gc_verdict(label, &render(gone), |_| Some(true)),
             Some(GcVerdict::Spare)
         ));
+    }
+
+    /// A scratch LaunchAgents directory: one agent per verdict, a login item
+    /// and an unrelated agent that gc must never judge.
+    fn gc_agents_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let render = |id: &str, db: &str| {
+            generate_plist(
+                id,
+                Path::new("/usr/local/bin/nestweaver"),
+                Path::new(db),
+                Path::new("/var/log/x.log"),
+                None,
+            )
+        };
+        let write = |label: &str, content: String| {
+            std::fs::write(dir.path().join(format!("{label}.plist")), content).unwrap();
+        };
+        // Reap: temp database.
+        write(
+            "io.kehl.nestweaver.aaaaaaaa",
+            render("aaaaaaaa", "/tmp/scratch/test.lbug"),
+        );
+        // Keep: database present at a non-temp path.
+        write(
+            "io.kehl.nestweaver.bbbbbbbb",
+            render("bbbbbbbb", "/etc/hosts"),
+        );
+        // Spare: database gone, a live daemon holds the pidfile lock.
+        write(
+            "io.kehl.nestweaver.cccccccc",
+            render("cccccccc", "/nonexistent-root-77/c.lbug"),
+        );
+        // Reap: database gone, nothing live.
+        write(
+            "io.kehl.nestweaver.dddddddd",
+            render("dddddddd", "/nonexistent-root-77/d.lbug"),
+        );
+        // Never judged: not per-instance daemon agents.
+        write(
+            "io.kehl.nestweaver.login",
+            foreign_plist(
+                "io.kehl.nestweaver.login",
+                &["/usr/bin/open", "-g", "/x.app"],
+            ),
+        );
+        write(
+            "com.example.other",
+            foreign_plist("com.example.other", &["/bin/true"]),
+        );
+        dir
+    }
+
+    fn gc_agents_snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A pidfile locator for tests: instance ids map into `dir`, where a test
+    /// may write a pidfile named `<id>.pid`.
+    fn pidfiles_in(dir: &Path) -> impl Fn(&str) -> PathBuf + '_ {
+        move |id| dir.join(format!("{id}.pid"))
+    }
+
+    /// nw-785. The plan reads and decides; it changes nothing, takes no lock
+    /// and never reaches `launchctl`. A reap that only liveness can decide is
+    /// flagged for apply.
+    #[test]
+    fn agent_gc_plan_decides_each_verdict_and_changes_nothing() {
+        let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pids.path().join("cccccccc.pid"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        let before = gc_agents_snapshot(dir.path());
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
+        assert_eq!(gc_agents_snapshot(dir.path()), before);
+
+        let verdicts: Vec<_> = plan
+            .entries()
+            .iter()
+            .map(|entry| (entry.label(), entry.verdict()))
+            .collect();
+        assert_eq!(
+            verdicts,
+            vec![
+                ("io.kehl.nestweaver.aaaaaaaa", GcVerdict::Reap),
+                ("io.kehl.nestweaver.bbbbbbbb", GcVerdict::Keep),
+                ("io.kehl.nestweaver.cccccccc", GcVerdict::Reap),
+                ("io.kehl.nestweaver.dddddddd", GcVerdict::Reap),
+            ],
+            "login items and other agents are never listed"
+        );
+        let by_label = |label: &str| {
+            plan.entries()
+                .iter()
+                .find(|entry| entry.label() == label)
+                .unwrap()
+        };
+        let c = by_label("io.kehl.nestweaver.cccccccc");
+        assert!(c.liveness_checked_at_apply());
+        assert!(
+            c.reason().contains("which is running"),
+            "recorded PID is shown as a hint: {}",
+            c.reason()
+        );
+        assert!(by_label("io.kehl.nestweaver.dddddddd").liveness_checked_at_apply());
+        assert!(
+            by_label("io.kehl.nestweaver.dddddddd")
+                .reason()
+                .contains("pidfile records no PID")
+        );
+        assert!(!by_label("io.kehl.nestweaver.aaaaaaaa").liveness_checked_at_apply());
+        assert!(
+            plan.entries()
+                .iter()
+                .all(|entry| !entry.reason().is_empty())
+        );
+    }
+
+    /// nw-930. The dry-run verb for every verdict, including a reap that only
+    /// the apply-time liveness probe can decide. Swapping any pair, or
+    /// ignoring the probe flag, fails it.
+    #[test]
+    fn dry_run_verb_covers_every_verdict() {
+        let verb = |verdict, liveness_checked_at_apply| {
+            AgentGcEntry {
+                label: "io.kehl.nestweaver.aaaaaaaa".to_string(),
+                verdict,
+                reason: "r".to_string(),
+                liveness_checked_at_apply,
+            }
+            .dry_run_verb()
+        };
+        assert_eq!(verb(GcVerdict::Reap, true), "would remove unless live");
+        assert_eq!(verb(GcVerdict::Reap, false), "would remove");
+        assert_eq!(verb(GcVerdict::Keep, false), "keep");
+        assert_eq!(verb(GcVerdict::Spare, false), "spare");
+        assert_eq!(verb(GcVerdict::Unreadable, false), "leave alone");
+    }
+
+    /// nw-785. One fixture, dry run then real run: the real run's actions are
+    /// the plan's predictions except where only a liveness probe could decide,
+    /// and the `launchctl bootout` seam is called for exactly the reaped
+    /// labels (and never by planning).
+    #[test]
+    fn agent_gc_apply_does_exactly_what_the_plan_predicted() {
+        let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        let live = |label: &str| label.ends_with("cccccccc");
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
+        let predicted = plan.predicted_report();
+        assert!(predicted.spared.is_empty(), "a dry run probes no liveness");
+
+        let mut booted_out = Vec::new();
+        let report = apply_agent_gc_plan_with(&plan, live, |label| {
+            booted_out.push(label.to_string());
+        });
+        assert_eq!(
+            report.spared,
+            vec!["io.kehl.nestweaver.cccccccc".to_string()]
+        );
+        assert_eq!(report.removed.len(), 2);
+        assert_eq!(report.kept, predicted.kept);
+        assert_eq!(
+            booted_out,
+            vec![
+                "io.kehl.nestweaver.aaaaaaaa".to_string(),
+                "io.kehl.nestweaver.dddddddd".to_string()
+            ]
+        );
+        for gone in ["aaaaaaaa", "dddddddd"] {
+            assert!(
+                !dir.path()
+                    .join(format!("io.kehl.nestweaver.{gone}.plist"))
+                    .exists()
+            );
+        }
+        for kept in ["bbbbbbbb", "cccccccc", "login"] {
+            assert!(
+                dir.path()
+                    .join(format!("io.kehl.nestweaver.{kept}.plist"))
+                    .exists()
+            );
+        }
+        assert!(dir.path().join("com.example.other.plist").exists());
+    }
+
+    /// nw-785. A plan grants no authority to boot anything out: a daemon that
+    /// came alive after planning is spared at apply time.
+    #[test]
+    fn agent_gc_apply_spares_a_daemon_that_came_alive_after_planning() {
+        let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
+        let mut booted_out = Vec::new();
+        let report = apply_agent_gc_plan_with(
+            &plan,
+            |_| true,
+            |label| {
+                booted_out.push(label.to_string());
+            },
+        );
+        assert_eq!(booted_out, vec!["io.kehl.nestweaver.aaaaaaaa".to_string()]);
+        assert_eq!(
+            report.spared,
+            vec![
+                "io.kehl.nestweaver.cccccccc".to_string(),
+                "io.kehl.nestweaver.dddddddd".to_string()
+            ]
+        );
+        assert!(
+            dir.path()
+                .join("io.kehl.nestweaver.dddddddd.plist")
+                .exists()
+        );
+    }
+
+    /// nw-785. The re-check at apply is a real re-check: a plist that now
+    /// names a present database is kept, not booted out.
+    #[test]
+    fn agent_gc_apply_keeps_an_agent_whose_plist_now_names_a_present_database() {
+        let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
+        std::fs::write(
+            dir.path().join("io.kehl.nestweaver.dddddddd.plist"),
+            generate_plist(
+                "dddddddd",
+                Path::new("/usr/local/bin/nestweaver"),
+                Path::new("/etc/hosts"),
+                Path::new("/var/log/x.log"),
+                None,
+            ),
+        )
+        .unwrap();
+        let mut booted_out = Vec::new();
+        let report = apply_agent_gc_plan_with(
+            &plan,
+            |_| false,
+            |label| {
+                booted_out.push(label.to_string());
+            },
+        );
+        assert!(
+            report
+                .kept
+                .contains(&"io.kehl.nestweaver.dddddddd".to_string())
+        );
+        assert!(!booted_out.contains(&"io.kehl.nestweaver.dddddddd".to_string()));
+        assert!(
+            dir.path()
+                .join("io.kehl.nestweaver.dddddddd.plist")
+                .exists()
+        );
+    }
+
+    /// nw-785. A plist that cannot be read fails toward not acting, at plan
+    /// time and at apply time. Directories stand in for unreadable files so
+    /// the test also holds when run as root.
+    #[test]
+    fn agent_gc_leaves_an_unreadable_plist_alone() {
+        let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        // (i) unreadable at planning.
+        std::fs::create_dir(dir.path().join("io.kehl.nestweaver.eeeeeeee.plist")).unwrap();
+        let plan = plan_orphaned_agents_in(dir.path(), None, pidfiles_in(pids.path()));
+        let e = plan
+            .entries()
+            .iter()
+            .find(|entry| entry.label() == "io.kehl.nestweaver.eeeeeeee")
+            .unwrap();
+        assert_eq!(e.verdict(), GcVerdict::Unreadable);
+        assert_eq!(e.reason(), "plist could not be read; left alone");
+        assert_eq!(
+            plan.predicted_report().unreadable,
+            vec!["io.kehl.nestweaver.eeeeeeee".to_string()]
+        );
+
+        // (ii) a planned reap replaced by a directory, (iii) one deleted.
+        let aaa = dir.path().join("io.kehl.nestweaver.aaaaaaaa.plist");
+        std::fs::remove_file(&aaa).unwrap();
+        std::fs::create_dir(&aaa).unwrap();
+        std::fs::remove_file(dir.path().join("io.kehl.nestweaver.dddddddd.plist")).unwrap();
+        let mut booted_out = Vec::new();
+        let report = apply_agent_gc_plan_with(
+            &plan,
+            |_| true,
+            |label| {
+                booted_out.push(label.to_string());
+            },
+        );
+        assert!(booted_out.is_empty(), "{booted_out:?}");
+        assert_eq!(
+            report.unreadable,
+            vec![
+                "io.kehl.nestweaver.aaaaaaaa".to_string(),
+                "io.kehl.nestweaver.dddddddd".to_string(),
+                "io.kehl.nestweaver.eeeeeeee".to_string(),
+            ]
+        );
+        assert!(aaa.is_dir());
+    }
+
+    /// nw-785. `--db` scope applies to the plan.
+    #[test]
+    fn agent_gc_plan_honours_the_instance_scope() {
+        let dir = gc_agents_fixture();
+        let pids = tempfile::tempdir().unwrap();
+        let plan = plan_orphaned_agents_in(dir.path(), Some("dddddddd"), pidfiles_in(pids.path()));
+        let labels: Vec<_> = plan.entries().iter().map(|e| e.label()).collect();
+        assert_eq!(labels, vec!["io.kehl.nestweaver.dddddddd"]);
     }
 
     #[test]
     fn gc_verdict_spares_live_daemon_but_reaps_crash_looper() {
         // args: (db_parsed, is_temp, db_exists, daemon_live)
+        let verdict =
+            |parsed, temp, exists, live| gc_verdict_with_reason(parsed, temp, exists, live).0;
         // Unparseable plist → reap as cruft.
         assert!(matches!(
-            gc_verdict(false, false, false, false),
+            verdict(false, false, false, Some(false)),
             GcVerdict::Reap
         ));
         // Temp DB → always reap (ephemeral; the original leak), liveness irrelevant.
         assert!(matches!(
-            gc_verdict(true, true, false, true),
+            verdict(true, true, false, Some(true)),
             GcVerdict::Reap
         ));
         // Real DB present → keep.
         assert!(matches!(
-            gc_verdict(true, false, true, false),
+            verdict(true, false, true, Some(false)),
             GcVerdict::Keep
         ));
         // DB gone but a live daemon holds the pidfile flock (transient unmount) → SPARE.
         assert!(matches!(
-            gc_verdict(true, false, false, true),
+            verdict(true, false, false, Some(true)),
             GcVerdict::Spare
         ));
         // DB gone and no live daemon (crash-looper / orphan) → reap.
         assert!(matches!(
-            gc_verdict(true, false, false, false),
+            verdict(true, false, false, Some(false)),
             GcVerdict::Reap
         ));
+        // DB gone, liveness not probed (dry run) → reap, flagged for apply.
+        assert_eq!(
+            gc_verdict_with_reason(true, false, false, None),
+            (GcVerdict::Reap, LIVENESS_NOT_PROBED_REASON)
+        );
     }
 }

@@ -1638,6 +1638,27 @@ fn dedupe_js_assignment_properties(symbols: &mut Vec<RawSymbol>, assignments: &[
     });
 }
 
+/// The class owning a TS constructor parameter property: the nearest enclosing
+/// class declaration (abstract included). `None` for a class expression or no
+/// class, so the parameter mints no symbol.
+fn ts_parameter_property_owner(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "class_declaration" | "abstract_class_declaration" => {
+                return parent
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source).ok())
+                    .map(str::to_string);
+            }
+            "class" => return None,
+            _ => {}
+        }
+        current = parent.parent();
+    }
+    None
+}
+
 /// Walk the tree-sitter AST parent chain from `node` to find the enclosing
 /// class, struct, impl, trait, or interface. Returns the parent type/class name
 /// (e.g. `"GraphStore"` for a method inside `impl GraphStore { ... }`).
@@ -1664,7 +1685,7 @@ fn find_parent_name(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
                         .map(str::to_string);
                 }
             }
-            "class_declaration" | "class_definition" => {
+            "class_declaration" | "class_definition" | "abstract_class_declaration" => {
                 return parent
                     .child_by_field_name("name")
                     .and_then(|n| n.utf8_text(source).ok())
@@ -1937,6 +1958,16 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     }
                 };
 
+                // nw-965: a method-local Scala `val`/`var` is not a symbol.
+                if lang == Language::Scala && is_scala_method_local_binding(node) {
+                    continue;
+                }
+                // nw-965: an object-like `#define NAME value` is a constant;
+                // only the function-like form is a Function.
+                if node.kind() == "preproc_def" && kind_str == "macro" {
+                    kind = SymbolKind::Constant;
+                }
+
                 // nw-356 (B). `Type name(initializer);` — a local variable
                 // directly initialized with an anonymous/local struct type —
                 // is grammatically identical to a function declarator
@@ -2101,6 +2132,25 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     continue;
                 }
 
+                // nw-798: a TS constructor parameter property is a class field
+                // only when it is typed and has an owning class declaration.
+                // Skip before the dedupe so a skipped parameter does not take
+                // the `(name, line)` slot of a later symbol.
+                let is_parameter_property = lang == Language::TypeScript
+                    && kind == SymbolKind::Property
+                    && matches!(node.kind(), "required_parameter" | "optional_parameter");
+                let parameter_owner = if is_parameter_property {
+                    if node.child_by_field_name("type").is_none() {
+                        continue;
+                    }
+                    match ts_parameter_property_owner(node, source_bytes) {
+                        Some(owner) => Some(owner),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+
                 if !seen_symbols.insert((name.clone(), start_line)) {
                     continue;
                 }
@@ -2186,7 +2236,11 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     && kind == SymbolKind::Property
                     && matches!(
                         node.kind(),
-                        "field_definition" | "public_field_definition" | "assignment_expression"
+                        "field_definition"
+                            | "public_field_definition"
+                            | "assignment_expression"
+                            | "required_parameter"
+                            | "optional_parameter"
                     )
                     && let Some(declared_type) = js_field_inventory
                         .as_ref()
@@ -2198,7 +2252,9 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                         return_type: None,
                     });
                 }
-                let parent_name = if matches!(kind, SymbolKind::Method | SymbolKind::Property) {
+                let parent_name = if is_parameter_property {
+                    parameter_owner
+                } else if matches!(kind, SymbolKind::Method | SymbolKind::Property) {
                     if commonjs_object_methods.contains(&node.start_byte()) {
                         Some("module.exports".into())
                     } else if lang == Language::Go && node.kind() == "method_declaration" {
@@ -2227,11 +2283,16 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                         js_assignment_in_constructor(node, source_bytes),
                     ));
                 }
+                if is_parameter_property {
+                    // Dedupes against an explicitly declared field of the same
+                    // name, like `this.x = v` writes (declared field wins).
+                    assignment_properties.push((symbols.len(), true));
+                }
                 symbols.push(RawSymbol {
                     name,
                     kind,
                     start_line,
-                    end_line: node.end_position().row as u32 + 1,
+                    end_line: trimmed_end_line(node, node_text),
                     signature,
                     content_hash,
                     is_entry_point: ep_kind.is_some(),
@@ -2601,6 +2662,11 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     if let Some(rules) = constant_read_rules(lang) {
         collect_constant_reads(tree.root_node(), source_bytes, &rules, &mut references);
     }
+    // nw-964: `println!("{LIMIT}")` reads LIMIT through a format-string
+    // inline capture, which no `identifier` node records.
+    if lang == Language::Rust {
+        collect_rust_format_captures(tree.root_node(), source_bytes, &mut references);
+    }
 
     // nw-291 follow-up: promote functions a Rust harness macro REGISTERS as
     // roots. See RUST_ENTRY_POINT_REGISTRATION_MACROS.
@@ -2822,6 +2888,40 @@ fn module_owner_symbol(
         parent_name: None,
         scope_chain: None,
     })
+}
+
+/// nw-965: last non-whitespace row (1-based) of `node`. Some grammars let a
+/// node consume its trailing newline, ending at (next row, column 0); trimming
+/// the node text keeps `end_line` on the row that holds the last real token.
+fn trimmed_end_line(node: tree_sitter::Node<'_>, node_text: &str) -> u32 {
+    let newlines = node_text.trim_end().matches('\n').count() as u32;
+    node.start_position().row as u32 + newlines + 1
+}
+
+/// nw-965: true for a Scala `val_definition` / `var_definition` nested in a
+/// function, block (braced or indented), lambda or case clause before reaching the enclosing
+/// template body or compilation unit.
+fn is_scala_method_local_binding(node: tree_sitter::Node<'_>) -> bool {
+    if !matches!(node.kind(), "val_definition" | "var_definition") {
+        return false;
+    }
+    let mut current = node.parent();
+    while let Some(ancestor) = current {
+        match ancestor.kind() {
+            "template_body" | "compilation_unit" => return false,
+            "function_definition"
+            | "block"
+            | "lambda_expression"
+            | "case_clause"
+            | "indented_block"
+            | "indented_cases" => {
+                return true;
+            }
+            _ => {}
+        }
+        current = ancestor.parent();
+    }
+    false
 }
 
 /// Recognize an actual module-level runtime declaration while its AST node
@@ -4261,6 +4361,204 @@ fn collect_constant_reads(
     }
 }
 
+/// Where the format string sits in a macro's top-level arguments (nw-964).
+enum FormatStringPosition {
+    /// A fixed zero-based argument index.
+    Argument(usize),
+    /// `log`/`tracing` level macros: the first lone literal argument, so a
+    /// leading `target: "x"` or `field = "v"` pair is skipped.
+    FirstLoneLiteral,
+}
+
+/// Format-family macros by the last segment of their name, with the position
+/// of the format-string argument.
+fn rust_format_macro_position(name: &str) -> Option<FormatStringPosition> {
+    use FormatStringPosition::{Argument, FirstLoneLiteral};
+    Some(match name {
+        "println" | "print" | "eprintln" | "eprint" | "format" | "format_args" | "panic"
+        | "unreachable" | "todo" | "unimplemented" | "anyhow" | "bail" => Argument(0),
+        "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Argument(1),
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Argument(2),
+        "trace" | "debug" | "info" | "warn" | "error" => FirstLoneLiteral,
+        _ => return None,
+    })
+}
+
+/// nw-964: a SCREAMING_SNAKE constant named only inside a Rust format string
+/// (`{NAME}`, `{NAME:?}`, `{:>WIDTH$}`) is a read, but the name lives inside a
+/// string literal, so [`collect_constant_reads`] never sees it. Scan the format
+/// string of known format-family macros and record a `ReadAccess` for each
+/// inline capture that is SCREAMING_SNAKE and not shadowed by an explicit
+/// `NAME = expr` argument.
+///
+/// The format string is chosen by the macro's argument position and must be a
+/// lone string or raw-string literal (the whole argument), so a data literal
+/// such as `assert_eq!(out, "{LIMIT}")` is never scanned: a false read would
+/// hide a genuinely dead constant.
+///
+/// Known limits: macros nested inside another macro's arguments
+/// (`println!("{}", format!("{NAME}"))`) are not scanned, which only misses a
+/// read; and a same-named user macro (`info!`, `debug!`, ...) or a pre-2021
+/// single-argument `panic!` is treated as a format macro.
+fn collect_rust_format_captures(
+    root: tree_sitter::Node<'_>,
+    source_bytes: &[u8],
+    references: &mut Vec<RawReference>,
+) {
+    let mut stack = vec![root];
+    while let Some(current) = stack.pop() {
+        if current.kind() == "macro_invocation" {
+            collect_format_captures_in_macro(current, source_bytes, references);
+        }
+        let mut cursor = current.walk();
+        for child in current.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+}
+
+fn collect_format_captures_in_macro(
+    invocation: tree_sitter::Node<'_>,
+    source_bytes: &[u8],
+    references: &mut Vec<RawReference>,
+) {
+    let Some(macro_node) = invocation.child_by_field_name("macro") else {
+        return;
+    };
+    let Ok(macro_text) = macro_node.utf8_text(source_bytes) else {
+        return;
+    };
+    let macro_name = macro_text.rsplit("::").next().unwrap_or(macro_text).trim();
+    let Some(position) = rust_format_macro_position(macro_name) else {
+        return;
+    };
+    let mut cursor = invocation.walk();
+    let Some(tree) = invocation
+        .children(&mut cursor)
+        .find(|child| child.kind() == "token_tree")
+    else {
+        return;
+    };
+    let mut cursor = tree.walk();
+    let children = tree.children(&mut cursor).collect::<Vec<_>>();
+    // Top-level arguments: split on depth-0 commas, ignoring the delimiters.
+    let inner = children
+        .get(1..children.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let arguments = inner.split(|child| child.kind() == ",").collect::<Vec<_>>();
+    let is_lone_literal = |argument: &[tree_sitter::Node<'_>]| {
+        argument.len() == 1 && matches!(argument[0].kind(), "string_literal" | "raw_string_literal")
+    };
+    let literal = match position {
+        FormatStringPosition::Argument(index) => arguments
+            .get(index)
+            .copied()
+            .filter(|argument| is_lone_literal(argument)),
+        FormatStringPosition::FirstLoneLiteral => arguments
+            .iter()
+            .copied()
+            .find(|argument| is_lone_literal(argument)),
+    };
+    let Some(literal) = literal.map(|argument| argument[0]) else {
+        return;
+    };
+    let Ok(text) = literal.utf8_text(source_bytes) else {
+        return;
+    };
+    let (Some(open), Some(close)) = (text.find('"'), text.rfind('"')) else {
+        return;
+    };
+    if close <= open {
+        return;
+    }
+    let body = &text[open + 1..close];
+    let named_arguments = children
+        .windows(2)
+        .filter(|pair| pair[0].kind() == "identifier" && pair[1].kind() == "=")
+        .filter_map(|pair| pair[0].utf8_text(source_bytes).ok())
+        .collect::<Vec<_>>();
+    let base_row = literal.start_position().row as u32;
+    for (name, offset) in format_string_captures(body) {
+        if !is_screaming_snake_case(&name) || named_arguments.contains(&name.as_str()) {
+            continue;
+        }
+        let newlines = body[..offset].matches('\n').count() as u32;
+        references.push(RawReference {
+            scope: None,
+            name,
+            kind: ReferenceKind::ReadAccess,
+            start_line: base_row + newlines + 1,
+            context: String::new(),
+            receiver: None,
+        });
+    }
+}
+
+/// Identifier captures in a format string body, each with its byte offset.
+/// Skips `{{`, positional `{}` / `{0}`, and returns both `{NAME:spec}` names
+/// and `width$` / `precision$` names inside the spec.
+fn format_string_captures(body: &str) -> Vec<(String, usize)> {
+    fn is_ident_start(c: char) -> bool {
+        c.is_ascii_alphabetic() || c == '_'
+    }
+    let bytes = body.as_bytes();
+    let mut captures = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index + 1) == Some(&b'{') {
+            index += 2;
+            continue;
+        }
+        let Some(length) = body[index + 1..].find('}') else {
+            break;
+        };
+        let inner_start = index + 1;
+        let inner = &body[inner_start..inner_start + length];
+        let (argument, spec) = match inner.find(':') {
+            Some(colon) => (&inner[..colon], Some((colon + 1, &inner[colon + 1..]))),
+            None => (inner, None),
+        };
+        let trimmed = argument.trim();
+        if trimmed.starts_with(is_ident_start) {
+            let leading = argument.len() - argument.trim_start().len();
+            captures.push((trimmed.to_string(), inner_start + leading));
+        }
+        if let Some((spec_offset, spec)) = spec {
+            let spec_bytes = spec.as_bytes();
+            let mut position = 0;
+            while position < spec_bytes.len() {
+                if !(spec_bytes[position].is_ascii_alphanumeric() || spec_bytes[position] == b'_') {
+                    position += 1;
+                    continue;
+                }
+                let start = position;
+                while position < spec_bytes.len()
+                    && (spec_bytes[position].is_ascii_alphanumeric()
+                        || spec_bytes[position] == b'_')
+                {
+                    position += 1;
+                }
+                let mut word = &spec[start..position];
+                let mut word_start = start;
+                // A zero flag runs into the name: `{:0WIDTH$}`.
+                if word.starts_with('0') && word[1..].starts_with(is_ident_start) {
+                    word = &word[1..];
+                    word_start += 1;
+                }
+                if word.starts_with(is_ident_start) && spec_bytes.get(position) == Some(&b'$') {
+                    captures.push((word.to_string(), inner_start + spec_offset + word_start));
+                }
+            }
+        }
+        index = inner_start + length + 1;
+    }
+    captures
+}
+
 /// `MAX`, `SESSION_TTL_SECS`, `HTTP2_MAX` — upper-case, digits and underscores
 /// only, starting with a letter, at least two characters so a single-letter
 /// generic parameter cannot qualify.
@@ -4434,6 +4732,8 @@ pub struct ScopedGoRangeBinding {
 pub struct ScopedRustEvidence {
     pub go_ranges: Vec<ScopedGoRangeBinding>,
     pub go_slice_literals: Vec<AstTypeBinding>,
+    /// Parenthesized named value composites such as `r := (pkg.Client{})`.
+    pub go_value_literals: Vec<AstTypeBinding>,
     pub call_assignments: Vec<ScopedCallAssignment>,
     pub alias_assignments: Vec<ScopedAliasAssignment>,
     pub local_declarations: Vec<RawReference>,
@@ -4489,8 +4789,8 @@ pub fn scoped_go_assignment_evidence(source: &str) -> ScopedRustEvidence {
     );
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if let Some((name, value)) = go_single_initializer(node)
-            && let Some(value) = go_unwrap_parentheses(value)
+        if let Some((name, original)) = go_single_initializer(node)
+            && let Some(value) = go_unwrap_parentheses(original)
             && name.kind() == "identifier"
             && let (Ok(variable), Some(scope)) =
                 (name.utf8_text(source.as_bytes()), lexical_scope(name))
@@ -4499,6 +4799,17 @@ pub fn scoped_go_assignment_evidence(source: &str) -> ScopedRustEvidence {
                 result.call_assignments.push(call);
             } else if let Some(type_name) = go_slice_literal_type(value, source.as_bytes()) {
                 result.go_slice_literals.push(AstTypeBinding {
+                    var_name: variable.into(),
+                    scope: Some(scope),
+                    type_name,
+                    line: name.start_position().row as u32 + 1,
+                    kind: AstBindingKind::Constructor,
+                });
+            } else if original.kind() == "parenthesized_expression"
+                && let Some(type_name) = go_named_composite_type(value, source.as_bytes())
+            {
+                // Unparenthesized composites are bound by go_types.scm.
+                result.go_value_literals.push(AstTypeBinding {
                     var_name: variable.into(),
                     scope: Some(scope),
                     type_name,
@@ -4594,6 +4905,16 @@ fn go_single_initializer(
         }
         _ => None,
     }
+}
+
+fn go_named_composite_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "composite_literal" {
+        return None;
+    }
+    let kind = node.child_by_field_name("type")?;
+    matches!(kind.kind(), "type_identifier" | "qualified_type")
+        .then(|| kind.utf8_text(source).ok().map(str::to_string))
+        .flatten()
 }
 
 fn go_slice_literal_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
@@ -4898,7 +5219,10 @@ impl<'tree> JsFieldInventory<'tree> {
         }
         let mut stack = vec![(root, None)];
         while let Some((node, mut class)) = stack.pop() {
-            if matches!(node.kind(), "class_declaration" | "class") {
+            if matches!(
+                node.kind(),
+                "class_declaration" | "abstract_class_declaration" | "class"
+            ) {
                 class = Some(node.id());
             }
             if let Some(class) = class {
@@ -4961,7 +5285,10 @@ fn exact_js_field_type(
     let mut parent = node.parent();
     let class = loop {
         let ancestor = parent?;
-        if matches!(ancestor.kind(), "class_declaration" | "class") {
+        if matches!(
+            ancestor.kind(),
+            "class_declaration" | "abstract_class_declaration" | "class"
+        ) {
             break ancestor;
         }
         parent = ancestor.parent();
@@ -7522,6 +7849,116 @@ mod tests {
     }
 
     #[test]
+    fn nw965_c_define_spans_and_kinds() {
+        let source = "#define SQUARE(x) ((x) * (x))\n#define LIMIT 10\n";
+        for (name, path) in [("c", "t.c"), ("cpp", "t.cpp")] {
+            let parsed = parse_source(Path::new(path), source).unwrap();
+            let get = |n: &str| parsed.symbols.iter().find(|s| s.name == n).unwrap();
+            let square = get("SQUARE");
+            assert_eq!(
+                (square.start_line, square.end_line, square.kind),
+                (1, 1, SymbolKind::Function),
+                "{name}"
+            );
+            let limit = get("LIMIT");
+            assert_eq!(
+                (limit.start_line, limit.end_line, limit.kind),
+                (2, 2, SymbolKind::Constant),
+                "{name}"
+            );
+        }
+        // Same shape with preceding lines: SQUARE 3-3, LIMIT 4-4.
+        let source = "int a;\n\n#define SQUARE(x) ((x) * (x))\n#define LIMIT 10\n";
+        let parsed = parse_source(Path::new("t.c"), source).unwrap();
+        let spans: Vec<_> = parsed
+            .symbols
+            .iter()
+            .filter(|s| s.name == "SQUARE" || s.name == "LIMIT")
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line, s.kind))
+            .collect();
+        assert!(
+            spans.contains(&("SQUARE", 3, 3, SymbolKind::Function)),
+            "{spans:?}"
+        );
+        assert!(
+            spans.contains(&("LIMIT", 4, 4, SymbolKind::Constant)),
+            "{spans:?}"
+        );
+    }
+
+    #[test]
+    fn nw965_fortran_subroutine_end_line_excludes_trailing_newline() {
+        let source = "module mm\ncontains\nsubroutine sub_one()\n  integer :: i\nend subroutine sub_one\nend module mm\n";
+        let parsed = parse_source(Path::new("t.f90"), source).unwrap();
+        let one = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == "sub_one")
+            .expect("sub_one");
+        assert_eq!((one.start_line, one.end_line), (3, 5));
+    }
+
+    #[test]
+    fn nw965_function_ending_in_blank_line_keeps_closing_brace_end_line() {
+        let source = "function f() {\n  return 1;\n}\n\n\n";
+        let parsed = parse_source(Path::new("t.js"), source).unwrap();
+        let f = parsed.symbols.iter().find(|s| s.name == "f").unwrap();
+        assert_eq!((f.start_line, f.end_line), (1, 3));
+
+        // A node that consumes its trailing newline: the C `#define` ends at
+        // the next row, so only the trim keeps it on its own line.
+        let source = "#define LIMIT 10\n\n\nint other(void) { return 1; }\n";
+        let parsed = parse_source(Path::new("t.c"), source).unwrap();
+        let limit = parsed.symbols.iter().find(|s| s.name == "LIMIT").unwrap();
+        assert_eq!((limit.start_line, limit.end_line), (1, 1));
+    }
+
+    #[test]
+    fn nw965_scala_braceless_val_with_indented_block_keeps_only_the_outer_binding() {
+        let source = "class C:\n  val x =\n    val y = 1\n    y + 1\n  def g = 2\n";
+        let parsed = parse_source(Path::new("t.scala"), source).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"x"), "{names:?}");
+        assert!(!names.contains(&"y"), "{names:?}");
+    }
+
+    #[test]
+    fn nw965_scala_local_class_member_val_and_lazy_val_are_kept() {
+        let source = "class C {\n  lazy val cached = 1\n  def f(): Int = {\n    class Local {\n      val member = 2\n    }\n    val local = 3\n    local\n  }\n}\n";
+        let parsed = parse_source(Path::new("t.scala"), source).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"cached"), "lazy val dropped: {names:?}");
+        assert!(
+            names.contains(&"member"),
+            "local-class member dropped: {names:?}"
+        );
+        assert!(!names.contains(&"local"), "{names:?}");
+    }
+
+    #[test]
+    fn nw965_scala_method_local_val_var_are_not_symbols() {
+        let source = "class C {\n  val field = 1\n  var counter = 2\n  def f(x: Int): Int = {\n    val y = x + 1\n    var z = y\n    val g = (a: Int) => { val w = a; w }\n    z\n  }\n  def h(x: Int) = x match {\n    case 1 => { val q = 1; q }\n    case _ => 0\n  }\n}\nobject O {\n  val top = 3\n  var mut = 4\n}\n";
+        let parsed = parse_source(Path::new("t.scala"), source).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        for local in ["y", "z", "g", "w", "q"] {
+            assert!(!names.contains(&local), "local {local} minted: {names:?}");
+        }
+        for kept in ["field", "counter", "top", "mut", "f", "h"] {
+            assert!(names.contains(&kept), "{kept} missing: {names:?}");
+        }
+    }
+
+    #[test]
+    fn nw965_scala_indentation_method_local_val_is_not_a_symbol() {
+        let source = "object O:\n  val top = 1\n  def f(x: Int): Int =\n    val y = x + 1\n    y\n";
+        let parsed = parse_source(Path::new("t.scala"), source).unwrap();
+        let names: Vec<_> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(!names.contains(&"y"), "{names:?}");
+        assert!(names.contains(&"top"), "{names:?}");
+        assert!(names.contains(&"f"), "{names:?}");
+    }
+
+    #[test]
     fn parse_js_extracts_class_and_methods() {
         let source = fixture("js/simple.js");
         let parsed = parse_source(Path::new("simple.js"), &source).unwrap();
@@ -7771,6 +8208,231 @@ const whole = require('express');\n";
             "should find interface 'Greeter'; found: {:?}",
             interfaces.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
+    }
+
+    fn ts_parameter_property_fields(
+        path: &str,
+        source: &str,
+    ) -> Vec<(String, String, Option<String>)> {
+        let parsed = parse_source(Path::new(path), source).unwrap();
+        let mut fields: Vec<_> = parsed
+            .symbols
+            .iter()
+            .filter(|s| s.kind == SymbolKind::Property)
+            .map(|s| {
+                (
+                    s.parent_name.clone().unwrap_or_default(),
+                    s.name.clone(),
+                    s.type_info.as_ref().and_then(|t| t.declared_type.clone()),
+                )
+            })
+            .collect();
+        fields.sort();
+        fields
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_mint_typed_fields() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A { constructor(private s: Svc, public readonly t: T, protected u?: U, plain: V, readonly w, x?: X) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![
+                ("A".into(), "s".into(), Some("Svc".into())),
+                ("A".into(), "t".into(), Some("T".into())),
+                ("A".into(), "u".into(), Some("U".into())),
+            ],
+            "ordinary and untyped parameters mint no field"
+        );
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_abstract_class_and_generics() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "abstract class B { constructor(protected readonly repo: Repo<Item>) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![("B".into(), "repo".into(), Some("Repo".into()))]
+        );
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_ignore_non_constructor_and_destructured() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A { run(private s: Svc) {} other({ a }: Opts) {} }",
+        );
+        assert!(fields.is_empty(), "{fields:?}");
+    }
+
+    #[test]
+    fn parse_ts_parameter_property_keeps_declared_field() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A { s: Declared; constructor(private s: Svc) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![("A".into(), "s".into(), Some("Declared".into()))]
+        );
+    }
+
+    fn ts_props(path: &str, source: &str) -> Vec<RawSymbol> {
+        parse_source(Path::new(path), source)
+            .unwrap()
+            .symbols
+            .into_iter()
+            .filter(|s| s.kind == SymbolKind::Property)
+            .collect()
+    }
+
+    fn field(owner: &str, name: &str, ty: Option<&str>) -> (String, String, Option<String>) {
+        (owner.into(), name.into(), ty.map(str::to_string))
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_unsupported_types_mint_untyped_field() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A { constructor(private a: ns.Svc, private b: Svc | null, private c: typeof X, private d: Svc[], private t = new T()) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![
+                field("A", "a", None),
+                field("A", "b", None),
+                field("A", "c", None),
+                field("A", "d", None)
+            ]
+        );
+        let control = ts_parameter_property_fields("c.ts", "class F { a: ns.Svc; b: Svc | null; }");
+        assert_eq!(control, vec![field("F", "a", None), field("F", "b", None)]);
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_override_and_decorators() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A extends B { constructor(override s: Svc, @Inject(TOKEN) private readonly t: T, @Optional() protected override u?: U) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![
+                field("A", "s", Some("Svc")),
+                field("A", "t", Some("T")),
+                field("A", "u", Some("U"))
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_default_values() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "class A { constructor(private s: Svc = new Svc(), public n: number = 1) {} }",
+        );
+        assert_eq!(
+            fields,
+            vec![field("A", "n", None), field("A", "s", Some("Svc"))]
+        );
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_constructor_overloads() {
+        let props = ts_props(
+            "c.ts",
+            "class A {\n  constructor(s: Svc);\n  constructor(private s: Svc) {}\n}\n",
+        );
+        assert_eq!(props.len(), 1, "{props:#?}");
+        assert_eq!(props[0].name, "s");
+        assert_eq!(props[0].parent_name.as_deref(), Some("A"));
+        assert_eq!(props[0].start_line, 3);
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_mint_once_per_parameter() {
+        for source in [
+            "class A { constructor(public readonly t: T, private override readonly o: O) {} }",
+            "class A {\n constructor(\n  public readonly t: T,\n  private override readonly o: O,\n ) {}\n}\n",
+        ] {
+            let props = ts_props("c.ts", source);
+            for name in ["t", "o"] {
+                assert_eq!(
+                    props.iter().filter(|s| s.name == name).count(),
+                    1,
+                    "{name}: {props:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_class_expression_mints_nothing() {
+        let props = ts_props(
+            "c.ts",
+            "const X = class { constructor(public readonly s: S) {} };",
+        );
+        assert!(props.iter().all(|s| s.name != "s"), "{props:#?}");
+        let props = ts_props(
+            "c.ts",
+            "class Outer { make() { return class { constructor(private s: S) {} }; } }",
+        );
+        assert!(props.iter().all(|s| s.name != "s"), "{props:#?}");
+    }
+
+    #[test]
+    fn parse_ts_parameter_properties_tsx() {
+        let fields = ts_parameter_property_fields(
+            "c.tsx",
+            "class A { constructor(private s: Svc) {} render() { return <div />; } }",
+        );
+        assert_eq!(fields, vec![field("A", "s", Some("Svc"))]);
+    }
+
+    #[test]
+    fn parse_ts_abstract_class_members_have_parent() {
+        let parsed = parse_source(
+            Path::new("c.ts"),
+            "abstract class B { f: X; m() {} abstract n(): void; constructor(protected readonly r: R) {} }",
+        )
+        .unwrap();
+        let find = |kind: SymbolKind, name: &str| {
+            parsed
+                .symbols
+                .iter()
+                .find(|s| s.kind == kind && s.name == name)
+                .unwrap_or_else(|| panic!("{name} missing: {:#?}", parsed.symbols))
+        };
+        for (kind, name) in [
+            (SymbolKind::Method, "m"),
+            (SymbolKind::Method, "n"),
+            (SymbolKind::Property, "f"),
+        ] {
+            assert_eq!(find(kind, name).parent_name.as_deref(), Some("B"), "{name}");
+        }
+        let r = find(SymbolKind::Property, "r");
+        assert_eq!(r.parent_name.as_deref(), Some("B"));
+        assert_eq!(
+            r.type_info
+                .as_ref()
+                .and_then(|t| t.declared_type.as_deref()),
+            Some("R")
+        );
+    }
+
+    #[test]
+    fn parse_ts_abstract_class_field_inventory_sees_writes() {
+        let fields = ts_parameter_property_fields(
+            "c.ts",
+            "abstract class B { x = new Foo(); m() { this.x = new Bar(); } }",
+        );
+        assert_eq!(fields, vec![field("B", "x", None)]);
+        let fields = ts_parameter_property_fields("c.ts", "abstract class C { y = new Foo(); }");
+        assert_eq!(fields, vec![field("C", "y", Some("Foo"))]);
     }
 
     #[test]
@@ -13230,6 +13892,138 @@ fn check(items: &[u8]) {
     }
 
     #[test]
+    fn format_capture_in_println_is_a_constant_read() {
+        let source =
+            "const GREETING: &str = \"x\";\nfn main() {\n    println!(\"{GREETING}\");\n}\n";
+        let parsed = parse_source(Path::new("t.rs"), source).unwrap();
+        let reads: Vec<_> = parsed
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::ReadAccess && r.name == "GREETING")
+            .collect();
+        assert_eq!(reads.len(), 1, "got {reads:?}");
+        assert_eq!(reads[0].start_line, 3);
+    }
+
+    fn format_capture_reads(source: &str) -> Vec<(String, u32)> {
+        let parsed = parse_source(Path::new("t.rs"), source).unwrap();
+        parsed
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::ReadAccess)
+            .map(|r| (r.name.clone(), r.start_line))
+            .collect()
+    }
+
+    #[test]
+    fn format_capture_controls_record_nothing_extra() {
+        for source in [
+            r#"fn m() { println!("{{GREETING}}"); }"#,
+            r#"fn m() { println!("{}", 1); println!("{0}", 1); println!("{:?}", 1); }"#,
+            r#"fn m() { println!("{greeting}"); }"#,
+            r#"fn m() { let _ = vec!["{GREETING}"]; }"#,
+        ] {
+            assert!(format_capture_reads(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn format_capture_shadowed_by_a_named_argument_is_not_added() {
+        // The `NAME` in `NAME = 1` is read by the identifier path; the scanner
+        // must not add a second one.
+        let reads = format_capture_reads(r#"fn m() { println!("{NAME}", NAME = 1); }"#);
+        assert_eq!(reads, vec![("NAME".to_string(), 1)]);
+    }
+
+    #[test]
+    fn format_capture_positional_argument_is_not_duplicated() {
+        let reads = format_capture_reads(r#"fn m() { println!("{}", OTHER); }"#);
+        assert_eq!(reads, vec![("OTHER".to_string(), 1)]);
+    }
+
+    #[test]
+    fn format_capture_specs_and_macro_shapes() {
+        let reads = format_capture_reads(r#"fn m() { println!("{GREETING:?}"); }"#);
+        assert_eq!(reads, vec![("GREETING".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { println!("{:>WIDTH$}", 1); }"#);
+        assert_eq!(reads, vec![("WIDTH".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { println!("{:WID$.PREC$}", 1); }"#);
+        assert_eq!(reads, vec![("WID".to_string(), 1), ("PREC".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m(f: &mut F) { write!(f, "{LIMIT}"); }"#);
+        assert_eq!(reads, vec![("LIMIT".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { assert_eq!(a, b, "{LIMIT}"); }"#);
+        assert_eq!(reads, vec![("LIMIT".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { log::info!(target: "x", "{LIMIT}"); }"#);
+        assert_eq!(reads, vec![("LIMIT".to_string(), 1)]);
+        let reads = format_capture_reads(r##"fn m() { println!(r#"{LIMIT}"#); }"##);
+        assert_eq!(reads, vec![("LIMIT".to_string(), 1)]);
+    }
+
+    #[test]
+    fn format_capture_line_number_inside_a_multiline_literal() {
+        let source = "fn m() {\n    println!(\"a\n{FIRST}\nb {SECOND}\");\n}\n";
+        let reads = format_capture_reads(source);
+        assert_eq!(
+            reads,
+            vec![("FIRST".to_string(), 3), ("SECOND".to_string(), 4)]
+        );
+    }
+
+    #[test]
+    fn format_capture_data_literal_in_an_assert_is_not_a_format_string() {
+        for source in [
+            r#"fn m() { assert_eq!(out, "{LIMIT}"); }"#,
+            r#"fn m() { assert_ne!(a, "{LIMIT}"); }"#,
+            r#"fn m() { assert!("{LIMIT}" == s); }"#,
+            r#"fn m() { println!("{}", "{NAME}"); }"#,
+        ] {
+            assert!(format_capture_reads(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn format_capture_message_argument_of_asserts_and_write_is_scanned_once() {
+        for source in [
+            r#"fn m() { assert_eq!(a, b, "{LIMIT}"); }"#,
+            r#"fn m() { assert!(ok, "{LIMIT}"); }"#,
+            r#"fn m(f: &mut F) { write!(f, "{LIMIT}"); }"#,
+        ] {
+            assert_eq!(
+                format_capture_reads(source),
+                vec![("LIMIT".to_string(), 1)],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_capture_escaped_braces_around_a_real_capture() {
+        let reads = format_capture_reads(r#"fn m() { println!("{{{NAME}}}"); }"#);
+        assert_eq!(reads, vec![("NAME".to_string(), 1)]);
+    }
+
+    #[test]
+    fn format_capture_non_ascii_text_before_a_capture_keeps_the_line() {
+        let source = "fn m() {\n    println!(\"caf\u{e9} \u{4e2d}\n\u{e9} {FIRST} \u{4e2d} {SECOND}\");\n}\n";
+        let reads = format_capture_reads(source);
+        assert_eq!(
+            reads,
+            vec![("FIRST".to_string(), 3), ("SECOND".to_string(), 3)]
+        );
+    }
+
+    #[test]
+    fn format_capture_zero_flag_before_a_named_width() {
+        let reads = format_capture_reads(r#"fn m() { println!("{:0WIDTH$}", 1); }"#);
+        assert_eq!(reads, vec![("WIDTH".to_string(), 1)]);
+        let reads = format_capture_reads(r#"fn m() { println!("{:>0WIDTH$.PREC$}", 1); }"#);
+        assert_eq!(
+            reads,
+            vec![("WIDTH".to_string(), 1), ("PREC".to_string(), 1)]
+        );
+    }
+
+    #[test]
     fn a_macro_invocation_is_not_a_function_call() {
         let source = r#"
 fn show() {
@@ -13913,6 +14707,36 @@ fn main() {
             })
             .unwrap();
         assert_eq!(&source[call.call_position..call.call_position + 5], "All()");
+    }
+
+    #[test]
+    fn go_value_literal_parenthesized_composites_bind_only_named_types() {
+        let source = "package app\nfunc f(){ r := (helper.Client{}); q := ((Local{})); var v = (Local{}); s := (&Local{}); t := Local{}; u := (g()); w := ([]Local{}) }\n";
+        let evidence = scoped_go_assignment_evidence(source);
+        let mut found: Vec<(&str, &str)> = evidence
+            .go_value_literals
+            .iter()
+            .map(|b| (b.var_name.as_str(), b.type_name.as_str()))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [("q", "Local"), ("r", "helper.Client"), ("v", "Local")],
+            "only parenthesized named composites; unparenthesized is the query's job"
+        );
+        for binding in &evidence.go_value_literals {
+            assert_eq!(binding.kind, AstBindingKind::Constructor);
+            let scope = binding.scope.unwrap();
+            let declaration = source
+                .find(&format!("{} :=", binding.var_name))
+                .or_else(|| source.find(&format!("var {} =", binding.var_name)))
+                .unwrap();
+            assert!(
+                scope.initialized_at > declaration,
+                "binding {} visible only after its declaration",
+                binding.var_name
+            );
+        }
     }
 
     #[test]

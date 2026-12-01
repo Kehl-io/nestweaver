@@ -9,6 +9,9 @@ pub const RESULT_BYTES: usize = 40_000;
 /// 12.1.1 raised it from 32,000 so each of the 43 tools can carry a real
 /// description (what it does, its key arguments, and the lookup, owner, miss
 /// and cut behaviour that applies): agents choose tools from these alone.
+/// The exact current size is pinned by `catalogue_wire_size_is_recorded_exactly`
+/// (tools.rs); growth is a reviewed edit of that number, and this ceiling only
+/// moves by an explicit decision.
 pub const CATALOGUE_BYTES: usize = 40_000;
 
 #[derive(Default)]
@@ -472,6 +475,63 @@ fn synchronize(result: &mut Value) {
         result["content"] = json!([{"type":"text","text":text}]);
     }
 }
+fn connected_items_omitted(omitted: &BTreeMap<String, Value>) -> u64 {
+    omitted
+        .get("/connected")
+        .and_then(|cut| cut["items_omitted"].as_u64())
+        .unwrap_or(0)
+}
+/// `project_context` measures its token budget before transport. When the
+/// byte cap then removes more `/connected` rows, the payload's own
+/// `truncated_by`, `more_available` and `tokens_used` described the earlier
+/// cut. Name the binding constraint (`output_cap`), count every undelivered
+/// row (`before` is the tool's own count; `removed` is this call's byte-cap
+/// share, so a re-finalized payload is not counted twice) and re-measure
+/// with the tool's `ceil(len / 4)` estimator. Gated on the full key set so
+/// other tools' payloads are untouched.
+fn reconcile_project_context(payload: &mut Value, before: u64, removed: u64) {
+    if removed == 0
+        || !payload["connected"].is_array()
+        || payload.get("project_uid").is_none()
+        || payload.get("truncated_by").is_none()
+        || payload.get("tokens_used").is_none()
+    {
+        return;
+    }
+    payload["truncated_by"] = json!("output_cap");
+    payload["more_available"] = json!(before + removed);
+    let budget = payload["token_budget"].as_u64();
+    // The size includes the fields being written, so iterate until the pair is
+    // unchanged by its own measurement. At an exact length boundary the budget
+    // flag can oscillate (`false` is one byte longer than `true`); after 8
+    // passes keep the largest estimate and derive the flag once from it, so the
+    // pair stays self-consistent and errs toward reporting exceeded.
+    let mut previous = (
+        payload["tokens_used"].as_u64(),
+        payload["budget_exceeded"].as_bool(),
+    );
+    let mut largest = 0u64;
+    for _ in 0..8 {
+        let Ok(bytes) = serde_json::to_vec(payload) else {
+            return;
+        };
+        let tokens = bytes.len().div_ceil(4) as u64;
+        largest = largest.max(tokens);
+        let exceeded = budget.map(|budget| tokens > budget);
+        payload["tokens_used"] = json!(tokens);
+        if let Some(exceeded) = exceeded {
+            payload["budget_exceeded"] = json!(exceeded);
+        }
+        if previous == (Some(tokens), exceeded) {
+            return;
+        }
+        previous = (Some(tokens), exceeded);
+    }
+    payload["tokens_used"] = json!(largest);
+    if let Some(budget) = budget {
+        payload["budget_exceeded"] = json!(largest > budget);
+    }
+}
 /// Finalize after all transport-specific metadata is attached. Limits apply to
 /// the tool result only; request IDs and batch policy are independent.
 pub fn finalize(mut result: Value) -> Value {
@@ -486,6 +546,8 @@ pub fn finalize(mut result: Value) -> Value {
     let prior_complete = result["structuredContent"]["output_budget"]["cuts_complete"]
         .as_bool()
         .unwrap_or(true);
+    let connected_cut_before = connected_items_omitted(&omitted);
+    let more_available_before = result["structuredContent"]["more_available"].as_u64();
     if result.get("structuredContent").is_some() {
         if !result["structuredContent"].is_object()
             && escaped_size(&result["structuredContent"]) > LOGICAL_BYTES
@@ -515,6 +577,11 @@ pub fn finalize(mut result: Value) -> Value {
                 return refusal(result);
             }
             disclose(&mut result["structuredContent"], &omitted, prior_complete);
+            if let Some(before) = more_available_before {
+                let removed =
+                    connected_items_omitted(&omitted).saturating_sub(connected_cut_before);
+                reconcile_project_context(&mut result["structuredContent"], before, removed);
+            }
         }
         refusal(result)
     } else {
@@ -595,6 +662,12 @@ fn refusal(result: Value) -> Value {
         "targets":targets,"truncated":true,
         "message":"Required identity or metadata cannot fit the MCP output budget. Narrow the query or request a specific UID/section; this is not an empty complete answer."});
     payload["refused"] = json!(true);
+    // A mutation's commit outcome is a few bytes and must survive any
+    // shortening: a client that sees a refusal cannot otherwise tell a
+    // committed removal from one that never happened (nw-860).
+    if let Some(removed) = original.get("removed").and_then(Value::as_bool) {
+        payload["removed"] = json!(removed);
+    }
     let mut assessment = serde_json::Map::new();
     let mut metadata_omissions = Vec::new();
     let mut budget = 3000usize;
@@ -690,6 +763,18 @@ mod tests {
     }
 
     use super::*;
+
+    /// nw-860: whatever shortens or refuses a mutation response must still say
+    /// whether the mutation committed.
+    #[test]
+    fn a_refused_mutation_response_still_carries_its_commit_outcome() {
+        let result = finalize(json!({"content":[],"isError":false,"structuredContent":{
+            "uid":"U".repeat(200_000),"key":"team","removed":true,"status":"removed"
+        }}));
+        assert!(escaped_size(&result) <= RESULT_BYTES);
+        let payload = &result["structuredContent"];
+        assert_eq!(payload["removed"], true, "{payload}");
+    }
     fn quality_wrapped(payload: Value) -> Value {
         let result = crate::tools::wrap_tool_result(payload);
         assert!(escaped_size(&result) <= RESULT_BYTES);
@@ -952,6 +1037,128 @@ mod tests {
         assert_eq!(payload["offset"], 5);
         assert_eq!(payload["total"], 100);
         assert_eq!(payload["low_confidence_total"], 100);
+    }
+
+    fn project_context_payload(rows: usize, token_budget: u64, dropped: u64) -> Value {
+        let connected: Vec<_> = (0..rows)
+            .map(|i| json!({"kind":"Symbol","title":format!("symbol_number_{i}"),"location":format!("src/module_{i}/file_{i}.rs:{i}")}))
+            .collect();
+        json!({
+            "project":"p","project_uid":"project:p","connected":connected,"token_budget":token_budget,
+            "more_available":dropped,"truncated":dropped > 0,
+            "truncated_by": if dropped > 0 { json!("token_budget") } else { Value::Null },
+            "tokens_used":1,"budget_exceeded":false
+        })
+    }
+
+    #[test]
+    fn project_context_byte_cap_reconciles_truncation_fields() {
+        let result = finalize(
+            json!({"content":[],"isError":false,"structuredContent":project_context_payload(500, 16_000, 0)}),
+        );
+        let payload = &result["structuredContent"];
+        let returned = payload["connected"].as_array().unwrap().len();
+        assert!(returned > 0 && returned < 500, "byte cap must cut rows");
+        assert_eq!(payload["truncated_by"], "output_cap");
+        assert_eq!(payload["more_available"], 500 - returned);
+        assert!(
+            payload["output_budget"]["cuts"]["/connected"]["items_omitted"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let actual = serde_json::to_vec(payload).unwrap().len().div_ceil(4);
+        assert_eq!(payload["tokens_used"], actual);
+        assert_eq!(payload["budget_exceeded"], actual > 16_000);
+        assert_eq!(
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+            *payload
+        );
+    }
+
+    #[test]
+    fn project_context_byte_cap_after_token_cut_counts_every_undelivered_row() {
+        let result = finalize(
+            json!({"content":[],"isError":false,"structuredContent":project_context_payload(400, 16_000, 100)}),
+        );
+        let payload = &result["structuredContent"];
+        let returned = payload["connected"].as_array().unwrap().len();
+        assert_eq!(payload["truncated_by"], "output_cap");
+        assert_eq!(payload["more_available"], 500 - returned);
+    }
+
+    #[test]
+    fn project_context_reconcile_is_idempotent_across_refinalize() {
+        let first = finalize(
+            json!({"content":[],"isError":false,"structuredContent":project_context_payload(500, 16_000, 0)}),
+        );
+        let snapshot = first["structuredContent"].clone();
+        let second = finalize(first);
+        assert_eq!(second["structuredContent"], snapshot);
+    }
+
+    #[test]
+    fn project_context_token_cut_only_is_left_unchanged() {
+        let structured = project_context_payload(20, 100, 30);
+        let result =
+            finalize(json!({"content":[],"isError":false,"structuredContent":structured.clone()}));
+        assert_eq!(result["structuredContent"], structured);
+        assert_eq!(result["structuredContent"]["truncated_by"], "token_budget");
+    }
+
+    #[test]
+    fn byte_cap_leaves_a_lookalike_without_project_uid_alone() {
+        let mut lookalike = project_context_payload(500, 16_000, 0);
+        lookalike.as_object_mut().unwrap().remove("project_uid");
+        let result = finalize(json!({"content":[],"isError":false,"structuredContent":lookalike}));
+        let payload = &result["structuredContent"];
+        assert!(payload["connected"].as_array().unwrap().len() < 500);
+        assert_eq!(payload["truncated_by"], Value::Null);
+        assert_eq!(payload["more_available"], 0);
+        assert_eq!(payload["tokens_used"], 1);
+    }
+
+    /// At the exact boundary `false` is one byte longer than `true`, so the
+    /// budget flag oscillates by one token. The final pair must still agree.
+    #[test]
+    fn project_context_reconcile_pair_is_consistent_at_the_flag_boundary() {
+        let budget: u64 = 2000;
+        let build = |pad: usize, more: u64, exceeded: bool, tokens: u64| {
+            json!({
+                "project":"p","project_uid":"project:p","connected":[{"title":"t"}],
+                "token_budget":budget,"more_available":more,"truncated":true,
+                "truncated_by":"output_cap","tokens_used":tokens,
+                "budget_exceeded":exceeded,"pad":"x".repeat(pad)
+            })
+        };
+        // Pad so the payload with `false` is 4 * budget + 1 bytes.
+        let pad = (0..9000)
+            .find(|&pad| {
+                serde_json::to_vec(&build(pad, 6, false, budget))
+                    .unwrap()
+                    .len() as u64
+                    == 4 * budget + 1
+            })
+            .expect("a pad length hits the boundary");
+        let mut payload = build(pad, 5, false, budget);
+        reconcile_project_context(&mut payload, 5, 1);
+        let tokens = payload["tokens_used"].as_u64().unwrap();
+        assert_eq!(payload["budget_exceeded"], tokens > budget, "{tokens}");
+        assert_eq!(payload["more_available"], 6);
+    }
+
+    #[test]
+    fn byte_cap_leaves_payloads_without_project_context_keys_alone() {
+        let rows: Vec<_> = (0..500)
+            .map(|i| json!({"title":format!("symbol_number_{i}"),"location":format!("src/module_{i}/file_{i}.rs:{i}")}))
+            .collect();
+        let result = finalize(json!({"content":[],"isError":false,"structuredContent":{
+            "connected":rows,"more_available":7}}));
+        let payload = &result["structuredContent"];
+        assert!(payload["connected"].as_array().unwrap().len() < 500);
+        assert!(payload.get("truncated_by").is_none());
+        assert!(payload.get("tokens_used").is_none());
+        assert_eq!(payload["more_available"], 7);
     }
 
     #[test]

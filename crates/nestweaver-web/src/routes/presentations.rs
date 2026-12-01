@@ -122,6 +122,9 @@ pub async fn update(
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(ApiError::bad_request("invalid id format"));
     }
+    if presentation.id != id {
+        return Err(ApiError::bad_request("body id does not match URL id"));
+    }
     let _lock = state
         .file_lock
         .lock()

@@ -7,8 +7,16 @@ With a standard binary already built, run:
 python3 tests/support/isolated_daemon.py --binary /absolute/path/to/nestweaver
 ```
 
-The helper allocates a unique `/tmp/nw-release-*` root, database, HOME/XDG
-namespace, and socket identity. Inherited Git routing/configuration variables
+The helper refuses a binary that is not a native ELF/Mach-O executable (such as
+the npm launcher script) before it creates anything. It allocates a unique
+`nw-release-*` root, database, HOME/XDG namespace, and socket identity inside a
+scratch base: `--scratch-root`, else the `NW_FIXTURE_SCRATCH_ROOT` environment
+variable, else `/tmp`. The base must exist, be writable, and be owned by the
+current user or be a root-owned sticky directory such as `/tmp`; a base too long
+for a Unix socket path is refused. The disk-space guards measure that
+filesystem. `isolated_daemon.py`, `release_context.py`, `release_reliability.py`
+and `release_dead_code_corpus.py` take `--scratch-root`; the other callers read
+the environment variable. Inherited Git routing/configuration variables
 are removed; system/global Git configuration, commit signing, templates, and
 hooks are disabled for fixture repository creation. It runs `daemon --db <fixture> run` as a child
 before indexing through the ordinary CLI. It never launches a build, opens a

@@ -14,7 +14,10 @@ use std::time::Duration;
 /// filename tier.
 /// 3: URL-path decoding and registered-root absolute Markdown note identity.
 /// 4: CRLF frontmatter and CommonMark code/comment/math link and tag masking.
-pub const MARKDOWN_LINK_DERIVATION_VERSION: u32 = 4;
+/// 5: nw-957/nw-976: heading-path wikilink anchors, collision-free duplicate
+/// heading slugs, no tags from wikilink text, and block ids inside code are not
+/// block references.
+pub const MARKDOWN_LINK_DERIVATION_VERSION: u32 = 5;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CAPTURE_NOTES: usize = 100_000;
 const PREPARATION_BUDGET: Duration = Duration::from_secs(60);
@@ -331,6 +334,81 @@ mod tests {
         assert!(format!("{error:#}").contains("policy changed"));
         assert_eq!(store.graph_generation(), generation);
         assert_eq!(store.list_notes(Some(&vault.uid)).unwrap().len(), 1);
+    }
+
+    /// nw-957: re-deriving a vault recorded under an older algorithm replaces
+    /// every heading row, so a heading uid minted by the old slug rules does
+    /// not survive and no link points at it.
+    #[test]
+    fn rederivation_drops_stale_heading_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let notes_source = "# Notes\n\n# Notes\n\n# Notes 1\n\n# Notes\n";
+        std::fs::write(root.join("N.md"), notes_source).unwrap();
+        std::fs::write(root.join("L.md"), "# L\n\n[[N#Notes 1]]\n").unwrap();
+        let (_, store) = index_markdown_directory_in_memory(&root, "test", "vault").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let note_n = store
+            .list_notes(Some(&vault.uid))
+            .unwrap()
+            .into_iter()
+            .find(|note| note.file_path == "N.md")
+            .unwrap();
+
+        // Simulate a store written by the previous algorithm, where the fourth
+        // heading carried the slug `notes-1`.
+        let stale_uid = heading_uid(&note_n.uid, "notes-1", 7);
+        let stale = Heading {
+            uid: stale_uid.clone(),
+            note_uid: note_n.uid.clone(),
+            level: 1,
+            text: "Notes".into(),
+            slug: "notes-1".into(),
+            start_line: 7,
+            end_line: 7,
+            content_hash: "stale".into(),
+            embedding: None,
+        };
+        store.batch_insert_headings(&[stale]).unwrap();
+        store
+            .batch_insert_note_heading_edges(&[(note_n.uid.as_str(), stale_uid.as_str())])
+            .unwrap();
+        let before: HashSet<String> = store
+            .list_headings_by_vault(&vault.uid)
+            .unwrap()
+            .into_iter()
+            .map(|heading| heading.uid)
+            .collect();
+        assert!(before.contains(&stale_uid));
+
+        let reader = filesystem_vault_reader(&root, crate::index_limits::NoteLimits::default())
+            .strict_enumeration();
+        refresh_indexed_markdown_derivation(&reader, &store, &vault, || false).unwrap();
+
+        let mut expected = HashSet::new();
+        for note in store.list_notes(Some(&vault.uid)).unwrap() {
+            let source = std::fs::read_to_string(root.join(&note.file_path)).unwrap();
+            let parsed =
+                nestweaver_parser::markdown::parse_markdown(&note.file_path, &source).unwrap();
+            for heading in &parsed.headings {
+                expected.insert(heading_uid(&note.uid, &heading.slug, heading.start_line));
+            }
+        }
+        let after: HashSet<String> = store
+            .list_headings_by_vault(&vault.uid)
+            .unwrap()
+            .into_iter()
+            .map(|heading| heading.uid)
+            .collect();
+        assert_eq!(after, expected);
+        assert!(!after.contains(&stale_uid));
+        let edges = store
+            .wikilink_edges_for_vault(&vault.uid, "WIKILINK_TO_HEADING", "dst:Heading")
+            .unwrap();
+        assert_eq!(edges.len(), 1);
+        for edge in edges {
+            assert!(after.contains(&edge.1), "{edge:?}");
+        }
     }
 
     /// nw-684 review: the derivation migration's `.brainignore` parse used

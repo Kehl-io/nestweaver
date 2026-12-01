@@ -319,14 +319,17 @@ pub fn run_stdio_server(
         "brain MCP server ready on stdio"
     );
 
+    let mut gate = session::InitGate::new();
     let result = session::run_stdio(|req, cancel| {
-        frame_value(dispatch_method_cancellable(
-            &store,
-            tantivy.as_ref(),
-            req,
-            tracker.as_ref(),
-            Some(cancel),
-        ))
+        gate.run(req, || {
+            frame_value(dispatch_method_cancellable(
+                &store,
+                tantivy.as_ref(),
+                req,
+                tracker.as_ref(),
+                Some(cancel),
+            ))
+        })
     });
     if let Some(tracker) = &tracker {
         maybe_record_terminal_success(tracker);
@@ -372,14 +375,17 @@ pub fn run_stdio_server_daemon(
         "brain MCP server ready on stdio (daemon proxy mode)"
     );
 
+    let mut gate = session::InitGate::new();
     let result = session::run_stdio(|req, cancel| {
-        frame_value(dispatch_method_daemon_cancellable(
-            &mut grpc_client,
-            &rt,
-            req,
-            tracker.as_ref(),
-            Some(cancel),
-        ))
+        gate.run(req, || {
+            frame_value(dispatch_method_daemon_cancellable(
+                &mut grpc_client,
+                &rt,
+                req,
+                tracker.as_ref(),
+                Some(cancel),
+            ))
+        })
     });
     if let Some(tracker) = &tracker {
         maybe_record_terminal_success(tracker);
@@ -427,7 +433,7 @@ fn dispatch_method_daemon_cancellable(
                 .as_ref()
                 .and_then(|params| params.get("cursor"))
                 .and_then(Value::as_str);
-            match tools::tool_list_page(lite, cursor) {
+            match tools::tool_list_page(lite, false, cursor) {
                 Ok(page) => Frame::Success(success(id, page)),
                 Err(message) => Frame::Error(error(id, error_code::INVALID_PARAMS, message)),
             }
@@ -709,7 +715,7 @@ fn dispatch_method_cancellable(
                 .as_ref()
                 .and_then(|params| params.get("cursor"))
                 .and_then(Value::as_str);
-            match tools::tool_list_page(lite, cursor) {
+            match tools::tool_list_page(lite, false, cursor) {
                 Ok(page) => Frame::Success(success(id, page)),
                 Err(message) => Frame::Error(error(id, error_code::INVALID_PARAMS, message)),
             }
@@ -998,7 +1004,7 @@ mod tests {
         for needle in ["code_context", "stale_check and follow its remedy"] {
             assert!(SERVER_INSTRUCTIONS.contains(needle), "{needle}");
         }
-        let listed = tools::tool_list(false);
+        let listed = tools::tool_list(false, false);
         let schema = |name: &str| {
             listed["tools"]
                 .as_array()
@@ -1052,10 +1058,69 @@ mod tests {
         }
     }
 
+    /// nw-612: the real direct dispatcher behind the admission gate, over the
+    /// in-memory stdio harness. The two stdio entry points wrap their
+    /// dispatchers in the same `InitGate`.
+    #[test]
+    fn direct_dispatcher_refuses_tools_until_initialize() {
+        #[derive(Clone)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let run = |lines: &[Value]| -> Vec<Value> {
+            let store = GraphStore::in_memory().unwrap();
+            let sink = Sink(Default::default());
+            let input = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+            let mut gate = session::InitGate::new();
+            session::run_with_io(std::io::Cursor::new(input), sink.clone(), |req, cancel| {
+                gate.run(req, || {
+                    frame_value(dispatch_method_cancellable(
+                        &store,
+                        None,
+                        req,
+                        None,
+                        Some(cancel),
+                    ))
+                })
+            })
+            .unwrap();
+            let bytes = sink.0.lock().unwrap().clone();
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+        let status = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"brain_status","arguments":{}}});
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let notified = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+
+        let frames = run(&[list.clone(), status.clone()]);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0]["error"]["code"], -32600, "{frames:?}");
+        assert_eq!(frames[1]["error"]["code"], -32600, "{frames:?}");
+
+        let frames = run(&[init, notified, list, status]);
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert!(frames[1]["result"]["tools"].is_array(), "{frames:?}");
+        assert_eq!(frames[2]["result"]["isError"], false, "{frames:?}");
+    }
+
     #[test]
     fn tools_list_returns_all_tools_in_bounded_intact_pages() {
         let store = GraphStore::in_memory().unwrap();
-        let expected = tools::tool_list(false)["tools"].as_array().unwrap().clone();
+        let expected = tools::tool_list(false, false)["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
         let mut actual = Vec::new();
         let mut cursor = None;
         let mut cursors = std::collections::BTreeSet::new();

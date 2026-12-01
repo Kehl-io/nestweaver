@@ -44,8 +44,11 @@ class PublicationFailureDaemon(IsolatedDaemon):
     def check_bounds(self):
         if time.monotonic() >= self.deadline:
             raise TimeoutError("fixture incomplete: 120-second admission deadline")
-        if shutil.disk_usage(self.root).free < 20 * 1024**3:
-            raise RuntimeError("fixture incomplete: free space below 20 GiB")
+        available = shutil.disk_usage(self.root).free
+        if available < 20 * 1024**3:
+            raise RuntimeError(f"fixture incomplete: free space below 20 GiB "
+                               f"(root {self.root}: {available} bytes available, "
+                               f"{20 * 1024**3} required)")
         size = 0
         for path in self.root.rglob("*"):
             try:

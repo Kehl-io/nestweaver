@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use nestweaver_store::{GraphStore, ImpactNode, StoreError};
 
-use crate::cluster_dispatch::{ClusteringOutput, load_clusters};
+use crate::cluster_dispatch::{ClusteringOutput, load_clusters_checked};
 use crate::git_cmd::{git_net_timeout, run_git_with_timeout};
 use crate::git_diff::resolve_commit_ref;
 use crate::process::RiskLevel;
@@ -1085,9 +1085,32 @@ pub fn analyze_blast_radius(
         .collect();
 
     if let Some(db) = db_path {
-        match load_clusters(db) {
-            Ok(Some(clustering)) => {
+        match load_clusters_checked(db, store.graph_generation()) {
+            Ok(Some((clustering, staleness))) => {
                 affected_clusters = compute_affected_clusters(&clustering, &all_affected_uids);
+                // nw-662: the sidecar's ids and membership are served as
+                // stored, but the cluster-count risk boost was computed from
+                // an older graph. Disclosed as a Note and, like the
+                // `clusters-not-computed` note below, WITHOUT escalating
+                // status, so `gate_state` is unchanged.
+                if let Some(stale) = staleness {
+                    let sidecar = stale
+                        .sidecar_generation
+                        .map_or_else(|| "unknown".to_string(), |g| g.to_string());
+                    // Informational on purpose: the graph generation moves on
+                    // every watcher batch, so on a live repository this holds
+                    // on most calls and a warning would be noise.
+                    notifications.push(Notification {
+                        level: NotificationLevel::Note,
+                        message: format!(
+                            "cluster data is stale (sidecar generation {sidecar}, graph \
+                             generation {}) — cluster-based risk may be out of date; run \
+                             `nestweaver clusters` to refresh it",
+                            stale.current_generation
+                        ),
+                        descriptor: "clusters-stale".to_string(),
+                    });
+                }
             }
             // nw-156: an ABSENT sidecar is legitimate (nobody ran `clusters`
             // yet — the default state on a fresh install), but its effect on
@@ -4314,6 +4337,137 @@ mod tests {
             RiskLevel::Medium,
             "the >3-cluster boost must escalate Low → Medium end-to-end"
         );
+    }
+
+    /// nw-662: a clusters sidecar computed at an older graph generation is
+    /// still used, but the run says so with a `clusters-stale` note that
+    /// does not touch status or gate_state. A fresh sidecar adds no such note.
+    #[test]
+    fn stale_clusters_sidecar_is_disclosed_without_changing_status() {
+        use crate::cluster_dispatch::{
+            ClusterMember, ClusteringOutput, CommunityInfo, save_clusters,
+        };
+        use nestweaver_schema::{EdgeType, ResolvedEdge, Symbol, SymbolKind, Visibility};
+
+        let store = GraphStore::in_memory().expect("in_memory store");
+        let mk = |uid: &str, file: &str| Symbol {
+            uid: uid.to_string(),
+            name: uid.to_string(),
+            kind: SymbolKind::Function,
+            repo_uid: "repo:1".to_string(),
+            file_path: file.to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: format!("fn {uid}()"),
+            summary: None,
+            content_hash: format!("h_{uid}"),
+            embedding: None,
+            pagerank_score: None,
+            is_entry_point: false,
+            entry_point_kind: None,
+            visibility: Visibility::Inferred,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        store.insert_symbol(&mk("target", "src/target.rs")).unwrap();
+        store.insert_symbol(&mk("dep", "src/dep.rs")).unwrap();
+        store
+            .insert_edge(&ResolvedEdge {
+                source_uid: "dep".to_string(),
+                target_uid: "target".to_string(),
+                edge_type: EdgeType::Calls,
+                confidence: 0.9,
+                link_type: None,
+                evidence: vec![],
+            })
+            .unwrap();
+        let clustering = ClusteringOutput {
+            resolution: 1.0,
+            modularity: 0.5,
+            communities: vec![CommunityInfo {
+                id: 41,
+                name: "pinned".to_string(),
+                cohesion: 0.8,
+                member_count: 2,
+                members: ["target", "dep"]
+                    .iter()
+                    .map(|uid| ClusterMember {
+                        uid: uid.to_string(),
+                        name: uid.to_string(),
+                        file_path: format!("src/{uid}.rs"),
+                        kind: "Function".to_string(),
+                    })
+                    .collect(),
+                key_files: vec![],
+            }],
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("graph.lbug");
+        save_clusters(&db_path, &clustering, store.graph_generation()).unwrap();
+        let run = || {
+            analyze_blast_radius(
+                &store,
+                &[PathBuf::from("src/target.rs")],
+                &opts(None, 3, false),
+                None,
+                Some(db_path.as_path()),
+            )
+            .unwrap()
+        };
+        let has_stale = |r: &BlastRadiusResult| {
+            r.notifications
+                .iter()
+                .any(|n| n.descriptor == "clusters-stale")
+        };
+
+        let fresh = run();
+        assert!(!has_stale(&fresh), "a fresh sidecar adds no stale note");
+
+        store.bump_graph_generation();
+        let stale = run();
+        let note = stale
+            .notifications
+            .iter()
+            .find(|n| n.descriptor == "clusters-stale")
+            .expect("a stale sidecar must be disclosed");
+        assert_eq!(note.level, NotificationLevel::Note);
+        assert!(
+            note.message.contains("nestweaver clusters"),
+            "{}",
+            note.message
+        );
+        assert_eq!(stale.status, fresh.status, "status must not escalate");
+        assert_eq!(stale.gate_state, fresh.gate_state, "gate must not change");
+        assert_eq!(
+            stale
+                .affected_clusters
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![41],
+            "stale data is still used, with its stored ids"
+        );
+
+        // A legacy sidecar (no generation marker) is stale too, reported as
+        // an unknown sidecar generation.
+        std::fs::write(
+            crate::cluster_dispatch::sidecar_path(&db_path),
+            serde_json::to_string_pretty(&clustering).unwrap(),
+        )
+        .unwrap();
+        let legacy = run();
+        let legacy_note = legacy
+            .notifications
+            .iter()
+            .find(|n| n.descriptor == "clusters-stale")
+            .expect("a legacy sidecar must be disclosed as stale");
+        assert!(
+            legacy_note.message.contains("sidecar generation unknown"),
+            "{}",
+            legacy_note.message
+        );
+        assert_eq!(legacy.status, fresh.status);
     }
 
     // ── silent-empty degradation is loud (not-indexed surfacing) ─────────

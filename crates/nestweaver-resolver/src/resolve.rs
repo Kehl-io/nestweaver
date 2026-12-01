@@ -259,11 +259,16 @@ pub fn resolve_references_with_file_languages(
     let extends_map: std::collections::HashMap<String, Vec<String>> = {
         let mut map: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for ((_, _, references), sorted_syms) in files.iter().zip(sorted_symbols_per_file.iter()) {
+        for ((file, _, references), sorted_syms) in files.iter().zip(sorted_symbols_per_file.iter())
+        {
             for reference in references {
                 if reference.kind == ReferenceKind::Extends
-                    && let Some(sym) =
-                        find_enclosing_symbol(sorted_syms, reference.start_line).symbol()
+                    && let Some(sym) = find_enclosing_symbol_for(
+                        sorted_syms,
+                        reference.start_line,
+                        language_for(file),
+                    )
+                    .symbol()
                     // nw-330: `Extension` belongs here. A Rust `impl Trait
                     // for Type` block IS the symbol that encloses the `Extends`
                     // reference to the trait, and it used to be
@@ -554,7 +559,9 @@ pub fn resolve_references_with_file_languages(
             .iter()
             .filter(|reference| reference.kind == ReferenceKind::Import)
         {
-            let Some(source) = find_enclosing_symbol(sorted, reference.start_line).symbol() else {
+            let Some(source) =
+                find_enclosing_symbol_for(sorted, reference.start_line, Language::Rust).symbol()
+            else {
                 continue;
             };
             let Some(name) = reference.name.rsplit("::").next() else {
@@ -756,7 +763,7 @@ fn resolve_single_reference(
             .copied()
             .filter(|s| edge_type == EdgeType::Calls && s.is_module_owner())
     };
-    let source_sym = match find_enclosing_symbol(sorted_syms, reference.start_line) {
+    let source_sym = match find_enclosing_symbol_for(sorted_syms, reference.start_line, language) {
         Enclosing::Exact(s) => s,
         Enclosing::Degenerate(s) => module_owner().unwrap_or(s),
         Enclosing::ModuleScope => module_owner()?,
@@ -865,7 +872,8 @@ fn resolve_single_reference(
     // return type, followed through the chain.
     let inferred_receiver = if edge_type == EdgeType::Calls
         && let Some(receiver) = reference.receiver.as_deref()
-        && is_expression_receiver(receiver)
+        && (is_expression_receiver(receiver)
+            || language == Language::Go && is_go_index_receiver(receiver))
     {
         receiver_inference
             .infer(receiver, 0)
@@ -1976,6 +1984,10 @@ fn resolve_single_reference(
             .iter()
             .filter(|(candidate_file, _)| {
                 *candidate_file != file_path
+                    && nestweaver_parser::detect_language(std::path::Path::new(candidate_file))
+                        .is_some_and(|candidate_language| {
+                            languages_compatible(language, candidate_language)
+                        })
                     && if matches!(language, Language::Kotlin | Language::Java) {
                         graph.jvm_same_package(file_path, candidate_file)
                     } else {
@@ -1991,7 +2003,13 @@ fn resolve_single_reference(
                     && !bare_call_names_member(reference, sym, language)
             })
             .collect();
-        same_pkg.sort_by_key(|(path, _)| *path);
+        // nw-963: an exact-language candidate beats a cross-language one; path order breaks ties.
+        same_pkg.sort_by_key(|(path, _)| {
+            (
+                nestweaver_parser::detect_language(std::path::Path::new(path)) != Some(language),
+                *path,
+            )
+        });
         if let Some((candidate_file, sym)) = same_pkg.into_iter().next() {
             let target_uid = symbol_uid(repo_uid, candidate_file, &sym.name, sym.start_line);
             let confidence = confidence_score(MatchType::SamePackageFallback, language);
@@ -2499,6 +2517,24 @@ fn is_expression_receiver(receiver: &str) -> bool {
     receiver.ends_with(')') || receiver.starts_with("new ")
 }
 
+/// `(base, index)` of a Go element receiver `base[index]`: a plain identifier
+/// indexed once by a non-empty expression with no brackets of its own and no
+/// top-level `:` (a slice expression is not an element). Nested, chained,
+/// field-based and call-based index receivers are not matched.
+fn go_index_receiver_parts(receiver: &str) -> Option<(&str, &str)> {
+    let receiver = receiver.trim();
+    let inner = receiver.strip_suffix(']')?;
+    let (base, index) = inner.split_once('[')?;
+    let index = index.trim();
+    (is_identifier(base) && !index.is_empty() && !index.contains(['[', ']', ':']))
+        .then_some((base, index))
+}
+
+/// Whether a Go receiver is a single-element index expression `name[index]`.
+fn is_go_index_receiver(receiver: &str) -> bool {
+    go_index_receiver_parts(receiver).is_some()
+}
+
 /// `callee` of a trailing call `callee(args)`, or `None` when `expr` does not
 /// end in one balanced argument list.
 fn split_trailing_call(expr: &str) -> Option<&str> {
@@ -2685,6 +2721,9 @@ impl ReceiverInference<'_, '_, '_> {
                 None => None,
             };
         }
+        if self.language == Language::Go && is_go_index_receiver(expr) {
+            return self.go_index_element_type(expr);
+        }
         if depth > 0 && is_identifier(expr) {
             return self.identifier_type(expr);
         }
@@ -2726,9 +2765,10 @@ impl ReceiverInference<'_, '_, '_> {
                 && self.graph.go_requires_qualifier(self.file_path, file))
     }
 
-    fn identifier_type(&self, name: &str) -> Option<InferredReceiverType> {
+    /// The lexically active type binding of `name` at the reference.
+    fn identifier_binding(&self, name: &str) -> Option<&crate::type_extractors::TypeBinding> {
         let env = self.env?;
-        let binding = if is_self_receiver(name) {
+        if is_self_receiver(name) {
             env.lookup_self(self.reference.start_line)
         } else if let Some(call_scope) = self.reference.scope {
             let declaration =
@@ -2736,7 +2776,22 @@ impl ReceiverInference<'_, '_, '_> {
             env.lookup_declaration(name, declaration.scope?, call_scope.position)
         } else {
             env.lookup(name, self.reference.start_line)
-        }?;
+        }
+    }
+
+    /// The element type of a Go `name[index]` receiver whose base is a typed
+    /// slice (`[]T`, `[]*T`, `[]pkg.T`). Arrays, maps, nested slices and
+    /// unbound bases have no `go_slice_element` and stay unknown.
+    fn go_index_element_type(&self, receiver: &str) -> Option<InferredReceiverType> {
+        let (base, _) = go_index_receiver_parts(receiver)?;
+        let binding = self.identifier_binding(base)?;
+        let parts = binding.type_name_parts();
+        let element = crate::types::go_slice_element(parts.raw_type)?;
+        self.declared_type(parts.origin_file.unwrap_or(self.file_path), &element, None)
+    }
+
+    fn identifier_type(&self, name: &str) -> Option<InferredReceiverType> {
+        let binding = self.identifier_binding(name)?;
         let parts = binding.type_name_parts();
         let name = untagged_type(&binding.type_name);
         if self.language == Language::Go {
@@ -4007,7 +4062,7 @@ fn name_is_locally_bound(
             },
         );
     }
-    let enclosing = match find_enclosing_symbol(sorted_syms, reference.start_line) {
+    let enclosing = match find_enclosing_symbol_for(sorted_syms, reference.start_line, language) {
         Enclosing::Exact(symbol) | Enclosing::Degenerate(symbol) => symbol,
         Enclosing::ModuleScope => return false,
     };
@@ -4477,32 +4532,89 @@ fn is_bodiless_module(symbol: &RawSymbol) -> bool {
 }
 
 /// nw-113: the symbol whose body scopes a binding declared on `line`, or
-/// `None` for module scope. Only an exact span scopes. JS/TS/Python/PHP spans
-/// are exact (the languages that mint a `<module>` owner), so a degenerate
-/// guess there is module-level code: it reads as module scope, mirroring how
-/// `resolve_single_reference` maps a degenerate call source to the owner. In
-/// other languages the guess stands, matching the source it is compared to.
+/// `None` for module scope. Only an exact span scopes, except in the regex
+/// scanner languages that can emit zero-height spans (nw-963), where the
+/// degenerate guess stands, matching the source it is compared to.
 fn scoping_owner<'a>(
     sorted_syms: &'a [&'a RawSymbol],
     line: u32,
     language: Language,
 ) -> Option<&'a RawSymbol> {
-    match find_enclosing_symbol(sorted_syms, line) {
+    match find_enclosing_symbol_for(sorted_syms, line, language) {
         Enclosing::Exact(symbol) => Some(symbol),
-        Enclosing::Degenerate(_) if has_exact_spans(language) => None,
-        Enclosing::Degenerate(symbol) => Some(symbol),
-        Enclosing::ModuleScope => None,
+        Enclosing::Degenerate(symbol) if degenerate_spans_possible(language) => Some(symbol),
+        Enclosing::Degenerate(_) | Enclosing::ModuleScope => None,
     }
 }
 
-/// The languages whose code-bearing spans always cover their bodies, so a
-/// line outside every span is module-level code (and may get a `<module>`
-/// owner).
-fn has_exact_spans(language: Language) -> bool {
+/// nw-963: the languages whose code-bearing spans can still be zero-height
+/// for a multi-line body. These are the regex scanners (Svelte/Vue/Astro
+/// script blocks, COBOL paragraphs). Every other language gets exact
+/// tree-sitter spans, so a line outside every span is module-level code, not
+/// the tail of the nearest preceding one-line symbol. The
+/// `degenerate_span_allowlist_matches_fixture_audit` test keeps this list
+/// honest against `testdata/<lang>/simple.*`.
+fn degenerate_spans_possible(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Svelte | Language::Vue | Language::Astro | Language::Cobol
+    )
+}
+
+/// nw-963: the languages whose parser mints a `<module>` owner symbol
+/// (`module_owner_symbol` in `nestweaver-parser`). Must stay in sync with it.
+fn module_owner_language(language: Language) -> bool {
     matches!(
         language,
         Language::JavaScript | Language::TypeScript | Language::Python | Language::Php
     )
+}
+
+/// `find_enclosing_symbol`, but a `Degenerate` guess is only kept for the
+/// languages whose spans can really be degenerate; elsewhere it is module
+/// scope (nw-963). JS/TS/Python/PHP (the `<module>`-owner languages) keep
+/// their long-standing handling: `resolve_single_reference` maps a call's
+/// degenerate guess to the owner, and non-call references keep the guess
+/// (pinned by `module_level_uses_and_accesses_keep_the_degenerate_guess`).
+fn find_enclosing_symbol_for<'a>(
+    symbols: &'a [&'a RawSymbol],
+    ref_line: u32,
+    language: Language,
+) -> Enclosing<'a> {
+    match find_enclosing_symbol(symbols, ref_line) {
+        Enclosing::Degenerate(_)
+            if !degenerate_spans_possible(language) && !module_owner_language(language) =>
+        {
+            Enclosing::ModuleScope
+        }
+        other => other,
+    }
+}
+
+/// nw-963: whether a bare same-directory name may bind across these two
+/// languages. Compatible means same family. The families are {JavaScript,
+/// TypeScript, Vue, Svelte, Astro}, {C, Cpp, ObjectiveC, Swift} (mixed Apple
+/// targets share one module through the bridging header) and {Java, Kotlin,
+/// Scala, Groovy}; every other language matches only itself. FFI callers
+/// (Rust, Zig, Fortran) are deliberately not in the C family: they redeclare
+/// the foreign symbol in their own language, so a name-only cross-language
+/// bind there is mostly coincidence.
+pub(crate) fn languages_compatible(a: Language, b: Language) -> bool {
+    fn family(language: Language) -> Language {
+        match language {
+            Language::JavaScript
+            | Language::TypeScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Astro => Language::JavaScript,
+            Language::C | Language::Cpp | Language::ObjectiveC | Language::Swift => Language::Cpp,
+            Language::Java | Language::Kotlin | Language::Scala | Language::Groovy => {
+                Language::Java
+            }
+            other => other,
+        }
+    }
+    family(a) == family(b)
 }
 
 /// Find the enclosing symbol: the innermost symbol whose span contains the
@@ -4928,6 +5040,161 @@ mod tests {
                 .any(|e| e.edge_type == EdgeType::Calls && e.target_uid == expected),
             "database.connect() should still resolve to database.js"
         );
+    }
+
+    /// nw-963: resolved CALLS edges (target not `unresolved:`).
+    fn resolved_calls(edges: &[ResolvedEdge]) -> Vec<&ResolvedEdge> {
+        edges
+            .iter()
+            .filter(|e| e.edge_type == EdgeType::Calls && !e.target_uid.starts_with("unresolved:"))
+            .collect()
+    }
+
+    /// One bare call from `caller_file` to a same-directory `callee_file`
+    /// declaring `helper`, resolved with `language` as the source language.
+    fn same_dir_bare_call(
+        caller_file: &str,
+        callee_file: &str,
+        language: Language,
+    ) -> Vec<ResolvedEdge> {
+        let mut caller = make_symbol("caller", 10);
+        caller.end_line = 40;
+        let files = vec![
+            (
+                caller_file.to_string(),
+                vec![caller],
+                vec![make_ref("helper", ReferenceKind::Call, 20)],
+            ),
+            (
+                callee_file.to_string(),
+                vec![make_symbol("helper", 3)],
+                vec![],
+            ),
+        ];
+        resolve_references(&files, language, "repo:test:abc")
+    }
+
+    /// nw-963: a bare call never binds a same-directory symbol in a file of an
+    /// incompatible language family.
+    #[test]
+    fn same_package_fallback_rejects_incompatible_language_families() {
+        for (caller, callee, language) in [
+            ("src/a.py", "src/b.js", Language::Python),
+            ("src/a.js", "src/b.py", Language::JavaScript),
+            ("src/a.rs", "src/b.go", Language::Rust),
+            ("src/a.rb", "src/b.py", Language::Ruby),
+            ("src/a.go", "src/b.unknown", Language::Go),
+            ("src/a.rs", "src/b.c", Language::Rust),
+            ("src/a.zig", "src/b.c", Language::Zig),
+            ("src/a.f90", "src/b.c", Language::Fortran),
+            ("src/a.swift", "src/b.kt", Language::Swift),
+        ] {
+            let edges = same_dir_bare_call(caller, callee, language);
+            assert!(
+                resolved_calls(&edges).is_empty(),
+                "{caller} -> {callee} must stay unresolved: {edges:?}"
+            );
+        }
+    }
+
+    /// nw-963: families that legitimately share symbols still bind.
+    #[test]
+    fn same_package_fallback_keeps_compatible_language_families() {
+        for (caller, callee, language) in [
+            ("src/a.ts", "src/b.js", Language::TypeScript),
+            ("src/a.vue", "src/b.ts", Language::Vue),
+            ("src/a.svelte", "src/b.js", Language::Svelte),
+            ("src/a.js", "src/b.vue", Language::JavaScript),
+            ("src/a.c", "src/b.cpp", Language::Cpp),
+            ("src/a.cpp", "src/b.h", Language::Cpp),
+            ("src/a.kt", "src/b.java", Language::Kotlin),
+            ("src/a.java", "src/b.kt", Language::Java),
+            ("src/a.py", "src/b.py", Language::Python),
+            ("src/a.swift", "src/b.m", Language::Swift),
+            ("src/a.swift", "src/b.c", Language::Swift),
+            ("src/a.swift", "src/b.h", Language::Swift),
+            ("src/a.m", "src/b.swift", Language::ObjectiveC),
+        ] {
+            let edges = same_dir_bare_call(caller, callee, language);
+            let calls = resolved_calls(&edges);
+            assert_eq!(
+                calls.len(),
+                1,
+                "{caller} -> {callee} must resolve: {edges:?}"
+            );
+            assert_eq!(
+                calls[0].evidence.first().map(|e| e.kind.as_str()),
+                Some("same_package"),
+                "{caller} -> {callee}: {edges:?}"
+            );
+        }
+    }
+
+    /// nw-963: an exact-language same-directory candidate wins over a
+    /// cross-language one, whatever the path order.
+    #[test]
+    fn same_package_fallback_prefers_same_language_candidate() {
+        let mut caller = make_symbol("caller", 10);
+        caller.end_line = 40;
+        let files = vec![
+            (
+                "src/z.swift".to_string(),
+                vec![caller],
+                vec![make_ref("helper", ReferenceKind::Call, 20)],
+            ),
+            (
+                "src/a.c".to_string(),
+                vec![make_symbol("helper", 3)],
+                vec![],
+            ),
+            (
+                "src/b.swift".to_string(),
+                vec![make_symbol("helper", 3)],
+                vec![],
+            ),
+        ];
+        let edges = resolve_references(&files, Language::Swift, "repo:test:abc");
+        let calls = resolved_calls(&edges);
+        assert_eq!(calls.len(), 1, "{edges:?}");
+        assert_eq!(
+            calls[0].target_uid,
+            symbol_uid("repo:test:abc", "src/b.swift", "helper", 3),
+            "{edges:?}"
+        );
+    }
+
+    #[test]
+    fn language_family_table_is_symmetric_and_closed() {
+        use Language::*;
+        let families: [&[Language]; 3] = [
+            &[JavaScript, TypeScript, Vue, Svelte, Astro],
+            &[C, Cpp, ObjectiveC, Swift],
+            &[Java, Kotlin, Scala, Groovy],
+        ];
+        for family in families {
+            for a in family {
+                for b in family {
+                    assert!(languages_compatible(*a, *b), "{a:?} ~ {b:?}");
+                }
+            }
+        }
+        for (a, b) in [
+            (Python, JavaScript),
+            (Go, Rust),
+            (Java, Cpp),
+            (Php, JavaScript),
+            (Bash, Python),
+            (Rust, C),
+            (Zig, C),
+            (Fortran, Cpp),
+            (Go, C),
+            (Swift, Java),
+            (Swift, Python),
+        ] {
+            assert!(!languages_compatible(a, b), "{a:?} !~ {b:?}");
+            assert!(!languages_compatible(b, a), "{b:?} !~ {a:?}");
+        }
+        assert!(languages_compatible(Python, Python));
     }
 
     /// nw-327 / nw-308: the nw-150 receiver gate was applied to the
@@ -6534,6 +6801,287 @@ mod tests {
         );
     }
 
+    /// A one-line function followed, after a blank line, by a top-level call.
+    fn one_line_fn_then_top_level_call(
+        file: &str,
+        language: Language,
+        functions: &[(&str, u32)],
+        call: (&str, u32),
+    ) -> Vec<ResolvedEdge> {
+        let symbols = functions
+            .iter()
+            .map(|(name, line)| {
+                let mut sym = make_symbol(name, *line);
+                sym.end_line = *line;
+                sym
+            })
+            .collect();
+        let files = vec![(
+            file.to_string(),
+            symbols,
+            vec![make_ref(call.0, ReferenceKind::Call, call.1)],
+        )];
+        resolve_references(&files, language, "repo:test:abc")
+    }
+
+    /// nw-963: `ga(){ gb; }` / `gb(){ echo y; }` / blank / top-level `ga`.
+    /// The later top-level call belongs to no function: no gb -> ga edge and
+    /// so no ga <-> gb cycle.
+    #[test]
+    fn bash_top_level_call_after_one_line_functions_gets_no_function_source() {
+        let mut ga = make_symbol("ga", 1);
+        ga.end_line = 1;
+        let mut gb = make_symbol("gb", 2);
+        gb.end_line = 2;
+        let files = vec![(
+            "scripts/run.sh".to_string(),
+            vec![ga, gb],
+            vec![
+                make_ref("gb", ReferenceKind::Call, 1),
+                make_ref("ga", ReferenceKind::Call, 4),
+            ],
+        )];
+        let edges = resolve_references(&files, Language::Bash, "repo:test:abc");
+        let ga_uid = symbol_uid("repo:test:abc", "scripts/run.sh", "ga", 1);
+        let gb_uid = symbol_uid("repo:test:abc", "scripts/run.sh", "gb", 2);
+        assert!(
+            !edges
+                .iter()
+                .any(|e| e.source_uid == gb_uid && e.target_uid == ga_uid),
+            "top-level `ga` must not be attributed to gb: {edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.source_uid == ga_uid && e.target_uid == gb_uid),
+            "the same-line call inside ga still resolves: {edges:?}"
+        );
+    }
+
+    /// nw-963: `fa(){..} fb(){..}` then top-level `fa` must not become a
+    /// fa -> fa self edge.
+    #[test]
+    fn bash_top_level_call_after_one_line_functions_makes_no_self_edge() {
+        let edges = one_line_fn_then_top_level_call(
+            "scripts/run.sh",
+            Language::Bash,
+            &[("fa", 1), ("fb", 3)],
+            ("fa", 6),
+        );
+        assert!(
+            resolved_calls(&edges).is_empty(),
+            "no edge expected for a top-level call: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn go_lua_rust_one_line_function_does_not_own_later_top_level_calls() {
+        for (file, language) in [
+            ("main.go", Language::Go),
+            ("init.lua", Language::Lua),
+            ("src/lib.rs", Language::Rust),
+            ("lib/app.rb", Language::Ruby),
+            ("src/App.java", Language::Java),
+        ] {
+            let edges = one_line_fn_then_top_level_call(
+                file,
+                language,
+                &[("tiny", 1), ("other", 3)],
+                ("tiny", 9),
+            );
+            assert!(
+                resolved_calls(&edges).is_empty(),
+                "{file}: later top-level call must have no function source: {edges:?}"
+            );
+        }
+    }
+
+    /// nw-963 control: JS/TS/Python/PHP still attribute a top-level call after
+    /// a one-line function to the `<module>` owner.
+    #[test]
+    fn module_owner_still_owns_top_level_call_after_one_line_function() {
+        for (file, language) in [
+            ("src/a.js", Language::JavaScript),
+            ("src/a.ts", Language::TypeScript),
+            ("src/a.py", Language::Python),
+            ("src/a.php", Language::Php),
+        ] {
+            let mut owner = make_symbol("<module>", 1);
+            owner.kind = SymbolKind::Module;
+            owner.end_line = 1;
+            owner.entry_point_kind = Some(nestweaver_schema::EntryPointKind::ModuleInit);
+            assert!(owner.is_module_owner(), "fixture must be a module owner");
+            let mut tiny = make_symbol("tiny", 2);
+            tiny.end_line = 2;
+            let files = vec![(
+                file.to_string(),
+                vec![owner, tiny],
+                vec![make_ref("tiny", ReferenceKind::Call, 6)],
+            )];
+            let edges = resolve_references(&files, language, "repo:test:abc");
+            let calls = resolved_calls(&edges);
+            assert_eq!(calls.len(), 1, "{file}: {edges:?}");
+            assert_eq!(
+                calls[0].source_uid,
+                symbol_uid("repo:test:abc", file, "<module>", 1),
+                "{file}: source must be the module owner"
+            );
+        }
+    }
+
+    /// nw-963: the regex-scanner languages keep the degenerate guess.
+    #[test]
+    fn degenerate_span_languages_keep_their_call_edge() {
+        for (file, language) in [
+            ("src/App.svelte", Language::Svelte),
+            ("src/App.vue", Language::Vue),
+            ("src/App.astro", Language::Astro),
+            ("src/PROG.cbl", Language::Cobol),
+        ] {
+            let edges = one_line_fn_then_top_level_call(
+                file,
+                language,
+                &[("helper", 1), ("caller", 10)],
+                ("helper", 12),
+            );
+            let calls = resolved_calls(&edges);
+            assert_eq!(calls.len(), 1, "{file}: {edges:?}");
+            assert!(calls[0].source_uid.ends_with(":10"), "{file}: {edges:?}");
+        }
+    }
+
+    /// nw-963 audit helper: whether the zero-height symbol starting at 0-based
+    /// line `idx` plausibly opens a multi-line body.
+    fn zero_height_line_opens_block(lines: &[&str], idx: usize) -> bool {
+        let text = lines.get(idx).copied().unwrap_or("");
+        let opens =
+            |open: char, close: char| text.matches(open).count() > text.matches(close).count();
+        let words: Vec<&str> = text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .collect();
+        if opens('{', '}')
+            || opens('(', ')')
+            || words.contains(&"do")
+            || words.contains(&"then")
+            || text.trim_end().ends_with(':')
+        {
+            return true;
+        }
+        let Some(next) = lines
+            .iter()
+            .skip(idx + 1)
+            .find(|line| !line.trim().is_empty())
+        else {
+            return false;
+        };
+        let next_trim = next.trim();
+        if next_trim == "{" || next_trim.split_whitespace().next() == Some("begin") {
+            return true;
+        }
+        let indent = |line: &str| line.chars().take_while(|c| c.is_whitespace()).count();
+        !text.trim_end().ends_with(';')
+            && !text.contains('}')
+            && !words.contains(&"end")
+            && indent(next) > indent(text)
+    }
+
+    #[test]
+    fn fixture_audit_block_trigger_covers_keyword_languages() {
+        for case in [
+            &["def f", "  1", "end"][..],
+            &["function f()", "  return 1", "end"],
+            &["subroutine s", "  x = 1", "end subroutine"],
+            &["procedure P;", "begin", "end;"],
+            &["f()", "{", "  echo y", "}"],
+            &["int f() {", "  return 1;", "}"],
+        ] {
+            assert!(zero_height_line_opens_block(case, 0), "{case:?}");
+        }
+        for case in [
+            &["def f; end", "x"][..],
+            &["function f() return 1 end", "f()"],
+            &["void f();", "    int y;"],
+            &["fun f() = 1", "fun g() = 2"],
+            &["f() { echo y; }", "f"],
+            &["def f"],
+        ] {
+            assert!(!zero_height_line_opens_block(case, 0), "{case:?}");
+        }
+    }
+
+    /// nw-963 audit: outside `degenerate_spans_possible`, no fixture emits a
+    /// code-bearing zero-height symbol whose source line opens a block.
+    /// Permanent guard: a language that starts doing so must be allowlisted
+    /// (and its degenerate guess kept) deliberately.
+    #[test]
+    fn degenerate_span_allowlist_matches_fixture_audit() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
+        let mut offenders = Vec::new();
+        let mut audited = 0;
+        let mut dirs: Vec<_> = std::fs::read_dir(&root)
+            .expect("testdata dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let mut fixtures: Vec<_> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.file_stem().and_then(|stem| stem.to_str()) == Some("simple"))
+                .collect();
+            fixtures.sort();
+            for fixture in fixtures {
+                let Some(language) = nestweaver_parser::detect_language(&fixture) else {
+                    continue;
+                };
+                if degenerate_spans_possible(language) {
+                    continue;
+                }
+                let Ok(source) = std::fs::read_to_string(&fixture) else {
+                    continue;
+                };
+                let parsed = nestweaver_parser::parse_source(&fixture, &source)
+                    .unwrap_or_else(|error| panic!("parse {}: {error}", fixture.display()));
+                audited += 1;
+                let lines: Vec<&str> = source.lines().collect();
+                for symbol in &parsed.symbols {
+                    // Callable bodies only: a stray zero-height type symbol (the C
+                    // `struct S*` parameter type) opens no body.
+                    if symbol.end_line > symbol.start_line
+                        || !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+                    {
+                        continue;
+                    }
+                    let idx = (symbol.start_line as usize).saturating_sub(1);
+                    let text = lines.get(idx).copied().unwrap_or("");
+                    if zero_height_line_opens_block(&lines, idx) {
+                        offenders.push(format!(
+                            "{language:?} {:?} {}:{} {} `{}`",
+                            symbol.kind,
+                            fixture.display(),
+                            symbol.start_line,
+                            symbol.name,
+                            text.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            audited > 10,
+            "fixture audit saw too few languages: {audited}"
+        );
+        assert!(
+            offenders.is_empty(),
+            "languages emitting zero-height spans for block bodies must join \
+             degenerate_spans_possible: {offenders:#?}"
+        );
+    }
+
     #[test]
     fn python_module_level_call_after_last_def_gets_no_edge() {
         // def main(): ...        lines 1-2
@@ -7444,12 +7992,12 @@ mod tests {
 
         let files = vec![
             (
-                "src/store.rs".to_string(),
+                "src/store.ts".to_string(),
                 vec![store_class, store_query],
                 vec![],
             ),
             (
-                "src/service.rs".to_string(),
+                "src/service.ts".to_string(),
                 vec![service_class, handle_method],
                 vec![chained_call],
             ),
@@ -7481,7 +8029,7 @@ mod tests {
                 },
             ),
         ]);
-        type_envs.insert("src/service.rs".to_string(), env);
+        type_envs.insert("src/service.ts".to_string(), env);
 
         let edges = resolve_references_with_context(
             &files,
@@ -7499,10 +8047,10 @@ mod tests {
         assert_eq!(call_edges.len(), 1, "should have exactly one call edge");
 
         let edge = &call_edges[0];
-        let expected_target = symbol_uid("repo:test:abc", "src/store.rs", "query", 5);
+        let expected_target = symbol_uid("repo:test:abc", "src/store.ts", "query", 5);
         assert_eq!(
             edge.target_uid, expected_target,
-            "self.store.query() should resolve to Store::query in store.rs"
+            "self.store.query() should resolve to Store::query in store.ts"
         );
     }
 
@@ -8694,6 +9242,20 @@ fn known() -> usize {
     }
 
     #[test]
+    fn format_capture_constant_gets_an_accesses_edge() {
+        let src = "const GREETING: &str = \"hi\";\nconst OTHER: u32 = 1;\nfn main() {\n    println!(\"{GREETING} {}\", OTHER);\n}\n";
+        let (files, edges) = review_edges(&[("src/main.rs", src)], Language::Rust);
+        for constant in ["GREETING", "OTHER"] {
+            assert!(
+                edges.iter().any(|edge| edge.edge_type == EdgeType::Accesses
+                    && edge.source_uid == uid(&files, "src/main.rs", "main")
+                    && edge.target_uid == uid(&files, "src/main.rs", constant)),
+                "main -> {constant} ACCESSES missing: {edges:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn review4_rust_module_impl_trait_and_nested_function_classification() {
         let path = "src/lib.rs";
         let source = "struct S;\nimpl S { fn method(&self) {} }\ntrait T { fn trait_method(&self) {} }\nmod tests { fn module_free() {} }\nfn enclosing() {\n fn nested_free() {}\n nested_free();\n}\n";
@@ -9464,6 +10026,156 @@ class CallbackController {
             std::collections::BTreeSet::from([uid(&files, path, "run")]),
             "{files:#?} {edges:#?}"
         );
+    }
+
+    #[test]
+    fn ts_parameter_property_is_typed_receiver_and_ordinary_param_is_not() {
+        let path = "src/c.ts";
+        let source = r#"class HeroService { getHeroes() {} }
+class OtherService { getHeroes() {} }
+class C {
+ constructor(private heroService: HeroService) {}
+ run() { this.heroService.getHeroes(); }
+}
+class D {
+ constructor(public readonly heroService: OtherService) {}
+ runD() { this.heroService.getHeroes(); }
+}
+class Plain {
+ constructor(heroService: HeroService) {}
+ runPlain() { this.heroService.getHeroes(); }
+}
+class Untyped {
+ constructor(readonly heroService) {}
+ runUntyped() { this.heroService.getHeroes(); }
+}
+class Shadow {
+ constructor(protected heroService: HeroService) {}
+ runShadow(heroService: OtherService) { this.heroService.getHeroes(); }
+}
+class FieldShadow {
+ heroService: HeroService;
+ runFieldShadow(heroService: OtherService) { this.heroService.getHeroes(); }
+}
+class NonCtor {
+ setup(private heroService: HeroService) {}
+ runNonCtor() { this.heroService.getHeroes(); }
+}
+abstract class Base {
+ constructor(protected readonly heroService: HeroService) {}
+ runBase() { this.heroService.getHeroes(); }
+}
+"#;
+        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
+        let call_edges: Vec<_> = edges
+            .iter()
+            .filter(|e| e.edge_type == EdgeType::Calls && !e.target_uid.starts_with("unresolved:"))
+            .map(|e| (e.source_uid.clone(), e.target_uid.clone()))
+            .collect();
+        let names = [
+            "run",
+            "runD",
+            "runPlain",
+            "runUntyped",
+            "runShadow",
+            "runNonCtor",
+            "runBase",
+            "runFieldShadow",
+        ];
+        let sources: std::collections::BTreeMap<_, _> =
+            names.iter().map(|n| (*n, uid(&files, path, n))).collect();
+        let has = |name: &str| call_edges.iter().any(|(s, _)| *s == sources[name]);
+        assert!(has("run"), "{call_edges:#?}");
+        assert!(has("runD"), "{call_edges:#?}");
+        assert!(has("runBase"), "{call_edges:#?}");
+        // A method-local parameter named like the field does not hide the
+        // `this.` field: both resolve to the field type's method.
+        assert!(has("runShadow"), "{call_edges:#?}");
+        assert!(has("runFieldShadow"), "{call_edges:#?}");
+        assert!(!has("runPlain"), "{call_edges:#?}");
+        assert!(!has("runUntyped"), "{call_edges:#?}");
+        assert!(!has("runNonCtor"), "{call_edges:#?}");
+        // Each class resolves to its own service type, not the sibling's.
+        let target_of = |name: &str| {
+            call_edges
+                .iter()
+                .find(|(s, _)| *s == sources[name])
+                .map(|(_, t)| t.clone())
+                .unwrap()
+        };
+        assert_ne!(target_of("run"), target_of("runD"));
+        assert_eq!(target_of("runShadow"), target_of("run"));
+        assert_eq!(target_of("runFieldShadow"), target_of("run"));
+    }
+
+    #[test]
+    fn ts_parameter_property_cross_file_injected_type() {
+        let hero = "src/hero.service.ts";
+        let other = "src/other.service.ts";
+        let app = "src/app.ts";
+        let inputs = [
+            (hero, "export class HeroService { fetch() {} }\n"),
+            (other, "export class OtherService { fetch() {} }\n"),
+            (
+                app,
+                r#"import { HeroService } from './hero.service';
+import { OtherService } from './other.service';
+export class App {
+ constructor(private readonly heroService: HeroService) {}
+ run() { this.heroService.fetch(); }
+}
+export class Local {
+ constructor(private heroService: HeroService) {}
+ runLocal() { const heroService = new OtherService(); this.heroService.fetch(); heroService.fetch(); }
+}
+export abstract class Base {
+ constructor(protected heroService: HeroService) {}
+ runBase() { this.heroService.fetch(); }
+}
+"#,
+            ),
+        ];
+        let (files, edges) = review_edges(&inputs, Language::TypeScript);
+        let run = uid(&files, app, "run");
+        let run_local = uid(&files, app, "runLocal");
+        let run_base = uid(&files, app, "runBase");
+        let hero_callers = review_callers(&files, &edges, hero, "fetch");
+        assert!(
+            hero_callers.contains(&run)
+                && hero_callers.contains(&run_local)
+                && hero_callers.contains(&run_base),
+            "{hero_callers:#?} {edges:#?}"
+        );
+        let other_callers = review_callers(&files, &edges, other, "fetch");
+        assert!(other_callers.contains(&run_local), "{edges:#?}");
+        assert!(
+            !other_callers.contains(&run) && !other_callers.contains(&run_base),
+            "{other_callers:#?}"
+        );
+        let local_edges_to = |target: String| {
+            edges
+                .iter()
+                .filter(|e| {
+                    e.edge_type == EdgeType::Calls
+                        && e.source_uid == run_local
+                        && e.target_uid == target
+                })
+                .count()
+        };
+        assert_eq!(local_edges_to(uid(&files, hero, "fetch")), 1, "{edges:#?}");
+        assert_eq!(local_edges_to(uid(&files, other, "fetch")), 1, "{edges:#?}");
+    }
+
+    #[test]
+    fn ts_parameter_property_unsupported_type_matches_explicit_field() {
+        let path = "src/u.ts";
+        let source = "class Unique { onlyHere() {} }\nclass P { constructor(private u: Unique | null) {} runP() { this.u.onlyHere(); } }\nclass F { u: Unique | null; runF() { this.u.onlyHere(); } }\n";
+        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
+        let callers = review_callers(&files, &edges, path, "onlyHere");
+        let run_p = callers.contains(&uid(&files, path, "runP"));
+        let run_f = callers.contains(&uid(&files, path, "runF"));
+        assert_eq!(run_p, run_f, "{edges:#?}");
+        assert!(!run_p, "{edges:#?}");
     }
 
     #[test]
@@ -12229,11 +12941,11 @@ export function readIt() { return value(); }
         );
     }
 
-    /// Languages outside the owner gate keep the degenerate guess unchanged:
-    /// no `<module>` symbol, and a Lua one-line function still owns the
+    /// Languages outside the owner gate have exact tree-sitter spans (nw-963):
+    /// no `<module>` symbol, and a Lua one-line function no longer owns the
     /// module-level calls after it.
     #[test]
-    fn languages_without_an_owner_keep_the_degenerate_guess() {
+    fn languages_without_an_owner_do_not_guess_a_one_line_function_source() {
         let lua = (
             "boot.lua",
             "local function helper() return 1 end\nprint('x')\nhelper()\n",
@@ -12245,12 +12957,9 @@ export function readIt() { return value(); }
                 .iter()
                 .any(|s| s.name == nestweaver_schema::MODULE_OWNER_NAME)
         );
-        let helper = uid(&files, "boot.lua", "helper");
-        let mut expected = vec![helper.clone(), "unresolved:print".to_string()];
-        expected.sort();
         assert_eq!(
             call_targets(&files, &edges, "boot.lua", "helper"),
-            expected,
+            Vec::<String>::new(),
             "{edges:#?}"
         );
 
@@ -12634,6 +13343,38 @@ export function readIt() { return value(); }
                     "{caller}: {edges:#?}"
                 );
             }
+        }
+    }
+
+    /// nw-863: an unqualified same-namespace static receiver binds to its own
+    /// class even when an earlier-declared class in the same file has a method
+    /// of the same name, in either declaration order.
+    #[test]
+    fn php_static_call_picks_named_class_over_earlier_same_file_homonym() {
+        let counter_first = "<?php\nnamespace BuiltinCase;\nclass Counter {\n public function count() { return count([]); }\n public function instanceCaller() { return $this->count(); }\n public function qualifiedBuiltin() { return \\count([]); }\n}\nclass StaticCounter {\n public static function count() { return count([]); }\n}\nfunction staticCaller() { return StaticCounter::count(); }\n";
+        let static_first = "<?php\nnamespace BuiltinCase;\nclass StaticCounter {\n public static function count() { return count([]); }\n}\nclass Counter {\n public function count() { return count([]); }\n public function instanceCaller() { return $this->count(); }\n public function qualifiedBuiltin() { return \\count([]); }\n}\nfunction staticCaller() { return StaticCounter::count(); }\n";
+        // (source, StaticCounter::count line, Counter::count line)
+        for (source, static_line, counter_line) in [(counter_first, 9, 4), (static_first, 4, 7)] {
+            let (files, edges) = review_edges(&[("case.php", source)], Language::Php);
+            let intended = uid_at(&files, "case.php", "count", static_line);
+            let homonym = uid_at(&files, "case.php", "count", counter_line);
+            assert_eq!(
+                call_targets(&files, &edges, "case.php", "staticCaller"),
+                vec![intended],
+                "{edges:#?}"
+            );
+            assert_eq!(
+                call_targets(&files, &edges, "case.php", "instanceCaller"),
+                vec![homonym.clone()],
+                "{edges:#?}"
+            );
+            let caller = "qualifiedBuiltin";
+            assert!(
+                call_targets(&files, &edges, "case.php", caller)
+                    .iter()
+                    .all(|target| target != &homonym),
+                "{caller}: {edges:#?}"
+            );
         }
     }
 
@@ -13993,6 +14734,51 @@ func InsideCase(value int) { switch value { case 1: client := inner.New(); clien
     }
 
     #[test]
+    fn go_parenthesized_value_composites_resolve_exact_package_and_scope() {
+        let app = r#"package app
+import outer "outer"
+import inner "inner"
+func Paren() { r := (outer.Client{}); r.Ping() }
+func Nested() { r := ((outer.Client{})); r.Ping() }
+func VarForm() { var r = (outer.Client{}); r.Ping() }
+func Plain() { r := outer.Client{}; r.Ping() }
+func AfterIf() { r := (outer.Client{}); if r := inner.New(); true { _ = r }; r.Ping() }
+func InsideIf() { r := (outer.Client{}); if r := inner.New(); true { r.Ping() } }
+func Call() { r := (inner.New()); r.Ping() }
+"#;
+        let (files, edges) = review_edges(
+            &[
+                (
+                    "outer/outer.go",
+                    "package outer\ntype Client struct{}\nfunc (value Client) Ping() {}\n",
+                ),
+                (
+                    "inner/inner.go",
+                    "package inner\ntype Client struct{}\nfunc New() Client { return Client{} }\nfunc (value Client) Ping() {}\n",
+                ),
+                ("app.go", app),
+            ],
+            Language::Go,
+        );
+        assert_eq!(
+            review_callers(&files, &edges, "outer/outer.go", "Ping"),
+            ["Paren", "Nested", "VarForm", "Plain", "AfterIf"]
+                .into_iter()
+                .map(|caller| uid(&files, "app.go", caller))
+                .collect(),
+            "parenthesized composites resolve to the declaring package: {edges:#?}"
+        );
+        assert_eq!(
+            review_callers(&files, &edges, "inner/inner.go", "Ping"),
+            ["InsideIf", "Call"]
+                .into_iter()
+                .map(|caller| uid(&files, "app.go", caller))
+                .collect(),
+            "shadowing initializer wins inside its block only: {edges:#?}"
+        );
+    }
+
+    #[test]
     fn go_range_residual_forms_keep_exact_owners_in_fresh_and_incremental_resolution() {
         let app = "package app\nimport alias \"store\"\nfunc initialized() { var items = []alias.Store{{}}; for _, item := range items { item.Get() } }\nfunc identifier(items []alias.Store) { for _, item := range (( /* source */ items )) { item.Get() } }\nfunc literal() { for _, item := range ([]alias.Store{{}}) { item.Get() } }\nfunc factory() { for _, item := range (alias.All()) { item.Get() } }\nfunc named() { for _, item := range alias.Named() { item.Get() } }\nfunc pointer() { for _, item := range alias.NamedPointer() { item.Get() } }\nfunc assignedVarFactory() { var items = alias.Named(); for _, item := range items { item.Get() } }\nfunc shadowSource(items []alias.Store) { for _, items := range (items) { items.Get() } }\n";
         let input = [
@@ -14265,6 +15051,220 @@ func InsideCase(value int) { switch value { case 1: client := inner.New(); clien
                     "{caller}, receiver={receiver}, argument={argument}, element={element}: {edges:#?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receivers_resolve_value_and_pointer_elements() {
+        let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
+             func values(clients []Local, i int) { clients[i].Deliver() }\n\
+             func pointers(clients []*Local, i int) { clients[i].Deliver() }\n\
+             func literal() { items := []Local{}; items[0].Deliver() }\n\
+             func pointerLiteral() { items := []*Local{}; items[0].Deliver() }\n\
+             func direct(c Local) { c.Deliver() }\n\
+             func ranged(items []Local) { for _, e := range items { e.Deliver() } }\n";
+        let (files, edges) = review_edges(&[("app.go", source)], Language::Go);
+        for caller in [
+            "values",
+            "pointers",
+            "literal",
+            "pointerLiteral",
+            "direct",
+            "ranged",
+        ] {
+            assert!(
+                qa_calls(&files, &edges, ("app.go", caller), ("app.go", "Deliver", 3)),
+                "{caller}: {edges:#?}"
+            );
+            assert!(
+                !qa_calls(&files, &edges, ("app.go", caller), ("app.go", "Deliver", 5)),
+                "wrong owner in {caller}: {edges:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receivers_chain_through_method_return_types() {
+        let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
+             func (c Local) Next() Other { return Other{} }\n\
+             type Deliverer interface { Deliver() }\n\
+             func (c Local) Pick() Deliverer { return nil }\n\
+             func chain(clients []Local, i int) { clients[i].Next().Deliver() }\n\
+             func ifaceChain(clients []Local, i int) { clients[i].Pick().Deliver() }\n";
+        let (files, edges) = review_edges(&[("app.go", source)], Language::Go);
+        assert!(
+            qa_calls(
+                &files,
+                &edges,
+                ("app.go", "chain"),
+                ("app.go", "Deliver", 5)
+            ),
+            "{edges:#?}"
+        );
+        for line in [3, 7] {
+            assert!(
+                !qa_calls(
+                    &files,
+                    &edges,
+                    ("app.go", "chain"),
+                    ("app.go", "Deliver", line)
+                ),
+                "chain -> line {line}: {edges:#?}"
+            );
+        }
+        for line in [3, 5, 7] {
+            assert!(
+                !qa_calls(
+                    &files,
+                    &edges,
+                    ("app.go", "ifaceChain"),
+                    ("app.go", "Deliver", line)
+                ),
+                "interface-returning chain resolved to line {line}: {edges:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receivers_preserve_qualified_element_owners() {
+        let app = "package app\nimport helper \"store\"\nfunc values(clients []helper.Client, i int) { clients[i].Send() }\nfunc pointers(clients []*helper.Client, i int) { clients[i].Send() }\nfunc literal() { items := []helper.Client{}; items[0].Send() }\n";
+        let input = [
+            ("store/types.go", "package store\ntype Client struct{}\n"),
+            (
+                "store/methods.go",
+                "package store\nfunc (c *Client) Send() {}\n",
+            ),
+            (
+                "other/types.go",
+                "package other\ntype Client struct{}\nfunc (c *Client) Send() {}\n",
+            ),
+            ("app.go", app),
+        ];
+        let (files, edges) = review_edges(&input, Language::Go);
+        for caller in ["values", "pointers", "literal"] {
+            assert!(
+                qa_calls(
+                    &files,
+                    &edges,
+                    ("app.go", caller),
+                    ("store/methods.go", "Send", 2)
+                ),
+                "{caller}: {edges:#?}"
+            );
+            assert!(
+                !qa_calls(
+                    &files,
+                    &edges,
+                    ("app.go", caller),
+                    ("other/types.go", "Send", 3)
+                ),
+                "foreign homonym in {caller}: {edges:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receivers_leave_unsupported_forms_unresolved() {
+        let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
+             type Holder struct{ clients []Local }\n\
+             type Deliverer interface { Deliver() }\n\
+             type Box[T any] struct{}\n\
+             func (b Box[T]) Deliver() {}\n\
+             func unknownBase(i int) { missing[i].Deliver() }\n\
+             func shadow(clients []Local, i int) { { clients := unknown(); clients[i].Deliver() } }\n\
+             func array(clients [3]Local, i int) { clients[i].Deliver() }\n\
+             func mapIndex(m map[string]Local, k string) { m[k].Deliver() }\n\
+             func nested(grid [][]Local, i int, j int) { grid[i][j].Deliver() }\n\
+             func sliceExpr(clients []Local) { clients[1:].Deliver() }\n\
+             func nestedIndex(clients []Local, idx []int) { clients[idx[0]].Deliver() }\n\
+             func field(s Holder, i int) { s.clients[i].Deliver() }\n\
+             func iface(clients []Deliverer, i int) { clients[i].Deliver() }\n\
+             func untyped(clients []interface{}, i int) { clients[i].Deliver() }\n\
+             func empty(clients []Local) { clients[].Deliver() }\n\
+             func sliceOfPointerSlices(clients []*[]Local, i int) { clients[i].Deliver() }\n\
+             func generic(clients []Box[Local], i int) { clients[i].Deliver() }\n\
+             func callBase(i int) { get()[i].Deliver() }\n";
+        let (files, edges) = review_edges(&[("app.go", source)], Language::Go);
+        for caller in [
+            "unknownBase",
+            "shadow",
+            "array",
+            "mapIndex",
+            "nested",
+            "sliceExpr",
+            "nestedIndex",
+            "field",
+            "iface",
+            "untyped",
+            "empty",
+            "sliceOfPointerSlices",
+            "generic",
+            "callBase",
+        ] {
+            for line in [3, 5, 8] {
+                assert!(
+                    !qa_calls(
+                        &files,
+                        &edges,
+                        ("app.go", caller),
+                        ("app.go", "Deliver", line)
+                    ),
+                    "unsupported index form {caller} produced an edge to line {line}: {edges:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receiver_binding_is_lexical_not_name_only() {
+        // Another function's `clients []Other` must not type this function's
+        // untyped `clients`, and an inner scope's typed slice must not leak.
+        let source = "package app\ntype Local struct{}\nfunc (c Local) Deliver() {}\ntype Other struct{}\nfunc (o Other) Deliver() {}\n\
+             func elsewhere(clients []Other, i int) { clients[i].Deliver() }\n\
+             func here(i int) { clients := unknown(); clients[i].Deliver() }\n\
+             func inner(i int) { { clients := []Local{}; _ = clients }; clients[i].Deliver() }\n";
+        let (files, edges) = review_edges(&[("app.go", source)], Language::Go);
+        assert!(qa_calls(
+            &files,
+            &edges,
+            ("app.go", "elsewhere"),
+            ("app.go", "Deliver", 5)
+        ));
+        for caller in ["here", "inner"] {
+            for line in [3, 5] {
+                assert!(
+                    !qa_calls(
+                        &files,
+                        &edges,
+                        ("app.go", caller),
+                        ("app.go", "Deliver", line)
+                    ),
+                    "{caller} -> line {line}: {edges:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn go_slice_index_receiver_gate_is_go_only_and_bracket_balanced() {
+        assert!(is_go_index_receiver("clients[i]"));
+        assert!(!is_go_index_receiver("clients[idx[0]]"));
+        assert!(is_go_index_receiver("items[0]"));
+        assert!(!is_go_index_receiver("clients[]"));
+        assert!(!is_go_index_receiver("clients[1:]"));
+        assert!(!is_go_index_receiver("clients[i][j]"));
+        assert!(!is_go_index_receiver("s.clients[i]"));
+        assert!(!is_go_index_receiver("get()[i]"));
+        assert!(!is_go_index_receiver("m[k]x"));
+        // Other languages keep their behaviour: no inference for `v[0].m()`.
+        let source =
+            "class K {\n  m() {}\n}\nclass J {\n  m() {}\n}\nfunction t(v: K[]) { v[0].m(); }\n";
+        let (files, edges) = review_edges(&[("a.ts", source)], Language::TypeScript);
+        for line in [2, 5] {
+            assert!(
+                !qa_calls(&files, &edges, ("a.ts", "t"), ("a.ts", "m", line)),
+                "TypeScript index receiver must not resolve to m at line {line}: {edges:#?}"
+            );
         }
     }
 

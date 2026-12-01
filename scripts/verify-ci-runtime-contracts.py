@@ -221,6 +221,31 @@ class RuntimeContracts(unittest.TestCase):
         subprocess.run(['python3', str(ROOT / 'scripts/test-ci-build-observe.py')],
                        check=True, capture_output=True, text=True, timeout=30)
 
+    def test_metal_crash_reports_cover_every_test_step(self):
+        metal = job(CI, 'metal-smoke')
+        collect_at = metal.index('- name: Collect macOS crash reports')
+        upload_at = metal.index('- name: Upload macOS crash reports')
+        invocations = [m.start() for m in re.finditer(r'^(?!\s*#)[^\n]*\bcargo test\b', metal, re.M)]
+        self.assertGreaterEqual(len(invocations), 4)
+        last_test = max(invocations)
+        self.assertGreater(collect_at, last_test)
+        self.assertGreater(upload_at, last_test)
+        collect = step(metal, 'Collect macOS crash reports')
+        self.assertIn('-newer', collect)
+        self.assertIn('crash-window-start', collect)
+        self.assertNotIn("-name 'nestweaver*'", collect)
+        self.assertNotIn("-name 'cargo*'", collect)
+        self.assertNotIn("-name 'lbug*'", collect)
+        self.assertNotIn("-name '*nestweaver*'", collect)
+        self.assertIn('-exec cp', collect)
+        self.assertIn('if: failure()', collect)
+        self.assertNotRegex(collect, r'(?m)^\s*continue-on-error:')
+        self.assertIn('if: failure()', step(metal, 'Upload macOS crash reports'))
+        marker = step(metal, 'Mark crash report window start')
+        self.assertIn('touch "$RUNNER_TEMP/crash-window-start"', marker)
+        self.assertLess(metal.index('- name: Mark crash report window start'),
+                        first_cargo_command(metal))
+
     def test_metal_contract_and_units_share_features_and_execute_the_named_test(self):
         metal = job(CI, 'metal-smoke')
         contract = step(metal, 'Verify daemon cache-only contract')

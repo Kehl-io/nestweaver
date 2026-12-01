@@ -421,7 +421,7 @@ fn mcp_tool_call_in_mode(
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
-        "params": { "protocolVersion": "2024-11-05" }
+        "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }
     });
     let init_notif = serde_json::json!({
         "jsonrpc": "2.0",
@@ -652,7 +652,10 @@ fn mcp_jsonrpc_envelope_validation_matches_direct_and_daemon_modes() {
     // reached the daemon even for a local UDS daemon (`server_mode == false`).
     let sentinel = mcp_raw_in_mode(
         &db_path,
-        "{\"jsonrpc\":\"2.0\",\"id\":\"daemon-sentinel\",\"method\":\"tools/call\",\"params\":{\"name\":\"brain_status\",\"arguments\":{}}}\n",
+        concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"daemon-sentinel\",\"method\":\"tools/call\",\"params\":{\"name\":\"brain_status\",\"arguments\":{}}}\n"
+        ),
         McpMode::Daemon,
     );
     assert!(
@@ -660,8 +663,12 @@ fn mcp_jsonrpc_envelope_validation_matches_direct_and_daemon_modes() {
         "daemon MCP sentinel failed: {}",
         String::from_utf8_lossy(&sentinel.stderr)
     );
-    let sentinel: serde_json::Value =
-        serde_json::from_slice(&sentinel.stdout).expect("one daemon sentinel response");
+    let sentinel: serde_json::Value = String::from_utf8(sentinel.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|frame| frame["id"] == "daemon-sentinel")
+        .expect("a daemon sentinel response");
     assert_eq!(sentinel["id"], "daemon-sentinel");
     let structured = &sentinel["result"]["structuredContent"];
     assert!(
@@ -706,6 +713,7 @@ fn direct_mcp_fails_closed_on_config_and_exposes_only_read_tools() {
 
     create_db(&repo_dir, &db_path);
     let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"brain_add_source\",\"arguments\":{\"path\":\"/tmp/never\"}}}\n"
     );
@@ -716,12 +724,13 @@ fn direct_mcp_fails_closed_on_config_and_exposes_only_read_tools() {
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(frames.len(), 2);
-    let page = &frames[0];
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["id"], 0);
+    let page = &frames[1];
     assert_eq!(page["id"], 1);
     assert_eq!(page["jsonrpc"], "2.0");
     assert!(page.get("error").is_none(), "{page}");
-    let full = nestweaver_mcp::tools::tool_list(false);
+    let full = nestweaver_mcp::tools::tool_list(false, false);
     assert_eq!(
         full["tools"].as_array().unwrap().len(),
         43,
@@ -744,11 +753,11 @@ fn direct_mcp_fails_closed_on_config_and_exposes_only_read_tools() {
             "direct tools/list exposed {mutator}"
         );
     }
-    assert_eq!(frames[1]["id"], 2);
-    assert_eq!(frames[1]["jsonrpc"], "2.0");
-    assert_eq!(frames[1]["result"]["isError"], true);
+    assert_eq!(frames[2]["id"], 2);
+    assert_eq!(frames[2]["jsonrpc"], "2.0");
+    assert_eq!(frames[2]["result"]["isError"], true);
     assert!(
-        frames[1]["result"]["content"][0]["text"]
+        frames[2]["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("direct read-only mode")
@@ -3515,7 +3524,7 @@ fn daemon_index_reaches_auto_setup_gate() {
         ".codex",
         ".github",
         ".cursor/mcp.json",
-        "devin.json",
+        ".devin/mcp_config.json",
     ] {
         assert!(
             !cwd.join(f).exists(),
@@ -5849,6 +5858,8 @@ fn mcp_add_source_adopts_the_recorded_instance_not_default() {
 
     let request = format!(
         concat!(
+            r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"t","version":"1"}}}}}}"#,
+            "\n",
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"#,
             r#""name":"brain_add_source","arguments":{{"path":"{}"}}}}}}"#,
             "\n"
@@ -8387,7 +8398,7 @@ fn an_mcp_tool_call_that_crashes_the_daemon_returns_an_error_result() {
         .expect("spawn nestweaver mcp");
     let input = [
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2024-11-05"}}),
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}),
         serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": {"name": "brain_impact", "arguments": {"symbol": "greet"}}}),

@@ -62,7 +62,7 @@ export function ToastViewport() {
     <div
       role="region"
       aria-label="Notifications"
-      className="fixed bottom-8 right-3 z-50 flex w-[min(24rem,calc(100vw-1.5rem))] flex-col gap-2"
+      className="fixed bottom-16 right-3 sm:bottom-8 z-50 flex w-[min(24rem,calc(100vw-1.5rem))] flex-col gap-2"
     >
       {visibleNotifications.map((notification) => {
         const meta = kindMeta[notification.kind];

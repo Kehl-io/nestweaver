@@ -908,8 +908,8 @@ pub fn router(state: Arc<McpHttpState>) -> Router {
 /// Optional peer-address extractor.
 ///
 /// `ConnectInfo<SocketAddr>` *rejects* the request when connection info is
-/// absent (the TLS listener serves connections directly via hyper without it,
-/// and `oneshot` in tests supplies none), and axum 0.8 does not implement
+/// absent (`oneshot` in tests supplies none; the daemon injects it on both the
+/// plaintext and daemon-terminated TLS listeners), and axum 0.8 does not implement
 /// `OptionalFromRequestParts` for it. This wrapper reads the `ConnectInfo`
 /// extension directly and yields `None` instead of failing, so the handler can
 /// fall back to a different rate-limit identity.
@@ -1019,9 +1019,9 @@ async fn close_mcp_session(State(state): State<Arc<McpHttpState>>, headers: Head
 async fn handle_mcp(
     State(state): State<Arc<McpHttpState>>,
     // Peer address, populated by `into_make_service_with_connect_info` on the
-    // plaintext listener; `None` over TLS (served directly via hyper) and in
-    // unit tests (`oneshot`). When absent we fall back to the bearer identity
-    // for keying.
+    // plaintext listener and injected per connection on the daemon-terminated
+    // TLS listener; `None` only in unit tests (`oneshot`) and embedders that
+    // supply none. When absent we fall back to the bearer identity for keying.
     OptionalPeerAddr(peer_addr): OptionalPeerAddr,
     headers: HeaderMap,
     raw_request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
@@ -1269,7 +1269,7 @@ async fn handle_mcp(
                 .as_ref()
                 .and_then(|params| params.get("cursor"))
                 .and_then(Value::as_str);
-            match tools::tool_list_page(state.lite, cursor) {
+            match tools::tool_list_page(state.lite, state.read_only, cursor) {
                 Ok(page) => json!({"jsonrpc":"2.0","id":id,"result":page}),
                 Err(message) => {
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":error_code::INVALID_PARAMS,"message":message}})
@@ -2247,7 +2247,10 @@ mod tests {
     #[tokio::test]
     async fn tools_list_returns_tools_in_bounded_intact_pages() {
         let app = test_app();
-        let expected = tools::tool_list(false)["tools"].as_array().unwrap().clone();
+        let expected = tools::tool_list(false, false)["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
         let mut actual = Vec::new();
         let mut cursor = None;
         for id in 2..100 {
@@ -2721,6 +2724,82 @@ mod tests {
                 "mutating tool {tool} must not reach dispatch on a read-only replica: {json}"
             );
         }
+    }
+
+    /// nw-888: `tools/list` on a replica advertises exactly the tools the
+    /// call-time gate will accept: the full catalogue minus `MUTATING_TOOLS`,
+    /// across every page, and the cursor from a filtered page round-trips.
+    #[tokio::test]
+    async fn read_only_replica_tools_list_omits_exactly_the_mutating_tools() {
+        async fn listed_names(read_only: bool) -> (Vec<String>, usize) {
+            let store = Arc::new(GraphStore::in_memory().unwrap());
+            let mut state = McpHttpState::with_auth(
+                false,
+                store,
+                None,
+                PathBuf::from("/tmp/test.lbug"),
+                None,
+                true,
+                "query-token".to_string(),
+                Some("admin-token".to_string()),
+            );
+            state.read_only = read_only;
+            let app = router(Arc::new(state));
+            let mut names = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0;
+            for id in 2..100 {
+                let params = cursor.as_ref().map_or(json!({}), |c| json!({"cursor": c}));
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer query-token")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":params})
+                            .to_string(),
+                    ))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(parsed.get("error").is_none(), "{parsed}");
+                pages += 1;
+                names.extend(
+                    parsed["result"]["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|tool| tool["name"].as_str().unwrap().to_string()),
+                );
+                cursor = parsed["result"]
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            (names, pages)
+        }
+
+        let (full, _) = listed_names(false).await;
+        let (replica, _) = listed_names(true).await;
+        for tool in MUTATING_TOOLS {
+            assert!(full.iter().any(|name| name == tool), "control lists {tool}");
+            assert!(
+                !replica.iter().any(|name| name == tool),
+                "a replica must not advertise {tool}"
+            );
+        }
+        let expected: Vec<&String> = full
+            .iter()
+            .filter(|name| !MUTATING_TOOLS.contains(&name.as_str()))
+            .collect();
+        assert_eq!(replica.iter().collect::<Vec<_>>(), expected);
+        assert!(replica.iter().any(|name| name == "brain_search"));
     }
 
     #[tokio::test]

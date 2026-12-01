@@ -11,6 +11,9 @@ mod validation;
 
 pub(crate) const MANIFEST_ARTIFACT_KIND: &str = "repo_manifest";
 pub(crate) const MANIFEST_ARTIFACT_SCHEMA_VERSION: u32 = 2;
+// Do not bump this for an additive `serde(default)` field: the producer version
+// already invalidates the sidecar on each release (`ProducerChanged` is
+// rebuildable), while a fingerprint change is a hard, non-retryable `Incompatible`.
 pub(crate) const MANIFEST_ALGORITHM_FINGERPRINT: &str = "nestweaver-repo-manifest-v2";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,49 +30,110 @@ pub struct ManifestInfo {
     /// value is a string (the object form is a bundler replacement map, not
     /// an entry point). Each raw path is rebased onto the directory
     /// containing its own manifest and normalized to a repo-relative,
-    /// `/`-joined path (`.`/`..` resolved); an entry is dropped when it is
-    /// empty/whitespace-only, contains a `*` pattern, is absolute (`/...`),
-    /// contains `\` or a `://` scheme, ends in `/` (a directory reference),
-    /// or would escape the repo root — see
-    /// [`rebase_package_json_entry`] for the exact rules. A non-JSON manifest
+    /// `/`-joined path (`.`/`..` resolved). A literal path is rooted as
+    /// written. A directory target (ending in `/`) contributes its `index.*`
+    /// candidate paths (`index.js`, `index.cjs`, `index.mjs`, `index.ts`,
+    /// `index.tsx`, `index.jsx`), of which only the existing ones root
+    /// anything. Targets with exactly one `*` go to `entry_patterns`. An entry
+    /// is dropped when it is empty/whitespace-only, contains more than one
+    /// `*`, is absolute (`/...`), contains `\` or a `://` scheme, or would
+    /// escape the repo root. Package containment applies to directory and
+    /// pattern targets; a literal path is not confined to its package. A non-JSON manifest
     /// format (e.g. CMake) may also contribute its own entries here. These
     /// are entry points for the package(s) and their symbols should not be
     /// flagged as dead code.
     #[serde(default)]
     pub entry_files: Vec<String>,
+    /// Package names declared by the repo's other root manifests (for example
+    /// the `Cargo.toml` name of a repo whose `package.json` wins
+    /// `package_name`), de-duplicated and never equal to `package_name`.
+    /// `suggest-links` matches dependencies against `package_name` and these
+    /// names alike.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_package_names: Vec<String>,
+    /// Repo-relative `exports` subpath patterns with exactly one `*`,
+    /// normalized and confined to the declaring manifest's directory.
+    /// Dead-code roots every indexed file of this repo that matches
+    /// `prefix + <non-empty, may include '/'> + suffix`. Matching happens at
+    /// analysis time, so files added later are covered without a manifest
+    /// change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_patterns: Vec<String>,
 }
 
 /// Parse the manifest file(s) found in `repo_path` and return extracted
-/// package name and dependency list. The first recognized manifest format
-/// wins for `package_name`/`dependencies`.
+/// package name and dependency list. Every recognized root manifest format
+/// contributes: the first one, in display precedence order (`package.json`,
+/// `go.mod`, `Cargo.toml`, ...), supplies `package_name`; `dependencies` is
+/// the ordered, de-duplicated union across all of them; the other manifests'
+/// names go to `additional_package_names`.
 ///
 /// `entry_files` is independent of that first-format-wins choice: every
 /// `package.json` in the repo, at any depth and including the root, is
 /// discovered and unioned in (see [`discover_package_json_entry_files`]), so
 /// a root manifest of a different format (e.g. `Cargo.toml`) does not hide a
 /// nested `package.json`'s entry points, and a root `package.json` missing a
-/// `name` field still contributes its entries even though it cannot win the
-/// name/dependencies choice above.
+/// `name` field still contributes its entries and, when another manifest is
+/// primary, its dependencies, even though it cannot be the primary itself.
+///
+/// The file tree is listed once and the listing is shared by every parser
+/// that needs it.
 pub fn parse_manifest(reader: &dyn ContentReader) -> ManifestInfo {
-    let mut info = parse_package_json(reader)
-        .or_else(|| parse_go_mod(reader))
-        .or_else(|| parse_cargo_toml(reader))
-        .or_else(|| parse_pyproject_toml(reader))
-        .or_else(|| parse_requirements_txt(reader))
-        .or_else(|| parse_composer_json(reader))
-        .or_else(|| parse_gemfile(reader))
-        .or_else(|| parse_pubspec_yaml(reader))
-        .or_else(|| parse_package_swift(reader))
-        .or_else(|| parse_csproj(reader))
-        .or_else(|| parse_build_gradle_kts(reader))
-        .or_else(|| parse_cmake(reader))
-        .unwrap_or_default();
+    let listing = reader.list_files().unwrap_or_default();
+    let package_json = parse_package_json(reader);
+    // A root package.json without a string `name` cannot be the primary (that
+    // would change the repo's attribution), but its dependencies still count
+    // when another manifest supplies the primary.
+    let nameless_dependencies = if package_json.is_none() {
+        nameless_package_json_dependencies(reader)
+    } else {
+        None
+    };
+    let others = [
+        parse_go_mod(reader),
+        parse_cargo_toml(reader),
+        parse_pyproject_toml(reader),
+        parse_requirements_txt(reader),
+        parse_composer_json(reader),
+        parse_gemfile(reader),
+        parse_pubspec_yaml(reader),
+        parse_package_swift(reader),
+        parse_csproj(reader, &listing),
+        parse_build_gradle_kts(reader),
+        parse_cmake(reader),
+    ];
+    let mut parsed = package_json.into_iter().chain(others.into_iter().flatten());
+    let primary = parsed.next();
+    let has_primary = primary.is_some();
+    let mut info = primary.unwrap_or_default();
+    if has_primary && let Some(deps) = nameless_dependencies {
+        for dep in deps {
+            if !info.dependencies.contains(&dep) {
+                info.dependencies.push(dep);
+            }
+        }
+    }
+    for other in parsed {
+        for dep in other.dependencies {
+            if !info.dependencies.contains(&dep) {
+                info.dependencies.push(dep);
+            }
+        }
+        if let Some(name) = other.package_name
+            && info.package_name.as_ref() != Some(&name)
+            && !info.additional_package_names.contains(&name)
+        {
+            info.additional_package_names.push(name);
+        }
+    }
 
-    for entry in discover_package_json_entry_files(reader) {
+    let (files, patterns) = discover_package_json_entry_files(reader, &listing);
+    for entry in files {
         if !info.entry_files.contains(&entry) {
             info.entry_files.push(entry);
         }
     }
+    info.entry_patterns = patterns;
     info
 }
 
@@ -212,6 +276,11 @@ pub struct ManifestRecoveryStatus {
     pub retry_after_seconds: Option<u64>,
     pub error: Option<ManifestUnavailable>,
     pub revision: u64,
+    /// nw-823: false only when the recovery loop says the graph generation
+    /// moved since the previous attempt, so the error is transient and no
+    /// remedy is shown. True by default, so a status published without the
+    /// flag is treated as a stable condition and keeps its remedy.
+    pub generation_stable: bool,
 }
 
 /// Shared read-side status and wakeup only; the daemon is the sole job owner.
@@ -232,6 +301,7 @@ impl Default for ManifestRecoveryRuntime {
                 retry_after_seconds: Some(2),
                 error: None,
                 revision: 0,
+                generation_stable: true,
             }),
             wake: tokio::sync::Notify::new(),
             changed: tokio::sync::watch::channel(0).0,
@@ -253,15 +323,30 @@ impl ManifestRecoveryRuntime {
         delay: Option<u64>,
         error: Option<ManifestUnavailable>,
     ) {
+        self.publish_with(state, attempts, delay, error, true);
+    }
+    /// [`Self::publish`], also recording whether the generation was stable
+    /// across the last two recovery attempts (nw-823). `false` is the only
+    /// value that lets the remedy be replaced by a retrying message.
+    pub fn publish_with(
+        &self,
+        state: &'static str,
+        attempts: u32,
+        delay: Option<u64>,
+        error: Option<ManifestUnavailable>,
+        generation_stable: bool,
+    ) {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if status.state == state
             && status.attempts == attempts
             && status.retry_after_seconds == delay
             && status.error == error
+            && status.generation_stable == generation_stable
         {
             return;
         }
         status.revision = status.revision.saturating_add(1);
+        status.generation_stable = generation_stable;
         status.state = state;
         status.attempts = attempts;
         status.retry_after_seconds = delay;
@@ -1160,7 +1245,8 @@ fn finalize_graph_mutation(
             Err(error) => {
                 // nw-459. The manifest cache is REBUILDABLE derived data. An
                 // upgrade invalidates it by construction (the artifact records
-                // the producing version), and the next index regenerates it.
+                // the producing version); daemon recovery or a staged
+                // publication regenerates it (a local index does not).
                 // Recording that as a publication WARNING flipped the
                 // disposition to `CommittedDegraded`, which the daemon and CLI
                 // both surface as a hard error — so the first index after every
@@ -1175,7 +1261,7 @@ fn finalize_graph_mutation(
                 if nestweaver_store::artifact_envelope::is_rebuildable_artifact(&rendered) {
                     tracing::debug!(
                         error = %rendered,
-                        "dropping a rebuildable manifest cache; the next index regenerates it"
+                        "dropping a rebuildable manifest cache; a daemon recovery or staged publication regenerates it"
                     );
                 } else {
                     outcome.record_warning(
@@ -1454,6 +1540,23 @@ pub fn load_manifest_cache(path: &Path) -> Result<HashMap<String, ManifestInfo>,
 
 // ── per-format parsers ────────────────────────────────────────────────────────
 
+/// Dependencies of a root `package.json` that parses but has no `name` key.
+/// `None` when the file is absent, unreadable, not JSON, or has a `name`.
+fn nameless_package_json_dependencies(reader: &dyn ContentReader) -> Option<Vec<String>> {
+    let content = reader.read_file(Path::new("package.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+    if json.get("name").is_some() {
+        return None;
+    }
+    let mut deps = Vec::new();
+    for field in ["dependencies", "devDependencies", "peerDependencies"] {
+        if let Some(obj) = json.get(field).and_then(|v| v.as_object()) {
+            deps.extend(obj.keys().cloned());
+        }
+    }
+    Some(deps)
+}
+
 fn parse_package_json(reader: &dyn ContentReader) -> Option<ManifestInfo> {
     let content = reader.read_file(Path::new("package.json")).ok()?;
     let json: serde_json::Value = serde_json::from_str(&content).ok()?;
@@ -1474,6 +1577,7 @@ fn parse_package_json(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -1540,17 +1644,16 @@ fn collect_package_json_raw_entries(json: &serde_json::Value) -> Vec<String> {
 /// path:
 /// - empty or whitespace-only (on a nested manifest this would otherwise
 ///   rebase to the manifest's own directory, which is not a file);
-/// - contains a `*` (a subpath-pattern target, not a literal file —
-///   expanding it is out of scope);
+/// - contains a `*` (a subpath-pattern target, not a literal file — see
+///   [`classify_package_json_entry`]);
 /// - starts with `/` (an absolute filesystem path, never repo-relative —
 ///   rebasing it under the manifest's directory would be silently wrong,
 ///   not merely inert);
 /// - contains `\` or a `://` scheme (a Windows-style path or a URL; neither
 ///   is ever a repo-relative path here — Windows paths are unsupported);
-/// - ends with `/` (a directory reference, e.g. `"lib/"`; npm resolves a
-///   directory `main`/`exports` target via its own `index.js`/`package.json`
-///   lookup, which this function does not implement — filed as follow-up
-///   nw-499, not silently mis-rooted as the literal directory name);
+/// - ends with `/` (a directory reference, e.g. `"lib/"`, handled by
+///   [`classify_package_json_entry`], never mis-rooted as the literal
+///   directory name);
 /// - a leading `..` that would walk outside the repo root (nothing left to
 ///   pop).
 fn rebase_package_json_entry(manifest_dir: &Path, entry: &str) -> Option<String> {
@@ -1586,26 +1689,29 @@ fn rebase_package_json_entry(manifest_dir: &Path, entry: &str) -> Option<String>
 
 /// Discover every `package.json` in the repo, at any depth and including the
 /// root, and return the union of their rebased, repo-relative entry-point
-/// paths.
+/// files and subpath patterns, each in first-seen order and de-duplicated.
 ///
-/// Reuses `reader.list_files()`, the same repo-relative file listing the
+/// Takes the listing `parse_manifest` read from `reader.list_files()`, the
+/// same repo-relative file listing the
 /// index's own file walk uses, so `node_modules` and the other shared
-/// skip-dirs, plus `.gitignore`/`.git/info/exclude`, are already applied —
-/// no separate exclusion logic is needed here. The root is included
-/// deliberately (not skipped as "already covered" by [`parse_package_json`]):
-/// a root `package.json` without a `name` field is invisible to
-/// `parse_package_json`, and this is the only place its entries are
-/// recovered.
-fn discover_package_json_entry_files(reader: &dyn ContentReader) -> Vec<String> {
-    let Ok(files) = reader.list_files() else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for path in files {
+/// skip-dirs, plus `.gitignore`/`.git/info/exclude`, are already applied.
+/// Only `package.json` files are read here, so the result depends on manifest
+/// bytes alone and is identical whether `reader` is the working tree or the
+/// captured manifest inputs. The root is included deliberately (not skipped as
+/// "already covered" by [`parse_package_json`]): a root `package.json` without
+/// a `name` field is invisible to `parse_package_json`, and this is the only
+/// place its entries are recovered.
+fn discover_package_json_entry_files(
+    reader: &dyn ContentReader,
+    listed: &[std::path::PathBuf],
+) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut patterns = Vec::new();
+    for path in listed {
         if path.file_name().and_then(|n| n.to_str()) != Some("package.json") {
             continue;
         }
-        let Ok(content) = reader.read_file(&path) else {
+        let Ok(content) = reader.read_file(path) else {
             continue;
         };
         let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -1613,14 +1719,124 @@ fn discover_package_json_entry_files(reader: &dyn ContentReader) -> Vec<String> 
         };
         let manifest_dir = path.parent().unwrap_or(Path::new(""));
         for raw in collect_package_json_raw_entries(&json) {
-            if let Some(rebased) = rebase_package_json_entry(manifest_dir, &raw)
-                && !entries.contains(&rebased)
-            {
-                entries.push(rebased);
+            let resolved = match rebase_package_json_entry(manifest_dir, &raw) {
+                Some(rebased) => PackageJsonEntry::Files(vec![rebased]),
+                None => classify_package_json_entry(manifest_dir, &raw),
+            };
+            match resolved {
+                PackageJsonEntry::Files(found) => {
+                    for entry in found {
+                        if !files.contains(&entry) {
+                            files.push(entry);
+                        }
+                    }
+                }
+                PackageJsonEntry::Pattern(pattern) => {
+                    if !patterns.contains(&pattern) {
+                        patterns.push(pattern);
+                    }
+                }
+                PackageJsonEntry::Nothing => {}
             }
         }
     }
-    entries
+    (files, patterns)
+}
+
+/// The `index.*` files a directory target contributes, in fixed order (the set
+/// `entry_points.rs` treats as barrel/index files, minus the `.mts`/`.cts`
+/// forms Node does not resolve for a directory).
+const DIRECTORY_INDEX_FILES: [&str; 6] = [
+    "index.js",
+    "index.cjs",
+    "index.mjs",
+    "index.ts",
+    "index.tsx",
+    "index.jsx",
+];
+
+/// What a `package.json` entry that is not a literal file resolves to.
+#[derive(Debug, PartialEq, Eq)]
+enum PackageJsonEntry {
+    Files(Vec<String>),
+    Pattern(String),
+    Nothing,
+}
+
+/// Classify a `package.json` entry that [`rebase_package_json_entry`] cannot
+/// treat as a literal file: an `exports` subpath pattern with exactly one `*`,
+/// or a directory target ending in `/`. Nothing here reads the file tree.
+///
+/// - A directory target yields all six `index.*` candidate paths under the
+///   directory; dead-code matches entry files by exact path, so a candidate
+///   that does not exist roots nothing.
+/// - A pattern is returned normalized, to be matched by dead-code against the
+///   indexed files of the declaring repo at analysis time (`prefix +
+///   <non-empty, may include '/'> + suffix`).
+///
+/// Both forms must stay inside the declaring manifest's own directory.
+/// Empty, absolute, `\`/`://` targets, more than one `*`, a single-`*` target
+/// ending in `/` (Node rejects it), and targets that escape the repo root or
+/// the package yield nothing.
+fn classify_package_json_entry(manifest_dir: &Path, entry: &str) -> PackageJsonEntry {
+    let entry = entry.trim();
+    let stars = entry.matches('*').count();
+    if entry.is_empty()
+        || stars > 1
+        || entry.starts_with('/')
+        || entry.contains('\\')
+        || entry.contains("://")
+        || (stars == 0 && !entry.ends_with('/'))
+        || (stars == 1 && entry.ends_with('/'))
+    {
+        return PackageJsonEntry::Nothing;
+    }
+    let manifest_segments: Vec<&str> = manifest_dir
+        .iter()
+        .filter_map(|c| c.to_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut segments = manifest_segments.clone();
+    for part in entry.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                if segments.pop().is_none() {
+                    return PackageJsonEntry::Nothing;
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    let normalized = segments.join("/");
+    let manifest_prefix = manifest_segments
+        .iter()
+        .map(|s| format!("{s}/"))
+        .collect::<String>();
+    if stars == 0 {
+        let manifest_dir_joined = manifest_segments.join("/");
+        if normalized != manifest_dir_joined && !normalized.starts_with(&manifest_prefix) {
+            return PackageJsonEntry::Nothing;
+        }
+        let dir = if normalized.is_empty() {
+            String::new()
+        } else {
+            format!("{normalized}/")
+        };
+        return PackageJsonEntry::Files(
+            DIRECTORY_INDEX_FILES
+                .iter()
+                .map(|name| format!("{dir}{name}"))
+                .collect(),
+        );
+    }
+    let Some((prefix, _suffix)) = normalized.split_once('*') else {
+        return PackageJsonEntry::Nothing;
+    };
+    if !prefix.starts_with(&manifest_prefix) {
+        return PackageJsonEntry::Nothing;
+    }
+    PackageJsonEntry::Pattern(normalized)
 }
 
 fn parse_go_mod(reader: &dyn ContentReader) -> Option<ManifestInfo> {
@@ -1645,6 +1861,7 @@ fn parse_cargo_toml(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1676,6 +1893,7 @@ fn parse_pyproject_toml(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1704,6 +1922,7 @@ fn parse_requirements_txt(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name: None,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1728,6 +1947,7 @@ fn parse_composer_json(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1759,6 +1979,7 @@ fn parse_gemfile(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name: None,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1786,6 +2007,7 @@ fn parse_pubspec_yaml(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1831,17 +2053,17 @@ fn parse_package_swift(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
 /// Find the first `.csproj` file in the repo root or one level of
 /// subdirectories, using the reader's file listing instead of `read_dir`.
-fn find_csproj(reader: &dyn ContentReader) -> Option<std::path::PathBuf> {
-    let files = reader.list_files().ok()?;
+fn find_csproj(files: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
     // Prefer root-level csproj files, then one-level subdirectory files.
     let mut root_level: Option<std::path::PathBuf> = None;
     let mut subdir_level: Option<std::path::PathBuf> = None;
-    for f in &files {
+    for f in files {
         if f.extension().is_some_and(|ext| ext == "csproj") {
             let depth = f.components().count();
             if depth == 1 && root_level.is_none() {
@@ -1854,8 +2076,8 @@ fn find_csproj(reader: &dyn ContentReader) -> Option<std::path::PathBuf> {
     root_level.or(subdir_level)
 }
 
-fn parse_csproj(reader: &dyn ContentReader) -> Option<ManifestInfo> {
-    let csproj_rel = find_csproj(reader)?;
+fn parse_csproj(reader: &dyn ContentReader, files: &[std::path::PathBuf]) -> Option<ManifestInfo> {
+    let csproj_rel = find_csproj(files)?;
     let content = reader.read_file(&csproj_rel).ok()?;
 
     let mut deps = Vec::new();
@@ -1881,6 +2103,7 @@ fn parse_csproj(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name: None,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1919,6 +2142,7 @@ fn parse_build_gradle_kts(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name: None,
         dependencies: deps,
         entry_files: vec![],
+        ..Default::default()
     })
 }
 
@@ -1948,6 +2172,7 @@ fn parse_cmake(reader: &dyn ContentReader) -> Option<ManifestInfo> {
         package_name,
         dependencies: deps,
         entry_files: cmake_executable_sources(&content),
+        ..Default::default()
     })
 }
 
@@ -2155,6 +2380,7 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
                 package_name: Some("my-pkg".to_string()),
                 dependencies: vec!["dep-a".to_string()],
                 entry_files: vec![],
+                ..Default::default()
             },
         );
         save_manifest_cache(&cache, &cache_path).unwrap();
@@ -2176,6 +2402,7 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
                 package_name: Some("old-package".to_string()),
                 dependencies: Vec::new(),
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         )]);
         save_manifest_cache(&old, &cache_path).unwrap();
@@ -2187,6 +2414,7 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
                 package_name: Some("new-package".to_string()),
                 dependencies: Vec::new(),
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         )]);
         save_manifest_cache(&new, &cache_path).unwrap();
@@ -2274,6 +2502,7 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
                 package_name: Some("pkg".to_string()),
                 dependencies: vec![],
                 entry_files: vec!["index.js".to_string()],
+                ..Default::default()
             },
         )]);
         save_manifest_cache_for_db(&manifests, &store, &db_path).unwrap();
@@ -3008,22 +3237,496 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
         assert!(info.entry_files.contains(&"legacy.js".to_string()));
     }
 
+    /// Write `files` (repo-relative path, content) under `root`.
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (rel, content) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    fn entry_files_of(root: &Path) -> Vec<String> {
+        parse_manifest(&FilesystemReader::new(root)).entry_files
+    }
+
+    fn entry_info_of(root: &Path) -> ManifestInfo {
+        parse_manifest(&FilesystemReader::new(root))
+    }
+
+    fn index_candidates(dir: &str) -> Vec<String> {
+        [
+            "index.js",
+            "index.cjs",
+            "index.mjs",
+            "index.ts",
+            "index.tsx",
+            "index.jsx",
+        ]
+        .iter()
+        .map(|name| format!("{dir}{name}"))
+        .collect()
+    }
+
     #[test]
-    fn trailing_slash_directory_entry_is_dropped() {
+    fn directory_main_records_index_candidates() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("package.json"),
-            r#"{"name": "x", "main": "lib/"}"#,
-        )
-        .unwrap();
-        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name": "x", "main": "lib/"}"#),
+                ("lib/other.js", ""),
+            ],
+        );
+        assert_eq!(entry_files_of(dir.path()), index_candidates("lib/"));
+    }
+
+    #[test]
+    fn directory_target_in_nested_manifest_roots_index_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[(
+                "packages/a/package.json",
+                r#"{"name": "a", "main": "./lib/"}"#,
+            )],
+        );
+        assert_eq!(
+            entry_files_of(dir.path()),
+            index_candidates("packages/a/lib/")
+        );
+    }
+
+    #[test]
+    fn directory_target_outside_its_package_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "packages/a/package.json",
+                    r#"{"name": "a", "main": "../b/"}"#,
+                ),
+                ("packages/b/index.js", ""),
+            ],
+        );
+        let files = entry_files_of(dir.path());
         assert!(
-            info.entry_files.is_empty(),
-            "a directory-main target must not become the inert literal \
-             \"lib\" — npm's directory-main resolution is unimplemented \
-             (nw-499), so it must be dropped, not mis-rooted: {:?}",
+            !files.iter().any(|f| f.starts_with("packages/b/")),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn exports_star_pattern_is_recorded_as_a_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "packages/a/package.json",
+                    r#"{"name": "a", "exports": {"./f/*": "./src/f/*.js"}}"#,
+                ),
+                ("packages/a/src/f/x.js", ""),
+                ("packages/a/src/other.js", ""),
+            ],
+        );
+        let info = entry_info_of(dir.path());
+        assert_eq!(
+            info.entry_patterns,
+            vec!["packages/a/src/f/*.js".to_string()]
+        );
+        assert!(
+            !info
+                .entry_files
+                .iter()
+                .any(|f| f.contains("src/f/") || f.ends_with("other.js")),
+            "{:?}",
             info.entry_files
         );
+    }
+
+    #[test]
+    fn exports_star_with_condition_object_and_array_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[(
+                "package.json",
+                r#"{"name": "x", "exports": {"./f/*": {
+                    "import": "./esm/*.mjs",
+                    "require": ["./cjs/*.cjs", "./cjs2/*.cjs"]
+                }}}"#,
+            )],
+        );
+        assert_eq!(
+            entry_info_of(dir.path()).entry_patterns,
+            vec![
+                "esm/*.mjs".to_string(),
+                "cjs/*.cjs".to_string(),
+                "cjs2/*.cjs".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn star_pattern_never_leaves_its_package() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[(
+                "packages/a/package.json",
+                r#"{"name": "a", "exports": {"./x": "../b/*.js", "./y": "../../../*.js", "./z": "../a*"}}"#,
+            )],
+        );
+        let info = entry_info_of(dir.path());
+        assert!(info.entry_patterns.is_empty(), "{:?}", info.entry_patterns);
+        assert!(info.entry_files.is_empty());
+    }
+
+    #[test]
+    fn two_stars_and_unsupported_star_targets_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[(
+                "package.json",
+                r#"{"name": "x", "exports": {
+                    "./a": "./*/*.js",
+                    "./b": "/abs/*.js",
+                    "./c": ".\\win\\*.js",
+                    "./d": "https://example.com/*.js",
+                    "./e": "./src/*/"
+                }}"#,
+            )],
+        );
+        let info = entry_info_of(dir.path());
+        assert!(info.entry_patterns.is_empty(), "{:?}", info.entry_patterns);
+        assert!(info.entry_files.is_empty(), "{:?}", info.entry_files);
+    }
+
+    #[test]
+    fn star_patterns_are_deduplicated_and_deterministic() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[(
+                "package.json",
+                r#"{"name": "x", "main": "./src/b.js",
+                    "exports": {"./a/*": "./src/*.js", "./b/*": "./src/*.js"}}"#,
+            )],
+        );
+        let first = entry_info_of(dir.path());
+        assert_eq!(first.entry_patterns, vec!["src/*.js".to_string()]);
+        assert_eq!(first.entry_files, vec!["src/b.js".to_string()]);
+        assert_eq!(first, entry_info_of(dir.path()));
+    }
+
+    /// nw-499. Every production writer parses the CAPTURED inputs, which hold
+    /// manifest files only. The patterns must come out identical to parsing the
+    /// real tree, with no source-file inventory involved.
+    #[test]
+    fn captured_inputs_yield_the_same_entry_patterns_as_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "packages/a/package.json",
+                    r#"{"name": "a", "main": "lib/", "exports": {"./f/*": "./src/f/*.js"}}"#,
+                ),
+                ("packages/a/src/f/x.js", ""),
+                ("packages/a/lib/index.js", ""),
+            ],
+        );
+        let mut budget = 32 * 1024 * 1024;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let inputs =
+            capture_manifest_inputs(&FilesystemReader::new(dir.path()), &mut budget, deadline)
+                .unwrap();
+        let captured = parse_manifest(&inputs);
+        assert_eq!(
+            captured.entry_patterns,
+            vec!["packages/a/src/f/*.js".to_string()]
+        );
+        for candidate in index_candidates("packages/a/lib/") {
+            assert!(captured.entry_files.contains(&candidate), "{candidate}");
+        }
+        assert_eq!(captured, entry_info_of(dir.path()));
+    }
+
+    #[test]
+    fn root_with_package_json_and_cargo_toml_unions_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name": "glue", "dependencies": {"react": "1"}}"#,
+                ),
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+                ),
+            ],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name.as_deref(), Some("glue"));
+        assert_eq!(
+            info.dependencies,
+            vec!["react".to_string(), "serde".to_string()]
+        );
+        assert_eq!(info.additional_package_names, vec!["host".to_string()]);
+    }
+
+    #[test]
+    fn single_manifest_repo_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[(
+                "Cargo.toml",
+                "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+            )],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name.as_deref(), Some("host"));
+        assert_eq!(info.dependencies, vec!["serde".to_string()]);
+        assert!(info.additional_package_names.is_empty());
+    }
+
+    #[test]
+    fn unnamed_package_json_leaves_cargo_name_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"devDependencies": {"prettier": "1"}}"#),
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+                ),
+            ],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name.as_deref(), Some("host"));
+        assert!(info.dependencies.contains(&"serde".to_string()));
+        assert!(info.dependencies.contains(&"prettier".to_string()));
+        assert!(info.additional_package_names.is_empty());
+    }
+
+    #[test]
+    fn nameless_package_json_alone_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[("package.json", r#"{"dependencies": {"react": "1"}}"#)],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name, None);
+        assert!(info.dependencies.is_empty());
+    }
+
+    #[test]
+    fn primary_without_a_name_does_not_adopt_another_name() {
+        let a = tempfile::tempdir().unwrap();
+        write_tree(
+            a.path(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name": 5, "dependencies": {"react": "1"}}"#,
+                ),
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+                ),
+            ],
+        );
+        let info = parse_manifest(&FilesystemReader::new(a.path()));
+        assert_eq!(info.package_name, None);
+        assert_eq!(info.additional_package_names, vec!["host".to_string()]);
+        assert_eq!(
+            info.dependencies,
+            vec!["react".to_string(), "serde".to_string()]
+        );
+
+        let b = tempfile::tempdir().unwrap();
+        write_tree(
+            b.path(),
+            &[
+                ("requirements.txt", "requests==2\n"),
+                ("composer.json", r#"{"name": "vendor/pkg"}"#),
+            ],
+        );
+        let info = parse_manifest(&FilesystemReader::new(b.path()));
+        assert_eq!(info.package_name, None);
+        assert_eq!(
+            info.additional_package_names,
+            vec!["vendor/pkg".to_string()]
+        );
+    }
+
+    #[test]
+    fn empty_new_fields_are_not_serialized() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[(
+                "Cargo.toml",
+                "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+            )],
+        );
+        let value =
+            serde_json::to_value(parse_manifest(&FilesystemReader::new(dir.path()))).unwrap();
+        assert!(value.get("additional_package_names").is_none(), "{value}");
+        assert!(value.get("entry_patterns").is_none(), "{value}");
+    }
+
+    /// A reader that counts `list_files` calls.
+    struct CountingReader {
+        inner: FilesystemReader,
+        listings: std::sync::atomic::AtomicUsize,
+    }
+    impl ContentReader for CountingReader {
+        fn read_file(&self, path: &Path) -> anyhow::Result<String> {
+            self.inner.read_file(path)
+        }
+        fn list_files(&self) -> anyhow::Result<Vec<PathBuf>> {
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list_files()
+        }
+        fn file_meta_nanos(&self, path: &Path) -> anyhow::Result<Option<(u64, u64)>> {
+            self.inner.file_meta_nanos(path)
+        }
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn version_id(&self) -> &str {
+            self.inner.version_id()
+        }
+    }
+
+    /// nw-499. Parsing a manifest walks the file tree once, however many
+    /// parsers need the listing.
+    #[test]
+    fn parse_manifest_lists_files_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name": "glue", "main": "index.js"}"#),
+                ("Cargo.toml", "[package]\nname = \"host\"\n"),
+                ("MyApp.csproj", "<Project/>"),
+            ],
+        );
+        let reader = CountingReader {
+            inner: FilesystemReader::new(dir.path()),
+            listings: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let info = parse_manifest(&reader);
+        assert_eq!(info.package_name.as_deref(), Some("glue"));
+        assert_eq!(
+            reader.listings.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "parse_manifest must list the file tree exactly once"
+        );
+    }
+
+    /// nw-499/nw-496. The sidecar gained fields without a fingerprint bump, so
+    /// an older release's sidecar is a producer mismatch: rebuildable and
+    /// retryable, never a hard `Incompatible`.
+    #[test]
+    fn a_sidecar_from_an_older_producer_is_rebuilt_not_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        write_tree(
+            &repo,
+            &[
+                (
+                    "package.json",
+                    r#"{"name": "glue", "dependencies": {"react": "1"}}"#,
+                ),
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"host\"\n[dependencies]\nserde = \"1\"\n",
+                ),
+                ("a.py", "def f():\n    return 1\n"),
+            ],
+        );
+        let db_path = dir.path().join("graph.lbug");
+        crate::index::index_directory(&repo, &db_path, "test", "file:///repo", "sha").unwrap();
+        let manifests = manifest_cache_path(&db_path);
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifests).unwrap()).unwrap();
+        envelope["producer_version"] = serde_json::Value::String("10.3.1".to_string());
+        // The literal every shipped release writes: bumping the constant
+        // without a compatibility path must fail here, because an upgrader's
+        // sidecar would become a non-retryable `Incompatible`.
+        envelope["algorithm_fingerprint"] =
+            serde_json::Value::String("nestweaver-repo-manifest-v2".to_string());
+        std::fs::write(&manifests, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+
+        let store = nestweaver_store::GraphStore::open(&db_path).unwrap();
+        let problem = current_manifest_snapshot(&store, &db_path).unwrap_err();
+        assert_eq!(problem.reason, ManifestUnavailableReason::ProducerChanged);
+        assert!(problem.retryable);
+        let rendered = format!(
+            "{:#}",
+            load_manifest_cache_for_db(&store, &db_path).unwrap_err()
+        );
+        assert!(
+            nestweaver_store::artifact_envelope::is_rebuildable_artifact(&rendered),
+            "{rendered}"
+        );
+        let disclosed = load_manifests_for_dead_code(&store, &db_path);
+        assert!(disclosed.load_error.is_some());
+        drop(store);
+
+        // A local index never rewrites a rejected sidecar itself (it queues
+        // daemon reconciliation); recovery writes it from the captured inputs.
+        crate::index::index_directory(&repo, &db_path, "test", "file:///repo", "sha").unwrap();
+        let store = nestweaver_store::GraphStore::open(&db_path).unwrap();
+        let mut budget = 32 * 1024 * 1024;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let inputs =
+            capture_manifest_inputs(&FilesystemReader::new(&repo), &mut budget, deadline).unwrap();
+        let repo_uid = store.list_repos(None).unwrap()[0].uid.clone();
+        let mut rebuilt = HashMap::new();
+        rebuilt.insert(repo_uid.clone(), parse_manifest(&inputs));
+        save_manifest_cache_for_db(&rebuilt, &store, &db_path).unwrap();
+        let loaded = load_manifest_cache_for_db(&store, &db_path).unwrap();
+        let info = &loaded[&repo_uid];
+        assert_eq!(info.additional_package_names, vec!["host".to_string()]);
+        assert!(info.dependencies.contains(&"serde".to_string()));
+    }
+
+    #[test]
+    fn same_name_in_two_manifests_is_not_an_additional_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("package.json", r#"{"name": "same"}"#),
+                ("Cargo.toml", "[package]\nname = \"same\"\n"),
+                ("pyproject.toml", "[project]\nname = \"other\"\n"),
+                ("pubspec.yaml", "name: other\n"),
+            ],
+        );
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert_eq!(info.package_name.as_deref(), Some("same"));
+        assert_eq!(info.additional_package_names, vec!["other".to_string()]);
+    }
+
+    #[test]
+    fn old_sidecar_without_additional_names_deserializes() {
+        let info: ManifestInfo =
+            serde_json::from_str(r#"{"package_name":"a","dependencies":["b"],"entry_files":[]}"#)
+                .unwrap();
+        assert!(info.additional_package_names.is_empty());
+        assert!(info.entry_patterns.is_empty());
     }
 
     #[test]
@@ -3223,6 +3926,20 @@ mod release_manifest_tests {
         assert_eq!(error.reason, ManifestUnavailableReason::StaleGeneration);
         assert_eq!(error.expected_generation, store.graph_generation());
         assert_eq!(std::fs::read(manifest_cache_path(&db)).unwrap(), before);
+    }
+
+    /// nw-823: a status published without saying anything about the generation
+    /// is a stable one, so a forgetful publisher shows the remedy rather than
+    /// a reassurance. Only an explicit `publish_with(.., false)` is transient.
+    #[test]
+    fn a_plain_publish_marks_the_generation_stable() {
+        let runtime = ManifestRecoveryRuntime::default();
+        runtime.publish("running", 1, None, None);
+        assert!(runtime.status().generation_stable);
+        runtime.publish_with("running", 1, None, None, false);
+        assert!(!runtime.status().generation_stable);
+        runtime.publish("running", 1, None, None);
+        assert!(runtime.status().generation_stable);
     }
 
     /// nw-705: a repo the rebuild refused is excused from coverage, and ONLY

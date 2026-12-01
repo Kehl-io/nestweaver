@@ -569,6 +569,7 @@ mod tests {
                     package_name: Some("legacy-app-package".to_string()),
                     dependencies: vec!["legacy-dependency-package".to_string()],
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -577,6 +578,7 @@ mod tests {
                     package_name: Some("legacy-dependency-package".to_string()),
                     dependencies: Vec::new(),
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
         ]);

@@ -47,6 +47,14 @@ export function RelationshipChips({ data, fallbackKind }: RelationshipChipsProps
     );
   }
 
+  if (data.type === "tag") {
+    return (
+      <div className="flex flex-wrap gap-1.5" aria-label="Relationship summary">
+        {chip("notes", data.notes.length, "Notes carrying this tag.")}
+      </div>
+    );
+  }
+
   const { headings, sections, note } = data.detail;
   return (
     <div className="flex flex-wrap gap-1.5" aria-label="Relationship summary">

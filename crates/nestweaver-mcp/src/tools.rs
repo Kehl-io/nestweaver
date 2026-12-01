@@ -20,10 +20,10 @@ use nestweaver_engine::{
     expand_query_with_aliases, filter_by_target, generate_agents_md_with_rules,
     generate_claude_md_with_rules, generate_cursor_rule_with_rules, generate_guide_with_tools,
     generate_skill_with_tools, generate_summaries, get_all_properties, get_last_indexed_at,
-    investigate, investigate_expand, investigate_hydrate, load_alias_sidecar, load_clusters,
-    load_extensions, memory_consolidate_limited, memory_lint, memory_related, orphan_documents,
-    parse_iso8601_to_epoch, populate_inline_bodies, render_text, topic_clusters,
-    truncate_to_budget_keeping_first,
+    investigate, investigate_expand, investigate_hydrate, load_alias_sidecar,
+    load_clusters_checked, load_extensions, memory_consolidate_limited, memory_lint,
+    memory_related, orphan_documents, parse_iso8601_to_epoch, populate_inline_bodies, render_text,
+    topic_clusters, truncate_to_budget_keeping_first,
 };
 use nestweaver_schema::SymbolKind;
 use nestweaver_schema::limits::{BRAIN_SEARCH_MAX_QUERY_CHARS, validate_brain_search_query_length};
@@ -455,6 +455,14 @@ fn repo_scope(tool: &str) -> RepoScope {
         // afterwards would delete a subtree and leave `children: []`, which is
         // precisely the "looks like a leaf" defect nw-390 exists to remove.
         "flow_trace" => RepoScope::EnforcedInArm,
+        // nw-502. Whole-graph communities describe partitions that cross into
+        // repos the caller cannot see, so the arm refuses an unscoped call.
+        // A `repos` scope is computed on the subgraph induced by VISIBLE repos
+        // only (`compute_clusters_scoped_visible`): an invisible repo resolves
+        // like an unindexed one and its symbols and edges never enter the
+        // computation, so no number in the answer can describe it. The scoped
+        // path never reads or writes the global clusters sidecar.
+        "clusters" => RepoScope::EnforcedInArm,
 
         // ── Redacted after dispatch ──────────────────────────────────────
         // Every row of these carries a uid, so one walk attributes them all.
@@ -504,11 +512,6 @@ fn repo_scope(tool: &str) -> RepoScope {
             "the response is corpus-wide aggregates (total_matches, files_matched, top_files) \
              with no node uid to attribute; a count filtered to nothing and a count of zero \
              are indistinguishable, and top_files leaks hidden repo paths outright",
-        ),
-        "clusters" => RepoScope::FailClosed(
-            "communities are computed over the WHOLE graph — modularity, cohesion, size and \
-             key_files describe cross-repo partitions, so redacting members would leave every \
-             surviving number describing a population the caller cannot see",
         ),
         "brain_guide" => RepoScope::FailClosed(
             "the guide is generated prose over the whole graph, including cross-repo edges \
@@ -1179,6 +1182,29 @@ pub fn canonicalize_tool_arguments(name: &str, mut args: Value) -> Value {
     args
 }
 
+/// nw-860: `uid` and `uid_digest` are two ways to name the same entry:
+/// exactly one is required. The schema's `anyOf` requires at least one of them;
+/// this post-schema check refuses both at once and a malformed digest
+/// (`pattern` would cost catalogue bytes). It runs only AFTER schema validation has
+/// passed, so a schema error (an empty `key`, a non-string `uid`) is reported
+/// first and names its path, as for every other tool.
+fn unset_extension_target_error(args: &Value) -> Option<String> {
+    match (args.get("uid"), args.get("uid_digest")) {
+        (Some(_), Some(_)) => {
+            Some("conflicting arguments: pass only one of 'uid' or 'uid_digest'".to_string())
+        }
+        (None, None) => Some("provide either 'uid' or 'uid_digest'".to_string()),
+        (None, Some(digest))
+            if !digest
+                .as_str()
+                .is_some_and(nestweaver_engine::extensions::is_uid_digest) =>
+        {
+            Some("'uid_digest' must be 64 lowercase hex characters".to_string())
+        }
+        _ => None,
+    }
+}
+
 fn conflicting_alias_error(name: &str, args: &Value) -> Option<String> {
     if !args.is_object() {
         return None;
@@ -1258,14 +1284,14 @@ fn quoted_property_list(names: &[String]) -> String {
 /// Render an `anyOf` failure whose branches are pure `required` groups as the
 /// either/or prose it actually means.
 ///
-/// nw-410. The eight either/or tools now declare
+/// nw-410. The nine either/or tools now declare
 /// `anyOf: [{required:["uid"]},{required:["title"]}]`, so `tools/list`,
 /// `brain_guide` and the validator read ONE source. Left unrendered, that
 /// costs the caller the message the hand-coded `missing_alias_requirement`
 /// used to produce: bare `anyOf` reports `/` and a keyword and names nothing.
 ///
 /// The phrasing is "provide either 'a' or 'b'" because that is the wording
-/// five of the eight HANDLERS already use for the same requirement
+/// five of the nine HANDLERS already use for the same requirement
 /// (`note_get`, `backlinks`, `cross_repo_contracts`, `affected_tests`,
 /// `query_extensions`). Those handler errors are now shadowed on the MCP route
 /// — validation runs first — so the message a caller sees must not change
@@ -1452,6 +1478,13 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), anyhow::E
             .map(|error| render_validation_error(name, &error))
             .collect()
     };
+    let errors = if errors.is_empty() && name == "unset_extension" {
+        unset_extension_target_error(args)
+            .map(|message| vec![truncate_utf8_bytes(&message, MAX_VALIDATION_ITEM_BYTES)])
+            .unwrap_or_default()
+    } else {
+        errors
+    };
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1464,7 +1497,12 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), anyhow::E
     }
 }
 
-pub fn tool_list(lite: bool) -> Value {
+/// The catalogue for one surface. `read_only` is the surface-level attestation
+/// that the serving daemon is a read-only snapshot replica (the HTTP/MCP
+/// `McpHttpState.read_only`); a direct read-only stdio host reaches the same
+/// filter through the thread-local. Both drop every `MUTATING_TOOLS` name, so
+/// `tools/list` never advertises a tool the call-time gate refuses.
+pub fn tool_list(lite: bool, read_only: bool) -> Value {
     let mut tools = all_tool_schemas();
     if lite {
         tools.retain(|t| LITE_TOOLS.contains(&t["name"].as_str().unwrap_or("")));
@@ -1478,7 +1516,7 @@ pub fn tool_list(lite: bool) -> Value {
                 .is_some_and(|n| names.iter().any(|a| a == n))
         });
     }
-    if is_direct_read_only() {
+    if read_only || is_direct_read_only() {
         tools.retain(|tool| {
             tool["name"]
                 .as_str()
@@ -1722,7 +1760,7 @@ fn compact_tool_description(name: &str) -> &'static str {
             "Attach a custom JSON property (uid, key, value) to any node, stored in a sidecar outside the graph; overwrites an existing value. Read back with query_extensions."
         }
         "unset_extension" => {
-            "Remove one custom property (uid, key) set by set_extension. Removing an absent key reports removed: false; the old value is not kept."
+            "Remove one custom property (uid or uid_digest, key). Absent key reports removed: false; old value not kept."
         }
         "query_extensions" => {
             "Read custom properties: all of one node's (uid), or every node whose key exactly equals value (key + value). Sidecar only, not core graph fields."
@@ -1800,8 +1838,10 @@ fn compact_tool_description(name: &str) -> &'static str {
     }
 }
 
-// Keep the common provenance disclosure short enough for one complete page.
-const COMPACT_PROVENANCE_DESCRIPTION: &str = " _meta.stale_repos=federation lag. See stale_check.";
+// The shared provenance disclosure on every wire description. The pointer to
+// stale_check lives once in SERVER_INSTRUCTIONS and in the full description
+// (STALE_REPOS_DESCRIPTION), not 43 times here.
+const COMPACT_PROVENANCE_DESCRIPTION: &str = " _meta.stale_repos=federation lag.";
 
 fn compact_wire_tool(mut tool: Value) -> Value {
     if let Some(schema) = tool.get_mut("inputSchema") {
@@ -1815,9 +1855,9 @@ fn compact_wire_tool(mut tool: Value) -> Value {
     tool
 }
 
-pub fn tool_list_page(lite: bool, cursor: Option<&str>) -> Result<Value, String> {
+pub fn tool_list_page(lite: bool, read_only: bool, cursor: Option<&str>) -> Result<Value, String> {
     use std::hash::{Hash, Hasher};
-    let catalogue = tool_list(lite);
+    let catalogue = tool_list(lite, read_only);
     let mut tools: Vec<_> = catalogue["tools"]
         .as_array()
         .expect("catalogue tools")
@@ -1869,7 +1909,6 @@ pub fn tool_list_page(lite: bool, cursor: Option<&str>) -> Result<Value, String>
                         ("brain_guide", "format") => "markdown/agent format",
                         ("blast_radius", "format") => "json or sarif",
                         ("query_extensions", "key") => "Property name filter",
-                        ("unset_extension", "key") => "Property to remove",
                         ("query_extensions", "value") => "Exact/member JSON match",
                         ("cross_repo_contracts", "symbol") => "name alias",
                         (_, argument) => match argument {
@@ -2079,8 +2118,8 @@ mod tool_schema_validation_tests {
 
     #[test]
     fn review_discovery_first_page_contains_complete_visible_catalogue() {
-        let full = tool_list(false);
-        let page = tool_list_page(false, None).unwrap();
+        let full = tool_list(false, false);
+        let page = tool_list_page(false, false, None).unwrap();
         let full_names: BTreeSet<_> = full["tools"]
             .as_array()
             .unwrap()
@@ -2103,7 +2142,7 @@ mod tool_schema_validation_tests {
 
     #[test]
     fn brain_search_query_schema_and_validation_bound_raw_unicode_input() {
-        let catalogue = tool_list_page(false, None).unwrap();
+        let catalogue = tool_list_page(false, false, None).unwrap();
         let search = catalogue["tools"]
             .as_array()
             .unwrap()
@@ -2259,7 +2298,7 @@ mod tool_schema_validation_tests {
             ),
             (
                 "unset_extension",
-                "Remove one custom property (uid, key) set by set_extension. Removing an absent key reports removed: false; the old value is not kept.",
+                "Remove one custom property (uid or uid_digest, key). Absent key reports removed: false; old value not kept.",
             ),
             (
                 "query_extensions",
@@ -2360,8 +2399,8 @@ mod tool_schema_validation_tests {
         ];
         set_direct_read_only(false);
         ALLOWED_TOOLS.with(|slot| *slot.borrow_mut() = None);
-        let full = tool_list(false);
-        let page = tool_list_page(false, None).unwrap();
+        let full = tool_list(false, false);
+        let page = tool_list_page(false, false, None).unwrap();
         let tools = page["tools"].as_array().unwrap();
         assert_eq!(expected.len(), 43);
         assert_eq!(all_tool_schemas().len(), expected.len());
@@ -2422,7 +2461,8 @@ mod tool_schema_validation_tests {
             }
         }
         // 235: count_patterns gained a documented `max_millis` budget.
-        assert_eq!(documented_arguments, 235);
+        // 236: unset_extension gained a documented `uid_digest` (nw-860).
+        assert_eq!(documented_arguments, 236);
         assert!(crate::output_budget::escaped_size(&page) <= crate::output_budget::CATALOGUE_BYTES);
         let envelope = json!({"jsonrpc":"2.0", "id":2, "result":page});
         assert!(crate::output_budget::escaped_size(&envelope) < 40_960);
@@ -2500,10 +2540,12 @@ mod tool_schema_validation_tests {
             }
         }
         let _reset = Reset;
-        for (lite, readonly, allowed) in [
-            (true, false, None),
-            (false, true, None),
+        for (lite, readonly, replica, allowed) in [
+            (true, false, false, None),
+            (false, true, false, None),
+            (false, false, true, None),
             (
+                false,
                 false,
                 false,
                 Some(vec!["brain_search".into(), "flow_trace".into()]),
@@ -2511,17 +2553,25 @@ mod tool_schema_validation_tests {
         ] {
             set_direct_read_only(readonly);
             ALLOWED_TOOLS.with(|slot| *slot.borrow_mut() = allowed);
-            let expected: Vec<_> = tool_list(lite)["tools"]
+            let expected: Vec<_> = tool_list(lite, replica)["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .cloned()
                 .map(compact_wire_tool)
                 .collect();
+            if replica {
+                // The parameter, not the thread-local, drives the replica row.
+                assert!(!is_direct_read_only());
+                assert!(expected.iter().all(|tool| {
+                    !crate::http::MUTATING_TOOLS.contains(&tool["name"].as_str().unwrap())
+                }));
+                assert!(expected.len() < tool_list(lite, false)["tools"].as_array().unwrap().len());
+            }
             let mut actual = Vec::new();
             let mut cursor = None;
             for _ in 0..100 {
-                let page = tool_list_page(lite, cursor.as_deref()).unwrap();
+                let page = tool_list_page(lite, replica, cursor.as_deref()).unwrap();
                 assert!(
                     crate::output_budget::escaped_size(&page)
                         <= crate::output_budget::CATALOGUE_BYTES
@@ -2542,11 +2592,11 @@ mod tool_schema_validation_tests {
             assert_eq!(actual, expected);
         }
         ALLOWED_TOOLS.with(|slot| *slot.borrow_mut() = None);
-        let page = tool_list_page(false, None).unwrap();
+        let page = tool_list_page(false, false, None).unwrap();
         assert!(page.get("nextCursor").is_none());
         let cursor = "nw-tools-v1:invalid-profile:1";
         set_direct_read_only(true);
-        assert!(tool_list_page(false, Some(cursor)).is_err());
+        assert!(tool_list_page(false, false, Some(cursor)).is_err());
     }
 
     fn assert_valid(name: &str, args: Value) {
@@ -2811,7 +2861,7 @@ mod tool_schema_validation_tests {
         assert!(error.starts_with("unknown tool: "));
     }
 
-    /// nw-410. All EIGHT either/or tools, not the three that were hand-coded,
+    /// nw-410. All NINE either/or tools, not the three that were hand-coded,
     /// and the requirement is asserted in the two places that used to
     /// disagree: the validation error AND `brain_guide`'s key-parameter cell.
     #[test]
@@ -2843,7 +2893,7 @@ mod tool_schema_validation_tests {
         }
     }
 
-    /// The eight tools whose requirement is an either/or, with the spellings
+    /// The nine tools whose requirement is an either/or, with the spellings
     /// each accepts. `query_extensions` needs `key` AND `value` together in
     /// its second mode, which is why the table holds three names for it.
     const EITHER_OR_TOOLS: &[(&str, &[&str])] = &[
@@ -2855,6 +2905,7 @@ mod tool_schema_validation_tests {
         ("cross_repo_contracts", &["uid", "name", "symbol"]),
         ("affected_tests", &["changed_files", "base_ref"]),
         ("query_extensions", &["uid", "key", "value"]),
+        ("unset_extension", &["uid", "uid_digest"]),
     ];
 
     /// COUNTERWEIGHT to `missing_alias_pairs_name_every_accepted_field`:
@@ -2862,7 +2913,7 @@ mod tool_schema_validation_tests {
     ///
     /// The failure this guards against is the obvious mis-encoding — writing
     /// the alternatives into `required` — which would turn every one of these
-    /// eight tools into a call that can no longer be made at all.
+    /// nine tools into a call that can no longer be made at all.
     #[test]
     fn either_or_requirements_are_satisfied_by_either_side_alone() {
         for (name, args) in [
@@ -2886,6 +2937,11 @@ mod tool_schema_validation_tests {
                 "query_extensions",
                 json!({ "key": "team", "value": "core" }),
             ),
+            ("unset_extension", json!({ "uid": "sym:x", "key": "k" })),
+            (
+                "unset_extension",
+                json!({ "uid_digest": "a".repeat(64), "key": "k" }),
+            ),
         ] {
             assert_valid(name, args);
         }
@@ -2893,6 +2949,63 @@ mod tool_schema_validation_tests {
         // ...and a branch that needs two keys is not satisfied by one of them.
         let error = assert_invalid("query_extensions", json!({ "key": "team" }));
         assert!(error.contains("value"), "{error}");
+    }
+
+    /// nw-860: `unset_extension` addresses an entry by `uid` OR by the
+    /// `uid_digest` `query_extensions` lists for a legacy oversized uid;
+    /// never both, never neither.
+    #[test]
+    fn unset_extension_schema_takes_exactly_one_of_uid_and_uid_digest() {
+        let digest = "a".repeat(64);
+        assert_valid("unset_extension", json!({ "uid": "sym:x", "key": "k" }));
+        assert_valid(
+            "unset_extension",
+            json!({ "uid_digest": digest, "key": "k" }),
+        );
+        assert_invalid(
+            "unset_extension",
+            json!({ "uid": "sym:x", "uid_digest": digest, "key": "k" }),
+        );
+        assert_invalid("unset_extension", json!({ "key": "k" }));
+        assert_invalid(
+            "unset_extension",
+            json!({ "uid_digest": "ABC", "key": "k" }),
+        );
+        assert_invalid("unset_extension", json!({ "uid": "sym:x" }));
+    }
+
+    /// nw-860 fix round 2: schema errors come first and name their path; the
+    /// exactly-one-of rule applies only to schema-valid arguments. An empty
+    /// `uid` follows the registry-wide empty-identifier rule (`uid` is in
+    /// `NONEMPTY_STRING_PARAMS`: a schema error at `/uid`). `uid_digest` is not
+    /// in that list; its fixed shape is checked after the schema, so an empty
+    /// digest is refused as a malformed digest.
+    #[test]
+    fn unset_extension_reports_schema_errors_before_the_either_or_rule() {
+        let digest = "a".repeat(64);
+        for (args, path) in [
+            (json!({ "uid": "x", "key": "" }), "/key"),
+            (json!({ "uid": "", "key": "k" }), "/uid"),
+        ] {
+            let error = assert_invalid("unset_extension", args.clone());
+            assert!(error.contains(path), "{args}: {error}");
+            assert!(!error.contains("provide either"), "{args}: {error}");
+        }
+        let error = assert_invalid("unset_extension", json!({ "uid_digest": "", "key": "k" }));
+        assert!(error.contains("64 lowercase hex"), "{error}");
+        let error = assert_invalid("unset_extension", json!({ "key": "k" }));
+        assert!(
+            error.contains("provide either 'uid' or 'uid_digest'"),
+            "{error}"
+        );
+        let error = assert_invalid(
+            "unset_extension",
+            json!({ "uid": "x", "uid_digest": digest, "key": "k" }),
+        );
+        assert!(
+            error.contains("pass only one of 'uid' or 'uid_digest'"),
+            "{error}"
+        );
     }
 
     /// nw-630: schema-level (not handler-level) coverage for the `symbol`
@@ -3317,7 +3430,7 @@ mod tool_schema_validation_tests {
             "openWorldHint",
         ];
 
-        let payload = tool_list(false);
+        let payload = tool_list(false, false);
         let tools = payload["tools"]
             .as_array()
             .expect("tool_list returns a tools array");
@@ -3376,7 +3489,7 @@ mod tool_schema_validation_tests {
     /// table rather than a second hand-list.
     #[test]
     fn mutating_tool_hints_come_from_the_canonical_classification() {
-        let payload = tool_list(false);
+        let payload = tool_list(false, false);
         let tools = payload["tools"].as_array().unwrap();
 
         for tool in tools {
@@ -3644,7 +3757,7 @@ mod tool_schema_validation_tests {
         set_lite_mode(false);
 
         set_direct_read_only(true);
-        let listed = tool_list(false);
+        let listed = tool_list(false, false);
         let names = listed["tools"]
             .as_array()
             .unwrap()
@@ -4247,7 +4360,7 @@ pub fn tool_doc_entries() -> Vec<(String, String, String, Vec<String>)> {
 
     let cat_map: std::collections::HashMap<&str, &str> = categories.iter().copied().collect();
 
-    let tools_json = tool_list(false);
+    let tools_json = tool_list(false, false);
     let tools = tools_json["tools"].as_array().unwrap();
 
     tools
@@ -4463,7 +4576,37 @@ pub fn admit_tool_arguments(
 
     let args = canonicalize_tool_arguments(name, args);
     validate_tool_arguments(name, &args)?;
+    // nw-502: `clusters` is enforced in its arm for a restricted caller, but
+    // the whole-graph form is refused HERE, ahead of the response cache and
+    // shared flights, so the typed refusal never depends on coalescing. The
+    // arm repeats the check as defence in depth.
+    if name == "clusters"
+        && let Some(refusal) = clusters_scope_refusal(&args, visible)
+    {
+        return Err(refusal.into());
+    }
     Ok(args)
+}
+
+/// nw-502: a repository-restricted caller may run `clusters` only over named
+/// repositories; a whole-graph partition cannot be computed over a restricted
+/// view. `None` means the call may proceed.
+fn clusters_scope_refusal(
+    args: &Value,
+    visible: Option<&nestweaver_engine::authz::VisibleRepos>,
+) -> Option<RepositoryScopeRefused> {
+    let restricted = matches!(
+        visible,
+        Some(nestweaver_engine::authz::VisibleRepos::Only(_))
+    );
+    let names_repos = args
+        .get("repos")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| !entries.is_empty());
+    (restricted && !names_repos).then(|| RepositoryScopeRefused {
+        tool: "clusters".to_string(),
+        reason: "whole-graph communities cannot be computed over a restricted view; pass repos",
+    })
 }
 
 /// Like [`dispatch`], but threads a cooperative cancellation flag into the
@@ -5043,7 +5186,7 @@ fn dispatch_tool_arm(
         "brain_guide" => tool_brain_guide(store, args),
         "flow_trace" => tool_flow_trace(store, args, cancel, visible),
         "detect_changes" => tool_detect_changes_scoped(store, args, visible),
-        "clusters" => tool_clusters(store, args),
+        "clusters" => tool_clusters(store, args, visible),
         "stale_check" => tool_stale_check(store, visible),
         "set_extension" => tool_set_extension(args),
         "unset_extension" => tool_unset_extension(args),
@@ -6134,12 +6277,7 @@ fn try_read_symbols_from_bare(
             remaining_budget = Some(budget.saturating_sub(used));
         }
 
-        merged.symbols.extend(partial.symbols);
-        merged.not_found.extend(partial.not_found);
-        merged.ambiguous.extend(partial.ambiguous);
-        merged.dropped.extend(partial.dropped);
-        merged.qualifier_ignored.extend(partial.qualifier_ignored);
-        merged.truncated = merged.truncated || partial.truncated;
+        merged.absorb(partial);
     }
     nestweaver_engine::read_symbols::attach_not_found_suggestions(store, &mut merged);
 
@@ -7428,12 +7566,46 @@ fn consolidate_apply_failed(value: &Value) -> bool {
 #[cfg(test)]
 mod output_budget_tests {
     use super::*;
+
+    /// The exact wire size of the complete `tools/list` catalogue. Any change
+    /// to a tool's wire text or schema changes it; update this number in the
+    /// same commit so the cost and the remaining headroom are visible in
+    /// review. `CATALOGUE_BYTES` stays the hard ceiling.
+    const CATALOGUE_WIRE_BYTES: usize = 39_315;
+
+    #[test]
+    fn catalogue_wire_size_is_recorded_exactly() {
+        let page = tool_list_page(false, false, None).unwrap();
+        let size = crate::output_budget::escaped_size(&page);
+        let mut per_tool: Vec<(usize, String)> = page["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                (
+                    crate::output_budget::escaped_size(tool),
+                    tool["name"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        per_tool.sort_unstable_by(|a, b| b.cmp(a));
+        per_tool.truncate(10);
+        assert_eq!(
+            size,
+            CATALOGUE_WIRE_BYTES,
+            "tools/list is {size} bytes (recorded {CATALOGUE_WIRE_BYTES}; ceiling {}; \
+             headroom {}). Update CATALOGUE_WIRE_BYTES in this commit. Largest tools: {per_tool:?}",
+            crate::output_budget::CATALOGUE_BYTES,
+            crate::output_budget::CATALOGUE_BYTES.saturating_sub(size),
+        );
+    }
+
     #[test]
     fn review2_discovery_retains_argument_guidance() {
-        let page = tool_list_page(false, None).unwrap();
+        let page = tool_list_page(false, false, None).unwrap();
         assert_eq!(
             page["tools"].as_array().unwrap().len(),
-            tool_list(false)["tools"].as_array().unwrap().len()
+            tool_list(false, false)["tools"].as_array().unwrap().len()
         );
         assert!(crate::output_budget::escaped_size(&page) <= crate::output_budget::CATALOGUE_BYTES);
         for (name, argument, needle) in [
@@ -7454,7 +7626,7 @@ mod output_budget_tests {
                     .contains(needle)
             );
         }
-        for original in tool_list(false)["tools"].as_array().unwrap() {
+        for original in tool_list(false, false)["tools"].as_array().unwrap() {
             let wire = page["tools"]
                 .as_array()
                 .unwrap()
@@ -11988,7 +12160,16 @@ pub fn brain_status_repo_inventory(
             let inventory = root
                 .and_then(|root| FilesystemReader::new(root).excluding(excludes).ok())
                 .map(|reader| reader.exclusion_inventory());
-            json!({ "url": repo.url, "sha": repo.indexed_sha, "exclusion_inventory": inventory })
+            // nw-661: `uid` and `display_name` (the resolver `stale_check`
+            // rows use) so a caller can tell which repo an entry names
+            // without joining on `url`, which is not unique across instances.
+            json!({
+                "uid": repo.uid,
+                "display_name": nestweaver_engine::repo_display_name(repo),
+                "url": repo.url,
+                "sha": repo.indexed_sha,
+                "exclusion_inventory": inventory,
+            })
         })
         .collect()
 }
@@ -14853,7 +15034,7 @@ fn build_flow_tree(
 fn tool_schema_detect_changes() -> Value {
     json!({
         "name": "detect_changes",
-        "description": "Assess file-level blast radius for a set of changed files. Maps files to symbols, traces transitive dependents, and returns a risk assessment with explicit trust status.\n\nGuidelines:\n- Use BEFORE committing or reviewing changes\n- Pass repo-relative file paths; returns affected symbols, flows, and risk level (low/medium/high, or unknown when a changed file maps to no indexed symbols — never read unknown as low)\n- `risk` and `gate_state` are the verdict `blast_radius` returns for the same files at its default depth (nw-544), so a gate built on either tool agrees; `affected_processes` is detail, not a risk input\n- `affected_symbols`/`affected_symbol_count` are the symbols DEFINED IN the changed files (also reported as `changed_symbol_count`, the name blast_radius uses for the same population); the transitive dependent count is `blast_radius`. blast_radius's own `affected_symbol_count` counts dependents, so the two tools' `affected_symbol_count` values are different populations\n- A process whose `affected_symbol_count` is 0 is listed because a member file's top-level code (its `path::<module>` owner, never a changed symbol) changed; it carries `top_level_code_changed: true`\n- A changed file that is only top-level code gets a `changed-file-top-level-only` warning; files that load it only for its side effects are not tracked, so the run is `status: partial` and `gate_state: degraded-unknown`\n- Gate on `gate_state`, not `status` (nw-467): a run that merely stopped at its configured depth is `status: partial` but `gate_state: ok` — bounded, not broken, and the normal state at the default depth. `degraded-unknown` means stale/errored/refused/cancelled and requires reindexing or manual review\n- For single-symbol impact use brain_impact; for git diff details use brain_diff\n\nLimitations:\n- Static call-graph analysis only — misses runtime/reflection-based dependencies\n- For cross-repo impact use cross_repo_contracts\n- `resolver_stale_repos`, when present, is repo UIDs with generation-mismatched edges that own or are linked to a changed file (a stale repo unrelated to the change is only named in a `resolver-generation-stale-unrelated` warning) — a different population from `stale_check`'s or `hub_nodes`'s own `stale_repos` (same key name, different tools, different meanings — nw-371)",
+        "description": "Assess file-level blast radius for a set of changed files. Maps files to symbols, traces transitive dependents, and returns a risk assessment with explicit trust status.\n\nGuidelines:\n- Use BEFORE committing or reviewing changes\n- Pass repo-relative file paths; returns affected symbols, flows, and risk level (low/medium/high, or unknown when a changed file maps to no indexed symbols — never read unknown as low)\n- `risk` and `gate_state` are the verdict `blast_radius` returns for the same files at its default depth (nw-544), so a gate built on either tool agrees; `affected_processes` is detail, not a risk input\n- `affected_symbols`/`affected_symbol_count` are the symbols DEFINED IN the changed files (also reported as `changed_symbol_count`, the name blast_radius uses for the same population); the transitive dependent count is `dependent_symbol_count`, equal to blast_radius's `affected_symbol_count` for the same files; it is null when no blast-radius verdict was produced (the read deadline failed the run, or a repository-restricted caller), and `dependent_symbol_count_relation` is `gte` when it is a floor (the verdict was not complete or the deadline expired). Do not read this tool's `affected_symbol_count` as that dependent count: the two tools' `affected_symbol_count` values are different populations. `blast_radius` here is changed symbols plus affected processes, kept for compatibility; it is not the dependent count\n- A process whose `affected_symbol_count` is 0 is listed because a member file's top-level code (its `path::<module>` owner, never a changed symbol) changed; it carries `top_level_code_changed: true`\n- A changed file that is only top-level code gets a `changed-file-top-level-only` warning; files that load it only for its side effects are not tracked, so the run is `status: partial` and `gate_state: degraded-unknown`\n- A process-traversal work-budget overrun is disclosed (`work_budget_exceeded`, a `change-impact-work-budget` warning, `status: partial`) but does not change `gate_state`, which stays the `blast_radius` verdict; the 60-second read deadline, an incomplete symbol scan, resolver staleness and unassessed files still force `degraded-unknown`\n- Gate on `gate_state`, not `status` (nw-467): a run that merely stopped at its configured depth is `status: partial` but `gate_state: ok` — bounded, not broken, and the normal state at the default depth. `degraded-unknown` means stale/errored/refused/cancelled and requires reindexing or manual review\n- For single-symbol impact use brain_impact; for git diff details use brain_diff\n\nLimitations:\n- Static call-graph analysis only — misses runtime/reflection-based dependencies\n- For cross-repo impact use cross_repo_contracts\n- `resolver_stale_repos`, when present, is repo UIDs with generation-mismatched edges that own or are linked to a changed file (a stale repo unrelated to the change is only named in a `resolver-generation-stale-unrelated` warning) — a different population from `stale_check`'s or `hub_nodes`'s own `stale_repos` (same key name, different tools, different meanings — nw-371)",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -15022,6 +15203,9 @@ fn tool_detect_changes_scoped(
             "affected_symbols": affected_symbols,
             "affected_symbol_count": total,
             "changed_symbol_count": total,
+            // Transitive dependents are not computed on the restricted route.
+            "dependent_symbol_count": Value::Null,
+            "dependent_symbol_count_relation": Value::Null,
             "affected_processes": [],
             "affected_process_count": 0,
             "process_analysis_unavailable": true,
@@ -15130,6 +15314,14 @@ fn tool_detect_changes_scoped(
         // `blast_radius`). The old key stays for compatibility; this one
         // names the population the same way both tools now can.
         "changed_symbol_count": impact.affected_symbols.len(),
+        // nw-698: transitive dependents of the changed symbols -- the
+        // population `blast_radius` reports as its `affected_symbol_count`.
+        "dependent_symbol_count": impact.dependent_symbol_count,
+        "dependent_symbol_count_relation": match impact.dependent_symbol_count {
+            None => Value::Null,
+            Some(_) if impact.dependent_symbol_count_lower_bound => json!("gte"),
+            Some(_) => json!("eq"),
+        },
         "affected_processes": affected_processes,
         "affected_process_count": impact.affected_processes.len(),
         "process_analysis_unavailable": false,
@@ -18518,7 +18710,19 @@ fn bind_cluster_page(
     Ok(())
 }
 
-fn tool_clusters(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error> {
+fn tool_clusters(
+    store: &GraphStore,
+    args: Value,
+    visible: Option<&nestweaver_engine::authz::VisibleRepos>,
+) -> Result<Value, anyhow::Error> {
+    // nw-502: a restricted caller gets the repo-scoped path or nothing.
+    // `admit_tool_arguments` already refused the whole-graph form; this is the
+    // defence in depth. Checked first so neither the unscoped computation nor
+    // the sidecar it writes and `cluster_id` resolves against is ever reached
+    // for that caller.
+    if let Some(refusal) = clusters_scope_refusal(&args, visible) {
+        return Err(refusal.into());
+    }
     let requested_limit = read_limit(&args, "limit", 50, 0, CLUSTERS_LIMIT_MAX)?;
     let limit = if requested_limit == 0 {
         50
@@ -18577,8 +18781,12 @@ fn tool_clusters(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
         )?;
         // No `.context()`: the outermost message is what a client renders,
         // and wrapping here hid an unresolved repo's class and candidates.
-        let mut scoped =
-            nestweaver_engine::compute_clusters_scoped(store, &selectors, resolution_arg)?;
+        let mut scoped = nestweaver_engine::cluster_dispatch::compute_clusters_scoped_visible(
+            store,
+            &selectors,
+            resolution_arg,
+            visible,
+        )?;
 
         require_cluster(requested_id, &scoped.communities)?;
         let (rows, total) = mcp_clusters_rows(
@@ -18638,7 +18846,10 @@ fn tool_clusters(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
     // MUTATING_TOOLS, so this runs under the daemon's read guard — but it
     // only writes derived cache data to a fixed sidecar path, never graph
     // state, and degrades to warn-only (e.g. on a read-only filesystem).
-    if let Ok(db_path) = current_db_path(store)
+    // nw-888: a snapshot replica writes no derived sidecar; the tool still
+    // answers. A plain read-only handle on a normal database still persists.
+    if !store.is_snapshot_replica()
+        && let Ok(db_path) = current_db_path(store)
         && let Err(e) =
             nestweaver_engine::save_clusters(&db_path, &output, store.graph_generation())
     {
@@ -18813,8 +19024,9 @@ fn tool_stale_check(
             .unwrap_or(false);
 
         // Local working tree → read HEAD from disk; otherwise ask the remote.
-        // nw-266: shared with the CLI route, which hand-rolled this and
-        // dropped the remote branch entirely. See `repo_head`.
+        // nw-266: the CLI direct route used to hand-roll this and dropped the
+        // remote branch entirely; it now calls this tool, so there is one row
+        // builder (nw-661). See `repo_head`.
         let current_head =
             nestweaver_engine::repo_head::current_head(local_missing, repo.local_root(), &repo.url);
 
@@ -18938,10 +19150,11 @@ fn tool_stale_check(
     }
 
     // nw-315: the two PRE-SUMMARISED lists, authored here rather than in the
-    // CLI. Both routes of `stale-check --json` derived them from `repos`
-    // themselves — Route A by post-processing the daemon's payload
-    // (`src/main.rs`), Route B by a complete second implementation of this
-    // whole loop — so an MCP caller was told "at least one repo needs
+    // CLI. Both routes of `stale-check --json` used to derive them from `repos`
+    // themselves — the daemon route by post-processing the payload, the direct
+    // route by a complete second implementation of this whole loop, which now
+    // calls this tool instead so there is one row builder (nw-661) — so an MCP
+    // caller was told "at least one repo needs
     // re-indexing" and had to linearly scan a 43-entry array to learn which.
     // `needs_reindex_repos` is the field 8.0.0 added as a documented breaking
     // change and it had never reached the MCP surface at all.
@@ -19015,21 +19228,26 @@ fn tool_schema_set_extension() -> Value {
 fn tool_schema_unset_extension() -> Value {
     json!({
         "name": "unset_extension",
-        "description": "Remove one custom property from one node, from the JSON sidecar alongside the database.\n\nGuidelines:\n- The counterpart of set_extension; removes exactly the one (uid, key) named\n- Removing an absent key is not an error — it reports removed:false\n- To see what is set, use query_extensions\n\nLimitations:\n- Removes a single key; it is not a bulk clear\n- Cannot be undone from here — the previous value is not retained",
+        "description": "Remove one custom property from one node, from the JSON sidecar alongside the database.\n\nGuidelines:\n- The counterpart of set_extension; removes exactly the one (uid, key) named\n- Removing an absent key is not an error — it reports removed:false\n- To see what is set, use query_extensions; legacy over-long UIDs it lists under oversized_entries are removed with uid_digest instead of uid\n- The response always carries removed/status; an over-long uid is acknowledged by uid_digest, not echoed\n\nLimitations:\n- Removes a single key; it is not a bulk clear\n- Cannot be undone from here — the previous value is not retained",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "uid": {
                     "type": "string",
-                    "description": "Node UID whose property should be removed."
+                    "description": "Node UID whose property should be removed. Give exactly one of uid and uid_digest."
+                },
+                "uid_digest": {
+                    "type": "string",
+                    "description": "Long-UID handle. From query_extensions oversized_entries."
                 },
                 "key": {
                     "type": "string",
                     "description": "Property name to remove (e.g. \"team_owner\")."
                 }
             },
-            "required": ["uid", "key"]
+            "required": ["key"],
+            "anyOf": [{"required": ["uid"]}, {"required": ["uid_digest"]}]
         }
     })
 }
@@ -19069,23 +19287,21 @@ fn tool_unset_extension(args: Value) -> Result<Value, anyhow::Error> {
     // and needs no cross-process gate. Mirrors `tool_set_extension`.
     #[cfg(not(feature = "daemon"))]
     {
-        let uid = args
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("'uid' must be a string"))?;
+        let target = nestweaver_engine::extensions::UnsetTarget::from_args(&args)
+            .map_err(|problem| anyhow!(problem))?;
         let key = args
             .get("key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("'key' must be a string"))?;
         nestweaver_engine::extensions::refuse_reserved_extension_key(key)
             .map_err(|problem| anyhow!(problem))?;
-        let removed = nestweaver_engine::remove_extension_key_durable(&db_path, uid, key)?;
-        Ok(json!({
-            "uid": uid,
-            "key": key,
-            "removed": removed,
-            "status": if removed { "removed" } else { "absent" },
-        }))
+        // Bounded response: an over-limit uid is acknowledged by digest, so a
+        // committed removal is never reported as an output-budget refusal.
+        Ok(nestweaver_engine::extensions::unset_extension_durable(
+            std::path::Path::new(&db_path),
+            &target,
+            key,
+        )?)
     }
 }
 
@@ -19451,7 +19667,7 @@ fn brain_diff_changed_symbols(
 fn tool_schema_project_context() -> Value {
     json!({
         "name": "project_context",
-        "description": "Retrieve strictly scoped project context ranked by PPR. Requested token budgets do not override MCP 20KB logical / 40KB escaped output bounds; inspect truncation and narrow the scope to continue. Each result reports in_project, source_project, and membership_basis; linked foreign content is excluded.\n\nGuidelines:\n- Use when you know the project name — for ad-hoc topics use brain_context with seeds instead\n- Returns a CONCISE orientation by default (~1000 tokens: kind/title/location per node); pass response_format:'detailed' for full metadata (uid + relevance, ~3000 tokens)\n- Narrow with repos, path_prefix, tags/exclude_tags, kinds, since, recency_weight — carry the same filter names over to brain_context when drilling in\n- For composite projects, include_components pulls in sub-project content\n\nLimitations:\n- Requires projects to be defined in the graph (via vault taxonomy or instance config)\n- If you don't know the project name, use brain_search to find it first\n- A `brain watcher batch` publication no longer fails this call closed: it SUCCEEDS and discloses the open window on the response with `publication_in_progress: true`, `marker_age_s`, `in_flight_note_paths` (max 20) and `in_flight_note_paths_truncated`. Read those before trusting the result — the answer came from a graph still being written to, and the named notes are mid-publication. KNOWN GAP: those keys reach every MCP route, but CLI `--json` verbs that reshape the response into a typed struct (e.g. `nestweaver hubs --json`) drop them silently\n- A full `index` publication still fails CLOSED with 'index publication TRANSIENT/WEDGED', and so does a WEDGED watcher marker. This refers to INDEX PUBLICATION, not a dirty git working tree: editing files in a repo does NOT cause it, and NestWeaver is fully usable while you work. TRANSIENT resolves on its own — retry. WEDGED means a prior indexer died mid-publication; ASK THE OPERATOR to run the `nestweaver repair` command named in the error — repair is a destructive publication recovery with no MCP tool, so it cannot be done from here — or check brain_status.index_publication.",
+        "description": "Retrieve strictly scoped project context ranked by PPR. Requested token budgets do not override MCP 20KB logical / 40KB escaped output bounds; inspect truncation and narrow the scope to continue. Each result reports in_project, source_project, and membership_basis; linked foreign content is excluded.\n\nGuidelines:\n- Use when you know the project name — for ad-hoc topics use brain_context with seeds instead\n- Returns a CONCISE orientation by default (~1000 tokens: kind/title/location per node); pass response_format:'detailed' for full metadata (uid + relevance, ~3000 tokens)\n- Narrow with repos, path_prefix, tags/exclude_tags, kinds, since, recency_weight — carry the same filter names over to brain_context when drilling in\n- For composite projects, include_components pulls in sub-project content\n- `truncated_by` names the cut that bound the answer: `token_budget` (raise `token_budget`) or `output_cap` (the transport's 20KB byte cap removed rows after the budget on a non-federated response; raising `token_budget` will not help, so narrow with repos, path_prefix or kinds). A byte cut on a federated, merged response is not reconciled and still reports `token_budget`. `more_available` counts every undelivered row; `tokens_used` is an estimate of roughly one token per four bytes, recomputed from the delivered payload only after a byte cut\n\nLimitations:\n- Requires projects to be defined in the graph (via vault taxonomy or instance config)\n- If you don't know the project name, use brain_search to find it first\n- A `brain watcher batch` publication no longer fails this call closed: it SUCCEEDS and discloses the open window on the response with `publication_in_progress: true`, `marker_age_s`, `in_flight_note_paths` (max 20) and `in_flight_note_paths_truncated`. Read those before trusting the result — the answer came from a graph still being written to, and the named notes are mid-publication. KNOWN GAP: those keys reach every MCP route, but CLI `--json` verbs that reshape the response into a typed struct (e.g. `nestweaver hubs --json`) drop them silently\n- A full `index` publication still fails CLOSED with 'index publication TRANSIENT/WEDGED', and so does a WEDGED watcher marker. This refers to INDEX PUBLICATION, not a dirty git working tree: editing files in a repo does NOT cause it, and NestWeaver is fully usable while you work. TRANSIENT resolves on its own — retry. WEDGED means a prior indexer died mid-publication; ASK THE OPERATOR to run the `nestweaver repair` command named in the error — repair is a destructive publication recovery with no MCP tool, so it cannot be done from here — or check brain_status.index_publication.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -20971,9 +21187,11 @@ fn tool_hub_nodes(
 
     // Attach cluster IDs if clustering sidecar exists.
     let db_path = current_db_path(store).unwrap_or_default();
-    let clustering_available = match load_clusters(&db_path) {
-        Ok(Some(clustering)) => {
+    let mut cluster_staleness = None;
+    let clustering_available = match load_clusters_checked(&db_path, store.graph_generation()) {
+        Ok(Some((clustering, staleness))) => {
             attach_cluster_ids(&mut hubs, &clustering);
+            cluster_staleness = staleness;
             true
         }
         _ => false,
@@ -21022,8 +21240,22 @@ fn tool_hub_nodes(
             "cluster_id is null because clustering has not been computed. Run 'nestweaver cluster' to populate.".to_string(),
         );
     }
+    attach_cluster_staleness(&mut resp, cluster_staleness);
     attach_ranking_staleness(&mut resp, store);
     Ok(resp)
+}
+
+/// nw-662: say so when the ids a ranking carries came from a clusters sidecar
+/// computed at a different graph generation. The ids are still the stored
+/// ones; the keys are ABSENT when the sidecar is fresh or missing, so a
+/// consumer reads presence as the signal.
+fn attach_cluster_staleness(
+    resp: &mut Value,
+    staleness: Option<nestweaver_engine::ClusterStaleness>,
+) {
+    let Some(stale) = staleness else { return };
+    resp["clusters_stale"] = json!(true);
+    resp["clusters_sidecar_generation"] = json!(stale.sidecar_generation);
 }
 
 // ── 20. bridge_nodes ──────────────────────────────────────────────────────
@@ -21131,8 +21363,12 @@ fn tool_bridge_nodes(
 
     // Attach community connection info if clustering sidecar exists.
     let db_path = current_db_path(store).unwrap_or_default();
-    if let Ok(Some(clustering)) = load_clusters(&db_path) {
+    let mut cluster_staleness = None;
+    if let Ok(Some((clustering, staleness))) =
+        load_clusters_checked(&db_path, store.graph_generation())
+    {
         attach_communities(&mut bridges, &clustering, store);
+        cluster_staleness = staleness;
     }
 
     let nodes_json: Vec<Value> = bridges
@@ -21171,6 +21407,7 @@ fn tool_bridge_nodes(
         "candidate_scope": if repo_scope.is_some() { "selected_repositories" } else { "whole_code_graph" },
         "bridges": nodes_json,
     });
+    attach_cluster_staleness(&mut resp, cluster_staleness);
     attach_ranking_staleness(&mut resp, store);
     Ok(resp)
 }
@@ -21254,14 +21491,30 @@ fn tool_schema_blast_radius() -> Value {
 /// computes and persists the same sidecar. Rewrite the remediation for the
 /// MCP delivery profile only, keeping the descriptor stable.
 fn mcp_cluster_remediation(notifications: &mut [nestweaver_engine::blast_radius::Notification]) {
-    for notification in notifications
-        .iter_mut()
-        .filter(|n| n.descriptor == "clusters-not-computed")
-    {
-        notification.message = "no cluster data for this graph — cluster-based risk is not \
-                                 included; call the `clusters` tool (no `repos` filter) to \
-                                 compute it, then re-run blast_radius"
-            .to_string();
+    for notification in notifications.iter_mut() {
+        match notification.descriptor.as_str() {
+            "clusters-not-computed" => {
+                notification.message = "no cluster data for this graph — cluster-based risk is \
+                                         not included; call the `clusters` tool (no `repos` \
+                                         filter) to compute it, then re-run blast_radius"
+                    .to_string();
+            }
+            "clusters-stale" => {
+                // Keep the generation figures the engine wrote; swap only the
+                // CLI remediation for the tool an MCP caller can call.
+                let detail = notification
+                    .message
+                    .split(" — ")
+                    .next()
+                    .unwrap_or("cluster data is stale")
+                    .to_string();
+                notification.message = format!(
+                    "{detail} — cluster-based risk may be out of date; call the `clusters` \
+                     tool (no `repos` filter) to refresh it, then re-run blast_radius"
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -21971,6 +22224,7 @@ fn tool_get_summary(store: &GraphStore, args: Value) -> Result<Value, anyhow::Er
     // what the generator dropped, so the next reader can say it.
     if !from_cache
         && !explicit_cluster_cap
+        && !store.is_snapshot_replica()
         && let Some(ref db) = db_path
     {
         merge_and_save_summaries(db, store.graph_generation(), level, &summaries, cap_dropped);
@@ -23728,6 +23982,59 @@ mod daemon_index_progress_tests {
         );
     }
 
+    /// nw-959: a vault whose only skip is a symlinked directory reports
+    /// `coverage_status` `complete` from the engine's own skip rows, with the
+    /// skipped row still listed. The terminal's coverage is computed the way
+    /// the daemon computes it (`vault_coverage_degraded` on the engine rows).
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn brain_add_source_payload_reports_complete_for_a_symlink_only_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("keep.md"), "# Keep\n").unwrap();
+        std::fs::write(root.join("real/inner.md"), "# Inner\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked-dir")).unwrap();
+        let db = dir.path().join("scratch.lbug");
+        let result = nestweaver_engine::index_markdown_directory_with_note_limits(
+            &root,
+            &db,
+            "default",
+            "v",
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(result.skipped.len(), 1, "{:?}", result.skipped);
+        let degraded = nestweaver_engine::index_md::vault_coverage_degraded(&result.skipped);
+        let terminal = IndexProgress {
+            phase: Phase::Done as i32,
+            coverage_status: if degraded {
+                nestweaver_proto::CoverageStatus::Degraded as i32
+            } else {
+                nestweaver_proto::CoverageStatus::Complete as i32
+            },
+            skipped_count: result.skipped.len() as u64,
+            skipped_files: result
+                .skipped
+                .iter()
+                .map(|file| nestweaver_proto::IndexSkipDetail {
+                    path: file.path.clone(),
+                    reason_code: "unsupported".to_string(),
+                    detail: file.reason.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let payload = vault_add_source_payload("/v", "done".to_string(), Some(&terminal));
+        assert_eq!(payload["coverage_status"], serde_json::json!("complete"));
+        assert_eq!(payload["skipped_count"], serde_json::json!(1));
+        assert_eq!(
+            payload["skipped_files"][0]["path"],
+            serde_json::json!("linked-dir")
+        );
+    }
+
     #[tokio::test]
     async fn repo_and_vault_accept_only_a_done_terminated_stream() {
         for source in [DaemonIndexSource::Repo, DaemonIndexSource::Vault] {
@@ -24828,6 +25135,178 @@ mod server_mode_tests {
         assert_eq!(
             content, "v1",
             "read_symbols must read source at indexed_sha (v1), not bare HEAD (v2)"
+        );
+    }
+
+    /// Restores the server-mode flag and db path a bare-read test sets.
+    struct ServerBareGuard(bool, Option<std::path::PathBuf>);
+
+    impl Drop for ServerBareGuard {
+        fn drop(&mut self) {
+            set_server_mode(self.0);
+            CURRENT_DB_PATH.with(|cell| *cell.borrow_mut() = self.1.take());
+        }
+    }
+
+    /// nw-938: a git repo named `name` holding `file` = `body`, bare-cloned
+    /// into `workspace` at the URL-hashed path the server reader resolves, and
+    /// indexed through the bare reader into `store`.
+    fn index_bare_fixture(
+        root: &std::path::Path,
+        workspace: &std::path::Path,
+        store: &GraphStore,
+        name: &str,
+        file: &str,
+        body: &str,
+    ) {
+        use std::process::Command;
+        let src = root.join(name);
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&src, &["init", "-q"]);
+        git(&src, &["config", "user.email", "fixture@example.invalid"]);
+        git(&src, &["config", "user.name", "fixture"]);
+        std::fs::write(src.join(file), body).unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "fixture"]);
+        let url = format!("file://{}", src.display());
+        std::fs::create_dir_all(workspace).unwrap();
+        let clone_dir = nestweaver_engine::pull::clone_dir_name_from_url(&url);
+        let bare = workspace.join(format!("{clone_dir}.git"));
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &src.display().to_string(),
+                &bare.display().to_string(),
+            ],
+        );
+        let reader = nestweaver_engine::content_reader::GitBareReader::from_head_with_limits(
+            &bare,
+            Default::default(),
+        )
+        .unwrap();
+        nestweaver_engine::index::index_with_reader(&reader, store, "fixture", &url, "local", None)
+            .unwrap();
+    }
+
+    fn bare_read_symbols(store: &GraphStore, targets: &[&str], budget: Option<u64>) -> Value {
+        let mut args = json!({ "targets": targets });
+        if let Some(budget) = budget {
+            args["token_budget"] = json!(budget);
+        }
+        let response = match dispatch(store, None, "read_symbols", args, None) {
+            Ok(value) => wrap_tool_result(value),
+            Err(error) => wrap_tool_failure("read_symbols", &error),
+        };
+        assert_eq!(response["isError"], false, "{response}");
+        response["structuredContent"].clone()
+    }
+
+    fn server_bare_setup(tmp: &tempfile::TempDir) -> (ServerBareGuard, std::path::PathBuf) {
+        let guard = ServerBareGuard(
+            is_server_mode(),
+            CURRENT_DB_PATH.with(|cell| cell.borrow().clone()),
+        );
+        set_server_mode(true);
+        let db_path = tmp.path().join("brain.lbug");
+        set_current_db_path(db_path.clone());
+        let workspace = nestweaver_engine::bare_clone::effective_clone_root(&db_path);
+        (guard, workspace)
+    }
+
+    const FIRST_FN: &str = "function greet(name) {\n  return hello(name);\n}\n";
+    const SECOND_FN: &str = "function hello(n) {\n  return n;\n}\n";
+
+    // nw-938: the server-mode bare merge copied every field but the first-
+    // symbol overrun, so a budget of 0 or 1 returned a body that blew the
+    // budget with no disclosure, unlike the filesystem path.
+    #[test]
+    fn bare_repo_read_symbols_discloses_first_symbol_overrun() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_guard, workspace) = server_bare_setup(&tmp);
+        let store = GraphStore::in_memory().unwrap();
+        index_bare_fixture(
+            tmp.path(),
+            &workspace,
+            &store,
+            "one",
+            "main.js",
+            &format!("{FIRST_FN}{SECOND_FN}"),
+        );
+
+        let omitted = bare_read_symbols(&store, &["greet", "hello"], None);
+        assert_eq!(omitted["symbols"].as_array().unwrap().len(), 2, "{omitted}");
+        assert!(omitted.get("budget_exceeded_by_first_symbol").is_none());
+
+        let zero = bare_read_symbols(&store, &["greet", "hello"], Some(0));
+        assert_eq!(zero["symbols"].as_array().unwrap().len(), 1, "{zero}");
+        assert_eq!(zero["symbols"][0]["body"], FIRST_FN.trim_end());
+        let overrun = &zero["budget_exceeded_by_first_symbol"];
+        assert_eq!(overrun["requested_tokens"], 0, "{zero}");
+        assert!(overrun["returned_tokens"].as_u64().unwrap() > 0);
+        assert!(overrun["note"].as_str().unwrap().contains("EXCEEDS"));
+
+        let one = bare_read_symbols(&store, &["greet", "hello"], Some(1));
+        assert_eq!(one["symbols"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(one["symbols"][0]["body_truncated"], true);
+        let overrun = &one["budget_exceeded_by_first_symbol"];
+        assert_eq!(overrun["requested_tokens"], 1, "{one}");
+        assert!(overrun["returned_tokens"].as_u64().unwrap() > 0);
+        assert!(overrun["note"].as_str().unwrap().contains("EXCEEDS"));
+
+        let fitting = bare_read_symbols(&store, &["greet", "hello"], Some(16_000));
+        assert!(fitting.get("budget_exceeded_by_first_symbol").is_none());
+    }
+
+    // nw-938: across two bare repos only the overall first returned symbol is
+    // exempt, so at most one overrun is reported and it describes that row.
+    #[test]
+    fn bare_repo_read_symbols_reports_one_overrun_across_repos() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_guard, workspace) = server_bare_setup(&tmp);
+        let store = GraphStore::in_memory().unwrap();
+        index_bare_fixture(tmp.path(), &workspace, &store, "one", "a.js", FIRST_FN);
+        index_bare_fixture(tmp.path(), &workspace, &store, "two", "b.js", SECOND_FN);
+
+        let targets = ["greet".to_string(), "hello".to_string()];
+        let (groups, unresolved) = group_targets_by_repo(&store, &targets);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(groups.len(), 2, "fixtures must be two repositories");
+        assert_ne!(groups[0].0, groups[1].0);
+
+        let zero = bare_read_symbols(&store, &["greet", "hello"], Some(0));
+        let symbols = zero["symbols"].as_array().unwrap();
+        assert_eq!(symbols.len(), 1, "{zero}");
+        assert_eq!(symbols[0]["body"], FIRST_FN.trim_end());
+        assert_eq!(zero["dropped"].as_array().unwrap().len(), 1, "{zero}");
+        let overrun = &zero["budget_exceeded_by_first_symbol"];
+        assert_eq!(overrun["requested_tokens"], 0, "{zero}");
+        let first_cost = symbols[0]["body"].as_str().unwrap().len() / 4 + 16;
+        assert_eq!(
+            overrun["returned_tokens"].as_u64().unwrap() as usize,
+            first_cost
+        );
+
+        let one = bare_read_symbols(&store, &["greet", "hello"], Some(1));
+        let symbols = one["symbols"].as_array().unwrap();
+        assert_eq!(symbols.len(), 1, "{one}");
+        assert_eq!(symbols[0]["body_truncated"], true, "{one}");
+        assert_eq!(one["dropped"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(
+            one["budget_exceeded_by_first_symbol"]["requested_tokens"], 1,
+            "{one}"
         );
     }
 
@@ -26896,10 +27375,11 @@ mod cache_dispatch_tests {
         );
     }
 
-    /// The `stale_check` half of nw-315: both CLI routes derived
-    /// `stale_repos` / `needs_reindex_repos` from `repos` themselves — Route A
-    /// by post-processing the daemon payload, Route B in a complete second
-    /// implementation of the whole loop — so the agent was told "at least one
+    /// The `stale_check` half of nw-315: both CLI routes used to derive
+    /// `stale_repos` / `needs_reindex_repos` from `repos` themselves — the
+    /// daemon route by post-processing the payload, the direct route in a
+    /// complete second implementation of the whole loop, which now calls this
+    /// tool so there is one row builder (nw-661) — so the agent was told "at least one
     /// repo needs re-indexing" and had to scan a 43-entry array to learn which.
     /// `needs_reindex_repos` is the field 8.0.0 added as a documented breaking
     /// change and it had never reached the MCP surface.
@@ -27191,6 +27671,67 @@ mod cache_dispatch_tests {
         assert_eq!(CACHE_HITS.with(|c| c.get()), 0);
     }
 
+    /// nw-888: on a snapshot replica a read tool whose only write is a
+    /// best-effort derived sidecar must still answer, but must not persist it.
+    /// A plain read-only handle on a normal database is not a replica and
+    /// persists the clusters and summary sidecars, as a writable handle does.
+    #[test]
+    fn replica_read_tools_answer_without_persisting_their_sidecars() {
+        let names = |dir: &std::path::Path| -> std::collections::BTreeSet<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        // (label, replica, plain read-only)
+        for (label, replica, plain_read_only) in [
+            ("replica", true, false),
+            ("plain read-only", false, true),
+            ("read-write", false, false),
+        ] {
+            reset_session();
+            let (dir, db_path) = index_on_disk();
+            set_current_db_path(db_path.clone());
+            let store = if replica {
+                GraphStore::open_read_only(&db_path)
+                    .unwrap()
+                    .into_snapshot_replica()
+            } else if plain_read_only {
+                GraphStore::open_read_only(&db_path).unwrap()
+            } else {
+                GraphStore::open(&db_path).unwrap()
+            };
+            assert_eq!(store.is_read_write(), !(replica || plain_read_only));
+            assert_eq!(store.is_snapshot_replica(), replica);
+            let before = names(dir.path());
+            for (tool, args) in [
+                ("clusters", json!({})),
+                ("get_summary", json!({ "level": "file" })),
+                ("get_summary", json!({ "level": "cluster" })),
+            ] {
+                let answer = dispatch(&store, None, tool, args, None)
+                    .unwrap_or_else(|error| panic!("{tool} must answer ({label}): {error}"));
+                assert!(answer.is_object(), "{tool}: {answer}");
+            }
+            let created: Vec<_> = names(dir.path()).difference(&before).cloned().collect();
+            if replica {
+                assert!(
+                    created.is_empty(),
+                    "a replica persisted sidecars: {created:?}"
+                );
+            } else {
+                assert!(
+                    created.iter().any(|name| name.contains("cluster")),
+                    "{label}: the clusters sidecar is persisted: {created:?}"
+                );
+                assert!(
+                    created.iter().any(|name| name.contains("summar")),
+                    "{label}: the summary sidecar is persisted: {created:?}"
+                );
+            }
+        }
+    }
+
     /// The missing-clusters remediation names the MCP tool on the MCP
     /// profile, not a CLI command an agent cannot run.
     #[test]
@@ -27207,6 +27748,25 @@ mod cache_dispatch_tests {
             notes[0].message
         );
         assert!(!notes[0].message.contains("nestweaver clusters"));
+    }
+
+    /// QA G2: the stale-sidecar remediation names the MCP tool too, and keeps
+    /// the generation figures.
+    #[test]
+    fn stale_cluster_remediation_names_the_mcp_tool() {
+        let mut notes = vec![nestweaver_engine::blast_radius::Notification {
+            level: nestweaver_engine::blast_radius::NotificationLevel::Note,
+            message: "cluster data is stale (sidecar generation 5, graph generation 6) \
+                      — cluster-based risk may be out of date; run `nestweaver clusters` \
+                      to refresh it"
+                .to_string(),
+            descriptor: "clusters-stale".to_string(),
+        }];
+        mcp_cluster_remediation(&mut notes);
+        let message = &notes[0].message;
+        assert!(message.contains("`clusters` tool"), "{message}");
+        assert!(!message.contains("nestweaver clusters"), "{message}");
+        assert!(message.contains("sidecar generation 5, graph generation 6"));
     }
 
     #[test]
@@ -29587,6 +30147,54 @@ mod cache_dispatch_tests {
         );
     }
 
+    /// nw-661: `brain status --json` repo entries identify the repo by `uid`
+    /// and a resolved `display_name` (the same resolver `stale_check` rows
+    /// use), additively: the existing `url` / `sha` / `exclusion_inventory`
+    /// keys stay exactly as they were.
+    #[test]
+    fn brain_status_repo_entries_carry_display_name() {
+        reset_session();
+        let (_dir, db_path) = index_on_disk();
+        set_current_db_path(db_path.clone());
+        let store = GraphStore::open(&db_path).unwrap();
+        // A second repo with a configured name, so both resolver branches
+        // are covered.
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:named".to_string(),
+                url: "https://example.test/named-repo".to_string(),
+                indexed_sha: "abc".to_string(),
+                staleness_commits_behind: 0,
+                instance_id: "test".to_string(),
+                name: Some("pretty-name".to_string()),
+                root_path: None,
+            })
+            .unwrap();
+
+        let status = brain_status_json(&store, None).unwrap();
+        let repos = store.list_repos(None).unwrap();
+        assert_eq!(repos.len(), 2, "{status}");
+        let rows = status["repos"].as_array().expect("repos array");
+        assert_eq!(rows.len(), 2, "{status}");
+        for repo in &repos {
+            let row = rows
+                .iter()
+                .find(|row| row["uid"] == json!(repo.uid))
+                .unwrap_or_else(|| panic!("no entry for {}: {status}", repo.uid));
+            assert_eq!(
+                row["display_name"],
+                json!(nestweaver_engine::repo_display_name(repo)),
+                "{status}"
+            );
+            // Existing keys unchanged.
+            assert_eq!(row["url"], json!(repo.url), "{status}");
+            assert_eq!(row["sha"], json!(repo.indexed_sha), "{status}");
+            assert!(row.get("exclusion_inventory").is_some(), "{status}");
+        }
+        let named = rows.iter().find(|row| row["uid"] == "repo:named").unwrap();
+        assert_eq!(named["display_name"], "pretty-name", "{status}");
+    }
+
     #[test]
     fn brain_status_reports_skipped_notes_from_sidecar() {
         reset_session();
@@ -30998,7 +31606,7 @@ mod tool_doc_tests {
     #[test]
     fn all_tools_have_doc_categories() {
         let entries = tool_doc_entries();
-        let tool_count = tool_list(false)["tools"].as_array().unwrap().len();
+        let tool_count = tool_list(false, false)["tools"].as_array().unwrap().len();
         assert_eq!(
             entries.len(),
             tool_count,
@@ -31036,6 +31644,132 @@ mod arg_alias_tests {
         assert_eq!(via_limit["top_n"], json!(5));
         let via_alias = tool_bridge_nodes(&store, json!({ "top_n": 7 }), None).unwrap();
         assert_eq!(via_alias["top_n"], json!(7));
+    }
+
+    /// nw-662: hub_nodes / bridge_nodes disclose a clusters sidecar from an
+    /// older graph generation (or a legacy one with no generation) with
+    /// `clusters_stale`, keep the stored ids, and omit the keys when fresh.
+    #[test]
+    fn hub_and_bridge_nodes_disclose_a_stale_clusters_sidecar() {
+        use nestweaver_engine::cluster_dispatch::{
+            ClusterMember, ClusteringOutput, CommunityInfo, save_clusters,
+        };
+        use nestweaver_schema::{EdgeType, ResolvedEdge, Symbol, SymbolKind, Visibility};
+
+        let store = GraphStore::in_memory().unwrap();
+        let mk = |uid: &str| Symbol {
+            uid: uid.to_string(),
+            name: uid.to_string(),
+            kind: SymbolKind::Function,
+            repo_uid: "repo:1".to_string(),
+            file_path: format!("src/{uid}.rs"),
+            start_line: 1,
+            end_line: 1,
+            signature: format!("fn {uid}()"),
+            summary: None,
+            content_hash: format!("h_{uid}"),
+            embedding: None,
+            pagerank_score: None,
+            is_entry_point: false,
+            entry_point_kind: None,
+            visibility: Visibility::Inferred,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        for uid in ["a", "b", "c"] {
+            store.insert_symbol(&mk(uid)).unwrap();
+        }
+        for (src, dst) in [("a", "b"), ("b", "c")] {
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: src.to_string(),
+                    target_uid: dst.to_string(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+        let output = ClusteringOutput {
+            resolution: 1.0,
+            modularity: 0.5,
+            communities: vec![CommunityInfo {
+                id: 77,
+                name: "pinned".to_string(),
+                cohesion: 0.8,
+                member_count: 3,
+                members: ["a", "b", "c"]
+                    .iter()
+                    .map(|uid| ClusterMember {
+                        uid: uid.to_string(),
+                        name: uid.to_string(),
+                        file_path: format!("src/{uid}.rs"),
+                        kind: "Function".to_string(),
+                    })
+                    .collect(),
+                key_files: vec![],
+            }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("graph.lbug");
+        set_current_db_path(db_path.clone());
+        let saved_generation = store.graph_generation();
+        save_clusters(&db_path, &output, saved_generation).unwrap();
+
+        let hubs = tool_hub_nodes(&store, json!({}), None).unwrap();
+        let bridges = tool_bridge_nodes(&store, json!({}), None).unwrap();
+        for resp in [&hubs, &bridges] {
+            assert!(resp.get("clusters_stale").is_none(), "fresh: {resp}");
+            assert!(resp.get("clusters_sidecar_generation").is_none());
+        }
+
+        store.bump_graph_generation();
+        let hubs = tool_hub_nodes(&store, json!({}), None).unwrap();
+        let bridges = tool_bridge_nodes(&store, json!({}), None).unwrap();
+        for resp in [&hubs, &bridges] {
+            assert_eq!(resp["clusters_stale"], json!(true), "{resp}");
+            assert_eq!(resp["clusters_sidecar_generation"], json!(saved_generation));
+        }
+        assert_eq!(hubs["clustering_available"], json!(true));
+        assert!(
+            hubs["hubs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["cluster_id"] == json!(77)),
+            "stale ids are still attached unchanged: {hubs}"
+        );
+
+        // Legacy sidecar (no generation marker) reads stale as well.
+        let legacy = serde_json::to_string(&output).unwrap();
+        std::fs::write(
+            nestweaver_engine::cluster_dispatch::sidecar_path(&db_path),
+            legacy,
+        )
+        .unwrap();
+        for resp in [
+            tool_hub_nodes(&store, json!({}), None).unwrap(),
+            tool_bridge_nodes(&store, json!({}), None).unwrap(),
+        ] {
+            assert_eq!(resp["clusters_stale"], json!(true), "{resp}");
+            assert_eq!(resp["clusters_sidecar_generation"], Value::Null);
+        }
+
+        // A missing sidecar makes no claim at all.
+        std::fs::remove_file(nestweaver_engine::cluster_dispatch::sidecar_path(&db_path)).unwrap();
+        for resp in [
+            tool_hub_nodes(&store, json!({}), None).unwrap(),
+            tool_bridge_nodes(&store, json!({}), None).unwrap(),
+        ] {
+            assert!(resp.get("clusters_stale").is_none(), "{resp}");
+            assert!(resp.get("clusters_sidecar_generation").is_none(), "{resp}");
+        }
+        assert_eq!(
+            tool_hub_nodes(&store, json!({}), None).unwrap()["clustering_available"],
+            json!(false)
+        );
     }
 
     /// nw-468. An unknown repo name must ERROR on both new surfaces, exactly as
@@ -31202,8 +31936,12 @@ mod arg_alias_tests {
                     .unwrap();
             }
         }
-        let listed =
-            tool_clusters(&store, json!({"repos":["repo-a"],"limit":0,"members":0})).unwrap();
+        let listed = tool_clusters(
+            &store,
+            json!({"repos":["repo-a"],"limit":0,"members":0}),
+            None,
+        )
+        .unwrap();
         let largest = listed["clusters"]
             .as_array()
             .unwrap()
@@ -31221,6 +31959,7 @@ mod arg_alias_tests {
         let first = tool_clusters(
             &store,
             json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20}),
+            None,
         )
         .unwrap();
         assert!(
@@ -31229,10 +31968,11 @@ mod arg_alias_tests {
                 .unwrap()
                 .contains("page_token")
         );
-        assert!(tool_clusters(&store, json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"]})).unwrap_err().to_string().contains("token changed or missing"));
+        assert!(tool_clusters(&store, json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"]}), None).unwrap_err().to_string().contains("token changed or missing"));
         let next = tool_clusters(
             &store,
             json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"],"page_token":first["page_token"]}),
+            None,
         )
         .unwrap();
         let a = &first["clusters"][0]["members"];
@@ -31249,8 +31989,12 @@ mod arg_alias_tests {
     #[test]
     fn tool_clusters_repo_scope_returns_only_the_scoped_repos_members() {
         let store = cluster_scope_store();
-        let payload = tool_clusters(&store, json!({ "repos": ["repo-a"], "resolution": 1.0 }))
-            .expect("scoped clusters call must succeed");
+        let payload = tool_clusters(
+            &store,
+            json!({ "repos": ["repo-a"], "resolution": 1.0 }),
+            None,
+        )
+        .expect("scoped clusters call must succeed");
 
         assert_eq!(payload["scope"]["id_space"], json!("repo_scoped"));
         assert_eq!(payload["scope"]["repos"], json!(["repo-a"]));
@@ -31272,7 +32016,7 @@ mod arg_alias_tests {
     #[test]
     fn tool_clusters_rejects_an_unknown_repo_name() {
         let store = cluster_scope_store();
-        let err = tool_clusters(&store, json!({ "repos": ["no-such-repo"] }))
+        let err = tool_clusters(&store, json!({ "repos": ["no-such-repo"] }), None)
             .expect_err("an unknown repo name must not resolve");
         assert!(
             format!("{err:#}").contains("no-such-repo"),
@@ -31291,8 +32035,8 @@ mod arg_alias_tests {
     #[test]
     fn tool_clusters_without_repos_is_unscoped_and_unchanged() {
         let store = cluster_scope_store();
-        let payload =
-            tool_clusters(&store, json!({ "resolution": 1.0 })).expect("unscoped clusters call");
+        let payload = tool_clusters(&store, json!({ "resolution": 1.0 }), None)
+            .expect("unscoped clusters call");
         assert!(
             payload.get("scope").is_none(),
             "an unscoped call must not carry a scope object: {payload}"
@@ -31310,8 +32054,8 @@ mod arg_alias_tests {
     #[test]
     fn tool_clusters_discloses_graph_generation_and_cached_for_cli_parity() {
         let store = cluster_scope_store();
-        let payload =
-            tool_clusters(&store, json!({ "resolution": 1.0 })).expect("unscoped clusters call");
+        let payload = tool_clusters(&store, json!({ "resolution": 1.0 }), None)
+            .expect("unscoped clusters call");
         assert_eq!(payload["graph_generation"], json!(store.graph_generation()));
         assert_eq!(payload["cached"], json!(false));
     }
@@ -31323,7 +32067,7 @@ mod arg_alias_tests {
     fn tool_clusters_offset_past_the_end_is_not_truncated() {
         let store = cluster_scope_store();
         let first =
-            tool_clusters(&store, json!({ "resolution": 1.0 })).expect("first clusters page");
+            tool_clusters(&store, json!({ "resolution": 1.0 }), None).expect("first clusters page");
         let past_end = tool_clusters(
             &store,
             json!({
@@ -31332,6 +32076,7 @@ mod arg_alias_tests {
                 "expected_generation": first["graph_generation"],
                 "page_token": first["page_token"],
             }),
+            None,
         )
         .expect("a page past the end");
         assert_eq!(past_end["returned"], 0, "{past_end}");
@@ -31381,6 +32126,68 @@ mod arg_alias_tests {
             result["changed_symbol_count"],
             result["affected_symbol_count"]
         );
+    }
+
+    /// nw-698: `dependent_symbol_count` is the transitive-dependent population
+    /// `blast_radius` reports as its `affected_symbol_count`, and it is a
+    /// different number from the changed-symbol count.
+    #[test]
+    fn detect_changes_dependent_count_equals_blast_radius_affected_count() {
+        let store = GraphStore::in_memory().unwrap();
+        let symbol = |uid: &str, name: &str, file: &str| nestweaver_schema::Symbol {
+            uid: uid.into(),
+            name: name.into(),
+            kind: nestweaver_schema::SymbolKind::Function,
+            repo_uid: "repo:r".into(),
+            file_path: file.into(),
+            start_line: 1,
+            end_line: 2,
+            signature: format!("fn {name}()"),
+            summary: None,
+            content_hash: format!("h-{uid}"),
+            embedding: None,
+            pagerank_score: None,
+            is_entry_point: false,
+            entry_point_kind: None,
+            visibility: nestweaver_schema::Visibility::Public,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        store
+            .insert_symbol(&symbol("sym:target", "target", "src/a.rs"))
+            .unwrap();
+        store
+            .insert_symbol(&symbol("sym:other", "other", "src/a.rs"))
+            .unwrap();
+        store
+            .insert_symbol(&symbol("sym:caller", "caller", "src/b.rs"))
+            .unwrap();
+        store
+            .insert_edge(&nestweaver_schema::ResolvedEdge {
+                source_uid: "sym:caller".into(),
+                target_uid: "sym:target".into(),
+                edge_type: nestweaver_schema::EdgeType::Calls,
+                confidence: 1.0,
+                link_type: None,
+                evidence: vec![],
+            })
+            .unwrap();
+        let detect = tool_detect_changes(&store, json!({ "changed_files": ["src/a.rs"] })).unwrap();
+        let blast = tool_blast_radius(&store, json!({ "changed_files": ["src/a.rs"] }), None, None)
+            .unwrap();
+        assert_eq!(detect["changed_symbol_count"], 2, "{detect}");
+        assert_eq!(
+            detect["changed_symbol_count"],
+            blast["changed_symbol_count"]
+        );
+        assert_eq!(detect["dependent_symbol_count"], 1, "{detect}");
+        assert_eq!(detect["dependent_symbol_count_relation"], "eq", "{detect}");
+        assert_eq!(
+            detect["dependent_symbol_count"], blast["affected_symbol_count"],
+            "detect: {detect}\nblast: {blast}"
+        );
+        assert_eq!(detect["gate_state"], blast["gate_state"]);
     }
 
     #[test]
@@ -32812,6 +33619,15 @@ mod blast_radius_visibility_tests {
         assert!(
             has_descriptor(&restricted),
             "the restricted route must carry the same descriptor: {restricted}"
+        );
+        // nw-698: dependents are not computed on the restricted route.
+        assert!(
+            restricted["dependent_symbol_count"].is_null(),
+            "{restricted}"
+        );
+        assert!(
+            restricted["dependent_symbol_count_relation"].is_null(),
+            "{restricted}"
         );
         assert_eq!(restricted["deadline_exceeded"], false);
         assert_eq!(restricted["work_budget_exceeded"], false);
@@ -34408,6 +35224,24 @@ mod schema_default_honesty_tests {
         );
     }
 
+    #[test]
+    fn project_context_description_documents_output_cap_truncation() {
+        let tool = all_tool_schemas()
+            .into_iter()
+            .find(|t| t["name"] == "project_context")
+            .expect("project_context must be registered");
+        let description = tool["description"].as_str().unwrap_or_default();
+        assert!(
+            description.contains("truncated_by") && description.contains("output_cap"),
+            "the description must name the `output_cap` truncated_by value: {description}"
+        );
+        assert!(
+            description.contains("non-federated")
+                && description.contains("one token per four bytes"),
+            "the description must scope `output_cap` and name the estimator: {description}"
+        );
+    }
+
     /// The specific regression: `project_context.token_budget` must not
     /// advertise a fixed default at all, because the value it applies depends
     /// on `response_format`. JSON Schema cannot express a conditional default,
@@ -35407,7 +36241,7 @@ mod repo_visibility_coverage_tests {
 
     #[test]
     fn the_visibility_table_covers_every_tool() {
-        let declared: std::collections::BTreeSet<String> = tool_list(false)["tools"]
+        let declared: std::collections::BTreeSet<String> = tool_list(false, false)["tools"]
             .as_array()
             .expect("tool list")
             .iter()
@@ -35440,6 +36274,18 @@ mod repo_visibility_coverage_tests {
                 ),
                 RepoScope::EnforcedInArm => {}
             }
+        }
+        // nw-502: `clusters` filters in its arm (a restricted caller must name
+        // visible `repos`); the global-partition readers still refuse.
+        assert!(
+            matches!(repo_scope("clusters"), RepoScope::EnforcedInArm),
+            "clusters must enforce visibility in its arm"
+        );
+        for name in ["hub_nodes", "bridge_nodes", "blast_radius"] {
+            assert!(
+                matches!(repo_scope(name), RepoScope::FailClosed(_)),
+                "{name} must stay fail-closed"
+            );
         }
         // Counterweight: the fallback really is fail-closed, so a tool added
         // tomorrow cannot inherit the old "leak" default.
@@ -35591,6 +36437,622 @@ mod repo_visibility_coverage_tests {
                 );
             }
         }
+    }
+
+    // ── nw-502: repo-scoped `clusters` for a repository-scoped caller ────
+
+    fn only(uids: &[&str]) -> VisibleRepos {
+        VisibleRepos::Only(uids.iter().map(|uid| uid.to_string()).collect())
+    }
+
+    /// Two visible repos (alpha, beta) joined by one edge, and — when
+    /// `with_hidden` — a hidden repo wired to alpha on both sides plus an
+    /// internal edge of its own. Fixture B (`with_hidden == false`) is the
+    /// SAME graph with the hidden repo never indexed, so any difference a
+    /// restricted caller can observe between the two is a leak.
+    fn populate_cluster_visibility(store: &GraphStore, with_hidden: bool) {
+        let mut repos = vec![
+            ("repo:alpha", "https://example.test/alpha", "alpha"),
+            ("repo:beta", "https://example.test/beta", "beta"),
+        ];
+        if with_hidden {
+            repos.push((
+                "repo:hidden",
+                "https://example.test/hidden-secret",
+                "hidden-secret",
+            ));
+        }
+        for (uid, url, name) in repos {
+            store
+                .insert_repo(&Repo {
+                    uid: uid.to_string(),
+                    url: url.to_string(),
+                    indexed_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    staleness_commits_behind: 0,
+                    instance_id: "inst".to_string(),
+                    name: Some(name.to_string()),
+                    root_path: None,
+                })
+                .unwrap();
+        }
+        let mut symbols = vec![
+            ("sym:alpha:0", "alphaZero", "repo:alpha", "src/alpha.py"),
+            ("sym:alpha:1", "alphaOne", "repo:alpha", "src/alpha.py"),
+            ("sym:alpha:2", "alphaTwo", "repo:alpha", "src/alpha_two.py"),
+            ("sym:beta:0", "betaZero", "repo:beta", "src/beta.py"),
+            ("sym:beta:1", "betaOne", "repo:beta", "src/beta.py"),
+        ];
+        let mut edges = vec![
+            ("sym:alpha:0", "sym:alpha:1"),
+            ("sym:alpha:1", "sym:alpha:2"),
+            ("sym:beta:0", "sym:beta:1"),
+            ("sym:alpha:0", "sym:beta:0"),
+        ];
+        if with_hidden {
+            symbols.extend([
+                (
+                    "sym:hidden:0",
+                    "hiddenSecretZero",
+                    "repo:hidden",
+                    "secret/hidden.py",
+                ),
+                (
+                    "sym:hidden:1",
+                    "hiddenSecretOne",
+                    "repo:hidden",
+                    "secret/hidden.py",
+                ),
+            ]);
+            edges.extend([
+                ("sym:hidden:0", "sym:alpha:0"),
+                ("sym:alpha:2", "sym:hidden:1"),
+                ("sym:hidden:0", "sym:hidden:1"),
+            ]);
+        }
+        for (line, (uid, name, repo_uid, file)) in symbols.into_iter().enumerate() {
+            store
+                .insert_symbol(&Symbol {
+                    uid: uid.to_string(),
+                    name: name.to_string(),
+                    kind: SymbolKind::Function,
+                    repo_uid: repo_uid.to_string(),
+                    file_path: file.to_string(),
+                    start_line: line as u32 + 1,
+                    end_line: line as u32 + 1,
+                    signature: format!("def {name}():"),
+                    summary: None,
+                    content_hash: format!("h_{uid}"),
+                    embedding: None,
+                    pagerank_score: Some(0.5),
+                    is_entry_point: false,
+                    entry_point_kind: None,
+                    visibility: Visibility::Inferred,
+                    type_info: None,
+                    framework_hint: None,
+                    canonical_id: None,
+                })
+                .unwrap();
+        }
+        for (source, target) in edges {
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: source.to_string(),
+                    target_uid: target.to_string(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+    }
+
+    fn cluster_visibility_store(with_hidden: bool) -> GraphStore {
+        let store = GraphStore::in_memory().expect("in_memory store");
+        populate_cluster_visibility(&store, with_hidden);
+        store
+    }
+
+    /// Two more hidden repositories whose only job is to be selector
+    /// co-candidates of visible ones: one carries the visible repo's display
+    /// name, the other's UID equals a visible repo's name. They own no
+    /// symbols, so the graph itself is unchanged. They share the
+    /// `example.test` URL prefix with the visible repos, so a substring
+    /// selector matches visible and hidden repositories alike.
+    fn add_selector_decoys(store: &GraphStore) {
+        for (uid, url, name) in [
+            (
+                "repo:hidden-mirror",
+                "https://example.test/hidden-secret-mirror",
+                "alpha",
+            ),
+            (
+                "alpha",
+                "https://example.test/hidden-secret-two",
+                "hidden-secret-two",
+            ),
+        ] {
+            store
+                .insert_repo(&Repo {
+                    uid: uid.to_string(),
+                    url: url.to_string(),
+                    indexed_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    staleness_commits_behind: 0,
+                    instance_id: "inst".to_string(),
+                    name: Some(name.to_string()),
+                    root_path: None,
+                })
+                .unwrap();
+        }
+    }
+
+    fn scoped_clusters(
+        store: &GraphStore,
+        args: Value,
+        visible: Option<&VisibleRepos>,
+    ) -> Result<Value, anyhow::Error> {
+        dispatch_cancellable(store, None, "clusters", args, None, None, visible)
+    }
+
+    /// The store-wide counters are not part of the noninterference claim
+    /// (nw-502 risks): `graph_generation` advances when ANY repo is indexed,
+    /// and `page_token` hashes it.
+    fn without_store_counters(mut value: Value) -> Value {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("graph_generation");
+            object.remove("page_token");
+        }
+        value
+    }
+
+    /// nw-502: a caller restricted to alpha and beta may cluster them, and gets
+    /// only their symbols back.
+    #[test]
+    fn a_repo_scoped_caller_can_cluster_the_repos_it_may_see() {
+        let store = cluster_visibility_store(true);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+        for (repos, prefixes) in [
+            (json!(["alpha"]), vec!["sym:alpha:"]),
+            (
+                json!(["repo:alpha", "beta"]),
+                vec!["sym:alpha:", "sym:beta:"],
+            ),
+        ] {
+            let value = scoped_clusters(
+                &store,
+                json!({ "repos": repos, "resolution": 1.0, "members": 0, "no_cache": true }),
+                Some(&visible),
+            )
+            .unwrap_or_else(|error| panic!("{repos}: a visible scope must answer: {error:#}"));
+            assert_eq!(value["scope"]["id_space"], json!("repo_scoped"), "{value}");
+            let clusters = value["clusters"].as_array().expect("clusters");
+            assert!(!clusters.is_empty(), "{value}");
+            for member in clusters
+                .iter()
+                .flat_map(|c| c["members"].as_array().expect("members"))
+            {
+                let uid = member["uid"].as_str().unwrap();
+                assert!(
+                    prefixes.iter().any(|prefix| uid.starts_with(prefix)),
+                    "{repos}: out-of-scope member {uid}: {value}"
+                );
+            }
+            assert_eq!(leaked(&value.to_string()), None, "{value}");
+        }
+        let both = scoped_clusters(
+            &store,
+            json!({ "repos": ["alpha", "beta"], "no_cache": true }),
+            Some(&visible),
+        )
+        .unwrap();
+        assert_eq!(
+            both["scope"]["repos"],
+            json!(["repo:alpha", "repo:beta"]),
+            "scope.repos lists the selected repos only: {both}"
+        );
+    }
+
+    /// nw-502: whole-graph communities stay refused for a restricted caller,
+    /// with the typed refusal, and a hidden repo cannot be named.
+    #[test]
+    fn a_repo_scoped_caller_must_name_repos_and_cannot_name_a_hidden_one() {
+        let with_hidden = cluster_visibility_store(true);
+        let without_hidden = cluster_visibility_store(false);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+
+        for args in [
+            json!({ "no_cache": true }),
+            json!({ "cluster_id": 0, "no_cache": true }),
+        ] {
+            let error = scoped_clusters(&with_hidden, args.clone(), Some(&visible))
+                .expect_err("an unscoped clusters call must refuse a restricted caller");
+            assert!(
+                error.downcast_ref::<RepositoryScopeRefused>().is_some(),
+                "{args}: {error:#}"
+            );
+            assert!(format!("{error:#}").contains("pass repos"), "{error:#}");
+        }
+        assert!(
+            scoped_clusters(
+                &with_hidden,
+                json!({ "repos": [], "no_cache": true }),
+                Some(&visible)
+            )
+            .is_err(),
+            "an empty scope is not an unscoped call"
+        );
+
+        // A hidden repo is indistinguishable from one that was never indexed:
+        // the same typed error, byte for byte, by UID, by name and by a
+        // substring of its name.
+        for selector in ["repo:hidden", "hidden-secret", "hidden"] {
+            let args = json!({ "repos": [selector], "no_cache": true });
+            let hidden = scoped_clusters(&with_hidden, args.clone(), Some(&visible))
+                .expect_err("a hidden repo must not resolve");
+            let absent = scoped_clusters(&without_hidden, args.clone(), Some(&visible))
+                .expect_err("an absent repo must not resolve");
+            assert!(
+                hidden.chain().any(|cause| cause
+                    .downcast_ref::<nestweaver_engine::node_scope::RepoFilterUnresolved>()
+                    .is_some()),
+                "{selector}: {hidden:#}"
+            );
+            assert_eq!(format!("{hidden:#}"), format!("{absent:#}"), "{selector}");
+            assert!(
+                !format!("{hidden:#}").contains("example.test/hidden"),
+                "{hidden:#}"
+            );
+        }
+    }
+
+    /// nw-502 noninterference: indexing a hidden repo wired into alpha must not
+    /// change one byte of what an alpha/beta caller sees, store-wide counters
+    /// aside.
+    #[test]
+    fn a_hidden_repo_cannot_change_a_scoped_callers_clusters() {
+        let with_hidden = cluster_visibility_store(true);
+        let without_hidden = cluster_visibility_store(false);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+        for args in [
+            json!({ "repos": ["alpha"], "no_cache": true }),
+            json!({ "repos": ["alpha"], "resolution": 2.0, "members": 0, "no_cache": true }),
+            json!({ "repos": ["alpha", "beta"], "resolution": 1.0, "no_cache": true }),
+            json!({ "repos": ["alpha"], "cluster_id": 0, "no_cache": true }),
+        ] {
+            let a = scoped_clusters(&with_hidden, args.clone(), Some(&visible))
+                .unwrap_or_else(|error| panic!("{args}: {error:#}"));
+            let b = scoped_clusters(&without_hidden, args.clone(), Some(&visible))
+                .unwrap_or_else(|error| panic!("{args}: {error:#}"));
+            assert_eq!(
+                without_store_counters(a.clone()),
+                without_store_counters(b),
+                "{args}: the hidden repo changed a restricted response"
+            );
+            assert_eq!(leaked(&a.to_string()), None, "{a}");
+        }
+    }
+
+    fn clusters_outcome(result: Result<Value, anyhow::Error>) -> Result<Value, String> {
+        result
+            .map(without_store_counters)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    /// nw-502 (judge item 4): a hidden repository that is a selector
+    /// co-candidate of a visible one (same display name, a UID equal to a
+    /// visible name, a shared URL prefix) must not change how a restricted
+    /// caller's selector resolves, what the continuation calls return, or what
+    /// an empty visible set sees.
+    #[test]
+    fn a_hidden_selector_decoy_cannot_change_a_scoped_callers_clusters() {
+        let with_decoys = cluster_visibility_store(true);
+        add_selector_decoys(&with_decoys);
+        let without_hidden = cluster_visibility_store(false);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+        let run = |store: &GraphStore, args: Value, visible: &VisibleRepos| {
+            clusters_outcome(scoped_clusters(store, args, Some(visible)))
+        };
+
+        for selector in [
+            "alpha",
+            "beta",
+            "example.test",
+            "example.test/alpha",
+            "repo:alpha",
+        ] {
+            let args = json!({ "repos": [selector], "no_cache": true });
+            let a = run(&with_decoys, args.clone(), &visible);
+            let b = run(&without_hidden, args.clone(), &visible);
+            assert_eq!(a, b, "{selector}: a hidden decoy changed the outcome");
+            assert_eq!(leaked(&format!("{a:?}")), None, "{selector}: {a:?}");
+        }
+        assert!(
+            run(
+                &with_decoys,
+                json!({ "repos": ["alpha"], "no_cache": true }),
+                &visible
+            )
+            .is_ok(),
+            "the visible `alpha` must still resolve for a restricted caller"
+        );
+        assert!(
+            run(
+                &with_decoys,
+                json!({ "repos": ["example.test"], "no_cache": true }),
+                &visible
+            )
+            .is_err(),
+            "alpha and beta both match the shared URL prefix"
+        );
+        // COUNTERWEIGHT: the decoys really are co-candidates. An unrestricted
+        // caller sees them, so the same selector does not resolve the same way.
+        let unrestricted = clusters_outcome(scoped_clusters(
+            &with_decoys,
+            json!({ "repos": ["alpha"], "no_cache": true }),
+            None,
+        ));
+        let restricted = run(
+            &with_decoys,
+            json!({ "repos": ["alpha"], "no_cache": true }),
+            &visible,
+        );
+        assert_ne!(
+            unrestricted, restricted,
+            "the decoys no longer compete for `alpha`, so this test is vacuous"
+        );
+
+        // Continuation calls: each fixture continues from its own first page.
+        let first = |store: &GraphStore| {
+            scoped_clusters(
+                store,
+                json!({ "repos": ["alpha", "beta"], "limit": 1, "no_cache": true }),
+                Some(&visible),
+            )
+            .expect("first page")
+        };
+        let (first_a, first_b) = (first(&with_decoys), first(&without_hidden));
+        let continuation = |store: &GraphStore, page: &Value, extra: Value| {
+            let mut args = json!({
+                "repos": ["alpha", "beta"],
+                "limit": 1,
+                "no_cache": true,
+                "expected_generation": page["graph_generation"],
+                "page_token": page["page_token"],
+            });
+            for (key, value) in extra.as_object().expect("object") {
+                args[key] = value.clone();
+            }
+            run(store, args, &visible)
+        };
+        for extra in [
+            json!({ "cluster_offset": 1 }),
+            json!({ "cluster_id": first_a["clusters"][0]["id"], "member_offset": 1 }),
+        ] {
+            let a = continuation(&with_decoys, &first_a, extra.clone());
+            let b = continuation(&without_hidden, &first_b, extra.clone());
+            assert_eq!(a, b, "{extra}: continuation differs");
+        }
+        assert!(
+            continuation(
+                &with_decoys,
+                &first_a,
+                json!({ "cluster_id": first_a["clusters"][0]["id"], "member_offset": 1 })
+            )
+            .is_ok(),
+            "the member continuation must answer, or the comparison above is vacuous"
+        );
+
+        // A caller with an empty visible set sees an empty store, in both.
+        let nothing = only(&[]);
+        let args = json!({ "repos": ["alpha"], "no_cache": true });
+        let a = run(&with_decoys, args.clone(), &nothing);
+        let b = run(&without_hidden, args, &nothing);
+        assert_eq!(a, b);
+        assert!(a.is_err(), "an empty visible set resolves nothing: {a:?}");
+        assert_eq!(leaked(&format!("{a:?}")), None, "{a:?}");
+    }
+
+    /// nw-502 (judge item 1): the unscoped refusal is an ADMISSION decision,
+    /// made before the response cache and shared flights, so it is always the
+    /// typed `RepositoryScopeRefused` and never depends on timing. `no_cache`
+    /// is deliberately not set anywhere here.
+    #[test]
+    fn admission_refuses_an_unscoped_clusters_call_for_a_restricted_caller() {
+        let visible = only(&["repo:alpha", "repo:beta"]);
+        for args in [
+            json!({}),
+            json!({ "cluster_id": 0 }),
+            json!({ "resolution": 1.0, "limit": 5 }),
+        ] {
+            let error = admit_tool_arguments("clusters", args.clone(), Some(&visible))
+                .expect_err("admission must refuse an unscoped clusters call");
+            assert!(
+                error.downcast_ref::<RepositoryScopeRefused>().is_some(),
+                "{args}: {error:#}"
+            );
+            assert!(format!("{error:#}").contains("pass repos"), "{error:#}");
+        }
+        // COUNTERWEIGHT: a scoped call, and any unrestricted caller, is admitted.
+        assert!(
+            admit_tool_arguments("clusters", json!({ "repos": ["alpha"] }), Some(&visible)).is_ok()
+        );
+        for unrestricted in [None, Some(VisibleRepos::All)] {
+            assert!(admit_tool_arguments("clusters", json!({}), unrestricted.as_ref()).is_ok());
+        }
+        // The refusal is specific to `clusters`.
+        assert!(admit_tool_arguments("stale_check", json!({}), Some(&visible)).is_ok());
+
+        // Through the whole dispatcher with the cache ENABLED: the typed
+        // refusal comes back and the cache layer is never consulted.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nw502-admission.lbug");
+        let store = GraphStore::open(&db_path).expect("on-disk store");
+        populate_cluster_visibility(&store, true);
+        let _guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
+        set_current_db_path(db_path);
+        CACHE_HITS.with(|c| c.set(0));
+        CACHE_MISSES.with(|c| c.set(0));
+        let error = scoped_clusters(&store, json!({}), Some(&visible))
+            .expect_err("the dispatcher must refuse too");
+        assert!(
+            error.downcast_ref::<RepositoryScopeRefused>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            CACHE_MISSES.with(|c| c.get()) + CACHE_HITS.with(|c| c.get()),
+            0,
+            "the refusal must precede the response cache"
+        );
+    }
+
+    /// nw-502 (judge item 3): with the response cache ENABLED, an unrestricted
+    /// answer is never served to a restricted caller and the reverse, in
+    /// either order. The unrestricted answer counts three excluded edges, the
+    /// restricted one counts one.
+    #[test]
+    fn the_response_cache_never_serves_one_clusters_view_to_the_other() {
+        let restricted_view = only(&["repo:alpha", "repo:beta"]);
+        let args = json!({ "repos": ["alpha"] });
+        for unrestricted_first in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join("nw502-cache.lbug");
+            let store = GraphStore::open(&db_path).expect("on-disk store");
+            populate_cluster_visibility(&store, true);
+            let _guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
+            set_current_db_path(db_path);
+            RESPONSE_CACHE.with(|m| m.borrow_mut().clear());
+            CACHE_HITS.with(|c| c.set(0));
+            CACHE_MISSES.with(|c| c.set(0));
+
+            let excluded = |value: &Value| value["scope"]["cross_repo_edges_excluded"].clone();
+            let reference = scoped_clusters(
+                &store,
+                json!({ "repos": ["alpha"], "no_cache": true }),
+                Some(&restricted_view),
+            )
+            .unwrap();
+            assert_eq!(excluded(&reference), json!(1));
+
+            let call = |visible: Option<&VisibleRepos>| {
+                scoped_clusters(&store, args.clone(), visible).unwrap()
+            };
+            // Two rounds per identity, so the second is a cache hit and the
+            // test cannot pass because the cache silently stayed off.
+            let order: [bool; 4] = if unrestricted_first {
+                [true, false, true, false]
+            } else {
+                [false, true, false, true]
+            };
+            for unrestricted in order {
+                if unrestricted {
+                    let value = call(None);
+                    assert_eq!(excluded(&value), json!(3), "first={unrestricted_first}");
+                } else {
+                    let value = call(Some(&restricted_view));
+                    assert_eq!(excluded(&value), json!(1), "first={unrestricted_first}");
+                    assert_eq!(value, reference, "first={unrestricted_first}");
+                    assert_eq!(leaked(&value.to_string()), None, "{value}");
+                }
+            }
+            assert_eq!(
+                CACHE_MISSES.with(|c| c.get()),
+                2,
+                "one miss per identity (first={unrestricted_first})"
+            );
+            assert_eq!(
+                CACHE_HITS.with(|c| c.get()),
+                2,
+                "one hit per identity (first={unrestricted_first})"
+            );
+        }
+    }
+
+    /// nw-502: the excluded-edge count keeps counting edges to a VISIBLE repo
+    /// outside the scope and stops counting edges to a hidden one.
+    #[test]
+    fn a_scoped_callers_excluded_edge_count_ignores_hidden_repos() {
+        let store = cluster_visibility_store(true);
+        let args = json!({ "repos": ["alpha"], "no_cache": true });
+        let restricted = scoped_clusters(
+            &store,
+            args.clone(),
+            Some(&only(&["repo:alpha", "repo:beta"])),
+        )
+        .unwrap();
+        assert_eq!(
+            restricted["scope"]["cross_repo_edges_excluded"],
+            json!(1),
+            "only alpha -> beta: {restricted}"
+        );
+        let alpha_only =
+            scoped_clusters(&store, args.clone(), Some(&only(&["repo:alpha"]))).unwrap();
+        assert_eq!(
+            alpha_only["scope"]["cross_repo_edges_excluded"],
+            json!(0),
+            "{alpha_only}"
+        );
+        // COUNTERWEIGHT: an unrestricted caller still counts all three.
+        for visible in [None, Some(VisibleRepos::All)] {
+            let unrestricted = scoped_clusters(&store, args.clone(), visible.as_ref()).unwrap();
+            assert_eq!(
+                unrestricted["scope"]["cross_repo_edges_excluded"],
+                json!(3),
+                "{unrestricted}"
+            );
+        }
+    }
+
+    /// nw-502: a restricted caller's clusters never touch the global sidecar.
+    /// A garbage sidecar stays byte-identical (never rewritten) and does not
+    /// break the scoped answer (never read); with none present, none appears.
+    #[test]
+    fn a_scoped_callers_clusters_never_read_or_write_the_global_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nw502.lbug");
+        let store = GraphStore::open(&db_path).expect("on-disk store");
+        populate_cluster_visibility(&store, true);
+        let _guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
+        set_current_db_path(db_path.clone());
+        let sidecar = nestweaver_engine::cluster_dispatch::sidecar_path(&db_path);
+        let visible = only(&["repo:alpha", "repo:beta"]);
+
+        let first = scoped_clusters(
+            &store,
+            json!({ "repos": ["alpha"], "no_cache": true }),
+            Some(&visible),
+        )
+        .unwrap();
+        assert_eq!(first["scope"]["id_space"], json!("repo_scoped"));
+        assert!(!sidecar.exists(), "a restricted call wrote {sidecar:?}");
+
+        std::fs::write(&sidecar, b"not a clusters sidecar").unwrap();
+        let id = first["clusters"][0]["id"].clone();
+        let paged = scoped_clusters(
+            &store,
+            json!({ "repos": ["alpha"], "cluster_id": id, "no_cache": true }),
+            Some(&visible),
+        )
+        .expect("a scoped cluster_id lookup must not read the global sidecar");
+        assert_eq!(paged["scope"]["id_space"], json!("repo_scoped"));
+        assert_eq!(paged["clusters"][0]["id"], id, "{paged}");
+        assert!(
+            scoped_clusters(
+                &store,
+                json!({ "cluster_id": id, "no_cache": true }),
+                Some(&visible)
+            )
+            .is_err(),
+            "an unscoped cluster_id lookup must refuse rather than read the sidecar"
+        );
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"not a clusters sidecar".to_vec()
+        );
+
+        // COUNTERWEIGHT: the unrestricted unscoped call still persists it.
+        std::fs::remove_file(&sidecar).unwrap();
+        scoped_clusters(&store, json!({ "no_cache": true }), None).unwrap();
+        assert!(sidecar.exists(), "the unscoped path must still write it");
     }
 
     /// A concise rendering drops the uid the redactor attributes rows by. It

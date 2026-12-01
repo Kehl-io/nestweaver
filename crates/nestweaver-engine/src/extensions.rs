@@ -2230,6 +2230,171 @@ pub fn remove_extension_key_durable(
     Ok(true)
 }
 
+/// Outcome of [`remove_extension_key_by_uid_digest_durable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UidDigestRemoval {
+    /// The one oversized entry the digest names had the key; it is removed and
+    /// the replacement is durably published.
+    Removed,
+    /// No oversized entry matches the digest, or the matching entry does not
+    /// carry the key. Nothing was written.
+    Absent,
+    /// More than one oversized uid hashes to the digest. Nothing was written.
+    Ambiguous,
+}
+
+/// Whether `digest` has the shape [`uid_digest`] produces: 64 lowercase hex
+/// characters.
+pub fn is_uid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The handle `query_extensions` lists for a legacy oversized uid: the
+/// lowercase BLAKE3 hex of its bytes.
+pub fn uid_digest(uid: &str) -> String {
+    crate::hash::blake3_hex(uid)
+}
+
+/// Remove ONE key from the single legacy oversized uid whose [`uid_digest`]
+/// equals `digest`.
+///
+/// Collision- and stale-safe by construction: the digest must equal the full
+/// 64-hex BLAKE3 of an entry whose uid is over [`MAX_EXTENSION_UID_BYTES`] (an
+/// ordinary uid is never addressable this way), a prefix never matches, a
+/// digest that names nothing deletes nothing, and more than one match refuses.
+pub fn remove_extension_key_by_uid_digest_durable(
+    db_path: &Path,
+    digest: &str,
+    key: &str,
+) -> Result<UidDigestRemoval, anyhow::Error> {
+    if !is_uid_digest(digest) {
+        return Ok(UidDigestRemoval::Absent);
+    }
+    let path = sidecar_path(db_path);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(UidDigestRemoval::Absent);
+        }
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "read extension sidecar {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let mut store: ExtensionStore = serde_json::from_str(&content)
+        .map_err(|error| anyhow::anyhow!("parse extension sidecar {}: {error}", path.display()))?;
+    let mut matches = store
+        .keys()
+        .filter(|uid| uid.len() > MAX_EXTENSION_UID_BYTES && uid_digest(uid) == digest);
+    let Some(uid) = matches.next().cloned() else {
+        return Ok(UidDigestRemoval::Absent);
+    };
+    if matches.next().is_some() {
+        return Ok(UidDigestRemoval::Ambiguous);
+    }
+    let Some(properties) = store.get_mut(&uid) else {
+        return Ok(UidDigestRemoval::Absent);
+    };
+    if properties.remove(key).is_none() {
+        return Ok(UidDigestRemoval::Absent);
+    }
+    if properties.is_empty() {
+        store.remove(&uid);
+    }
+    let json = serialize_extension_store(&store)?;
+    nestweaver_store::durable_sidecar::atomic_replace_file(&path, |file| file.write_all(&json))
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "durably remove extension key {key} for uid digest {digest} from {}: {error}",
+                path.display()
+            )
+        })?;
+    Ok(UidDigestRemoval::Removed)
+}
+
+/// How `unset_extension` addresses the entry to remove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnsetTarget {
+    /// An exact uid (any length: a legacy oversized uid stays removable).
+    Uid(String),
+    /// The [`uid_digest`] of a legacy oversized uid, as listed by
+    /// `query_extensions`.
+    UidDigest(String),
+}
+
+impl UnsetTarget {
+    /// Read the target from `unset_extension` arguments: exactly one of `uid`
+    /// and `uid_digest`. The error names the problem for a caller.
+    pub fn from_args(args: &serde_json::Value) -> Result<Self, String> {
+        let uid = args.get("uid");
+        let digest = args.get("uid_digest");
+        match (uid, digest) {
+            (Some(_), Some(_)) => {
+                Err("provide exactly one of 'uid' and 'uid_digest', not both".into())
+            }
+            (None, None) => Err("provide either 'uid' or 'uid_digest'".into()),
+            (Some(uid), None) => uid
+                .as_str()
+                .map(|uid| Self::Uid(uid.to_string()))
+                .ok_or_else(|| "'uid' must be a string".to_string()),
+            (None, Some(digest)) => {
+                let digest = digest
+                    .as_str()
+                    .ok_or_else(|| "'uid_digest' must be a string".to_string())?;
+                if is_uid_digest(digest) {
+                    Ok(Self::UidDigest(digest.to_string()))
+                } else {
+                    Err("'uid_digest' must be 64 lowercase hex characters".into())
+                }
+            }
+        }
+    }
+}
+
+/// Why [`unset_extension_durable`] did not produce a response.
+#[derive(Debug, thiserror::Error)]
+pub enum UnsetExtensionError {
+    /// More than one oversized uid matched the digest; nothing was deleted.
+    #[error("'uid_digest' matches more than one legacy entry; nothing was removed")]
+    Ambiguous,
+    /// The sidecar could not be read or durably rewritten.
+    #[error("{0:#}")]
+    Storage(anyhow::Error),
+}
+
+/// Perform `unset_extension` and build its bounded response: the one body
+/// shared by the daemon handler and the in-process MCP fallback, so the two
+/// routes cannot drift. The response carries `removed`/`status` and never
+/// echoes an over-limit uid.
+pub fn unset_extension_durable(
+    db_path: &Path,
+    target: &UnsetTarget,
+    key: &str,
+) -> Result<serde_json::Value, UnsetExtensionError> {
+    match target {
+        UnsetTarget::Uid(uid) => {
+            let removed = remove_extension_key_durable(db_path, uid, key)
+                .map_err(UnsetExtensionError::Storage)?;
+            Ok(unset_extension_response(uid, key, removed))
+        }
+        UnsetTarget::UidDigest(digest) => {
+            let removed = match remove_extension_key_by_uid_digest_durable(db_path, digest, key)
+                .map_err(UnsetExtensionError::Storage)?
+            {
+                UidDigestRemoval::Removed => true,
+                UidDigestRemoval::Absent => false,
+                UidDigestRemoval::Ambiguous => return Err(UnsetExtensionError::Ambiguous),
+            };
+            Ok(unset_extension_by_digest_response(digest, key, removed))
+        }
+    }
+}
+
 /// Longest extension property key, in bytes.
 pub const MAX_EXTENSION_KEY_BYTES: usize = 256;
 /// Largest extension property value, in serialized JSON bytes. The sidecar is
@@ -2514,6 +2679,53 @@ pub fn set_extension_response(
     response
 }
 
+/// The response body of a committed (or confirmed-absent) `unset_extension`.
+///
+/// Echoes `uid` and `key` only while they are within their length limits, so a
+/// removal that already happened can never be reported as a failure because
+/// its own echo overflowed the MCP output budget. An over-limit uid is
+/// acknowledged by `uid_bytes` + `uid_digest` (the same handle
+/// `query_extensions` lists) and `uid_echo_omitted`. `removed` and `status`
+/// always carry the commit outcome.
+pub fn unset_extension_response(uid: &str, key: &str, removed: bool) -> serde_json::Value {
+    let mut response = unset_extension_outcome(key, removed);
+    if uid.len() <= MAX_EXTENSION_UID_BYTES {
+        response["uid"] = serde_json::json!(uid);
+    } else {
+        response["uid_bytes"] = serde_json::json!(uid.len());
+        response["uid_digest"] = serde_json::json!(uid_digest(uid));
+        response["uid_echo_omitted"] = serde_json::json!(true);
+    }
+    response
+}
+
+/// The `unset_extension` response when the entry was addressed by `uid_digest`
+/// rather than by `uid`; the uid itself is never known to, or echoed by, the
+/// caller.
+pub fn unset_extension_by_digest_response(
+    digest: &str,
+    key: &str,
+    removed: bool,
+) -> serde_json::Value {
+    let mut response = unset_extension_outcome(key, removed);
+    response["uid_digest"] = serde_json::json!(digest);
+    response
+}
+
+fn unset_extension_outcome(key: &str, removed: bool) -> serde_json::Value {
+    let mut response = serde_json::json!({
+        "removed": removed,
+        "status": if removed { "removed" } else { "absent" },
+    });
+    if key.len() <= MAX_EXTENSION_KEY_BYTES {
+        response["key"] = serde_json::json!(key);
+    } else {
+        response["key_bytes"] = serde_json::json!(key.len());
+        response["key_echo_omitted"] = serde_json::json!(true);
+    }
+    response
+}
+
 /// Make an extension view safe to deliver: entries whose UID is over
 /// [`MAX_EXTENSION_UID_BYTES`] (written before that limit existed) are
 /// dropped and counted, and any value over [`MAX_EXTENSION_VALUE_BYTES`] is
@@ -2544,6 +2756,50 @@ pub fn bound_extension_properties(properties: &mut HashMap<String, serde_json::V
     }
 }
 
+/// Most oversized legacy entries `query_extensions` lists handles for.
+const MAX_OVERSIZED_HANDLES: usize = 20;
+/// Most keys listed per oversized entry handle.
+const MAX_OVERSIZED_HANDLE_KEYS: usize = 8;
+/// Longest key listed on an oversized entry handle, in bytes.
+const MAX_OVERSIZED_HANDLE_KEY_BYTES: usize = 64;
+/// Leading characters of an oversized uid shown on its handle.
+const OVERSIZED_UID_PREFIX_CHARS: usize = 64;
+
+/// Bounded, collision-safe handles for the entries
+/// [`bound_extension_entries`] is about to drop: `uid_digest` is what
+/// `unset_extension` accepts, `uid_prefix` only helps a human recognise the
+/// entry (two entries can share it; the digest is what tells them apart).
+fn oversized_entry_handles(
+    entries: &[(String, HashMap<String, serde_json::Value>)],
+    queried_key: &str,
+) -> Vec<serde_json::Value> {
+    entries
+        .iter()
+        .filter(|(uid, _)| uid.len() > MAX_EXTENSION_UID_BYTES)
+        .take(MAX_OVERSIZED_HANDLES)
+        .map(|(uid, properties)| {
+            let mut keys: Vec<&str> = properties
+                .keys()
+                .map(String::as_str)
+                .filter(|key| key.len() <= MAX_OVERSIZED_HANDLE_KEY_BYTES)
+                .collect();
+            keys.sort_unstable();
+            // The key the caller asked about always leads the list, so the
+            // handle visibly matches the query however many keys the entry has.
+            if let Some(position) = keys.iter().position(|key| *key == queried_key) {
+                keys[..=position].rotate_right(1);
+            }
+            keys.truncate(MAX_OVERSIZED_HANDLE_KEYS);
+            serde_json::json!({
+                "uid_digest": uid_digest(uid),
+                "uid_bytes": uid.len(),
+                "uid_prefix": uid.chars().take(OVERSIZED_UID_PREFIX_CHARS).collect::<String>(),
+                "keys": keys,
+            })
+        })
+        .collect()
+}
+
 /// The `query_extensions` answer over an already-loaded extension view, shared
 /// by the daemon and the in-process MCP route so the two cannot drift.
 ///
@@ -2565,6 +2821,7 @@ pub fn query_extensions_payload(
             return Ok(serde_json::json!({
                 "uid": format!("{}…", &uid[..end]),
                 "uid_bytes": uid.len(),
+                "uid_digest": uid_digest(uid),
                 "properties": {},
             }));
         }
@@ -2595,6 +2852,7 @@ pub fn query_extensions_payload(
             .collect();
     // Deterministic order: the store is a HashMap.
     entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let handles = oversized_entry_handles(&entries, key);
     let omitted = bound_extension_entries(&mut entries);
     let results: Vec<serde_json::Value> = entries
         .into_iter()
@@ -2608,11 +2866,17 @@ pub fn query_extensions_payload(
     });
     if omitted > 0 {
         payload["oversized_entries_omitted"] = serde_json::json!(omitted);
+        payload["oversized_entries"] = serde_json::json!(handles);
         payload["note"] = serde_json::json!(format!(
             "{omitted} matching entr{} with a UID over {MAX_EXTENSION_UID_BYTES} bytes \
              (written before that limit existed) cannot be delivered and were omitted; \
-             remove them with unset_extension",
-            if omitted == 1 { "y" } else { "ies" }
+             remove one with unset_extension using its uid_digest and a key{}",
+            if omitted == 1 { "y" } else { "ies" },
+            if omitted > handles.len() {
+                format!(" (only the first {} are listed)", handles.len())
+            } else {
+                String::new()
+            }
         ));
     }
     Ok(payload)
@@ -4197,5 +4461,259 @@ mod write_bound_tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].1["blob"]["value_omitted"], true);
         assert_eq!(entries[0].1["team"], "core");
+    }
+
+    #[test]
+    fn oversized_entries_expose_digest_handle() {
+        // Two legacy entries share their first 64 characters; the digest, not
+        // the prefix, tells them apart.
+        let shared = "P".repeat(64);
+        let first = format!("{shared}{}", "a".repeat(5_000));
+        let second = format!("{shared}{}", "b".repeat(5_000));
+        let mut store = ExtensionStore::new();
+        set_property(&mut store, &first, "team", serde_json::json!("core"));
+        set_property(&mut store, &first, "owner", serde_json::json!("x"));
+        set_property(&mut store, &second, "team", serde_json::json!("core"));
+        set_property(&mut store, "sym:ok", "team", serde_json::json!("core"));
+        let payload = query_extensions_payload(
+            &store,
+            &serde_json::json!({ "key": "team", "value": "core" }),
+        )
+        .unwrap();
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["oversized_entries_omitted"], 2);
+        let handles = payload["oversized_entries"].as_array().expect("handles");
+        assert_eq!(handles.len(), 2, "{payload}");
+        let digests: std::collections::HashSet<_> = handles
+            .iter()
+            .map(|handle| handle["uid_digest"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            digests.len(),
+            2,
+            "same-prefix entries need distinct digests"
+        );
+        assert!(digests.contains(&crate::hash::blake3_hex(&first)));
+        assert!(digests.contains(&crate::hash::blake3_hex(&second)));
+        for handle in handles {
+            assert_eq!(handle["uid_bytes"], 5_064);
+            assert_eq!(handle["uid_prefix"], shared);
+            assert!(
+                handle["keys"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == "team")
+            );
+        }
+        let note = payload["note"].as_str().unwrap();
+        assert!(
+            note.contains("unset_extension") && note.contains("uid_digest"),
+            "{note}"
+        );
+        assert!(
+            payload.to_string().len() < 4_096,
+            "handles must stay bounded"
+        );
+        assert!(!payload.to_string().contains(&"a".repeat(200)));
+    }
+
+    #[test]
+    fn oversized_handle_lists_the_queried_key_even_when_it_sorts_last() {
+        let uid = "L".repeat(MAX_EXTENSION_UID_BYTES + 10);
+        let mut store = ExtensionStore::new();
+        for index in 0..12 {
+            set_property(
+                &mut store,
+                &uid,
+                &format!("alpha{index:02}"),
+                serde_json::json!(index),
+            );
+        }
+        set_property(&mut store, &uid, "zeta", serde_json::json!("core"));
+        let payload = query_extensions_payload(
+            &store,
+            &serde_json::json!({ "key": "zeta", "value": "core" }),
+        )
+        .unwrap();
+        let handles = payload["oversized_entries"].as_array().expect("handles");
+        assert_eq!(handles.len(), 1, "{payload}");
+        let keys = handles[0]["keys"].as_array().unwrap();
+        assert_eq!(keys[0], "zeta", "{keys:?}");
+        assert!(keys.len() <= MAX_OVERSIZED_HANDLE_KEYS, "{keys:?}");
+    }
+
+    #[test]
+    fn oversized_handles_are_capped_and_prefix_is_char_boundary_safe() {
+        let mut store = ExtensionStore::new();
+        for index in 0..30 {
+            // Multi-byte characters: a byte-sliced prefix would panic.
+            let uid = format!("{}{index}", "é".repeat(MAX_EXTENSION_UID_BYTES));
+            set_property(&mut store, &uid, "team", serde_json::json!("core"));
+        }
+        let payload = query_extensions_payload(
+            &store,
+            &serde_json::json!({ "key": "team", "value": "core" }),
+        )
+        .unwrap();
+        assert_eq!(payload["oversized_entries_omitted"], 30);
+        let handles = payload["oversized_entries"].as_array().unwrap();
+        assert_eq!(handles.len(), 20);
+        assert_eq!(
+            handles[0]["uid_prefix"].as_str().unwrap().chars().count(),
+            64
+        );
+    }
+
+    #[test]
+    fn unset_response_bounds_oversized_uid() {
+        let huge = "U".repeat(100_000);
+        let response = unset_extension_response(&huge, "team", true);
+        assert!(response.get("uid").is_none(), "{response}");
+        assert_eq!(response["uid_bytes"], 100_000);
+        assert_eq!(response["uid_digest"], crate::hash::blake3_hex(&huge));
+        assert_eq!(response["uid_echo_omitted"], true);
+        assert_eq!(response["status"], "removed");
+        assert_eq!(response["removed"], true);
+        assert!(response.to_string().len() < 1_024);
+
+        let ordinary = unset_extension_response("sym:a", "team", false);
+        assert_eq!(ordinary["uid"], "sym:a");
+        assert_eq!(ordinary["key"], "team");
+        assert_eq!(ordinary["status"], "absent");
+        assert_eq!(ordinary["removed"], false);
+        assert!(ordinary.get("uid_echo_omitted").is_none());
+
+        let long_key = unset_extension_response("sym:a", &"k".repeat(10_000), true);
+        assert!(long_key.get("key").is_none());
+        assert_eq!(long_key["key_echo_omitted"], true);
+        assert_eq!(long_key["removed"], true);
+    }
+
+    #[test]
+    fn remove_by_digest_is_collision_and_stale_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("brain.lbug");
+        let shared = "P".repeat(64);
+        let first = format!("{shared}{}", "a".repeat(2_000));
+        let second = format!("{shared}{}", "b".repeat(2_000));
+        let mut store = ExtensionStore::new();
+        set_property(&mut store, &first, "team", serde_json::json!("one"));
+        set_property(&mut store, &second, "team", serde_json::json!("two"));
+        set_property(&mut store, "sym:ok", "team", serde_json::json!("keep"));
+        save_extensions(&db_path, &store).unwrap();
+        let unchanged = || load_extensions(&db_path);
+
+        // Forged, prefix-only, uppercase and non-oversized digests delete nothing.
+        for bogus in [
+            "0".repeat(64),
+            uid_digest(&first)[..32].to_string(),
+            uid_digest(&first).to_uppercase(),
+            uid_digest("sym:ok"),
+            "not-a-digest".to_string(),
+        ] {
+            assert_eq!(
+                remove_extension_key_by_uid_digest_durable(&db_path, &bogus, "team").unwrap(),
+                UidDigestRemoval::Absent,
+                "{bogus}"
+            );
+            assert_eq!(unchanged().len(), 3);
+        }
+        // A real digest with a key the entry does not carry deletes nothing.
+        assert_eq!(
+            remove_extension_key_by_uid_digest_durable(&db_path, &uid_digest(&first), "nope")
+                .unwrap(),
+            UidDigestRemoval::Absent
+        );
+        assert_eq!(unchanged().len(), 3);
+
+        assert_eq!(
+            remove_extension_key_by_uid_digest_durable(&db_path, &uid_digest(&first), "team")
+                .unwrap(),
+            UidDigestRemoval::Removed
+        );
+        let after = unchanged();
+        assert!(!after.contains_key(&first));
+        assert_eq!(
+            after[&second]["team"], "two",
+            "the same-prefix sibling survives"
+        );
+        assert_eq!(after["sym:ok"]["team"], "keep");
+
+        // Stale: the entry is already gone.
+        assert_eq!(
+            remove_extension_key_by_uid_digest_durable(&db_path, &uid_digest(&first), "team")
+                .unwrap(),
+            UidDigestRemoval::Absent
+        );
+        assert_eq!(unchanged().len(), 2);
+    }
+
+    #[test]
+    fn unset_extension_durable_removes_by_digest_and_reports_absent_when_nothing_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("brain.lbug");
+        let long = "Q".repeat(MAX_EXTENSION_UID_BYTES + 1);
+        let at_limit = "R".repeat(MAX_EXTENSION_UID_BYTES);
+        let mut store = ExtensionStore::new();
+        set_property(&mut store, &long, "team", serde_json::json!("one"));
+        set_property(&mut store, &at_limit, "team", serde_json::json!("two"));
+        save_extensions(&db_path, &store).unwrap();
+        let sidecar = sidecar_path(&db_path);
+
+        // A digest of a uid at or under the limit never matches: digest
+        // removal is for oversized entries only.
+        let before = std::fs::read(&sidecar).unwrap();
+        let target = UnsetTarget::from_args(
+            &serde_json::json!({ "uid_digest": uid_digest(&at_limit), "key": "team" }),
+        )
+        .unwrap();
+        let response = unset_extension_durable(&db_path, &target, "team").unwrap();
+        assert_eq!(response["status"], "absent", "{response}");
+        assert_eq!(response["removed"], false);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+
+        // A digest that matches nothing writes nothing.
+        let target = UnsetTarget::from_args(
+            &serde_json::json!({ "uid_digest": "0".repeat(64), "key": "team" }),
+        )
+        .unwrap();
+        let response = unset_extension_durable(&db_path, &target, "team").unwrap();
+        assert_eq!(response["status"], "absent", "{response}");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+
+        // The matching digest removes exactly that entry.
+        let target = UnsetTarget::from_args(
+            &serde_json::json!({ "uid_digest": uid_digest(&long), "key": "team" }),
+        )
+        .unwrap();
+        let response = unset_extension_durable(&db_path, &target, "team").unwrap();
+        assert_eq!(response["status"], "removed", "{response}");
+        assert_eq!(response["removed"], true);
+        let after = load_extensions(&db_path);
+        assert!(!after.contains_key(&long));
+        assert_eq!(after[&at_limit]["team"], "two");
+    }
+
+    #[test]
+    fn unset_target_requires_exactly_one_of_uid_and_digest() {
+        let digest = "a".repeat(64);
+        assert_eq!(
+            UnsetTarget::from_args(&serde_json::json!({"uid": "sym:a", "key": "k"})),
+            Ok(UnsetTarget::Uid("sym:a".into()))
+        );
+        assert_eq!(
+            UnsetTarget::from_args(&serde_json::json!({"uid_digest": digest, "key": "k"})),
+            Ok(UnsetTarget::UidDigest(digest.clone()))
+        );
+        for bad in [
+            serde_json::json!({"key": "k"}),
+            serde_json::json!({"uid": "sym:a", "uid_digest": digest, "key": "k"}),
+            serde_json::json!({"uid_digest": "short", "key": "k"}),
+            serde_json::json!({"uid_digest": "A".repeat(64), "key": "k"}),
+            serde_json::json!({"uid": 3, "key": "k"}),
+        ] {
+            assert!(UnsetTarget::from_args(&bad).is_err(), "{bad}");
+        }
     }
 }

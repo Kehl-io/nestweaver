@@ -25,6 +25,13 @@ export function isNoteSelection(
   return Boolean(uid?.startsWith("note:") || kind === "note" || kind === "Note");
 }
 
+export function isTagSelection(
+  uid?: string | null,
+  kind?: string | null,
+): boolean {
+  return Boolean(uid?.startsWith("tag:") || kind === "tag" || kind === "Tag");
+}
+
 export function isFileSelection(
   uid?: string | null,
   kind?: string | null,

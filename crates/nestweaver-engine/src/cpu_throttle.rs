@@ -585,6 +585,26 @@ pub(crate) mod test_seam {
         INSTALLED.with(Cell::get)
     }
 
+    /// Install, for this thread, a throttle with the 40% budget (72 s per
+    /// window) whose first measurement bills `cpu` and whose wall clock never
+    /// advances, so a wait lasts until the caller's `on_sleep` (called instead
+    /// of sleeping) ends it. Lets a test set a cancel flag exactly while a
+    /// parse or reserve wait is in progress. `cpu` above 72 s makes the parse
+    /// wait; above 52 s makes only the write-headroom reserve wait.
+    pub(crate) fn install_budget_throttle(
+        cpu: std::time::Duration,
+        on_sleep: impl Fn(std::time::Duration) + Send + Sync + 'static,
+    ) -> &'static CpuThrottle {
+        let throttle: &'static CpuThrottle = Box::leak(Box::new(CpuThrottle::with_clocks(
+            Some(std::time::Duration::from_secs(72)),
+            Box::new(|| std::time::Duration::ZERO),
+            Box::new(move || cpu),
+            Box::new(on_sleep),
+        )));
+        INSTALLED.with(|cell| cell.set(Some(throttle)));
+        throttle
+    }
+
     /// Checks made so far by `throttle`.
     pub(crate) fn checks(throttle: &CpuThrottle) -> usize {
         throttle.checks.load(Ordering::SeqCst)

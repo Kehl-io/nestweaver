@@ -518,6 +518,149 @@ fn publish_contention(
     );
 }
 
+/// nw-823: reconcile attempts admitted before the budget is spent.
+const RETRY_ATTEMPTS: u32 = 3;
+
+const TRANSIENT_PREFIX: &str = "generation moved; recovery is retrying";
+
+/// nw-823: consecutive reconcile attempts that each saw a different graph
+/// generation before the reassurance is replaced by a statement that the
+/// graph is being rewritten continuously.
+pub(super) const MOVING_ATTEMPTS_BEFORE_ESCALATION: u32 = 10;
+
+fn still_changing_message() -> String {
+    format!(
+        "generation still changing after {MOVING_ATTEMPTS_BEFORE_ESCALATION} recovery attempts; \
+         the graph is being rewritten continuously (an active index or watcher). Recovery keeps \
+         retrying; if this persists with no indexing in progress, re-index with \
+         `nestweaver index --repo <path> --force`"
+    )
+}
+
+/// nw-823: the message a user sees while recovery is retrying a generation
+/// that moved. The generation numbers stay; the `--force` re-index advice is
+/// replaced by the statement that recovery is retrying, but only for the
+/// stale-generation reason: any other reason has the advice stripped and
+/// makes no claim. Idempotent.
+pub(super) fn transient_recovery_message(
+    reason: &ManifestUnavailableReason,
+    message: &str,
+) -> String {
+    if message.starts_with(TRANSIENT_PREFIX) || message.starts_with(STILL_CHANGING_PREFIX) {
+        return message.to_string();
+    }
+    let stripped = manifest::without_force_index_advice(message);
+    if *reason == ManifestUnavailableReason::StaleGeneration {
+        format!("{TRANSIENT_PREFIX}: {stripped}")
+    } else {
+        stripped
+    }
+}
+
+const STILL_CHANGING_PREFIX: &str = "generation still changing after";
+
+/// nw-823: whether the generation of this attempt differs from the previous
+/// attempt's. The first sighting (`None`) counts as moved.
+pub(super) fn generation_moved(previous: Option<u64>, current: u64) -> bool {
+    previous != Some(current)
+}
+
+/// nw-823: what an attempt's generation says about the failure it follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GenerationTrend {
+    /// Same generation as the previous attempt: a stable condition, so the
+    /// remedy is shown.
+    Stable,
+    /// The generation moved: recovery is retrying and will likely succeed.
+    Moving,
+    /// The generation has moved on every one of the last
+    /// [`MOVING_ATTEMPTS_BEFORE_ESCALATION`] attempts.
+    StillChanging,
+}
+
+/// nw-823: the generation the previous attempt saw and how many attempts in
+/// a row saw a new one. Reset on success; kept across a cooldown re-arm.
+#[derive(Default)]
+pub(super) struct GenerationWatch {
+    last: Option<u64>,
+    consecutive_moved: u32,
+}
+impl GenerationWatch {
+    pub(super) fn observe(&mut self, current: u64) -> GenerationTrend {
+        let moved = generation_moved(self.last, current);
+        self.last = Some(current);
+        if !moved {
+            self.consecutive_moved = 0;
+            return GenerationTrend::Stable;
+        }
+        self.consecutive_moved = self.consecutive_moved.saturating_add(1);
+        if self.consecutive_moved >= MOVING_ATTEMPTS_BEFORE_ESCALATION {
+            GenerationTrend::StillChanging
+        } else {
+            GenerationTrend::Moving
+        }
+    }
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// nw-823: the transient form of a problem. Reason, generations and
+/// `retryable` are kept; only the message changes.
+pub(super) fn transient_recovery_problem(mut problem: ManifestUnavailable) -> ManifestUnavailable {
+    problem.message = transient_recovery_message(&problem.reason, &problem.message);
+    problem
+}
+
+/// nw-823: whether a published recovery status is still retrying something
+/// that can succeed. True only for a retryable error in `running` (an attempt
+/// is in flight, including the last one), or in `retry_scheduled` or
+/// `deferred` with attempts left, and only when the generation was not
+/// stable across attempts. `blocked`, an exhausted budget and a stable
+/// generation keep the real remedy.
+pub(super) fn recovery_is_actively_retrying(status: &manifest::ManifestRecoveryStatus) -> bool {
+    status.error.as_ref().is_some_and(|error| error.retryable)
+        && !status.generation_stable
+        && match status.state {
+            "running" => status.attempts <= RETRY_ATTEMPTS,
+            "retry_scheduled" | "deferred" => status.attempts < RETRY_ATTEMPTS,
+            _ => false,
+        }
+}
+
+/// nw-823: publish the state of a reconcile attempt. The remedy-free
+/// transient text is used only while the generation moved and the state is
+/// still retrying (`running`, `retry_scheduled`); `blocked` and a stable
+/// generation keep the problem as it is, with its remedy.
+pub(super) fn publish_attempt(
+    runtime: &manifest::ManifestRecoveryRuntime,
+    state: &'static str,
+    attempts: u32,
+    delay: Option<u64>,
+    problem: ManifestUnavailable,
+    trend: GenerationTrend,
+) {
+    let problem = if trend == GenerationTrend::Stable || state == "blocked" {
+        problem
+    } else if trend == GenerationTrend::StillChanging
+        && problem.reason == ManifestUnavailableReason::StaleGeneration
+    {
+        ManifestUnavailable {
+            message: still_changing_message(),
+            ..problem
+        }
+    } else {
+        transient_recovery_problem(problem)
+    };
+    runtime.publish_with(
+        state,
+        attempts,
+        delay,
+        Some(problem),
+        trend == GenerationTrend::Stable,
+    );
+}
+
 /// Three immediate attempts, then a cooldown that can recover from repaired
 /// storage even when the source and graph have not changed.
 #[derive(Default)]
@@ -534,7 +677,7 @@ impl RetryBudget {
             self.attempts = 0;
             self.resume_at = None;
         }
-        if self.attempts >= 3 {
+        if self.attempts >= RETRY_ATTEMPTS {
             self.resume_at = Some(now + Duration::from_secs(30));
             return false;
         }
@@ -560,6 +703,9 @@ pub(super) async fn run(state: Arc<DaemonState>) {
     // path runs (a re-index marks debt, which takes that path).
     let mut partial_backoff = PARTIAL_PROBE_BACKOFF_MIN;
     let mut retry = RetryBudget::default();
+    // nw-823: the graph generation the previous reconcile attempt saw. An
+    // attempt that sees the same generation again is a stable condition.
+    let mut generation_watch = GenerationWatch::default();
     let mut delay = 0;
     loop {
         if state.shutdown_started.load(Ordering::SeqCst) || *shutdown.borrow() {
@@ -583,6 +729,7 @@ pub(super) async fn run(state: Arc<DaemonState>) {
                 let failures = manifest::load_manifest_failures(&state.db_path);
                 if failures.is_empty() {
                     runtime.publish("ready", 0, None, None);
+                    generation_watch.reset();
                     retry = RetryBudget::default();
                     last_key.clear();
                     settled_key.clear();
@@ -711,7 +858,10 @@ pub(super) async fn run(state: Arc<DaemonState>) {
             delay = 30;
             continue;
         }
-        runtime.publish("running", retry.attempts, None, Some(problem));
+        // nw-823: this attempt follows a moved generation (or is the first
+        // sighting) when the generation differs from the previous attempt's.
+        let trend = generation_watch.observe(problem.expected_generation);
+        publish_attempt(&runtime, "running", retry.attempts, None, problem, trend);
         let guard = match ConnectionGuard::write(&state) {
             Ok(guard) => guard,
             Err(_) => break,
@@ -734,6 +884,7 @@ pub(super) async fn run(state: Arc<DaemonState>) {
                 } else {
                     runtime.publish("ready", retry.attempts, None, None);
                 }
+                generation_watch.reset();
                 retry = RetryBudget::default();
                 last_key.clear();
                 delay = 2;
@@ -752,19 +903,23 @@ pub(super) async fn run(state: Arc<DaemonState>) {
                     _ => unreachable!(),
                 };
                 delay = 1 << (retry.attempts - 1);
-                runtime.publish(
-                    if retry.attempts < 3 {
+                let retrying = retry.attempts < RETRY_ATTEMPTS;
+                let problem = ManifestUnavailable::new(
+                    ManifestUnavailableReason::PendingSourceChange,
+                    state.store.graph_generation(),
+                    message,
+                );
+                publish_attempt(
+                    &runtime,
+                    if retrying {
                         "retry_scheduled"
                     } else {
                         "blocked"
                     },
                     retry.attempts,
-                    (retry.attempts < 3).then_some(delay),
-                    Some(ManifestUnavailable::new(
-                        ManifestUnavailableReason::PendingSourceChange,
-                        state.store.graph_generation(),
-                        message,
-                    )),
+                    retrying.then_some(delay),
+                    problem,
+                    trend,
                 );
             }
         }
@@ -802,5 +957,172 @@ mod retry_tests {
         assert!(retry.admit(now + Duration::from_secs(31)));
         assert!(retry.admit(now + Duration::from_secs(33)));
         assert!(!retry.admit(now + Duration::from_secs(37)));
+    }
+
+    fn stale(generation: u64) -> ManifestUnavailable {
+        ManifestUnavailable::new(
+            ManifestUnavailableReason::StaleGeneration,
+            generation,
+            "repo_manifest stale artifact generation 7, expected 9; re-index with \
+             `nestweaver index --repo <path> --force`",
+        )
+    }
+
+    #[test]
+    fn transient_problem_keeps_numbers_reason_and_retryability() {
+        let original = stale(9);
+        let transient = transient_recovery_problem(original.clone());
+        assert_eq!(transient.reason, original.reason);
+        assert_eq!(transient.expected_generation, 9);
+        assert_eq!(transient.actual_generation, original.actual_generation);
+        assert!(transient.retryable);
+        assert!(
+            transient
+                .message
+                .contains("generation moved; recovery is retrying")
+        );
+        assert!(transient.message.contains("generation 7, expected 9"));
+        assert!(!transient.message.contains("--force"));
+        assert!(!transient.message.contains("re-index"));
+        // Idempotent.
+        assert_eq!(transient_recovery_problem(transient.clone()), transient);
+    }
+
+    #[test]
+    fn other_problems_are_unchanged_by_the_transient_form() {
+        let corrupt = ManifestUnavailable::new(
+            ManifestUnavailableReason::Corrupt,
+            3,
+            "invalid artifact envelope",
+        );
+        assert_eq!(transient_recovery_problem(corrupt.clone()), corrupt);
+    }
+
+    #[test]
+    fn a_retryable_problem_of_another_reason_is_stripped_without_the_claim() {
+        let pending = ManifestUnavailable::new(
+            ManifestUnavailableReason::PendingSourceChange,
+            4,
+            "refusing to replace an artifact; re-index with \
+             `nestweaver index --repo <path> --force`",
+        );
+        let transient = transient_recovery_problem(pending.clone());
+        assert_eq!(transient.message, "refusing to replace an artifact");
+        assert!(!transient.message.contains("generation moved"));
+        assert_eq!(transient.reason, pending.reason);
+    }
+
+    #[test]
+    fn a_generation_moved_on_first_sighting_and_on_change_only() {
+        assert!(generation_moved(None, 5));
+        assert!(!generation_moved(Some(5), 5));
+        assert!(generation_moved(Some(5), 6));
+        assert!(generation_moved(Some(6), 5));
+    }
+
+    #[test]
+    fn the_generation_watch_tracks_movement_and_resets_on_success() {
+        let mut watch = GenerationWatch::default();
+        assert_eq!(watch.observe(5), GenerationTrend::Moving);
+        assert_eq!(watch.observe(5), GenerationTrend::Stable);
+        assert_eq!(watch.observe(6), GenerationTrend::Moving);
+        // A cooldown re-arm touches nothing: the same generation afterwards
+        // is still a stable condition.
+        assert_eq!(watch.observe(6), GenerationTrend::Stable);
+        assert_eq!(watch.observe(6), GenerationTrend::Stable);
+        // After ready or a successful reconcile the next sighting is a first.
+        watch.reset();
+        assert_eq!(watch.observe(6), GenerationTrend::Moving);
+    }
+
+    #[test]
+    fn a_continuously_moving_generation_escalates_at_the_threshold() {
+        let mut watch = GenerationWatch::default();
+        for generation in 1..MOVING_ATTEMPTS_BEFORE_ESCALATION {
+            assert_eq!(
+                watch.observe(u64::from(generation)),
+                GenerationTrend::Moving,
+                "attempt {generation}"
+            );
+        }
+        let last = u64::from(MOVING_ATTEMPTS_BEFORE_ESCALATION);
+        assert_eq!(watch.observe(last), GenerationTrend::StillChanging);
+        assert_eq!(watch.observe(last + 1), GenerationTrend::StillChanging);
+        // An unchanged generation ends the streak; the count starts over.
+        assert_eq!(watch.observe(last + 1), GenerationTrend::Stable);
+        assert_eq!(watch.observe(last + 2), GenerationTrend::Moving);
+    }
+
+    #[test]
+    fn publish_attempt_escalates_only_a_stale_generation_that_keeps_moving() {
+        let runtime = manifest::ManifestRecoveryRuntime::default();
+        publish_attempt(
+            &runtime,
+            "running",
+            1,
+            None,
+            stale(9),
+            GenerationTrend::StillChanging,
+        );
+        let message = runtime.status().error.unwrap().message;
+        assert!(
+            message.starts_with(
+                "generation still changing after 10 recovery attempts; the graph is being \
+                 rewritten continuously (an active index or watcher). Recovery keeps retrying; \
+                 if this persists with no indexing in progress, re-index with \
+                 `nestweaver index --repo <path> --force`"
+            ),
+            "{message}"
+        );
+        assert!(!runtime.status().generation_stable);
+        // The threshold sits between 9 and 10 moved attempts.
+        publish_attempt(
+            &runtime,
+            "running",
+            1,
+            None,
+            stale(9),
+            GenerationTrend::Moving,
+        );
+        let message = runtime.status().error.unwrap().message;
+        assert!(message.starts_with(TRANSIENT_PREFIX), "{message}");
+        assert!(!message.contains("--force"), "{message}");
+        // Disclosure does not rewrite the escalated text.
+        assert_eq!(
+            transient_recovery_message(
+                &ManifestUnavailableReason::StaleGeneration,
+                &still_changing_message()
+            ),
+            still_changing_message()
+        );
+    }
+
+    #[test]
+    fn only_a_still_retrying_moving_status_counts_as_actively_retrying() {
+        let status = |state: &'static str, attempts, stable| {
+            let runtime = manifest::ManifestRecoveryRuntime::default();
+            runtime.publish_with(state, attempts, None, Some(stale(9)), stable);
+            runtime.status()
+        };
+        assert!(recovery_is_actively_retrying(&status("running", 1, false)));
+        assert!(recovery_is_actively_retrying(&status("running", 3, false)));
+        assert!(recovery_is_actively_retrying(&status(
+            "retry_scheduled",
+            2,
+            false
+        )));
+        assert!(!recovery_is_actively_retrying(&status(
+            "retry_scheduled",
+            3,
+            false
+        )));
+        assert!(!recovery_is_actively_retrying(&status(
+            "deferred", 3, false
+        )));
+        assert!(!recovery_is_actively_retrying(&status("blocked", 3, false)));
+        assert!(!recovery_is_actively_retrying(&status("running", 2, true)));
+        let runtime = manifest::ManifestRecoveryRuntime::default();
+        runtime.publish("running", 1, None, None);
+        assert!(!recovery_is_actively_retrying(&runtime.status()));
     }
 }

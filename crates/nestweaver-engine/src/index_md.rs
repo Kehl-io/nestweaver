@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::content_reader::ContentReader;
@@ -100,13 +101,58 @@ pub fn skip_excluded_by_request(reason_code: SkipReasonCode, reason: &str) -> bo
     matches!(reason_code, SkipReasonCode::Ignored) && reason == BRAINIGNORE_SKIP_REASON
 }
 
+/// nw-959: whether one skip row is a coverage loss. Only skips the vault's own
+/// policy chose are exempt; every other row stays a loss, so a new skip kind is
+/// DEGRADED until someone decides it is policy here.
+///
+/// Exempt (nothing the operator wanted indexed was lost; the rows are still
+/// listed and counted, as "Excluded by request" or "Not indexed by policy"):
+/// - `Ignored`: a `.brainignore` match, a directory pruned by the default
+///   skip-dir policy, or a configured exclude.
+/// - `Unsupported` rows that start with [`crate::index::SYMLINK_ROW_PREFIX`]
+///   (a symlink the walk does not follow).
+///
+/// Every other code and every other `Ignored` or `Unsupported` reason degrades
+/// coverage. That includes the "ignore file could not be applied" row
+/// ([`crate::index::IGNORE_FILE_ROW_PREFIX`]): its rule was dropped, so paths
+/// it meant to exclude may have been indexed (over-inclusion), which the
+/// operator must hear about. Also a git-tracked file dropped by `.gitignore`,
+/// and:
+/// `Oversized`, `Binary`, `ReadError` (including an unreadable directory),
+/// `ParseError`, `Cancelled`, `Other` (including pending watcher
+/// reconciliation). `markdown_derivation::is_coverage_gap` answers a different
+/// question (can a link be derived without this note) and deliberately does not
+/// treat `Oversized` and `Binary` as gaps; that is unchanged.
+pub fn skip_degrades_coverage(reason_code: SkipReasonCode, reason: &str) -> bool {
+    match reason_code {
+        SkipReasonCode::Ignored => {
+            !(reason == BRAINIGNORE_SKIP_REASON
+                || reason.starts_with(crate::index::VAULT_PRUNED_DIR_ROW_PREFIX)
+                || reason.starts_with(crate::index::CONFIGURED_DIR_EXCLUDE_ROW_PREFIX)
+                || reason.starts_with(crate::index::CONFIGURED_FILE_EXCLUDE_PATTERN_ROW_PREFIX)
+                || reason.starts_with(crate::index::CONFIGURED_FILE_EXCLUDE_ROW_PREFIX))
+        }
+        SkipReasonCode::Unsupported => !reason.starts_with(crate::index::SYMLINK_ROW_PREFIX),
+        _ => true,
+    }
+}
+
 /// Whether a vault run's coverage is degraded: some note was skipped for a
-/// reason OTHER than an exclusion the operator requested. `.brainignore`-only
-/// skips are complete coverage on every route (nw-196 review N2).
+/// reason that is a real loss (see [`skip_degrades_coverage`]). Skips the
+/// operator asked for or that policy chose (`.brainignore`, symlinks,
+/// default-pruned directories) are complete coverage on every route.
 pub fn vault_coverage_degraded(skipped: &[SkippedFile]) -> bool {
     skipped
         .iter()
-        .any(|row| !skip_excluded_by_request(row.reason_code, &row.reason))
+        .any(|row| skip_degrades_coverage(row.reason_code, &row.reason))
+}
+
+/// [`skip_degrades_coverage`] for a skip row as it crosses the daemon wire. An
+/// unknown code (a newer or older peer) degrades: coverage is never reported
+/// cleaner than the evidence supports.
+pub fn skip_wire_degrades_coverage(reason_code: &str, reason: &str) -> bool {
+    serde_json::from_value::<SkipReasonCode>(serde_json::Value::String(reason_code.to_string()))
+        .map_or(true, |code| skip_degrades_coverage(code, reason))
 }
 
 /// [`skip_excluded_by_request`] for a skip row as it crosses the daemon wire
@@ -149,20 +195,34 @@ pub fn format_markdown_refresh_summary(result: &MarkdownRefreshResult) -> String
         result.index.unresolved_link_targets,
     );
     if !result.index.skipped.is_empty() {
-        let excluded = result
-            .index
-            .skipped
+        let skipped = &result.index.skipped;
+        let excluded = skipped
             .iter()
             .filter(|file| skip_excluded_by_request(file.reason_code, &file.reason))
             .count();
-        let degraded = result.index.skipped.len() - excluded;
+        let degraded_rows: Vec<&SkippedFile> = skipped
+            .iter()
+            .filter(|file| skip_degrades_coverage(file.reason_code, &file.reason))
+            .collect();
+        let degraded = degraded_rows.len();
+        let by_policy = skipped.len() - degraded - excluded;
         if degraded > 0 {
-            summary.push_str(&format!(
-                " Coverage DEGRADED: {degraded} note file(s) skipped."
-            ));
+            // An unreadable directory is a directory row, not a note file.
+            let unit = if degraded_rows
+                .iter()
+                .any(|file| file.reason.starts_with("directory `"))
+            {
+                "path(s)"
+            } else {
+                "note file(s)"
+            };
+            summary.push_str(&format!(" Coverage DEGRADED: {degraded} {unit} skipped."));
         }
         if excluded > 0 {
             summary.push_str(&format!(" Excluded by request: {excluded} note file(s)."));
+        }
+        if by_policy > 0 {
+            summary.push_str(&format!(" Not indexed by policy: {by_policy} path(s)."));
         }
         for sf in &result.index.skipped {
             summary.push_str(&format!("\n  {} - {}", sf.path, sf.reason));
@@ -2149,6 +2209,44 @@ pub fn index_markdown_directory_with_store_and_write_gate<G, F>(
 where
     F: FnMut() -> Result<G, anyhow::Error>,
 {
+    index_markdown_directory_with_store_and_write_gate_cancellable(
+        store,
+        vault_root,
+        db_path,
+        instance_id,
+        vault_name,
+        extra_ignore_patterns,
+        note_limits,
+        None,
+        acquire_write_guard,
+    )
+}
+
+/// [`index_markdown_directory_with_store_and_write_gate`] that observes a
+/// cooperative cancellation flag (nw-977), the vault twin of the code path's
+/// pre-write cancellation.
+///
+/// Once `cancel` is set the run stops at the next pre-gate point (a parse
+/// throttle wait, a parsed note, the write-headroom reserve, or immediately
+/// before each attempt to take the write gate) and returns
+/// [`VaultIndexCancelled`] with the store untouched. The flag is never read
+/// again once `acquire_write_guard` has returned a guard: a publication that
+/// started runs to completion or rolls back exactly as without a flag.
+#[allow(clippy::too_many_arguments)]
+pub fn index_markdown_directory_with_store_and_write_gate_cancellable<G, F>(
+    store: &GraphStore,
+    vault_root: &Path,
+    db_path: &Path,
+    instance_id: &str,
+    vault_name: &str,
+    extra_ignore_patterns: &[String],
+    note_limits: crate::index_limits::NoteLimits,
+    cancel: Option<&AtomicBool>,
+    acquire_write_guard: F,
+) -> Result<MarkdownRefreshResult, anyhow::Error>
+where
+    F: FnMut() -> Result<G, anyhow::Error>,
+{
     let canonical = std::fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
     // nw-436: this reader's prune list is the VAULT one, not the code default
     // `FilesystemReader::with_limits` used to leave in place — see
@@ -2157,13 +2255,14 @@ where
     // repo's `.claude/` tooling config is meant to.
     let reader = filesystem_note_reader(&canonical, note_limits);
     let ignore_set = crate::brainignore::load_brain_ignore(&canonical, extra_ignore_patterns)?;
-    let result = index_into_store_with_write_gate(
+    let result = index_into_store_with_write_gate_cancellable(
         &reader,
         store,
         instance_id,
         vault_name,
         &ignore_set,
         None,
+        cancel,
         acquire_write_guard,
     )?;
 
@@ -2723,7 +2822,7 @@ pub(crate) fn refresh_watched_paths(
         }
         // Not followed, as the full walk does not follow it: a note that was
         // at this path is gone from the graph, and the link is disclosed.
-        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if crate::content_reader::path_is_unfollowed_symlink(path) {
             files.remove(&relative);
             symlinks.push(crate::content_reader::symlink_row(path, &relative));
             continue;
@@ -4082,6 +4181,18 @@ fn note_context_from_candidate(candidate: &ParsedCandidate) -> NoteContext {
             .iter()
             .map(|heading| heading.slug.clone())
             .collect(),
+        heading_levels: candidate
+            .parsed
+            .headings
+            .iter()
+            .map(|heading| heading.level)
+            .collect(),
+        heading_texts: candidate
+            .parsed
+            .headings
+            .iter()
+            .map(|heading| heading.text.clone())
+            .collect(),
         section_uids,
         wikilinks: candidate.parsed.wikilinks.clone(),
         tags: candidate.parsed.tags.clone(),
@@ -4101,7 +4212,10 @@ fn note_context_from_candidate(candidate: &ParsedCandidate) -> NoteContext {
     }
 }
 
-fn note_context_from_stored(note: &Note, headings: Vec<Heading>) -> NoteContext {
+fn note_context_from_stored(note: &Note, mut headings: Vec<Heading>) -> NoteContext {
+    // The store returns headings in scan order; the ancestor walk needs
+    // document order.
+    headings.sort_by(|a, b| (a.start_line, &a.uid).cmp(&(b.start_line, &b.uid)));
     let frontmatter = note
         .frontmatter
         .as_deref()
@@ -4141,6 +4255,11 @@ fn note_context_from_stored(note: &Note, headings: Vec<Heading>) -> NoteContext 
         heading_slugs: headings
             .iter()
             .map(|heading| heading.slug.clone())
+            .collect(),
+        heading_levels: headings.iter().map(|heading| heading.level).collect(),
+        heading_texts: headings
+            .iter()
+            .map(|heading| heading.text.clone())
             .collect(),
         section_uids: Vec::new(),
         wikilinks: Vec::new(),
@@ -4359,6 +4478,47 @@ fn index_into_store_with_write_gate<G, F>(
 where
     F: FnMut() -> Result<G, anyhow::Error>,
 {
+    index_into_store_with_write_gate_cancellable(
+        reader,
+        store,
+        instance_id,
+        vault_name,
+        ignore_set,
+        record_repo_sha,
+        None,
+        acquire_write_guard,
+    )
+}
+
+/// Marker error: a vault index observed its cancellation flag before it took
+/// the write gate (nw-977). Nothing was written, no gate, publication lease or
+/// reserve is held, and the search/code-link debt the caller recorded for the
+/// attempt is the caller's to settle.
+#[derive(Debug, thiserror::Error)]
+#[error("vault index cancelled before the write gate; nothing was written")]
+pub struct VaultIndexCancelled;
+
+fn ensure_not_cancelled(cancel: Option<&AtomicBool>) -> Result<(), anyhow::Error> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(VaultIndexCancelled.into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_into_store_with_write_gate_cancellable<G, F>(
+    reader: &dyn crate::content_reader::ContentReader,
+    store: &GraphStore,
+    instance_id: &str,
+    vault_name: &str,
+    ignore_set: &GlobSet,
+    record_repo_sha: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    acquire_write_guard: F,
+) -> Result<MarkdownRefreshResult, anyhow::Error>
+where
+    F: FnMut() -> Result<G, anyhow::Error>,
+{
     index_into_store_with_write_gate_attempt(
         reader,
         store,
@@ -4366,6 +4526,7 @@ where
         vault_name,
         ignore_set,
         record_repo_sha,
+        cancel,
         acquire_write_guard,
         0,
     )
@@ -4390,6 +4551,7 @@ fn rescan_after_concurrent_writer<G, F>(
     vault_name: &str,
     ignore_set: &GlobSet,
     record_repo_sha: Option<&str>,
+    cancel: Option<&AtomicBool>,
     acquire_write_guard: F,
     attempt: u32,
     snapshot_generation: u64,
@@ -4421,6 +4583,7 @@ where
         vault_name,
         ignore_set,
         record_repo_sha,
+        cancel,
         acquire_write_guard,
         next,
     )
@@ -4434,12 +4597,19 @@ fn index_into_store_with_write_gate_attempt<G, F>(
     vault_name: &str,
     ignore_set: &GlobSet,
     record_repo_sha: Option<&str>,
+    cancel: Option<&AtomicBool>,
     mut acquire_write_guard: F,
     attempt: u32,
 ) -> Result<MarkdownRefreshResult, anyhow::Error>
 where
     F: FnMut() -> Result<G, anyhow::Error>,
 {
+    // nw-977: cancellation is honoured only BEFORE the write gate is taken
+    // (here, in the parse waits, after the parse, around the write-headroom
+    // reserve, and immediately before each gate acquisition). Once
+    // `acquire_write_guard` has returned, `cancel` is never read again: a
+    // started publication runs to completion or rolls back as it always did.
+    ensure_not_cancelled(cancel)?;
     let started = Instant::now();
     let snapshot_generation = store.graph_generation();
     let snapshot_publication_revision = store.index_publication_revision();
@@ -4523,6 +4693,7 @@ where
     {
         scan_pb.finish_and_clear();
         let (_write_guard, publication_lease) = loop {
+            ensure_not_cancelled(cancel)?;
             let guard = acquire_write_guard()?;
             if let Some(lease) = store.try_acquire_index_publication_lease()? {
                 break (guard, lease);
@@ -4652,8 +4823,19 @@ where
     let cpu_throttle = crate::cpu_throttle::CpuThrottle::global();
 
     let parse_one = |scanned: &ScannedNote| -> NoteOutcome {
-        cpu_throttle.check();
+        // nw-977: a throttle wait ends as soon as the request is cancelled,
+        // and a cancelled request skips the read and parse of every note it
+        // has not reached; the run is refused after the parse barrier below.
+        cpu_throttle.check_with_cancel(cancel);
         let rel_path = scanned.rel_path.to_string_lossy().into_owned();
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            parse_pb.inc(1);
+            return NoteOutcome::Skipped(SkippedFile::new(
+                rel_path,
+                SkipReasonCode::Cancelled,
+                "index cancelled",
+            ));
+        }
 
         // Read via ContentReader.
         let source = match reader.read_file(&scanned.rel_path) {
@@ -4823,6 +5005,8 @@ where
             aliases: parsed.aliases.clone(),
             heading_uids,
             heading_slugs: parsed.headings.iter().map(|h| h.slug.clone()).collect(),
+            heading_levels: parsed.headings.iter().map(|h| h.level).collect(),
+            heading_texts: parsed.headings.iter().map(|h| h.text.clone()).collect(),
             section_uids,
             wikilinks: parsed.wikilinks.clone(),
             tags: parsed.tags.clone(),
@@ -4852,6 +5036,10 @@ where
         crate::parse_pool::install_parse_pool(|| scanned_notes.par_iter().map(parse_one).collect());
 
     parse_pb.finish_and_clear();
+    // nw-977: the flag only ever goes from unset to set, so a note skipped as
+    // cancelled above implies it is set here, and a partial parse can never
+    // reach the write.
+    ensure_not_cancelled(cancel)?;
 
     // ── Sequential merge of parallel results ────────────────────────────
     let mut all_notes: Vec<Note> = Vec::new();
@@ -4953,8 +5141,12 @@ where
     //
     // nw-812: the write region is not CPU-throttled, so leave it headroom in
     // the process-wide window first — before, never under, the gate.
+    ensure_not_cancelled(cancel)?;
     let _write_reservation =
-        crate::cpu_throttle::CpuThrottle::global().reserve_write_headroom(None);
+        crate::cpu_throttle::CpuThrottle::global().reserve_write_headroom(cancel);
+    // nw-977: last point at which a cancel is honoured. Nothing is held but
+    // the reserve claim, which `_write_reservation` releases on this return.
+    ensure_not_cancelled(cancel)?;
     let _write_guard = acquire_write_guard()?;
     let Some(publication_lease) = store.try_acquire_index_publication_lease()? else {
         // A watcher may own publication while needing this gate for its next
@@ -4971,6 +5163,7 @@ where
             vault_name,
             ignore_set,
             record_repo_sha,
+            cancel,
             acquire_write_guard,
             attempt,
             snapshot_generation,
@@ -4991,6 +5184,7 @@ where
             vault_name,
             ignore_set,
             record_repo_sha,
+            cancel,
             acquire_write_guard,
             attempt,
             snapshot_generation,
@@ -5345,6 +5539,10 @@ struct NoteContext {
     aliases: Vec<String>,
     heading_uids: Vec<String>,
     heading_slugs: Vec<String>,
+    /// Heading levels (1-6), parallel to `heading_uids` and `heading_slugs`.
+    heading_levels: Vec<u8>,
+    /// Heading text, parallel to `heading_uids`; anchors match by its slug.
+    heading_texts: Vec<String>,
     section_uids: Vec<String>,
     wikilinks: Vec<RawWikilink>,
     tags: Vec<RawTag>,
@@ -5393,6 +5591,10 @@ pub fn resolve_note_wikilink(
             .entry(heading.note_uid.as_str())
             .or_default()
             .push(heading);
+    }
+    // Stored headings come back in scan order; anchors need document order.
+    for local in headings_by_note.values_mut() {
+        local.sort_by(|a, b| (a.start_line, &a.uid).cmp(&(b.start_line, &b.uid)));
     }
     let contexts: Vec<NoteContext> = notes
         .iter()
@@ -5443,6 +5645,11 @@ pub fn resolve_note_wikilink(
                 heading_slugs: local_headings
                     .iter()
                     .map(|heading| heading.slug.clone())
+                    .collect(),
+                heading_levels: local_headings.iter().map(|heading| heading.level).collect(),
+                heading_texts: local_headings
+                    .iter()
+                    .map(|heading| heading.text.clone())
                     .collect(),
                 section_uids: Vec::new(),
                 wikilinks: Vec::new(),
@@ -5499,7 +5706,11 @@ pub fn resolve_note_wikilink(
             "wikilink_unresolved"
         });
     }
-    let heading_uid = anchor.map(|_| resolved.targets[0].0.clone());
+    let heading_uid = resolved
+        .targets
+        .first()
+        .filter(|target| target.2)
+        .map(|target| target.0.clone());
     let heading_slug = heading_uid
         .as_ref()
         .and_then(|uid| headings.iter().find(|heading| &heading.uid == uid))
@@ -5730,6 +5941,21 @@ struct ResolvedWikilink {
     unresolved: bool,
 }
 
+/// One heading of a note as the anchor resolver sees it.
+struct LookupHeading<'a> {
+    level: u8,
+    /// Stored, de-duplicated slug.
+    slug: &'a str,
+    /// Slug of the heading text alone, before de-duplication. Empty when the
+    /// text has no slug; such a heading is never a link target.
+    base: String,
+    /// The heading text itself contains `#`.
+    has_hash: bool,
+    uid: &'a str,
+    /// Index of the nearest earlier heading with a smaller level, if any.
+    parent: Option<usize>,
+}
+
 struct WikilinkLookup<'a> {
     /// Path key → note_uid. Path keys are lowercased, with optional ".md"
     /// stripped, normalised to forward slashes.
@@ -5745,8 +5971,10 @@ struct WikilinkLookup<'a> {
     by_stem: HashMap<String, Vec<&'a str>>,
     /// note_uid → folder (relative, forward-slash). For same-folder priority.
     folder_by_note: HashMap<&'a str, &'a str>,
-    /// note_uid → heading slug → heading_uid. For anchor resolution.
-    headings_by_note: HashMap<&'a str, HashMap<&'a str, &'a str>>,
+    /// note_uid → every heading in document order. For anchor resolution;
+    /// headings whose text has no slug stay in the list (they are real
+    /// ancestors) but are never matched.
+    headings_by_note: HashMap<&'a str, Vec<LookupHeading<'a>>>,
     /// note_uid → its block ids, when known. For `[[Note#^block]]` links.
     blocks_by_note: HashMap<&'a str, &'a HashSet<String>>,
     /// (folder, lowercased filename stem) → note_uids in that folder.
@@ -5769,7 +5997,7 @@ impl<'a> WikilinkLookup<'a> {
         let mut by_alias: HashMap<String, Vec<&'a str>> = HashMap::new();
         let mut by_stem: HashMap<String, Vec<&'a str>> = HashMap::new();
         let mut folder_by_note: HashMap<&'a str, &'a str> = HashMap::new();
-        let mut headings_by_note: HashMap<&'a str, HashMap<&'a str, &'a str>> = HashMap::new();
+        let mut headings_by_note: HashMap<&'a str, Vec<LookupHeading<'a>>> = HashMap::new();
         let mut blocks_by_note: HashMap<&'a str, &'a HashSet<String>> = HashMap::new();
         let mut by_folder_stem: HashMap<(String, String), Vec<&'a str>> = HashMap::new();
         let mut known_uids: HashSet<&'a str> = HashSet::new();
@@ -5826,11 +6054,35 @@ impl<'a> WikilinkLookup<'a> {
                     .push(note.note_uid.as_str());
             }
 
-            let mut heading_map: HashMap<&'a str, &'a str> = HashMap::new();
-            for (slug, h_uid) in note.heading_slugs.iter().zip(note.heading_uids.iter()) {
-                heading_map.insert(slug.as_str(), h_uid.as_str());
+            let heading_list: Vec<LookupHeading<'a>> = note
+                .heading_slugs
+                .iter()
+                .zip(note.heading_uids.iter())
+                .zip(note.heading_levels.iter())
+                .zip(note.heading_texts.iter())
+                .map(|(((slug, uid), level), text)| LookupHeading {
+                    level: *level,
+                    slug: slug.as_str(),
+                    base: slugify_anchor(text),
+                    has_hash: text.contains('#'),
+                    uid: uid.as_str(),
+                    parent: None,
+                })
+                .collect();
+            let mut heading_list = heading_list;
+            let mut open: Vec<usize> = Vec::new();
+            for index in 0..heading_list.len() {
+                let level = heading_list[index].level;
+                while open
+                    .last()
+                    .is_some_and(|&top| heading_list[top].level >= level)
+                {
+                    open.pop();
+                }
+                heading_list[index].parent = open.last().copied();
+                open.push(index);
             }
-            headings_by_note.insert(note.note_uid.as_str(), heading_map);
+            headings_by_note.insert(note.note_uid.as_str(), heading_list);
             if let Some(blocks) = &note.block_ids {
                 blocks_by_note.insert(note.note_uid.as_str(), blocks);
             }
@@ -6277,9 +6529,12 @@ impl<'a> WikilinkLookup<'a> {
                     resolved.unresolved = true;
                 }
             } else if let Some(anchor) = &link.heading_anchor {
-                if let Some(heading) =
-                    self.find_heading(&candidate.note_uid, &slugify_anchor(anchor))
-                {
+                if anchor.trim().is_empty() {
+                    // A bare `[[Note#]]` names the note itself.
+                    resolved
+                        .targets
+                        .push((candidate.note_uid, confidence, false));
+                } else if let Some(heading) = self.find_heading(&candidate.note_uid, anchor) {
                     resolved.targets.push((heading, confidence, true));
                 } else {
                     resolved.unresolved = true;
@@ -6293,9 +6548,80 @@ impl<'a> WikilinkLookup<'a> {
         resolved
     }
 
-    fn find_heading(&self, note_uid: &str, slug: &str) -> Option<String> {
+    /// Resolve a heading anchor such as `Setup` or the path `Guide#Setup`.
+    ///
+    /// A heading is eligible only when its text has a slug. A segment names an
+    /// eligible heading when it equals the heading's text slug or its stored
+    /// (de-duplicated) slug.
+    ///
+    /// - R1: the anchor is split on `#` and each segment trimmed; a segment
+    ///   that starts with `^` is a block reference and the anchor is
+    ///   unresolved.
+    /// - R2: each segment is slugified.
+    /// - R3: a single non-empty segment binds to the first eligible heading
+    ///   whose stored slug equals it, else to the first heading it names.
+    /// - R4: with several non-empty segments, the last names the target and
+    ///   the earlier ones must name its ancestors (nearest strictly shallower
+    ///   preceding headings, counting every heading) in order, not
+    ///   necessarily adjacent.
+    /// - R5: only when the anchor contains `#` and R4 found nothing (an empty
+    ///   segment included), the whole anchor may match a heading whose own
+    ///   text contains `#` and whose text slug equals the slugified anchor.
+    ///   A path always beats this whole-anchor match.
+    fn find_heading(&self, note_uid: &str, anchor: &str) -> Option<String> {
         let headings = self.headings_by_note.get(note_uid)?;
-        headings.get(slug).map(|s| s.to_string())
+        let raw: Vec<&str> = anchor.split('#').map(str::trim).collect();
+        if raw.iter().any(|segment| segment.starts_with('^')) {
+            return None;
+        }
+        let segments: Vec<String> = raw.iter().map(|s| slugify_anchor(s)).collect();
+        let names = |heading: &LookupHeading<'_>, segment: &str| {
+            !heading.base.is_empty() && (heading.base == segment || heading.slug == segment)
+        };
+        if let [segment] = segments.as_slice() {
+            if segment.is_empty() {
+                return None;
+            }
+            return headings
+                .iter()
+                .find(|h| !h.base.is_empty() && h.slug == segment.as_str())
+                .or_else(|| headings.iter().find(|h| names(h, segment)))
+                .map(|h| h.uid.to_string());
+        }
+        if segments.iter().all(|segment| !segment.is_empty()) {
+            let (target, path) = segments.split_last()?;
+            for heading in headings.iter() {
+                if !names(heading, target) {
+                    continue;
+                }
+                // Ancestors, nearest first, then compared outermost first.
+                let mut ancestors: Vec<&LookupHeading<'_>> = Vec::new();
+                let mut cursor = heading.parent;
+                while let Some(parent) = cursor {
+                    ancestors.push(&headings[parent]);
+                    cursor = headings[parent].parent;
+                }
+                ancestors.reverse();
+                let mut wanted = path.iter();
+                let mut next = wanted.next();
+                for ancestor in &ancestors {
+                    if next.is_some_and(|segment| names(ancestor, segment)) {
+                        next = wanted.next();
+                    }
+                }
+                if next.is_none() {
+                    return Some(heading.uid.to_string());
+                }
+            }
+        }
+        let whole = slugify_anchor(anchor);
+        if whole.is_empty() {
+            return None;
+        }
+        headings
+            .iter()
+            .find(|h| h.has_hash && h.base == whole)
+            .map(|h| h.uid.to_string())
     }
 
     /// Resolve a single frontmatter reference (a note UID, a title, or a path)
@@ -6467,7 +6793,7 @@ fn frontmatter_list(frontmatter: &serde_json::Value, key: &str) -> Vec<String> {
 /// Slugify a wikilink anchor using the same algorithm the parser uses for
 /// heading slugs. Reuses the parser's logic to avoid drift.
 fn slugify_anchor(anchor: &str) -> String {
-    nestweaver_parser::markdown::slugify(anchor)
+    nestweaver_parser::markdown::slugify(anchor.trim())
 }
 
 /// Render a `SystemTime` as RFC 3339-ish UTC string. Falls back to None on
@@ -6697,6 +7023,68 @@ mod tests {
             "not-a-code",
             BRAINIGNORE_SKIP_REASON
         ));
+    }
+
+    /// nw-959: which skip rows are a coverage loss, over every code.
+    #[test]
+    fn skip_degrades_coverage_exempts_only_policy_rows() {
+        use SkipReasonCode as C;
+        let pruned = format!(
+            "{} (node_modules); rename it",
+            crate::index::VAULT_PRUNED_DIR_ROW_PREFIX
+        );
+        let symlink = format!(
+            "{}directory is not followed",
+            crate::index::SYMLINK_ROW_PREFIX
+        );
+        let ignore_file = format!(
+            "{}.gitignore` could not be applied",
+            crate::index::IGNORE_FILE_ROW_PREFIX
+        );
+        let configured = [
+            crate::index::CONFIGURED_DIR_EXCLUDE_ROW_PREFIX,
+            crate::index::CONFIGURED_FILE_EXCLUDE_PATTERN_ROW_PREFIX,
+            crate::index::CONFIGURED_FILE_EXCLUDE_ROW_PREFIX,
+        ]
+        .map(|prefix| format!("{prefix} `[[repos]] exclude` glob"));
+        for reason in &configured {
+            assert!(!skip_degrades_coverage(C::Ignored, reason), "{reason}");
+        }
+        let exempt = [
+            (C::Ignored, BRAINIGNORE_SKIP_REASON),
+            (C::Ignored, pruned.as_str()),
+            (C::Unsupported, symlink.as_str()),
+        ];
+        for (code, reason) in exempt {
+            assert!(!skip_degrades_coverage(code, reason), "{code:?} {reason}");
+        }
+        let degrading = [
+            (C::Ignored, "tracked by git but dropped by the indexer"),
+            (C::Ignored, ignore_file.as_str()),
+            (C::Unsupported, "unsupported file type"),
+            (C::Oversized, "too large"),
+            (C::Binary, "binary"),
+            (C::ReadError, "directory `d` could not be read"),
+            (C::ReadError, symlink.as_str()),
+            (C::ParseError, "bad"),
+            (C::Cancelled, "cancelled"),
+            (C::Other, "watch reconciliation pending"),
+            (C::Other, symlink.as_str()),
+            (C::Oversized, BRAINIGNORE_SKIP_REASON),
+        ];
+        for (code, reason) in degrading {
+            assert!(skip_degrades_coverage(code, reason), "{code:?} {reason}");
+        }
+        assert!(!vault_coverage_degraded(&[]));
+        assert!(vault_coverage_degraded(&[SkippedFile::new(
+            ".gitignore",
+            C::Ignored,
+            ignore_file.clone()
+        )]));
+        // The wire form agrees, and an unknown code degrades.
+        assert!(!skip_wire_degrades_coverage("unsupported", &symlink));
+        assert!(skip_wire_degrades_coverage("ignored", &ignore_file));
+        assert!(skip_wire_degrades_coverage("not-a-code", &symlink));
     }
 
     use super::*;
@@ -9673,6 +10061,327 @@ sub b body
         assert_eq!(count, 1);
     }
 
+    /// nw-957: heading-path anchors follow the heading hierarchy, a
+    /// punctuation-only or empty heading is never a link target, and a
+    /// generated duplicate slug does not capture a real "Notes 1" heading.
+    #[test]
+    fn heading_path_anchors_empty_slugs_and_duplicate_slugs() {
+        let (_dir, root) = make_vault(&[
+            (
+                "Anchors.md",
+                "# Anchors\n\n## A\n\n### B\n\n## !!!\n\n# Notes\n\n# Notes\n\n# Notes 1\n",
+            ),
+            (
+                "Links.md",
+                "# Links\n\n[[Anchors#A#B]]\n\n[[Anchors#B#A]]\n\n[[Anchors#!!!]]\n\n[[Anchors#]]\n\n[[Anchors#Notes 1]]\n\n[[Anchors#Anchors#A#B]]\n",
+            ),
+        ]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let notes = store.list_notes(None).unwrap();
+        let anchors_uid = notes
+            .iter()
+            .find(|note| note.file_path == "Anchors.md")
+            .unwrap()
+            .uid
+            .clone();
+        let headings = store.list_headings_by_vault(&vault.uid).unwrap();
+        let heading_text = |uid: &str| {
+            headings
+                .iter()
+                .find(|heading| heading.uid == uid)
+                .map(|heading| heading.text.clone())
+        };
+
+        let heading_edges: HashMap<String, String> = store
+            .wikilink_edges_for_vault(&vault.uid, "WIKILINK_TO_HEADING", "dst:Heading")
+            .unwrap()
+            .into_iter()
+            .map(|edge| (edge.4, edge.1))
+            .collect();
+        assert_eq!(heading_edges.len(), 3, "{heading_edges:?}");
+        assert_eq!(
+            heading_text(&heading_edges["Anchors#A#B"]).as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            heading_text(&heading_edges["Anchors#Anchors#A#B"]).as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            heading_text(&heading_edges["Anchors#Notes 1"]).as_deref(),
+            Some("Notes 1")
+        );
+
+        let note_edges: Vec<_> = store
+            .wikilink_edges_for_vault(&vault.uid, "WIKILINK_TO_NOTE", "dst:Note")
+            .unwrap();
+        assert_eq!(note_edges.len(), 1, "{note_edges:?}");
+        assert_eq!(note_edges[0].4, "Anchors#");
+        assert_eq!(note_edges[0].1, anchors_uid);
+
+        let unresolved: HashSet<_> = store
+            .all_unresolved_wikilinks()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.4)
+            .collect();
+        assert_eq!(
+            unresolved,
+            HashSet::from(["Anchors#B#A".into(), "Anchors#!!!".into()])
+        );
+        let broken = crate::brain_docgraph::broken_links(&store, 3).unwrap();
+        let broken_text: HashSet<_> = broken
+            .iter()
+            .map(|link| link.wikilink_text.as_str())
+            .collect();
+        assert_eq!(broken_text, HashSet::from(["Anchors#B#A", "Anchors#!!!"]));
+    }
+
+    /// nw-957: a path anchor matches only a heading nested under the named
+    /// ancestors, not the same slug under a different parent.
+    #[test]
+    fn heading_path_requires_the_ancestor_chain() {
+        let (_dir, root) = make_vault(&[
+            ("T.md", "# T\n\n## P1\n\n### Setup\n\n## P2\n\n### Other\n"),
+            (
+                "Links.md",
+                "# Links\n\n[[T#P1#Setup]]\n\n[[T#P2#Setup]]\n\n[[T#T#P1#Setup]]\n",
+            ),
+        ]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let unresolved: HashSet<_> = store
+            .all_unresolved_wikilinks()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.4)
+            .collect();
+        assert_eq!(unresolved, HashSet::from(["T#P2#Setup".into()]));
+    }
+
+    /// Index `files`; return each resolved heading link as
+    /// `link text -> (heading text, start line)` and the unresolved link texts.
+    fn heading_link_outcomes(
+        files: &[(&str, &str)],
+    ) -> (HashMap<String, (String, u32)>, HashSet<String>) {
+        let (_dir, root) = make_vault(files);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let headings = store.list_headings_by_vault(&vault.uid).unwrap();
+        let resolved = store
+            .wikilink_edges_for_vault(&vault.uid, "WIKILINK_TO_HEADING", "dst:Heading")
+            .unwrap()
+            .into_iter()
+            .filter_map(|edge| {
+                let heading = headings.iter().find(|heading| heading.uid == edge.1)?;
+                Some((edge.4, (heading.text.clone(), heading.start_line)))
+            })
+            .collect();
+        let unresolved = store
+            .all_unresolved_wikilinks()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.4)
+            .collect();
+        (resolved, unresolved)
+    }
+
+    /// A note with thousands of same-named child headings resolves path links
+    /// to the child under the named parent, and a path whose parent does not
+    /// exist is unresolved, without walking every earlier heading per
+    /// candidate (the ancestor chain is precomputed once per note).
+    #[test]
+    fn heading_path_resolution_scales_with_many_same_named_headings() {
+        const DAYS: usize = 3000;
+        let mut journal = String::new();
+        for day in 0..DAYS {
+            journal.push_str(&format!("## Day {day}\n\n### Entry\n\n"));
+        }
+        let mut caller = String::from("# L\n\n");
+        let probes = [0usize, 1, 1499, DAYS - 1];
+        for day in probes {
+            caller.push_str(&format!("[[Journal#Day {day}#Entry]]\n\n"));
+        }
+        for missing in 0..150 {
+            caller.push_str(&format!("[[Journal#Missing {missing}#Entry]]\n\n"));
+        }
+        let (resolved, unresolved) =
+            heading_link_outcomes(&[("Journal.md", journal.as_str()), ("L.md", caller.as_str())]);
+        for day in probes {
+            assert_eq!(
+                resolved[&format!("Journal#Day {day}#Entry")],
+                ("Entry".to_string(), (4 * day + 3) as u32),
+                "day {day}"
+            );
+        }
+        assert_eq!(unresolved.len(), 150);
+        assert!(unresolved.contains("Journal#Missing 0#Entry"));
+    }
+
+    /// nw-957: a path may skip a level (`# A` then `### B`).
+    #[test]
+    fn heading_path_allows_a_skipped_level() {
+        let (resolved, unresolved) =
+            heading_link_outcomes(&[("T.md", "# A\n\n### B\n"), ("L.md", "# L\n\n[[T#A#B]]\n")]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#A#B"].0, "B");
+    }
+
+    /// nw-957: a punctuation-only heading in between is the real ancestor, so
+    /// it cannot be skipped to reach the heading above it.
+    #[test]
+    fn ineligible_heading_stays_in_the_ancestor_chain() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "## P\n\n# !!!\n\n### Q\n"),
+            ("L.md", "# L\n\n[[T#P#Q]]\n\n[[T#Q]]\n"),
+        ]);
+        assert_eq!(unresolved, HashSet::from(["T#P#Q".to_string()]));
+        assert_eq!(resolved["T#Q"].0, "Q");
+    }
+
+    /// nw-957 review: headings whose own text contains `#` still resolve by
+    /// their full text; a path never binds to a fused heading such as `AB`.
+    #[test]
+    fn headings_containing_a_hash_resolve_by_full_text() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            (
+                "T.md",
+                "# T\n\n## C# basics\n\n## Issue #12\n\n## F#\n\n## #todo\n\n## AB\n\n## A\n",
+            ),
+            (
+                "L.md",
+                "# L\n\n[[T#C# basics]]\n\n[[T#Issue #12]]\n\n[[T#F#]]\n\n[[T##todo]]\n\n[[T#A#B]]\n\n[[T#A#]]\n",
+            ),
+        ]);
+        assert_eq!(resolved["T#C# basics"].0, "C# basics");
+        assert_eq!(resolved["T#Issue #12"].0, "Issue #12");
+        assert_eq!(resolved["T#F#"].0, "F#");
+        assert_eq!(resolved["T##todo"].0, "#todo");
+        assert_eq!(
+            unresolved,
+            HashSet::from(["T#A#B".to_string(), "T#A#".to_string()])
+        );
+    }
+
+    /// nw-957 review: `[[T#Issue #12]]` is the path `Issue` > `12` when those
+    /// headings exist, even though a heading with the literal text
+    /// `Issue #12` exists too: the path wins.
+    #[test]
+    fn heading_path_wins_over_a_literal_hash_heading() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "# T\n\n## Issue\n\n### 12\n\n## Issue #12\n"),
+            ("L.md", "# L\n\n[[T#Issue #12]]\n"),
+        ]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#Issue #12"], ("12".to_string(), 5));
+    }
+
+    /// nw-957 review: a generated duplicate slug is a stored slug, so
+    /// `[[T#notes-1]]` links the second `Notes` heading.
+    #[test]
+    fn a_generated_stored_slug_is_linkable() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "# T\n\n## Notes\n\n## Notes\n"),
+            ("L.md", "# L\n\n[[T#notes-1]]\n"),
+        ]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#notes-1"], ("Notes".to_string(), 5));
+    }
+
+    /// nw-957: when a path and a whole-anchor match both exist, the path wins.
+    #[test]
+    fn heading_path_beats_the_whole_anchor_match() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "## C\n\n### basics\n\n## C# basics\n"),
+            ("L.md", "# L\n\n[[T#C# basics]]\n"),
+        ]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#C# basics"].0, "basics");
+    }
+
+    /// nw-957: a block reference inside a heading path is unresolved.
+    #[test]
+    fn block_segment_inside_a_heading_path_is_unresolved() {
+        let (_, unresolved) = heading_link_outcomes(&[
+            ("T.md", "## A\n\n### blk\n"),
+            ("L.md", "# L\n\n[[T#A#^blk]]\n"),
+        ]);
+        assert_eq!(unresolved, HashSet::from(["T#A#^blk".to_string()]));
+    }
+
+    /// nw-957: a repeated child name under different parents resolves to the
+    /// child under the named parent (the second one has the slug `setup-1`).
+    #[test]
+    fn heading_path_picks_the_duplicate_under_the_named_parent() {
+        let (resolved, unresolved) = heading_link_outcomes(&[
+            ("T.md", "## P1\n\n### Setup\n\n## P2\n\n### Setup\n"),
+            ("L.md", "# L\n\n[[T#P2#Setup]]\n\n[[T#P1#Setup]]\n"),
+        ]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+        assert_eq!(resolved["T#P1#Setup"], ("Setup".to_string(), 3));
+        assert_eq!(resolved["T#P2#Setup"], ("Setup".to_string(), 7));
+    }
+
+    /// nw-957: a same-note anchor still resolves.
+    #[test]
+    fn same_note_heading_anchor_still_resolves() {
+        let (_, unresolved) = heading_link_outcomes(&[("T.md", "# A\n\n[[#A]]\n")]);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
+    }
+
+    /// nw-957 review: the web resolver gets stored headings in no particular
+    /// order; it must sort them before walking ancestors, and report a heading
+    /// uid only for a heading target.
+    #[test]
+    fn web_resolver_orders_headings_and_reports_heading_uid_only_for_headings() {
+        let (_dir, root) = make_vault(&[("T.md", "# T\n\n## A\n\n### B\n\n## C\n\n### B\n")]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let notes = store.list_notes(None).unwrap();
+        let source = &notes[0];
+        let mut headings = store.list_headings_by_vault(&vault.uid).unwrap();
+        headings.sort_by_key(|heading| heading.start_line);
+        let b_uids: Vec<String> = headings
+            .iter()
+            .filter(|heading| heading.text == "B")
+            .map(|heading| heading.uid.clone())
+            .collect();
+        assert_eq!(b_uids.len(), 2);
+        headings.reverse();
+
+        let resolve =
+            |target: &str| resolve_note_wikilink(source, &notes, &headings, target, &root);
+        assert_eq!(
+            resolve("T#C#B").unwrap().heading_uid.as_deref(),
+            Some(b_uids[1].as_str())
+        );
+        assert_eq!(
+            resolve("T#A#B").unwrap().heading_uid.as_deref(),
+            Some(b_uids[0].as_str())
+        );
+        let bare = resolve("T#").unwrap();
+        assert_eq!(bare.heading_uid, None);
+        assert_eq!(bare.note_uid, source.uid);
+        if let Ok(destination) = resolve("T#^nope") {
+            assert_eq!(destination.heading_uid, None)
+        }
+    }
+
+    /// nw-957 review: stored headings are sorted into document order.
+    #[test]
+    fn stored_note_context_orders_headings_by_line() {
+        let (_dir, root) = make_vault(&[("T.md", "# T\n\n## A\n\n### B\n\n## C\n")]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let vault = store.list_vaults(None).unwrap().remove(0);
+        let note = store.list_notes(None).unwrap().remove(0);
+        let mut headings = store.list_headings_by_vault(&vault.uid).unwrap();
+        headings.sort_by_key(|heading| std::cmp::Reverse(heading.start_line));
+        let context = note_context_from_stored(&note, headings);
+        assert_eq!(context.heading_slugs, ["t", "a", "b", "c"]);
+        assert_eq!(context.heading_levels, [1, 2, 3, 2]);
+        assert_eq!(context.heading_texts, ["T", "A", "B", "C"]);
+    }
+
     /// QA vault: `[[Beta#^blk1]]` names an Obsidian block id, not a heading.
     /// It used to be slugified as a heading and recorded as unresolved.
     #[test]
@@ -9703,6 +10412,34 @@ sub b body
             .collect();
         assert_eq!(missing.get("Beta#^nope"), Some(&Some("^nope")));
         assert_eq!(missing.get("Absent#^blk1"), Some(&None));
+    }
+
+    /// nw-976: a block id that appears only inside a code fence is not a
+    /// block reference, so a link to it stays unresolved.
+    #[test]
+    fn fenced_block_id_does_not_resolve_block_link() {
+        let (_dir, root) = make_vault(&[
+            (
+                "beta.md",
+                "# Beta\n\n```\ncode ^infence\n```\n\nReal text ^blk1\n",
+            ),
+            ("alpha.md", "# Alpha\n\n[[Beta#^infence]] [[Beta#^blk1]]\n"),
+        ]);
+        let (result, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        assert_eq!(result.resolved_link_edges, 1);
+        let targets: HashSet<_> = store
+            .all_unresolved_wikilinks()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.4)
+            .collect();
+        assert_eq!(targets, HashSet::from(["Beta#^infence".into()]));
+        let broken = crate::brain_docgraph::broken_links(&store, 3).unwrap();
+        let missing: HashMap<_, _> = broken
+            .iter()
+            .map(|link| (link.wikilink_text.as_str(), link.missing_anchor.as_deref()))
+            .collect();
+        assert_eq!(missing.get("Beta#^infence"), Some(&Some("^infence")));
     }
 
     /// SECURITY regression test: a symlink whose target is outside the
@@ -9769,6 +10506,10 @@ sub b body
         std::fs::write(root.join(".brainignore"), "ignored-link.md\n").unwrap();
 
         let expect = |skipped: &[SkippedFile], route: &str| {
+            assert!(
+                !vault_coverage_degraded(skipped),
+                "{route}: symlink and .brainignore rows are not a coverage loss: {skipped:?}"
+            );
             let mut symlinks: Vec<&str> = skipped
                 .iter()
                 .filter(|row| row.reason.contains("symlink"))
@@ -9806,6 +10547,105 @@ sub b body
                 .iter()
                 .any(|row| row.path == "linked-dir"),
             "the sidecar carries the disclosure: {sidecar:?}"
+        );
+    }
+
+    #[test]
+    fn policy_only_skips_report_complete_coverage_and_real_losses_still_degrade() {
+        // nw-959. A symlinked directory, a default-pruned directory and a
+        // `.brainignore` match lose no note the operator wanted indexed, so
+        // they are listed but are not a DEGRADED coverage loss. An oversized
+        // note beside them is a real loss and still degrades, counted alone.
+        use std::os::unix::fs::symlink;
+        let (_dir, root) = make_vault(&[
+            ("keep.md", "# Keep\n"),
+            ("real/inner.md", "# Inner\n"),
+            ("node_modules/pkg/readme.md", "# Pruned\n"),
+            ("ignored.md", "# Ignored\n"),
+        ]);
+        symlink(root.join("real"), root.join("linked-dir")).unwrap();
+        std::fs::write(root.join(".brainignore"), "ignored.md\n").unwrap();
+        let db = root.join("scratch.lbug");
+        let mut result = index_markdown_directory_with_ignore_and_deletion_count(
+            &root,
+            &db,
+            "default",
+            "v",
+            &[],
+        )
+        .unwrap();
+        let paths: Vec<&str> = result
+            .index
+            .skipped
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect();
+        for expected in ["linked-dir", "node_modules", "ignored.md"] {
+            assert!(paths.contains(&expected), "{expected} missing: {paths:?}");
+        }
+        assert!(
+            !vault_coverage_degraded(&result.index.skipped),
+            "{:?}",
+            result.index.skipped
+        );
+        let summary = format_markdown_refresh_summary(&result);
+        assert!(!summary.contains("Coverage DEGRADED"), "{summary}");
+        assert!(
+            summary.contains("Excluded by request: 1")
+                && summary.contains("Not indexed by policy: 2 path(s)."),
+            "{summary}"
+        );
+        for expected in ["linked-dir", "node_modules", "ignored.md"] {
+            assert!(
+                summary.contains(expected),
+                "row {expected} listed: {summary}"
+            );
+        }
+
+        result.index.skipped.push(SkippedFile::new(
+            "large.md",
+            SkipReasonCode::Oversized,
+            "too large",
+        ));
+        assert!(vault_coverage_degraded(&result.index.skipped));
+        let mixed = format_markdown_refresh_summary(&result);
+        assert!(
+            mixed.contains("Coverage DEGRADED: 1 note file(s) skipped.")
+                && mixed.contains("Not indexed by policy: 2 path(s)."),
+            "{mixed}"
+        );
+    }
+
+    #[test]
+    fn ignore_file_not_applied_row_degrades_coverage_and_is_not_policy() {
+        // nw-959 judge ruling 2: an ignore file the walk could not apply means
+        // the paths it meant to exclude may have been indexed, so the row is
+        // a DEGRADED loss and never "Not indexed by policy".
+        let (_dir, root) = make_vault(&[("keep.md", "# Keep\n")]);
+        let db = root.join("scratch.lbug");
+        let mut result = index_markdown_directory_with_ignore_and_deletion_count(
+            &root,
+            &db,
+            "default",
+            "v",
+            &[],
+        )
+        .unwrap();
+        assert!(result.index.skipped.is_empty());
+        result.index.skipped.push(SkippedFile::new(
+            ".gitignore",
+            SkipReasonCode::Ignored,
+            format!(
+                "{}.gitignore` could not be applied (bad glob); the rule it carries is dropped",
+                crate::index::IGNORE_FILE_ROW_PREFIX
+            ),
+        ));
+        assert!(vault_coverage_degraded(&result.index.skipped));
+        let summary = format_markdown_refresh_summary(&result);
+        assert!(
+            summary.contains("Coverage DEGRADED: 1 note file(s) skipped.")
+                && !summary.contains("Not indexed by policy"),
+            "{summary}"
         );
     }
 
@@ -10411,6 +11251,284 @@ sub b body
             store.lookup_repo(&r_uid).unwrap().is_none(),
             "no Repo SHA recorded when the gate fails"
         );
+    }
+
+    /// nw-815: the CPU throttle may sleep, so the vault index must never
+    /// consult it while the write gate is held. Per-note parse checks and the
+    /// write-headroom reserve all happen before the gate is acquired.
+    /// Mirrors the code-path test in `index.rs`.
+    #[test]
+    fn vault_cpu_throttle_is_not_consulted_while_the_write_gate_is_held() {
+        struct Probe {
+            throttle: &'static crate::cpu_throttle::CpuThrottle,
+            events: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, usize)>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let checks = crate::cpu_throttle::test_seam::checks(self.throttle);
+                self.events.lock().unwrap().push(("release", checks));
+            }
+        }
+
+        let files = [
+            ("README.md", "# Readme\n\nbody\n"),
+            ("docs/guide.md", "# Guide\n\n## Setup\n\nsteps\n"),
+            ("docs/other.md", "# Other\n\nmore\n"),
+        ];
+        let note_count = files.len();
+        let (_tmp, bare, sha) = setup_bare_repo(&files);
+        let reader = crate::content_reader::GitBareReader::new(&bare, &sha);
+        let store = GraphStore::in_memory().unwrap();
+
+        // The index entry point fetches `CpuThrottle::global()` on this
+        // thread, so it gets this (disabled, counting) throttle.
+        let throttle = crate::cpu_throttle::test_seam::install_counting_throttle();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        index_markdown_with_reader_and_write_gate(
+            &reader,
+            &store,
+            "test-instance",
+            "vault-repo",
+            &sha,
+            || {
+                let checks = crate::cpu_throttle::test_seam::checks(throttle);
+                events.lock().unwrap().push(("acquire", checks));
+                Ok::<_, anyhow::Error>(Probe {
+                    throttle,
+                    events: std::sync::Arc::clone(&events),
+                })
+            },
+        )
+        .unwrap();
+
+        let events = events.lock().unwrap().clone();
+        let acquired = events.iter().find(|(e, _)| *e == "acquire").unwrap().1;
+        let released = events
+            .iter()
+            .rev()
+            .find(|(e, _)| *e == "release")
+            .unwrap()
+            .1;
+        // One check per parsed note plus the write-headroom reserve, all
+        // before the gate.
+        assert!(
+            acquired > note_count,
+            "parse checks and the write-headroom reserve must happen before the gate: {events:?}"
+        );
+        assert_eq!(
+            acquired, released,
+            "the throttle was consulted while the write gate was held: {events:?}"
+        );
+    }
+
+    /// Shared rig for the nw-977 cancellation tests: a small vault, a counting
+    /// write-gate closure, and a cancel flag.
+    struct CancelRig {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        store: GraphStore,
+        cancel: std::sync::Arc<AtomicBool>,
+        gate_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CancelRig {
+        fn new() -> Self {
+            let (dir, root) = make_vault(&[
+                ("a.md", "# A\n\nalpha\n"),
+                ("b.md", "# B\n\nbeta\n"),
+                ("c.md", "# C\n\ngamma\n"),
+            ]);
+            Self {
+                _dir: dir,
+                root,
+                store: GraphStore::in_memory().unwrap(),
+                cancel: std::sync::Arc::new(AtomicBool::new(false)),
+                gate_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        /// Run the cancellable entry point. `on_gate` runs when the write gate
+        /// is acquired (the closure the daemon supplies).
+        fn run(
+            &self,
+            on_gate: impl Fn() + 'static,
+        ) -> Result<MarkdownRefreshResult, anyhow::Error> {
+            let gate_calls = std::sync::Arc::clone(&self.gate_calls);
+            index_markdown_directory_with_store_and_write_gate_cancellable(
+                &self.store,
+                &self.root,
+                std::path::Path::new(""),
+                "test-instance",
+                "v",
+                &[],
+                crate::index_limits::NoteLimits::default(),
+                Some(self.cancel.as_ref()),
+                move || {
+                    gate_calls.fetch_add(1, Ordering::SeqCst);
+                    on_gate();
+                    Ok::<_, anyhow::Error>(())
+                },
+            )
+        }
+
+        fn gate_calls(&self) -> usize {
+            self.gate_calls.load(Ordering::SeqCst)
+        }
+
+        fn assert_untouched(&self) {
+            assert_eq!(self.store.count_notes().unwrap(), 0, "no note was written");
+            assert!(
+                self.store
+                    .lookup_vault(&vault_uid(
+                        "test-instance",
+                        &self.root.canonicalize().unwrap().to_string_lossy()
+                    ))
+                    .is_err(),
+                "no Vault node was registered"
+            );
+            assert_eq!(self.gate_calls(), 0, "the write gate was never taken");
+        }
+    }
+
+    fn assert_cancelled(result: Result<MarkdownRefreshResult, anyhow::Error>) {
+        let Err(error) = result else {
+            panic!("a cancelled vault index must not succeed");
+        };
+        assert!(
+            error.downcast_ref::<VaultIndexCancelled>().is_some(),
+            "expected the typed cancellation error, got: {error:#}"
+        );
+    }
+
+    /// nw-977: a cancel that lands while a parse-phase throttle wait is in
+    /// progress ends the wait, stops the run and writes nothing. Before the
+    /// fix the parse check ignored the flag, ran every wait out and committed.
+    #[test]
+    fn vault_cancelled_during_a_parse_throttle_wait_writes_nothing() {
+        let rig = CancelRig::new();
+        let flag = std::sync::Arc::clone(&rig.cancel);
+        let sleeps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slept = std::sync::Arc::clone(&sleeps);
+        // 100 s billed against a 72 s budget: every parse check must wait.
+        crate::cpu_throttle::test_seam::install_budget_throttle(
+            std::time::Duration::from_secs(100),
+            move |_| {
+                slept.fetch_add(1, Ordering::SeqCst);
+                flag.store(true, Ordering::SeqCst);
+            },
+        );
+        assert_cancelled(rig.run(|| {}));
+        rig.assert_untouched();
+        // Bounded: the wait ended on the flag instead of running its full
+        // 190 s (760 slices) out for every note.
+        assert!(
+            sleeps.load(Ordering::SeqCst) <= 4,
+            "waits must end once the flag is set, slept {} times",
+            sleeps.load(Ordering::SeqCst)
+        );
+    }
+
+    /// nw-977: the same for the write-headroom reserve wait, which sits
+    /// directly in front of the write gate. 60 s billed: under the parse
+    /// budget (72 s) but over the reserve limit (52 s), so only the reserve
+    /// waits.
+    #[test]
+    fn vault_cancelled_during_the_write_headroom_wait_writes_nothing() {
+        let rig = CancelRig::new();
+        let flag = std::sync::Arc::clone(&rig.cancel);
+        let sleeps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slept = std::sync::Arc::clone(&sleeps);
+        crate::cpu_throttle::test_seam::install_budget_throttle(
+            std::time::Duration::from_secs(60),
+            move |_| {
+                slept.fetch_add(1, Ordering::SeqCst);
+                flag.store(true, Ordering::SeqCst);
+            },
+        );
+        assert_cancelled(rig.run(|| {}));
+        assert_eq!(
+            sleeps.load(Ordering::SeqCst),
+            1,
+            "only the reserve waited, and it ended on the flag"
+        );
+        rig.assert_untouched();
+    }
+
+    /// nw-977: a flag already set when the run starts does no parse work and
+    /// never reaches the gate.
+    #[test]
+    fn vault_with_a_flag_already_set_does_no_work_and_never_takes_the_gate() {
+        let rig = CancelRig::new();
+        let throttle = crate::cpu_throttle::test_seam::install_counting_throttle();
+        rig.cancel.store(true, Ordering::SeqCst);
+        assert_cancelled(rig.run(|| {}));
+        rig.assert_untouched();
+        // The reserve is never reached, so the run stopped at or before the
+        // post-parse barrier.
+        assert!(
+            crate::cpu_throttle::test_seam::checks(throttle) <= 3,
+            "a cancelled run must not keep consulting the throttle"
+        );
+    }
+
+    /// nw-977 control: the flag is NOT consulted once the gate is held. A
+    /// cancel that arrives as the gate is acquired lets the publication run to
+    /// completion and commit.
+    #[test]
+    fn vault_cancel_after_the_write_gate_is_taken_does_not_abort_the_write() {
+        let rig = CancelRig::new();
+        crate::cpu_throttle::test_seam::install_counting_throttle();
+        let flag = std::sync::Arc::clone(&rig.cancel);
+        let result = rig.run(move || flag.store(true, Ordering::SeqCst));
+        let Ok(result) = result else {
+            panic!("a started publication must complete");
+        };
+        assert_eq!(result.index.notes_count, 3);
+        assert_eq!(rig.store.count_notes().unwrap(), 3);
+        assert!(rig.gate_calls() >= 1);
+    }
+
+    /// nw-977 control: an unset flag with the budget disabled completes.
+    #[test]
+    fn vault_with_an_unset_flag_and_no_budget_completes() {
+        let rig = CancelRig::new();
+        crate::cpu_throttle::test_seam::install_counting_throttle();
+        let result = rig.run(|| {}).unwrap();
+        assert_eq!(result.index.notes_count, 3);
+        assert_eq!(rig.store.count_notes().unwrap(), 3);
+    }
+
+    /// nw-977 control: an opted-in budget with headroom, flag unset, completes
+    /// without waiting.
+    #[test]
+    fn vault_with_an_unset_flag_under_an_opted_in_budget_completes() {
+        let rig = CancelRig::new();
+        let sleeps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slept = std::sync::Arc::clone(&sleeps);
+        crate::cpu_throttle::test_seam::install_budget_throttle(
+            std::time::Duration::from_secs(1),
+            move |_| {
+                slept.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let result = rig.run(|| {}).unwrap();
+        assert_eq!(result.index.notes_count, 3);
+        assert_eq!(sleeps.load(Ordering::SeqCst), 0);
+    }
+
+    /// nw-977 control: shutdown's `interrupt_waits` still releases a saturated
+    /// wait, and (flag unset) the run then completes unthrottled.
+    #[test]
+    fn vault_shutdown_interrupt_still_releases_waits_and_the_run_completes() {
+        let rig = CancelRig::new();
+        let throttle = crate::cpu_throttle::test_seam::install_budget_throttle(
+            std::time::Duration::from_secs(100),
+            |_| {},
+        );
+        throttle.interrupt_waits();
+        let result = rig.run(|| {}).unwrap();
+        assert_eq!(result.index.notes_count, 3);
     }
 
     /// A full vault index must advance the graph generation, mirroring

@@ -2027,6 +2027,7 @@ fn standalone_suggest_links_reads_canonical_manifest_sidecar() {
                 package_name: Some("app-package".to_string()),
                 dependencies: vec!["dependency-package".to_string()],
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         ),
         (
@@ -2035,6 +2036,7 @@ fn standalone_suggest_links_reads_canonical_manifest_sidecar() {
                 package_name: Some("dependency-package".to_string()),
                 dependencies: Vec::new(),
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         ),
     ]);
@@ -2754,6 +2756,26 @@ fn detect_changes_and_blast_radius_agree_on_risk_and_gate() {
             detect["gate_state"], blast["gate_state"],
             "{files:?}: gate differs\ndetect: {detect}\nblast: {blast}"
         );
+        // nw-698: the counts name their populations. Dependents equal
+        // blast-radius's `affected_symbol_count`; the changed count equals its
+        // `changed_symbol_count`.
+        assert_eq!(
+            detect["dependent_symbol_count"], blast["affected_symbol_count"],
+            "{files:?}: dependent count differs\ndetect: {detect}\nblast: {blast}"
+        );
+        assert_eq!(
+            detect["changed_symbol_count"], blast["changed_symbol_count"],
+            "{files:?}: changed count differs\ndetect: {detect}\nblast: {blast}"
+        );
+        let expected_relation = if blast["status"] == "complete" {
+            "eq"
+        } else {
+            "gte"
+        };
+        assert_eq!(
+            detect["dependent_symbol_count_relation"], expected_relation,
+            "{files:?}: relation differs\ndetect: {detect}\nblast: {blast}"
+        );
         if files.contains(&"Makefile") {
             assert_ne!(detect["gate_state"], "ok", "{files:?}: {detect}");
             assert_ne!(detect["risk"], "low", "{files:?}: {detect}");
@@ -2828,6 +2850,27 @@ fn detect_changes_text_prints_notifications_at_their_real_level() {
         verbose.contains("[note] no cluster data"),
         "--verbose shows the note at its real level: {verbose}"
     );
+
+    // nw-698: the count line names changed symbols versus transitive dependents.
+    let counts = text(&["src/a.js"], false);
+    let a_json = {
+        let output = nestweaver_cmd()
+            .args(["detect-changes", "--files", "src/a.js", "--json", "--db"])
+            .arg(&db_path)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let expected_dependents = if a_json["dependent_symbol_count_relation"] == "gte" {
+        "; at least 5 transitive dependents"
+    } else {
+        "; 5 transitive dependents"
+    };
+    assert!(
+        counts.contains("Changed: 1 symbols, ") && counts.contains(expected_dependents),
+        "{counts}"
+    );
+    assert!(!counts.contains("blast radius"), "{counts}");
 
     // COUNTERWEIGHT: a genuine Warning still prints, as a warning.
     let makefile = text(&["Makefile"], false);
@@ -4273,6 +4316,21 @@ fn project_context_and_investigate_still_accept_no_embed() {
     );
 }
 
+/// nw-980: a blank project name is a usage error (exit 64) rejected by clap
+/// before any routing, like the other blank positional arguments.
+#[test]
+fn project_context_blank_name_exits_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    nestweaver_cmd()
+        .args(["project-context", " ", "--no-embed", "--db"])
+        .arg(&db_path)
+        .assert()
+        .code(64)
+        .stderr(contains("project name"));
+}
+
 /// nw-432 / nw-217b: `blast-radius --limit` help advertised "(1-10000)" and
 /// enforced exactly that range, while the MCP `blast_radius` schema caps
 /// `limit` at 1000 (`RESULT_LIMIT_MAX`) -- every value in 1001-10000 parsed
@@ -5325,7 +5383,7 @@ fn index_does_not_write_setup_files_into_unrelated_cwd() {
         ".codex",
         ".github",
         ".cursor/mcp.json",
-        "devin.json",
+        ".devin/mcp_config.json",
     ] {
         assert!(
             !cwd.join(f).exists(),
@@ -5773,6 +5831,37 @@ fn list_repos_and_stale_check_json_carry_uid_and_display_name() {
     assert!(
         row["display_name"].as_str().is_some_and(|s| !s.is_empty()),
         "display_name must always resolve on stale-check rows too:\n{stdout}"
+    );
+
+    // nw-661: `brain status --json` repo entries carry the same identity. The
+    // daemon serves status from a background snapshot, so poll until it
+    // reflects the freshly indexed repo.
+    let mut status = serde_json::Value::Null;
+    let mut stdout = String::new();
+    for _ in 0..60 {
+        let status_out = nestweaver_cmd()
+            .args(["brain", "status", "--json", "--db"])
+            .arg(&db_path)
+            .env("NESTWEAVER_NO_DAEMON", "1")
+            .env("NESTWEAVER_ALLOW_NO_DAEMON", "1")
+            .output()
+            .unwrap();
+        stdout = String::from_utf8_lossy(&status_out.stdout).into_owned();
+        status = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("brain status --json: {e}\n{stdout}"));
+        if status["repos"].as_array().is_some_and(|r| !r.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let entry = &status["repos"][0];
+    assert_eq!(
+        entry["uid"], row["uid"],
+        "brain status repo entry must carry the repo uid:\n{stdout}"
+    );
+    assert_eq!(
+        entry["display_name"], row["display_name"],
+        "brain status repo entry must carry the resolved display_name:\n{stdout}"
     );
 }
 
@@ -6226,6 +6315,129 @@ fn every_cli_invocation_pins_its_daemon_routing() {
     );
 }
 
+/// Bypass requests (`NESTWEAVER_NO_DAEMON=1` / `NESTWEAVER_ALLOW_NO_DAEMON=1`)
+/// are confined to classified files, and the per-file count only goes down
+/// (nw-519, first slice: inventory and ratchet).
+///
+/// A "bypass request" is one line of a top-level `tests/*.rs` file that is not
+/// a comment line (`//`, `///`, `//!`) and that sets either bypass variable to
+/// `"1"`, i.e. contains `"NESTWEAVER_NO_DAEMON", "1"` or
+/// `"NESTWEAVER_ALLOW_NO_DAEMON", "1"`. One line counts once, so the usual
+/// `.env(NO_DAEMON, "1").env(ALLOW_NO_DAEMON, "1")` pair counts as two.
+/// `env_remove` calls, comment mentions, the `--no-daemon` flag and
+/// `tests/support/*` are not counted. The needles are assembled at runtime so
+/// this scanner does not match its own source, and the table below holds only
+/// file names and numbers.
+///
+/// Categories:
+/// - `ci-control`: the test needs direct-store semantics (corrupt database,
+///   repair, crash hooks, the direct leg of a direct-versus-daemon parity
+///   check). The bypass is the point and is expected to stay.
+/// - `migrate`: local bootstrap debt. Move these onto the private-daemon
+///   helpers (`daemon_cmd` / `isolate_nestweaver_cmd` in `daemon_test.rs`).
+///
+/// The ceiling is a ratchet in both directions: a count above the ceiling, an
+/// unlisted file or a stale entry fails; a count below the ceiling also fails
+/// until the ceiling is lowered, so the numbers only ever go down. On any
+/// failure the message prints the full current table in copy-paste form.
+#[test]
+fn bypass_requests_are_confined_to_classified_files() {
+    // (file, category, max count, one-line rationale)
+    const TABLE: &[(&str, &str, usize)] = &[
+        // Direct leg of the direct-versus-daemon parity matrix.
+        ("parity_test.rs", "ci-control", 14),
+        // Corrupt-WAL and repair rows need the direct store.
+        ("error_remedy_test.rs", "ci-control", 2),
+        // Rebuild-worker crash/retry hooks run against the direct store.
+        ("publication_creation_test.rs", "ci-control", 8),
+        // Fixture bootstrap through the bypass; move to a private daemon.
+        ("ready_regression_test.rs", "migrate", 14),
+        // Index helper only; smallest migration.
+        ("ci_integration_test.rs", "migrate", 2),
+        // Index and serve helpers bootstrap through the bypass.
+        ("server_test.rs", "migrate", 50),
+        // Daemon tests that still bootstrap or compare through the bypass.
+        ("daemon_test.rs", "migrate", 8),
+        // `nestweaver_cmd()` pins the bypass for every test that uses it.
+        ("cli_test.rs", "migrate", 67),
+    ];
+
+    // The count is textual and recognises only the one-line spelling
+    // `"NESTWEAVER_X", "1"` in top-level `tests/*.rs` files. A call wrapped
+    // across lines, a constant holding the variable name, `tests/helpers/` and
+    // per-crate test directories are not seen, so keep new bypass requests in
+    // that one-line form.
+    let needles: Vec<String> = ["NO_DAEMON", "ALLOW_NO_DAEMON"]
+        .iter()
+        .map(|var| format!("\"NESTWEAVER_{var}\", \"1\""))
+        .collect();
+
+    let suite_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&suite_dir).expect("read tests/") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(&path).expect("read test source");
+        let n = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| needles.iter().any(|needle| l.contains(needle.as_str())))
+            .count();
+        if n > 0 {
+            counts.insert(name, n);
+        }
+    }
+
+    let mut problems = Vec::new();
+    for (file, count) in &counts {
+        match TABLE.iter().find(|(f, _, _)| f == file) {
+            None => problems.push(format!(
+                "tests/{file} has {count} bypass request(s) but is not in the table. \
+                 Use the private-daemon helpers instead; if it genuinely needs direct-store \
+                 semantics, add it as `ci-control` with a rationale and justify it in review."
+            )),
+            Some((_, _, max)) if count > max => problems.push(format!(
+                "tests/{file} now has {count} bypass request(s); the allowed count is {max}. \
+                 Migrate the new test to the private-daemon helpers, or justify raising the \
+                 ceiling in review."
+            )),
+            Some((_, _, max)) if count < max => problems.push(format!(
+                "tests/{file} now has {count} bypass request(s), below the ceiling of {max}. \
+                 Lower its ceiling to {count} so the count only goes down."
+            )),
+            Some(_) => {}
+        }
+    }
+    for (file, _, max) in TABLE {
+        if !counts.contains_key(*file) {
+            problems.push(format!(
+                "tests/{file} is in the table (ceiling {max}) but has no bypass requests; \
+                 remove the entry."
+            ));
+        }
+    }
+
+    let current: String = counts
+        .iter()
+        .map(|(file, count)| {
+            let category = TABLE
+                .iter()
+                .find(|(f, _, _)| f == file)
+                .map_or("CATEGORY", |(_, c, _)| *c);
+            format!("        (\"{file}\", \"{category}\", {count}),\n")
+        })
+        .collect();
+    assert!(
+        problems.is_empty(),
+        "bypass-request ratchet:\n- {}\n\nCurrent table (copy into TABLE; give new files a category \
+         and a rationale comment):\n{current}",
+        problems.join("\n- ")
+    );
+}
+
 // ── text/JSON honesty parity ─────────────────────────────────────────────
 //
 // The engine computes caveats correctly; the failures this guards against are
@@ -6522,6 +6734,110 @@ fn daemon_gc_db_reaps_only_that_instance() {
     assert!(
         state.join("nestweaver").join(&id_b).exists(),
         "scoped gc must leave other instances alone"
+    );
+}
+
+/// nw-785. `daemon gc --dry-run` previews every sweep and changes nothing:
+/// it lists would-remove, keep and unidentified entries with reasons, no
+/// longer says the sweeps were skipped, and leaves the whole scratch tree
+/// (contents, mtimes and modes, including no new runtime directory)
+/// identical.
+///
+/// Route: runs the CLI binary directly (`daemon gc` never goes through the
+/// daemon), so it behaves the same with and without the `ci-direct-tests`
+/// feature. Every root, `HOME` and the authority registry are scratch.
+/// Debug builds only: a release build ignores `NESTWEAVER_AUTHORITY_DIR` and
+/// would read the real registry.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn snapshot(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, (Option<Vec<u8>>, std::time::SystemTime, u32)>
+    {
+        fn walk(
+            dir: &std::path::Path,
+            out: &mut std::collections::BTreeMap<
+                std::path::PathBuf,
+                (Option<Vec<u8>>, std::time::SystemTime, u32),
+            >,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                let bytes = (!meta.is_dir()).then(|| std::fs::read(&path).unwrap_or_default());
+                out.insert(
+                    path.clone(),
+                    (bytes, meta.modified().unwrap(), meta.permissions().mode()),
+                );
+                if meta.is_dir() {
+                    walk(&path, out);
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        let meta = std::fs::symlink_metadata(root).unwrap();
+        out.insert(
+            root.to_path_buf(),
+            (None, meta.modified().unwrap(), meta.permissions().mode()),
+        );
+        walk(root, &mut out);
+        out
+    }
+
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let state = scratch.path().join("state");
+    let runtime = scratch.path().join("runtime");
+    let fallback = scratch.path().join("fallback");
+    let home = scratch.path().join("home");
+    let authority = scratch.path().join("authority");
+    for dir in [&state, &runtime, &fallback, &home, &authority] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let seed = |id: &str, boot: Option<&str>| {
+        let dir = state.join("nestweaver").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = match boot {
+            Some(db) => format!("[daemon] starting for {db} (instance label-{id})\n"),
+            None => "rotated away\n".to_string(),
+        };
+        std::fs::write(dir.join("daemon.log"), log).unwrap();
+    };
+    seed("aaaaaaaa", Some("/nonexistent-root-31337/brain.lbug"));
+    seed("bbbbbbbb", Some("/bin/sh"));
+    seed("cccccccc", None);
+
+    let before = snapshot(scratch.path());
+    let output = nestweaver_cmd()
+        .args(["daemon", "gc", "--dry-run"])
+        .env_remove("NESTWEAVER_DB")
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("NESTWEAVER_SOCK_FALLBACK_DIR", &fallback)
+        .env("NESTWEAVER_AUTHORITY_DIR", &authority)
+        .output()
+        .expect("daemon gc --dry-run must run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dry run must succeed; stdout: {stdout}; stderr: {stderr}"
+    );
+    assert!(stdout.contains("would remove:"), "{stdout}");
+    assert!(stdout.contains("keep: bbbbbbbb"), "{stdout}");
+    assert!(stdout.contains("unidentified: cccccccc"), "{stdout}");
+    assert!(
+        !stdout.contains("sweeps skipped") && !stdout.contains("sweeps are not part"),
+        "the dry run no longer skips sweeps: {stdout}"
+    );
+    assert_eq!(
+        snapshot(scratch.path()),
+        before,
+        "a dry run must change nothing, including creating no runtime directory"
     );
 }
 
@@ -8011,6 +8327,45 @@ fn detect_implicit_projects_preview_explains_missing_entry_notes() {
         ))
         .stdout(contains("Projects/README.md").not());
     assert_eq!(std::fs::read(&generation).ok(), generation_before);
+}
+
+/// nw-937: a dry run names a symlinked project folder and says which position
+/// the symlink is at, instead of dropping it silently.
+///
+/// Route: the daemon route locally and the direct route in `ci-direct-tests`
+/// builds; the printed line is the same on both. Dropping the
+/// `print_symlinks` call for a dry run fails it.
+#[cfg(unix)]
+#[test]
+fn daemon_route_detect_implicit_projects_preview_names_a_symlinked_project_folder() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap();
+    let vault = root.join("vault");
+    let outside = root.join("outside");
+    nestweaver_store::GraphStore::open_or_create(&fixture.db).unwrap();
+    std::fs::create_dir_all(vault.join("Workspaces/Real")).unwrap();
+    std::fs::write(vault.join("Workspaces/Real/_Overview.md"), "# Real\n").unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("_Overview.md"), "# Linked\n").unwrap();
+    std::os::unix::fs::symlink(&outside, vault.join("Workspaces/Linked")).unwrap();
+    fixture
+        .command()
+        .args(["daemon", "--db"])
+        .arg(&fixture.db)
+        .arg("start")
+        .assert()
+        .success();
+    fixture
+        .command()
+        .args(["detect-implicit-projects", "--dry-run", "--vault"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&fixture.db)
+        .assert()
+        .success()
+        .stdout(contains("  Real\n"))
+        .stdout(contains("symlink at folder position"))
+        .stdout(contains("Workspaces/Linked"));
 }
 
 /// The same `!exists() || !is_dir()` shape guards `detect-implicit-projects`,
@@ -10145,6 +10500,125 @@ fn clusters_cache_is_gated_on_graph_generation_not_just_resolution() {
     assert_eq!(saved_generation, Some(6));
 }
 
+/// nw-662. A two-repo graph whose clusters sidecar was saved at
+/// `sidecar_generation` while the database's `.generation` file says
+/// `graph_generation`. The sidecar holds one community with the stored id 7.
+fn nw662_cluster_sidecar_fixture(
+    sidecar_generation: u64,
+    graph_generation: u64,
+) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("scratch.lbug");
+    write_two_repo_cluster_fixture(&db_path);
+    let stored = nestweaver_engine::ClusteringOutput {
+        resolution: 1.0,
+        modularity: 0.5,
+        communities: vec![nestweaver_engine::CommunityInfo {
+            id: 7,
+            name: "stored-community".to_string(),
+            cohesion: 0.9,
+            member_count: 2,
+            members: vec![],
+            key_files: vec![],
+        }],
+    };
+    nestweaver_engine::save_clusters(&db_path, &stored, sidecar_generation).unwrap();
+    std::fs::write(
+        nestweaver_engine::sidecar_path(&db_path, ".generation"),
+        graph_generation.to_string(),
+    )
+    .unwrap();
+    (dir, db_path)
+}
+
+fn nw662_json(args: &[&str], db_path: &std::path::Path) -> serde_json::Value {
+    let output = nestweaver_cmd()
+        .args(args)
+        .arg("--db")
+        .arg(db_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// nw-662. `hubs --json` and `bridges --json` disclose a clusters sidecar
+/// computed at another graph generation, and stay silent when it is current.
+#[test]
+fn hubs_and_bridges_json_disclose_a_stale_clusters_sidecar() {
+    let (_stale_dir, stale_db) = nw662_cluster_sidecar_fixture(5, 6);
+    let (_fresh_dir, fresh_db) = nw662_cluster_sidecar_fixture(6, 6);
+    for command in ["hubs", "bridges"] {
+        let stale = nw662_json(&[command, "--json"], &stale_db);
+        assert_eq!(
+            stale["clusters_stale"],
+            serde_json::json!(true),
+            "{command}: {stale}"
+        );
+        assert_eq!(
+            stale["clusters_sidecar_generation"],
+            serde_json::json!(5),
+            "{command}: {stale}"
+        );
+        let fresh = nw662_json(&[command, "--json"], &fresh_db);
+        assert!(fresh.get("clusters_stale").is_none(), "{command}: {fresh}");
+        assert!(
+            fresh.get("clusters_sidecar_generation").is_none(),
+            "{command}: {fresh}"
+        );
+    }
+}
+
+/// nw-662. `cluster <id> --json` serves the STORED id from a stale sidecar and
+/// says so; a current sidecar carries no `stale` key. A sidecar newer than the
+/// graph is stale too.
+#[test]
+fn cluster_id_json_discloses_a_stale_sidecar_without_renumbering() {
+    let (_stale_dir, stale_db) = nw662_cluster_sidecar_fixture(5, 6);
+    let stale = nw662_json(&["cluster", "7", "--json"], &stale_db);
+    assert_eq!(stale["id"], serde_json::json!(7), "{stale}");
+    assert_eq!(stale["name"], serde_json::json!("stored-community"));
+    assert_eq!(stale["stale"], serde_json::json!(true), "{stale}");
+    assert_eq!(stale["sidecar_generation"], serde_json::json!(5), "{stale}");
+
+    let (_newer_dir, newer_db) = nw662_cluster_sidecar_fixture(9, 6);
+    let newer = nw662_json(&["cluster", "7", "--json"], &newer_db);
+    assert_eq!(newer["stale"], serde_json::json!(true), "{newer}");
+    assert_eq!(newer["sidecar_generation"], serde_json::json!(9), "{newer}");
+
+    let (_fresh_dir, fresh_db) = nw662_cluster_sidecar_fixture(6, 6);
+    let fresh = nw662_json(&["cluster", "7", "--json"], &fresh_db);
+    assert_eq!(fresh["id"], serde_json::json!(7), "{fresh}");
+    assert!(fresh.get("stale").is_none(), "{fresh}");
+}
+
+/// nw-662. With no readable generation file `cluster <id>` still serves the
+/// sidecar and makes no staleness claim, with nothing on stderr.
+#[test]
+fn cluster_id_makes_no_staleness_claim_without_a_generation_file() {
+    let (_dir, db_path) = nw662_cluster_sidecar_fixture(5, 6);
+    std::fs::remove_file(nestweaver_engine::sidecar_path(&db_path, ".generation")).unwrap();
+    let output = nestweaver_cmd()
+        .args(["cluster", "7", "--json", "--db"])
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["id"], serde_json::json!(7), "{payload}");
+    assert!(payload.get("stale").is_none(), "{payload}");
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("Note:"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn write_two_repo_cluster_fixture(db_path: &std::path::Path) {
     use nestweaver_schema::{EdgeType, Repo, ResolvedEdge, Symbol, SymbolKind, Visibility};
 
@@ -11693,7 +12167,7 @@ fn dead_code_names_the_language_causing_a_degrade_on_every_surface() {
     let frames = [
         serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": { "protocolVersion": "2024-11-05" }
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }
         }),
         serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         serde_json::json!({
@@ -13342,7 +13816,10 @@ fn mcp_invalid_config_answers_initialize_with_a_jsonrpc_error() {
         .arg(&db)
         .arg("--config")
         .arg(&good)
-        .write_stdin("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        .write_stdin(concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"
+        ))
         .output()
         .unwrap();
     assert!(
@@ -13350,11 +13827,65 @@ fn mcp_invalid_config_answers_initialize_with_a_jsonrpc_error() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let frame: serde_json::Value =
-        serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim()).unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let frame: serde_json::Value = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|frame| frame["id"] == 1)
+        .unwrap_or_else(|| panic!("no tools/list frame in: {stdout}"));
     assert!(
         !frame["result"]["tools"].as_array().unwrap().is_empty(),
         "{frame}"
+    );
+}
+
+/// nw-612: a stdio `mcp` session that sends `tools/list` before `initialize`
+/// gets JSON-RPC -32600, and the same session still serves `tools/list` once
+/// `initialize` has succeeded.
+///
+/// Route: this local build serves `mcp` through a sandboxed daemon
+/// (`run_stdio_server_daemon` in `nestweaver-mcp`); the `ci-direct-tests`
+/// build takes the direct stdio server (`run_stdio_server`). Both wrap
+/// dispatch in `InitGate::run`, so deleting that wrapper on either route
+/// makes the first reply a tool list instead of an error and fails this test
+/// (confirmed locally on the daemon route). The hybrid route used when an
+/// upstream is configured (`src/cli/daemon_rpc.rs`) needs an upstream and is
+/// not covered here.
+#[test]
+fn mcp_refuses_tools_list_before_initialize_with_a_jsonrpc_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("brain.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let output = nestweaver_cmd()
+        .args(["mcp", "--db"])
+        .arg(&db)
+        .write_stdin(concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n"
+        ))
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let frame = |id: u64| -> serde_json::Value {
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|frame| frame["id"] == id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "no frame with id {id} in: {stdout} / stderr {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+    };
+    assert_eq!(frame(1)["error"]["code"], -32600, "{stdout}");
+    assert!(frame(1)["result"].is_null(), "{stdout}");
+    assert!(frame(2)["error"].is_null(), "{stdout}");
+    assert!(
+        !frame(3)["result"]["tools"].as_array().unwrap().is_empty(),
+        "{stdout}"
     );
 }
 
@@ -13419,6 +13950,398 @@ fn brain_refresh_json_and_fail_on_skip_on_the_direct_route() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+// ── nw-972: `--json` on brain add / remove / reindex-search and
+// detect-implicit-projects ───────────────────────────────────────────────────
+
+/// Parse stdout as exactly one JSON document (no prose before or after it).
+fn one_json_document(output: &std::process::Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be exactly one JSON document ({e}): stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// Two notes, one `.brainignore`d file.
+fn write_json_test_vault(vault: &std::path::Path) {
+    std::fs::create_dir_all(vault).unwrap();
+    std::fs::write(vault.join("one.md"), "# One\nalpha\n").unwrap();
+    std::fs::write(vault.join("two.md"), "# Two\nbeta\n").unwrap();
+    std::fs::write(vault.join(".brainignore"), "secret.md\n").unwrap();
+    std::fs::write(vault.join("secret.md"), "# Secret\nexcluded\n").unwrap();
+}
+
+fn assert_brain_add_json_shape(payload: &serde_json::Value) {
+    assert_eq!(payload["mode"], "full", "{payload}");
+    assert!(payload["vault"].is_string(), "{payload}");
+    assert!(payload["coverage_status"].is_string(), "{payload}");
+    assert!(payload["skipped_count"].as_u64().unwrap() >= 1, "{payload}");
+    assert!(
+        payload["excluded_by_request_count"].as_u64().unwrap() >= 1,
+        "{payload}"
+    );
+    assert!(payload["frontmatter_unparsed"].is_array(), "{payload}");
+    assert!(payload["message"].is_string(), "{payload}");
+    let rows = payload["skipped_files"].as_array().unwrap();
+    let secret = rows
+        .iter()
+        .find(|row| {
+            row["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("secret.md"))
+        })
+        .unwrap_or_else(|| panic!("no skip row for secret.md: {payload}"));
+    assert_eq!(secret["excluded_by_request"], true, "{payload}");
+}
+
+#[test]
+fn brain_add_json_matches_refresh_json_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    write_json_test_vault(&vault);
+
+    let output = nestweaver_cmd()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        !stdout.contains("Indexed vault") && !stdout.contains("Tantivy"),
+        "no prose on stdout under --json: {stdout}"
+    );
+    let payload = one_json_document(&output);
+    assert_brain_add_json_shape(&payload);
+
+    // Same keys as `brain refresh --json` for the same vault.
+    let refresh = nestweaver_cmd()
+        .args(["brain", "refresh"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let refresh_payload = one_json_document(&refresh);
+    let keys = |value: &serde_json::Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(&payload), keys(&refresh_payload));
+}
+
+#[test]
+fn brain_add_json_through_the_daemon_matches_the_direct_shape() {
+    let fixture = ExistingDbCliFixture::new();
+    let vault = fixture.db.parent().unwrap().join("vault");
+    write_json_test_vault(&vault);
+    let output = fixture
+        .command()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&fixture.db)
+        .arg("--json")
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_brain_add_json_shape(&one_json_document(&output));
+}
+
+#[test]
+fn daemon_route_brain_remove_json_reports_counts_and_not_found() {
+    let fixture = ExistingDbCliFixture::new();
+    let vault = fixture.db.parent().unwrap().join("vault");
+    write_json_test_vault(&vault);
+    fixture
+        .command()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(120))
+        .assert()
+        .success();
+
+    let remove = || {
+        fixture
+            .command()
+            .args(["brain", "remove"])
+            .arg(&vault)
+            .arg("--db")
+            .arg(&fixture.db)
+            .arg("--json")
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap()
+    };
+    let first = remove();
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let payload = one_json_document(&first);
+    assert_eq!(payload["status"], "removed", "{payload}");
+    assert_eq!(payload["vault"], "vault", "{payload}");
+    assert_eq!(payload["rows_cleaned"], 1, "{payload}");
+    assert_eq!(payload["notes_dropped"], 2, "{payload}");
+    assert_eq!(payload["search_index_rebuilt"], true, "{payload}");
+    assert_eq!(payload["reconciliation_failures"], serde_json::json!([]));
+    assert_eq!(payload["forgotten_registrations"], 0, "{payload}");
+    assert!(payload["path"].is_string(), "{payload}");
+
+    let second = remove();
+    assert_eq!(second.status.code(), Some(2));
+    let payload = one_json_document(&second);
+    assert_eq!(payload["error"], "not found", "{payload}");
+    assert_eq!(payload["status"], "not_found", "{payload}");
+    assert!(payload["path"].is_string(), "{payload}");
+    assert!(payload["message"].is_string(), "{payload}");
+}
+
+#[test]
+fn brain_remove_json_not_found_on_the_direct_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    write_json_test_vault(&vault);
+    nestweaver_cmd()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .assert()
+        .success();
+    let absent = dir.path().join("absent");
+    std::fs::create_dir_all(&absent).unwrap();
+    let output = nestweaver_cmd()
+        .args(["brain", "remove"])
+        .arg(&absent)
+        .arg("--db")
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let payload = one_json_document(&output);
+    assert_eq!(payload["status"], "not_found", "{payload}");
+    assert_eq!(payload["error"], "not found", "{payload}");
+    // The message lives in the JSON document only, not duplicated on stderr.
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("No vault found"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn brain_reindex_search_json_reports_document_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    write_json_test_vault(&vault);
+    nestweaver_cmd()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .assert()
+        .success();
+    let output = nestweaver_cmd()
+        .args(["brain", "reindex-search", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = one_json_document(&output);
+    assert!(payload["document_count"].as_u64().unwrap() > 0, "{payload}");
+    assert!(payload["sidecar"].is_string(), "{payload}");
+    // The route depends on the build (direct under `ci-direct-tests`, a
+    // sandboxed daemon otherwise); either is a correct answer here.
+    assert!(
+        matches!(payload["route"].as_str(), Some("direct" | "daemon")),
+        "{payload}"
+    );
+}
+
+#[test]
+fn daemon_route_brain_reindex_search_json() {
+    let fixture = ExistingDbCliFixture::new();
+    let vault = fixture.db.parent().unwrap().join("vault");
+    write_json_test_vault(&vault);
+    fixture
+        .command()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(120))
+        .assert()
+        .success();
+    let output = fixture
+        .command()
+        .args(["brain", "reindex-search", "--json", "--db"])
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = one_json_document(&output);
+    assert!(payload["document_count"].as_u64().unwrap() > 0, "{payload}");
+    assert_eq!(payload["route"], "daemon", "{payload}");
+}
+
+fn write_implicit_project_vault(vault: &std::path::Path) {
+    std::fs::create_dir_all(vault.join("Workspaces/A")).unwrap();
+    std::fs::write(vault.join("Workspaces/A/A.md"), "# A\n").unwrap();
+    std::fs::create_dir_all(vault.join("Workspaces/B")).unwrap();
+    std::fs::write(vault.join("Workspaces/B/Intro.md"), "# B\n").unwrap();
+}
+
+fn assert_detect_json_shape(payload: &serde_json::Value, dry_run: bool) {
+    assert_eq!(payload["dry_run"], dry_run, "{payload}");
+    assert_eq!(payload["projects"], serde_json::json!(["A"]), "{payload}");
+    assert!(
+        payload["publication"]["disposition"].is_string(),
+        "{payload}"
+    );
+    assert!(payload["publication"]["warnings"].is_array(), "{payload}");
+    assert!(payload["skipped_symlink"].is_array(), "{payload}");
+    let skipped = payload["skipped_missing_entry"].as_array().unwrap();
+    if dry_run {
+        assert_eq!(skipped.len(), 1, "{payload}");
+        assert_eq!(skipped[0]["folder"], "Workspaces/B", "{payload}");
+        assert_eq!(
+            skipped[0]["entry_notes"],
+            serde_json::json!(["B.md", "_Overview.md"]),
+            "{payload}"
+        );
+    }
+}
+
+#[test]
+fn detect_implicit_projects_json_dry_run_and_apply_on_the_direct_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    write_implicit_project_vault(&vault);
+    nestweaver_store::GraphStore::open_or_create(&db).unwrap();
+    for dry_run in [true, false] {
+        let mut command = nestweaver_cmd();
+        command.arg("detect-implicit-projects");
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let output = command
+            .arg("--json")
+            .arg("--vault")
+            .arg(&vault)
+            .arg("--db")
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_detect_json_shape(&one_json_document(&output), dry_run);
+    }
+}
+
+#[test]
+fn detect_implicit_projects_json_empty_vault_is_an_object_not_prose() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let db = dir.path().join("brain.lbug");
+    std::fs::create_dir_all(&vault).unwrap();
+    nestweaver_store::GraphStore::open_or_create(&db).unwrap();
+    let output = nestweaver_cmd()
+        .args(["detect-implicit-projects", "--dry-run", "--json", "--vault"])
+        .arg(&vault)
+        .arg("--db")
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let payload = one_json_document(&output);
+    assert_eq!(payload["projects"], serde_json::json!([]), "{payload}");
+    assert_eq!(payload["dry_run"], true, "{payload}");
+}
+
+#[test]
+fn daemon_route_detect_implicit_projects_json() {
+    let fixture = ExistingDbCliFixture::new();
+    let vault = fixture.db.parent().unwrap().join("vault");
+    write_implicit_project_vault(&vault);
+    nestweaver_store::GraphStore::open_or_create(&fixture.db).unwrap();
+    fixture
+        .command()
+        .args(["daemon", "--db"])
+        .arg(&fixture.db)
+        .arg("start")
+        .assert()
+        .success();
+    for dry_run in [true, false] {
+        let mut command = fixture.command();
+        command.arg("detect-implicit-projects");
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let output = command
+            .arg("--json")
+            .arg("--vault")
+            .arg(&vault)
+            .arg("--db")
+            .arg(&fixture.db)
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_detect_json_shape(&one_json_document(&output), dry_run);
+    }
 }
 
 // ── Storage-engine cutover (LadybugDB 0.21) ─────────────────────────────────
@@ -15261,6 +16184,51 @@ fn brain_context_repo_filter_keeps_its_failure_class() {
     });
 }
 
+/// nw-969: guards the direct route's contract: an unresolved seed exits 2
+/// with the investigate hint (text and `--json`), never `missing field
+/// connected`. This test runs with `NESTWEAVER_NO_DAEMON=1`, so it does not
+/// exercise the daemon or hybrid route; that path is covered by
+/// `hybrid_brain_context_fallback_miss_is_a_not_found_payload_not_a_context_result`
+/// in `tests/server_test.rs`.
+#[test]
+fn brain_context_unresolved_seed_exits_2_with_investigate_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _exact) = two_web_apps(dir.path());
+
+    let text = nestweaver_cmd()
+        .args(["brain", "context", "zzzqqqxx", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert_eq!(text.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("nestweaver investigate"), "{stderr}");
+    assert!(!stderr.contains("missing field"), "{stderr}");
+
+    let json = nestweaver_cmd()
+        .args(["brain", "context", "zzzqqqxx", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(json.status.code(), Some(2));
+    let payload: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(payload["status"], "not_found", "{payload}");
+    assert!(
+        payload["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("nestweaver investigate")),
+        "{payload}"
+    );
+
+    // COUNTERWEIGHT: a resolvable seed still exits 0.
+    let found = nestweaver_cmd()
+        .args(["brain", "context", "greet_one", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(found.status.code(), Some(0));
+}
+
 /// `repo:web-app` used to MERGE both repos (a substring match on the UID)
 /// instead of refusing the ambiguous name.
 #[test]
@@ -16445,6 +17413,82 @@ fn read_symbols_qualifier_miss_is_not_found_with_suggestions() {
     assert_eq!(payload["symbols"][0]["path"], "src/cache.js", "{payload}");
 }
 
+/// nw-974: `pr-impact` without `--files` outside a git work tree is refused
+/// with a typed diagnostic; it used to surface `git diff`'s usage text, which
+/// the classifier then misreported as `Database is empty`.
+#[test]
+fn pr_impact_outside_git_repo_is_not_database_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    let non_git = tempfile::tempdir_in("/tmp").unwrap();
+    let output = nestweaver_cmd()
+        .args(["pr-impact", "--db"])
+        .arg(&db_path)
+        .current_dir(non_git.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("nestweaver::not_a_git_repository"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--files"), "{stderr}");
+    assert!(!stderr.contains("Database is empty"), "{stderr}");
+}
+
+/// nw-974: the refusal is only for the auto-detect path; `--files` still works
+/// outside a git work tree.
+#[test]
+fn pr_impact_files_flag_works_outside_git_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    let non_git = tempfile::tempdir_in("/tmp").unwrap();
+    let output = nestweaver_cmd()
+        .args(["pr-impact", "--files", "x.js", "--db"])
+        .arg(&db_path)
+        .current_dir(non_git.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("not_a_git_repository"),
+        "--files must not hit the git-repository refusal: {stderr}"
+    );
+    assert!(output.status.success(), "{stderr}");
+}
+
+/// nw-974: `--base` also needs a git work tree, so outside one it is refused
+/// with the same typed diagnostic.
+#[test]
+fn pr_impact_base_outside_git_repo_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    let non_git = tempfile::tempdir_in("/tmp").unwrap();
+    let output = nestweaver_cmd()
+        .args(["pr-impact", "--base", "main", "--db"])
+        .arg(&db_path)
+        .current_dir(non_git.path())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("nestweaver::not_a_git_repository"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Database is empty"), "{stderr}");
+}
+
 /// 12.1.1 (B4): a repo-relative `pr-impact --files` path resolves against the
 /// repo of the working directory (or an explicit `--repo`), not against every
 /// indexed repo that happens to have a file at the same relative path.
@@ -16853,6 +17897,49 @@ fn json_database_problems_write_an_envelope_on_stdout() {
         assert_eq!(envelope["error"], "database unavailable", "{envelope}");
         assert!(envelope["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
+}
+
+/// nw-980: a `--db` that yields no bytes and is not a regular file (the
+/// reported case is /dev/null) gets the same `--json` envelope as the other
+/// database refusals; a zero-byte regular file keeps its `db_no_schema` code.
+#[cfg(unix)]
+#[test]
+fn search_json_dev_null_prints_database_envelope() {
+    let scratch = tempfile::tempdir().unwrap();
+    let run = |db: &std::path::Path| {
+        let output = qa_isolated_cmd(scratch.path())
+            .args(["search", "--json", "--db"])
+            .arg(db)
+            .arg("foo")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{}", db.display());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        serde_json::from_str::<serde_json::Value>(stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "{}: stdout is not one JSON envelope ({e}): {stdout:?} / stderr {}",
+                db.display(),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    };
+    let envelope = run(std::path::Path::new("/dev/null"));
+    assert_eq!(envelope["error"], "database unavailable", "{envelope}");
+    assert!(
+        envelope["code"]
+            .as_str()
+            .is_some_and(|code| code.starts_with("nestweaver::")),
+        "{envelope}"
+    );
+    // Same code the sibling refusals (directory, non-LBUG header) carry.
+    let sibling = run(scratch.path());
+    assert_eq!(envelope["code"], sibling["code"], "{envelope} vs {sibling}");
+    assert!(envelope["message"].as_str().is_some_and(|m| !m.is_empty()));
+
+    let zero_byte = scratch.path().join("zero.lbug");
+    std::fs::write(&zero_byte, b"").unwrap();
+    let envelope = run(&zero_byte);
+    assert_eq!(envelope["code"], "nestweaver::db_no_schema", "{envelope}");
 }
 
 /// QA (LOW): `NESTWEAVER_DB=` (empty) resolved to the path "" instead of

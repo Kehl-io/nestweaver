@@ -670,10 +670,11 @@ pub use brain_memory::{
 pub use brainignore::{is_ignored, load_brain_ignore};
 pub use bridges::{BridgeNode, attach_communities, find_bridge_nodes};
 pub use cluster_dispatch::{
-    ClusterMember, ClusterScope, ClusteringOutput, CommunityInfo, LARGE_GRAPH_CLUSTER_RESOLUTION,
-    LARGE_GRAPH_SYMBOL_THRESHOLD, SMALL_GRAPH_CLUSTER_RESOLUTION, ScopedClusteringOutput,
-    compute_clusters, compute_clusters_scoped, default_cluster_resolution,
-    default_cluster_resolution_for_symbol_count, load_clusters, load_clusters_for_resolution,
+    ClusterMember, ClusterScope, ClusterStaleness, ClusteringOutput, CommunityInfo,
+    LARGE_GRAPH_CLUSTER_RESOLUTION, LARGE_GRAPH_SYMBOL_THRESHOLD, SMALL_GRAPH_CLUSTER_RESOLUTION,
+    ScopedClusteringOutput, cluster_sidecar_staleness, compute_clusters, compute_clusters_scoped,
+    default_cluster_resolution, default_cluster_resolution_for_symbol_count, load_clusters,
+    load_clusters_checked, load_clusters_for_resolution, load_clusters_for_resolution_checked,
     load_clusters_with_generation, save_clusters, sidecar_path_for_resolution,
 };
 pub use cochange::{CoChangeEdge, compute_cochanges, load_cochange_sidecar, save_cochange_sidecar};
@@ -681,9 +682,10 @@ pub use config::{
     AuthzConfig, CrossDomainConfig, ExpectedBrainAdoption, ExternalRefConfig, FeatureConfig,
     GitConfig, GlobRule, InferenceConfig, InstanceConfig, LinkConfig, McpServerConfig,
     PrImpactConfig, ProjectConfig, RankingConfig, RepoConfig, RepoType, ResponseConfig,
-    SchemaExtensions, SeedResolutionConfig, StorageConfig, UpstreamEntry, WikiSourceConfig,
-    WorkspaceConfig, adopt_expected_brain_uuid, append_repo_to_config_file, default_kind_priority,
-    default_test_path_patterns, remove_repo_from_config_file, validate_instance_id,
+    SchemaExtensions, SeedResolutionConfig, SemanticProblem, SemanticRule, StorageConfig,
+    UpstreamEntry, WikiSourceConfig, WorkspaceConfig, adopt_expected_brain_uuid,
+    append_repo_to_config_file, default_kind_priority, default_test_path_patterns,
+    remove_repo_from_config_file, validate_instance_id,
 };
 pub use contract_change::breaking_changes_from_git;
 pub use cross_domain::{
@@ -716,8 +718,8 @@ pub use extensions::{
     prepare_instance_extension_migration, prepare_instance_extension_migration_with_finalizers,
     prepare_instance_uid_migration_with_finalizers, query_by_property,
     reconcile_deleted_extension_uids, reconcile_extension_handoffs, reconcile_extension_liveness,
-    record_last_indexed_at, remove_extension_key_durable, remove_extension_uid_durable,
-    save_extensions, set_property,
+    record_last_indexed_at, remove_extension_key_by_uid_digest_durable,
+    remove_extension_key_durable, remove_extension_uid_durable, save_extensions, set_property,
 };
 pub use guide_rules::{
     HARD_RULES, OwnedRule, RULES_VERSION, Rule, parse_rules_override, render_owned_rules_markdown,
@@ -776,11 +778,12 @@ pub use process::{
     detect_changes_impact, trace_processes,
 };
 pub use project::{
-    DeclaredRepoMatch, ImplicitProjectDetectionResult, ProjectMaterializationResult,
-    ProjectMemberRepo, ProjectRepoIssue, REPO_ISSUES_KEY, RepoIssueKind, detect_implicit_projects,
-    detect_implicit_projects_with_mode, detect_implicit_projects_with_publication,
-    materialize_projects, materialize_projects_with_lease, project_member_repos,
-    recorded_repo_issues, repo_issue_warning_lines, repo_issues_summary, resolve_declared_repo,
+    DeclaredRepoMatch, ImplicitProjectDetectionResult, ImplicitProjectSymlinkSkip,
+    ProjectMaterializationResult, ProjectMemberRepo, ProjectRepoIssue, REPO_ISSUES_KEY,
+    RepoIssueKind, detect_implicit_projects, detect_implicit_projects_with_mode,
+    detect_implicit_projects_with_publication, materialize_projects,
+    materialize_projects_with_lease, project_member_repos, recorded_repo_issues,
+    repo_issue_warning_lines, repo_issues_summary, resolve_declared_repo,
 };
 pub use publication::*;
 pub use publication_source::*;

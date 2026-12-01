@@ -17,7 +17,7 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
 - name: greet
   kind: Method
   start_line: 5
-  end_line: 6
+  end_line: 5
   signature: String greet(String name)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

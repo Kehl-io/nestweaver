@@ -269,33 +269,40 @@ pub fn suggest_links(
                 continue;
             }
             let manifest_b = &manifests[*uid_b];
-            let Some(pkg_name) = &manifest_b.package_name else {
+            // A depends on B when any of A's dep strings equals one of B's
+            // package names (primary first, then names from its other root
+            // manifests) or ends with "/<name>" (Go-style scoped paths). At
+            // most one link is emitted per (A, B) pair: the first matching
+            // name.
+            let Some(pkg_name) = manifest_b
+                .package_name
+                .iter()
+                .chain(manifest_b.additional_package_names.iter())
+                .find(|pkg_name| {
+                    manifest_a
+                        .dependencies
+                        .iter()
+                        .any(|dep| dep == *pkg_name || dep.ends_with(&format!("/{pkg_name}")))
+                })
+            else {
                 continue;
             };
-            // A depends on B when any of A's dep strings equals B's package name
-            // or ends with "/<pkg_name>" (Go-style scoped paths).
-            let depends = manifest_a
-                .dependencies
-                .iter()
-                .any(|dep| dep == pkg_name || dep.ends_with(&format!("/{pkg_name}")));
-            if depends {
-                let name_a = uid_to_name
-                    .get(*uid_a)
-                    .cloned()
-                    .unwrap_or_else(|| (*uid_a).clone());
-                let name_b = uid_to_name
-                    .get(*uid_b)
-                    .cloned()
-                    .unwrap_or_else(|| (*uid_b).clone());
-                manifest_links.push(SuggestedLink {
-                    from: name_a,
-                    to: name_b,
-                    link_type: "package-dependency".to_string(),
-                    description: format!("Depends on {} (from manifest)", pkg_name),
-                    shared_symbols: vec![pkg_name.clone()],
-                    confidence: Confidence::High,
-                });
-            }
+            let name_a = uid_to_name
+                .get(*uid_a)
+                .cloned()
+                .unwrap_or_else(|| (*uid_a).clone());
+            let name_b = uid_to_name
+                .get(*uid_b)
+                .cloned()
+                .unwrap_or_else(|| (*uid_b).clone());
+            manifest_links.push(SuggestedLink {
+                from: name_a,
+                to: name_b,
+                link_type: "package-dependency".to_string(),
+                description: format!("Depends on {} (from manifest)", pkg_name),
+                shared_symbols: vec![pkg_name.clone()],
+                confidence: Confidence::High,
+            });
         }
     }
 
@@ -1055,6 +1062,7 @@ mod tests {
                 package_name: Some("@myorg/app".to_string()),
                 dependencies: vec!["@myorg/shared-types".to_string(), "react".to_string()],
                 entry_files: vec![],
+                ..Default::default()
             },
         );
         manifests.insert(
@@ -1063,6 +1071,7 @@ mod tests {
                 package_name: Some("@myorg/shared-types".to_string()),
                 dependencies: vec![],
                 entry_files: vec![],
+                ..Default::default()
             },
         );
 
@@ -1079,5 +1088,66 @@ mod tests {
             matches!(link.confidence, Confidence::High),
             "manifest link should be High confidence"
         );
+    }
+
+    fn two_repo_store() -> GraphStore {
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_repo(&make_repo("r1", "https://github.com/myorg/app"))
+            .unwrap();
+        store
+            .insert_repo(&make_repo("r2", "https://github.com/myorg/shared"))
+            .unwrap();
+        store
+    }
+
+    fn manifest_pair(a_deps: &[&str]) -> HashMap<String, ManifestInfo> {
+        HashMap::from([
+            (
+                "r1".to_string(),
+                ManifestInfo {
+                    package_name: Some("app".to_string()),
+                    dependencies: a_deps.iter().map(|d| d.to_string()).collect(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "r2".to_string(),
+                ManifestInfo {
+                    package_name: Some("glue".to_string()),
+                    additional_package_names: vec!["host".to_string()],
+                    ..Default::default()
+                },
+            ),
+        ])
+    }
+
+    #[test]
+    fn suggest_links_matches_a_secondary_manifest_package_name() {
+        let store = two_repo_store();
+        let suggestions = suggest_links(&store, &manifest_pair(&["host", "react"])).unwrap();
+        let links: Vec<_> = suggestions
+            .links
+            .iter()
+            .filter(|l| l.link_type == "package-dependency")
+            .collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].from, "app");
+        assert_eq!(links[0].to, "shared");
+        assert!(matches!(links[0].confidence, Confidence::High));
+        assert_eq!(links[0].shared_symbols, vec!["host".to_string()]);
+    }
+
+    #[test]
+    fn suggest_links_emits_one_row_when_both_names_match() {
+        let store = two_repo_store();
+        let suggestions = suggest_links(&store, &manifest_pair(&["host", "glue"])).unwrap();
+        let links: Vec<_> = suggestions
+            .links
+            .iter()
+            .filter(|l| l.link_type == "package-dependency")
+            .collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].shared_symbols, vec!["glue".to_string()]);
     }
 }

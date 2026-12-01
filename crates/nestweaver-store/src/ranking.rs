@@ -1941,8 +1941,11 @@ impl GraphStore {
         // that deletes a generation-stale sidecar) does not pay it again. A
         // dirty publication skips the save: the sidecar must not claim a
         // generation the publication has not finished. Persistence failure
-        // costs only a future recompute, so it is logged, not returned.
-        if let Some(db_path) = self.db_path()
+        // costs only a future recompute, so it is logged, not returned. A
+        // snapshot replica writes no file at all (nw-888); a plain
+        // read-only handle on a normal database still persists.
+        if !self.is_snapshot_replica()
+            && let Some(db_path) = self.db_path()
             && !self.is_index_publication_dirty()
         {
             let mut sidecar = db_path.as_os_str().to_owned();
@@ -2888,6 +2891,61 @@ mod tests {
             scores.contains_key("A"),
             "the lazily computed scores must actually be returned, not discarded \
              by the mid-compute re-check: {scores:?}"
+        );
+    }
+
+    /// nw-888: the lazy PageRank compute persists `<db>.pagerank.json` unless
+    /// the handle is marked as a snapshot replica. A replica answers the ranked
+    /// read and creates no file; a plain read-only handle on a normal database
+    /// (the direct read route) still persists, as does a read-write one.
+    #[test]
+    fn lazy_pagerank_skips_the_save_only_on_a_snapshot_replica() {
+        let sidecar = |db_path: &std::path::Path| {
+            let mut name = db_path.as_os_str().to_owned();
+            name.push(".pagerank.json");
+            std::path::PathBuf::from(name)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.lbug");
+        {
+            let store = GraphStore::open_or_create(&db_path).unwrap();
+            store.insert_symbol(&make_symbol("A", "fn_a")).unwrap();
+        }
+        assert!(!sidecar(&db_path).exists(), "precondition: no sidecar yet");
+
+        let replica = GraphStore::open_read_only_without_migration(&db_path)
+            .unwrap()
+            .into_snapshot_replica();
+        assert!(!replica.is_read_write());
+        assert!(replica.is_snapshot_replica());
+        let scores = replica.pagerank_scores().unwrap();
+        assert!(scores.contains_key("A"), "the ranked read must answer");
+        assert!(
+            !sidecar(&db_path).exists(),
+            "a snapshot replica must not persist the lazily computed PageRank"
+        );
+        drop(replica);
+
+        // Regression control: a plain read-only handle is not a replica.
+        let read_only = GraphStore::open_read_only_without_migration(&db_path).unwrap();
+        assert!(!read_only.is_read_write());
+        assert!(!read_only.is_snapshot_replica());
+        let scores = read_only.pagerank_scores().unwrap();
+        assert!(scores.contains_key("A"));
+        assert!(
+            sidecar(&db_path).exists(),
+            "a plain read-only handle on a normal database persists the lazy PageRank"
+        );
+        drop(read_only);
+        std::fs::remove_file(sidecar(&db_path)).unwrap();
+
+        let writable = GraphStore::open_or_create(&db_path).unwrap();
+        assert!(writable.is_read_write());
+        let scores = writable.pagerank_scores().unwrap();
+        assert!(scores.contains_key("A"));
+        assert!(
+            sidecar(&db_path).exists(),
+            "control: a read-write store still persists the lazy PageRank"
         );
     }
 

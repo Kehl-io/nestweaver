@@ -251,6 +251,15 @@ Still a hard deadline: a write running at `ExitTimeOut` is SIGKILLed by launchd.
 launchd treats `0` as infinity, but a job that can refuse to die is a wedged
 logout, so it is not used.
 
+`daemon stop` (and the launchd reinstall path) on macOS waits up to 60 seconds
+for a daemon that is finishing an in-flight write. When launchd still has the
+job it first prints `Daemon is busy: <writer>; stop will wait up to 60s for it to
+drain.`, then progress lines naming the writer. A daemon that stays reachable
+past the wait is reported as `still draining` and the stop fails, so re-running
+it keeps waiting; only a daemon that also stops answering status is called
+wedged. If launchd refuses the `bootout` request itself, the message is
+`launchd refused the stop request: <error>; the daemon was not asked to stop`.
+
 ### Docker / Compose — **partially fixed**
 
 `docker-compose.yml` previously set `stop_grace_period: 30s`, the tightest
@@ -292,7 +301,11 @@ its owning unit is stopped; `daemon stop` addresses the selected database's
 verified daemon, while `systemctl --user stop UNIT` addresses that unit.
 
 Use `daemon inspect-runtime /exact/runtime/root/0123abcd` to report a single
-entry's contents, age and missing ownership proof without changing it. After
+entry's contents, age and missing ownership proof without changing it. It also
+reports the entry's `database` and a `database_source` (`meta` when read from the
+daemon's bound `daemon.meta.json`, `log` when parsed from the daemon log, or
+`null`); the metadata file only identifies a database and never authorises
+removal. After
 inspection, `daemon prune-runtime /exact/runtime/root/0123abcd --database
 /path/to/brain.lbug` can retire an empty entry or one containing only an empty
 spawnlock. It requires an existing regular database with an exact matching

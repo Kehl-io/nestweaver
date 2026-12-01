@@ -7,10 +7,21 @@ formats refuse before computation. Filtering result rows cannot undo the
 influence of hidden repositories on ranks, traversal, counts, or truncation.
 Unrestricted callers retain these tools.
 
+`clusters` is the exception for a restricted caller: it runs when `repos` names
+only repositories in the caller's view, and is refused with the same typed
+permission refusal, before the response cache, when `repos` is absent.
+Communities, sizes, ids and `cross_repo_edges_excluded` come from the visible
+repositories alone, so an edge to a hidden repository is not counted, and a
+hidden repository is reported exactly like one that is not indexed. These calls
+never read or write the shared `<db>.clusters.json`. `graph_generation`,
+`page_token` and the watcher notice stay store-wide, and a scoped call loads the
+whole graph before it drops hidden repositories, so its cost depends on the
+whole store: a small visible scope can still be slow.
+
 Hybrid fusion orders by descending floating-point score, then canonical UID
 ascending. Candidate normalization also uses UID order. Unequal scores are
 never rounded into ties. Federated brain search applies its per-kind cap after
-ranking and deduplication; all `Symbol/*` subtypes share one cap. An explicit
+ranking and deduplication; all `Symbol/*` subtypes share one cap, and kinds that differ only in case (`Note`/`note`, `Tag`/`tag`) share one too, with each row's returned kind unchanged. An explicit
 limit wins; otherwise the stricter positive limit resolved by the two tiers is
 used (20 for older peers that do not report a limit). `returned_matches`
 describes the displayed rows; `total_matches` and its relation retain their
@@ -294,6 +305,20 @@ state retain their existing failure codes.
 the same daemon mutation gate as MCP `set_extension`. For a string value, pass
 JSON quotes, for example `nestweaver extensions set sym:example owner '"team-a"'`.
 There is no direct sidecar-write fallback when the daemon is unavailable.
+
+MCP `unset_extension` reports the commit outcome in `removed` and `status`
+(`removed` or `absent`) on every route, and its response is bounded: a `uid`
+over 1024 bytes is not echoed; the response carries `uid_bytes`, `uid_digest`
+and `uid_echo_omitted: true` instead, so a committed removal is never reported
+as an output-budget refusal. `query_extensions` (key and value mode) lists each
+legacy entry whose uid is over 1024 bytes under `oversized_entries` (at most 20,
+each with `uid_digest`, `uid_bytes`, a 64-character `uid_prefix` and up to 8
+`keys`). Remove one with `unset_extension {uid_digest, key}`: exactly one of
+`uid` and `uid_digest` is required, the digest is the lowercase 64-hex BLAKE3 of
+the uid, and it only ever addresses an over-limit uid. A digest that matches
+nothing (stale, forged, or the digest of an ordinary uid) removes nothing and
+reports `absent`; a digest matching more than one entry is refused and removes
+nothing.
 
 Crash recurrence diagnostics qualify the exact NestWeaver CLI process name,
 reported package version, a valid report date within the last 30 UTC calendar

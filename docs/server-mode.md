@@ -39,6 +39,8 @@ nestweaver daemon --db ./brain.lbug run \
 | `--acme-production` | Use the Let's Encrypt **production** directory. The default is **staging** (untrusted certs, high rate limits), so issuance can be debugged without a rate-limit ban. Pass this only once the staging flow works end to end |
 | `--port-file <path>` | Write the actual bound port to this file — the way to read an ephemeral `--bind …:0` port programmatically |
 
+A replica refuses every UI write (saved perspectives, canvases and presentations) with HTTP 403 and a JSON body whose `error` is `read_only_replica` (a `message` field explains it), refuses `ServeUi` with `watch`, does not list the mutating tools in HTTP MCP `tools/list` (a stdio MCP proxy to a replica still lists them, and the daemon refuses the calls), and answers read tools without writing the clusters, summary and PageRank cache files.
+
 For a snapshot replica, keep using the original `--db` path for `daemon status`,
 `daemon stop` and `ui`. The daemon manages its private materialized copy; its
 endpoint identity remains bound to the selected path.
@@ -462,6 +464,7 @@ Core method parameters are validated separately from tool arguments.
 `clientInfo` with string `name` and `version`. `ping` and `tools/list` accept
 omitted or null parameters; when present, parameters must be an object.
 `tools/list.cursor` must be a string. Client `_meta` objects are accepted.
+On stdio (direct, daemon-proxy and hybrid routes) `tools/list` and `tools/call` are refused with `-32600` ("server not initialized: send initialize first") until an `initialize` request on that connection has returned a result; `ping`, `initialize` and notifications are always served. HTTP sessions are unchanged.
 Malformed method parameters return `-32602`, and so does a `tools/call` whose
 `name` is missing or is not a registered tool (`Unknown tool: <name>`).
 Arguments that fail a tool's schema are not a protocol error: they return a
@@ -707,7 +710,7 @@ type = "vault"           # index as markdown vault, not code
 ### How config changes are applied
 
 - **Persistence.** Admin add/remove rewrite the instance config atomically (temp file, fsync, rename) under an in-process lock and a cross-process sidecar lock, so concurrent admin calls all persist and readers never see a partial file. A symlinked config is followed and stays a symlink. Because the write is a rename, the config's directory must be writable, and a single-file bind mount of the config cannot be updated (mount the directory instead). Only the file mode is preserved (not owner, ACLs or xattrs). Cooperating CLI and daemon writers also use a stable `<config>.lock` beside the canonical target; a competing process is refused with “config is being edited by another process” and can retry, rather than overwriting an acknowledged edit. External editors that ignore this lock are not serialized.
-- **Reload and restart.** Newly declared repos are queued; a changed `branch` re-queues the repo; jobs (including dead letters) for repos no longer declared are cancelled, at reload and at startup. A dead-lettered repo stays quarantined across reload and restart until retried via `/admin/api/dead-letter/{id}/retry`; a corrected `branch` is recorded for that retry. A changed `type`, `exclude` or `unskip` policy takes effect on reload and queues a full repair even when the indexed Git SHA is unchanged. Code/vault strategy transitions replace the old graph and publish the new repo SHA/policy in one transaction; failed replacement preserves the prior graph. Other boot settings, such as worker count, credentials and workspace root, still need a restart.
+- **Reload and restart.** Newly declared repos are queued; a changed `branch` re-queues the repo; jobs (including dead letters) for repos no longer declared are cancelled, at reload and at startup. A dead-lettered repo stays quarantined across reload and restart until retried via `/admin/api/dead-letter/{id}/retry`; a corrected `branch` is recorded for that retry. A changed `type`, `exclude` or `unskip` policy takes effect on reload and queues a full repair even when the indexed Git SHA is unchanged; the reload reply says `N repos re-queued (branch or settings changed)`, or `N repos could NOT be queued` when the job queue was unavailable, and a settings change whose queueing failed is retried by the next reload even if the config file has not changed since (that owed retry is held in memory and does not survive a daemon restart). Code/vault strategy transitions replace the old graph and publish the new repo SHA/policy in one transaction; failed replacement preserves the prior graph. Other boot settings, such as worker count, credentials and workspace root, still need a restart.
 
 ### Vault repos
 
@@ -785,6 +788,17 @@ Webhooks provide near-instant re-indexing when code is pushed. The server also r
 Gitea signs the payload with its own `X-Gitea-Signature` header, carrying a raw hex HMAC-SHA256 of the body — without the `sha256=` prefix that GitHub's `X-Hub-Signature-256` uses. The server accepts a request that bears *either* a valid GitHub *or* a valid Gitea signature (it tries both), using the same `--webhook-secret` / `--webhook-secret-old` rotation pair. The repo URL is read from `repository.clone_url`, just like GitHub.
 
 A webhook is matched to a configured repo by its normalized `host/path` across ssh, scp-like and https spellings (scheme, userinfo, `.git`, trailing slash and case are ignored): the `https://` clone URL a forge sends reaches a repo configured as `ssh://git@host/org/repo` or `git@host:org/repo`. A non-default port is part of the identity, so `ssh://git@host:2222/org/repo` does not match an `https://host/org/repo` payload. Only configured repos match (payloads with backslashes, percent-escapes, dot-segments or an ambiguous host are ignored), and the job is queued with the configured URL and branch, never the payload's.
+
+### Which events reindex
+
+After the signature (or token) check and the repo match, the server answers `200 ignored` and queues nothing for:
+
+- **Non-push events**: GitHub `ping`, `issues`, `pull_request`, `create`, `delete`, `release` and the like; GitLab `object_kind` (or `event_name`) other than `push` (for example `tag_push`, `merge_request`); Gitea and Gogs non-push events. The payload kind wins over the header: `X-Gitlab-Event` (`Push Hook` is a push, `Tag Push Hook` is not) is consulted only when the payload carries neither `object_kind` nor `event_name`. Gitea sends `X-Gitea-Event` and `X-GitHub-Event`; the Gitea/Gogs header is checked first. Event names compare case-insensitively.
+- **Tag pushes** (`ref` starting `refs/tags/`).
+- **Branch deletions** (`deleted: true`, an all-zero `after`, or a null `checkout_sha` when `after` is absent or all zeros; a null `checkout_sha` next to a real `after` is a push).
+- **Pushes to another branch**: a `refs/heads/<name>` push is ignored when the repo has a configured branch and `<name>` differs, and so is any other present ref (`refs/notes/*`, `refs/changes/*`, `refs/pull/*`) when a branch is configured. Branch names compare exactly (case-sensitive).
+
+A repo with no configured branch cannot be branch-filtered (the server does not know its default branch), so a push to any branch still reindexes it; set the branch in the repo config to filter. Requests that carry no event header, or no `ref`, are not rejected for lacking them, so older or custom senders keep working; the tag, deletion and branch rules above still apply to them. A GitLab `System Hook` is judged by its payload.
 
 ### Webhook configuration
 
@@ -1313,8 +1327,8 @@ immediately in normal operation.
 
 > **This section is about *latency*, not *correctness*.** Everything below
 > describes how fast ranks are served, and assumes the underlying edges are the
-> ones the current resolver would write. **12.2.6 `RESOLVER_GENERATION` is 22**
-> (12.2.5 used 21)
+> ones the current resolver would write. **`RESOLVER_GENERATION` is 25**
+> (the previous release used 24)
 > (`crates/nestweaver-engine/src/resolver_generation.rs`), and compatibility is
 > an exact match rather than a floor, so a graph indexed by any other release
 > serves ranks *quickly* and *wrongly*. Through generation 4 that meant edges
@@ -1355,8 +1369,16 @@ immediately in normal operation.
 > 12.2.7 uses generation 23/cache 17 for Scala grammar 0.26.9;
 > force-reindex once after upgrading from generation 22 as well. LadybugDB
 > 0.22.3 retains the same storage format 49.
+> 12.2.8 uses generation 24/cache 18. Generation 25 and parsed cache 19 (this release) change
+> persisted symbols and edges (TypeScript constructor parameter properties,
+> Rust format-string constant reads, trimmed symbol end lines, Go typed-slice
+> and parenthesized-composite receivers, and no cross-language same-directory
+> `CALLS` edges), so every repository needs `nestweaver index --repo <path>
+> --force` once; a graph at generation 24 reads as stale until then.
 > Markdown derivation version 3 separately refreshes eligible vault links for
 > encoded URL paths and absolute paths contained within the registered root.
+> Derivation version 5 re-derives heading-path wikilink anchors, duplicate
+> heading slugs, tags and block references.
 > Run `nestweaver brain refresh <vault>` for each vault after upgrading; a
 > repository force index does not repair stored vault links.
 > A graph indexed by any other generation must also be
@@ -1427,8 +1449,11 @@ A save that was killed leaves `<archive>.partial.<pid>.<n>`; the next save into
 the same directory removes those whose process is gone.
 
 The backup process:
-1. Quiesces writes (blocks new write transactions)
-2. Runs SQLite CHECKPOINT
+1. Quiesces graph publication (blocks new write transactions) and refuses to
+   back up a dirty index publication
+2. Compacts the embedding index and runs a LadybugDB CHECKPOINT; both are
+   skipped for a database opened through the legacy read-only exemption,
+   which is copied as it is
 3. Copies the database + Tantivy index
 4. Compresses into a `.nwsnap.zst` archive
 5. Resumes writes
@@ -1530,14 +1555,21 @@ The admin API is mounted on the MCP HTTP server (`:9379`) under `/admin/api/` an
 `GET /admin` issues a permanent redirect to `/admin/api/status`.
 
 The OAuth 2.0 Device Authorization Grant (RFC 8628) flow is mounted at `/auth`
-on the same listener. Route these three if NestWeaver is behind a reverse proxy:
+on the same listener. Route these four if NestWeaver is behind a reverse proxy:
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
-| `/auth/device` | POST | none (per-IP rate limited) | Start the device flow; returns a user code |
-| `/auth/token` | POST | none (per-IP rate limited) | Poll for the issued token |
+| `/auth/device` | POST | none (per-peer-IP rate limited) | Start the device flow; returns a user code |
+| `/auth/token` | POST | none (per-peer-IP rate limited) | Poll for the issued token |
 | `/auth/device/approve` | POST | admin token | Operator approves a pending device |
 | `/metrics` | GET | Prometheus metrics (served by the daemon on the MCP HTTP port `:9379`; requires a valid bearer token when `auth_token` is configured — the query token or the admin token both work, it is not admin-only; open only on unauthenticated loopback dev binds) |
+
+"Per-IP" for `/auth/device`, `/auth/token` and unauthenticated MCP requests means
+the direct TCP peer address, for both the plaintext listener and daemon-terminated
+TLS (`--tls-cert`/ACME). `X-Forwarded-For` and `X-Real-IP` are ignored, so a client
+cannot pick its own rate-limit bucket. Behind a reverse proxy, all of the proxy's
+clients share the proxy's IP bucket (60 requests/minute). Authenticated MCP
+requests are still limited per bearer token, not per IP.
 
 ```bash
 # List repos

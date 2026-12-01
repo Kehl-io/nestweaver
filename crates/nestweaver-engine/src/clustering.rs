@@ -17,6 +17,72 @@ pub struct Graph {
     pub total_weight: f64,
 }
 
+/// A [`Graph`] built over uid-sorted nodes, plus the map back to input order.
+pub struct CanonicalGraph {
+    pub graph: Graph,
+    /// `order[canonical_index]` is the position of that node in the `uids`
+    /// slice handed to [`canonical_graph`].
+    pub order: Vec<usize>,
+}
+
+/// Build a [`Graph`] whose node indices, neighbour lists and weights do not
+/// depend on the order `uids` and `edges` arrive in (nw-958).
+///
+/// Store rows come back in storage order, which differs between two fresh
+/// indexes of identical content. Nodes are sorted by uid ascending (ties by
+/// input position), parallel and antiparallel edges are folded into one
+/// weighted pair keyed by canonical indices, each pair's weights are summed in
+/// ascending order (float addition is not associative, so summing in input
+/// order would leak it), and neighbour lists are emitted in ascending pair
+/// order. Edges naming an unknown uid are skipped. A self-loop contributes two
+/// neighbour entries and its weight once to `total_weight`, as before.
+pub fn canonical_graph<'a>(
+    uids: &[&str],
+    edges: impl IntoIterator<Item = (&'a str, &'a str, f64)>,
+) -> CanonicalGraph {
+    let mut order: Vec<usize> = (0..uids.len()).collect();
+    order.sort_by(|&a, &b| uids[a].cmp(uids[b]).then(a.cmp(&b)));
+    let mut uid_to_canon: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(uids.len());
+    for (canon, &orig) in order.iter().enumerate() {
+        // First (lowest canonical index) wins on a duplicate uid.
+        uid_to_canon.entry(uids[orig]).or_insert(canon);
+    }
+
+    let mut pairs: std::collections::BTreeMap<(usize, usize), Vec<f64>> =
+        std::collections::BTreeMap::new();
+    for (src, dst, w) in edges {
+        if let (Some(&a), Some(&b)) = (uid_to_canon.get(src), uid_to_canon.get(dst)) {
+            pairs.entry((a.min(b), a.max(b))).or_default().push(w);
+        }
+    }
+
+    let n = uids.len();
+    let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
+    let mut total_weight = 0.0_f64;
+    for ((a, b), mut ws) in pairs {
+        ws.sort_by(f64::total_cmp);
+        let w: f64 = ws.iter().sum();
+        neighbors[a].push((b, w));
+        neighbors[b].push((a, w));
+        total_weight += w;
+    }
+    // Pairs were visited in ascending (a, b) order, so each list is already
+    // ascending in the first-seen direction; sort for the mixed case where a
+    // node is the larger endpoint of earlier pairs and the smaller of later.
+    for list in &mut neighbors {
+        list.sort_by_key(|&(j, _)| j);
+    }
+    CanonicalGraph {
+        graph: Graph {
+            n,
+            neighbors,
+            total_weight,
+        },
+        order,
+    }
+}
+
 /// A detected community of nodes.
 #[derive(Debug, Clone)]
 pub struct Community {
@@ -54,8 +120,9 @@ pub fn modularity(graph: &Graph, assignment: &[u32]) -> f64 {
 
     // Per-community internal edge weight (adjacency counts each undirected
     // edge twice, once per direction) and summed weighted degree.
-    let mut internal: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
-    let mut degree_sum: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+    // BTreeMap so the final sum over communities runs in a fixed order.
+    let mut internal: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
+    let mut degree_sum: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
     for i in 0..graph.n {
         let c = assignment[i];
         let deg_i: f64 = graph.neighbors[i].iter().map(|(_, w)| w).sum();
@@ -77,6 +144,12 @@ pub fn modularity(graph: &Graph, assignment: &[u32]) -> f64 {
 
 /// Louvain-style local-moving community detection (single-level; no Leiden
 /// refinement/aggregation phases — see the module note).
+///
+/// The result depends on node order and on neighbour-list order (the visit
+/// order is a seeded shuffle of node indices, and ties resolve by index), so
+/// a hand-built `graph` in store order is not reproducible. Callers must
+/// build the graph with [`canonical_graph`] (nodes sorted by uid, parallel
+/// edges folded, neighbours sorted) to get stable partitions and ids.
 ///
 /// - `resolution` controls community size (typical range 0.5–2.0; 1.0 = standard modularity).
 ///   Non-finite or non-positive values are clamped to 1.0 so a garbage CLI/MCP
@@ -183,26 +256,25 @@ pub fn leiden(graph: &Graph, resolution: f64, max_iterations: u32) -> Clustering
         }
     }
 
-    // Compact community IDs to contiguous 0..k.
-    let mut id_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut next_id = 0u32;
+    // Compact community IDs to contiguous 0..k, ordered by (size desc, lowest
+    // member index asc). Raw ids are whatever local moving left behind, so
+    // numbering by first appearance made the labels depend on node order and
+    // on the shuffle; with canonically ordered nodes this ordering is a pure
+    // function of the content (nw-958).
+    let mut raw_members: std::collections::BTreeMap<u32, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, &c) in assignment.iter().enumerate() {
+        raw_members.entry(c).or_default().push(i);
+    }
+    let mut groups: Vec<Vec<usize>> = raw_members.into_values().collect();
+    groups.sort_by(|a, b| b.len().cmp(&a.len()).then(a[0].cmp(&b[0])));
     let mut compacted: Vec<u32> = vec![0; graph.n];
-    for i in 0..graph.n {
-        let old_id = assignment[i];
-        let new_id = id_map.entry(old_id).or_insert_with(|| {
-            let id = next_id;
-            next_id += 1;
-            id
-        });
-        compacted[i] = *new_id;
+    for (cid, g) in groups.iter().enumerate() {
+        for &i in g {
+            compacted[i] = cid as u32;
+        }
     }
-
-    // Build community member lists.
-    let k = next_id as usize;
-    let mut members: Vec<Vec<usize>> = vec![vec![]; k];
-    for (i, &cid) in compacted.iter().enumerate() {
-        members[cid as usize].push(i);
-    }
+    let members = groups;
 
     // Build Community structs with cohesion.
     let communities: Vec<Community> = members
@@ -471,6 +543,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Deterministic permutation helper: a tiny LCG-driven Fisher-Yates.
+    fn shuffled<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
+        let mut v = items.to_vec();
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        for i in (1..v.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let j = ((state >> 33) as usize) % (i + 1);
+            v.swap(i, j);
+        }
+        v
+    }
+
+    /// nw-958: the same (uid, edge) set in any order yields an identical graph
+    /// and identical `leiden` output, ids included.
+    #[test]
+    fn canonical_graph_and_leiden_ignore_input_order() {
+        // Four 5-cliques in a ring joined by borderline bridges, with parallel
+        // edges of differing weights (float-sum order) and both directions.
+        let uid = |i: usize| format!("n{i:03}");
+        let mut uids: Vec<String> = (0..20).map(uid).collect();
+        let mut edges: Vec<(String, String, f64)> = Vec::new();
+        for g in 0..4 {
+            for a in 0..5 {
+                for b in (a + 1)..5 {
+                    edges.push((uid(g * 5 + a), uid(g * 5 + b), 0.1 + 0.07 * (a + b) as f64));
+                    edges.push((uid(g * 5 + b), uid(g * 5 + a), 0.3));
+                }
+            }
+            edges.push((uid(g * 5 + 4), uid(((g + 1) % 4) * 5), 0.3));
+            edges.push((uid(g * 5 + 4), uid(((g + 1) % 4) * 5), 0.1));
+        }
+        let build = |uids: &[String], edges: &[(String, String, f64)]| {
+            let refs: Vec<&str> = uids.iter().map(String::as_str).collect();
+            let canon = canonical_graph(
+                &refs,
+                edges.iter().map(|(a, b, w)| (a.as_str(), b.as_str(), *w)),
+            );
+            let ids: Vec<String> = canon.order.iter().map(|&i| uids[i].clone()).collect();
+            let res = leiden(&canon.graph, 1.0, 100);
+            (ids, canon.graph, res)
+        };
+        let (ids0, g0, r0) = build(&uids, &edges);
+        let mut sorted = ids0.clone();
+        sorted.sort();
+        assert_eq!(ids0, sorted, "nodes are in uid order");
+        for seed in 1..=5u64 {
+            let su = shuffled(&uids, seed);
+            let se = shuffled(&edges, seed + 100);
+            let (ids, g, r) = build(&su, &se);
+            assert_eq!(ids, ids0);
+            assert_eq!(g.neighbors, g0.neighbors, "seed {seed}: neighbours");
+            assert_eq!(g.total_weight.to_bits(), g0.total_weight.to_bits());
+            assert_eq!(r.assignment, r0.assignment, "seed {seed}: partition");
+            assert_eq!(r.modularity.to_bits(), r0.modularity.to_bits());
+            let c = |r: &ClusteringResult| {
+                r.communities
+                    .iter()
+                    .map(|c| (c.id, c.members.clone(), c.cohesion.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(c(&r), c(&r0));
+        }
+        uids.reverse();
+        let (ids, _, r) = build(&uids, &edges);
+        assert_eq!((ids, r.assignment), (ids0, r0.assignment.clone()));
+    }
+
+    /// Community ids are (size desc, lowest member index asc).
+    #[test]
+    fn leiden_ids_follow_size_then_lowest_member() {
+        // Triangle {0,1,2}, pair {3,4}, triangle {5,6,7}: expect ids 0 for the
+        // triangle at 0, 1 for the triangle at 5, 2 for the pair.
+        let edges = [(0, 1), (1, 2), (0, 2), (3, 4), (5, 6), (6, 7), (5, 7)];
+        let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; 8];
+        for (a, b) in edges {
+            neighbors[a].push((b, 1.0));
+            neighbors[b].push((a, 1.0));
+        }
+        let graph = Graph {
+            n: 8,
+            neighbors,
+            total_weight: 7.0,
+        };
+        let r = leiden(&graph, 1.0, 100);
+        assert_eq!(r.assignment, vec![0, 0, 0, 2, 2, 1, 1, 1]);
+        assert_eq!(r.communities[1].members, vec![5, 6, 7]);
     }
 
     #[test]

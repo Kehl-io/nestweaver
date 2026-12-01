@@ -604,6 +604,22 @@ linked to one; any other stale repository is only named in a
 PPR-backed `context` and the web UI do not disclose it. Do not read the absence
 of a warning on those as evidence of freshness.
 
+`detect-changes` and `blast-radius` report the same `risk` and `gate_state` for
+the same files. One difference is deliberate and disclosed: when only
+`detect-changes`'s process-traversal work budget runs out, `status` is
+`partial`, `work_budget_exceeded` is `true` and a `change-impact-work-budget`
+warning is printed, but `gate_state` stays the shared `blast-radius` verdict.
+The 60-second read deadline, an incomplete symbol scan, a stale resolver and
+unassessed changed files still gate `degraded-unknown`. Counts: `detect-changes`
+`changed_symbol_count` is the symbols defined in the changed files (the same
+name and population `blast-radius` uses), and `dependent_symbol_count` is the
+transitive dependents, equal to `blast-radius`'s `affected_symbol_count`. It is
+null when no blast-radius verdict was produced, and
+`dependent_symbol_count_relation` is `gte` when the count is a floor. Its
+own `affected_symbol_count` is the legacy name for the changed count, and
+`blast_radius` is changed symbols plus affected processes; neither is the
+dependent count.
+
 **`dead-code` does not disclose — it refuses**, and it exits `2` doing so. Its
 output is a list of symbols to *delete*, computed by walking forward from entry
 points, so a missing edge can only fail to reach a live symbol: the error is

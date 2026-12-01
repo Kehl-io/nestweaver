@@ -272,6 +272,144 @@ test("a single small vault lists all its notes with no truncation disclosure", a
   await expect(small.getByRole("button", { name: "Load more" })).toHaveCount(0);
 });
 
+// nw-968: a tag selected from Notes > Tags has no symbol record. It used to
+// fall through useNodePreview into /api/v1/symbol/<tag-uid>, whose 404 made
+// the breadcrumb read "Not found". The /brain/context mock mirrors the real
+// server: `connected` is a ranked neighbourhood (including an untagged
+// neighbour, a heading and sections); tag membership is only in the edges.
+async function mockTagFixture(
+  page: import("@playwright/test").Page,
+  symbolRequests: string[],
+  options: { truncated?: boolean } = {},
+) {
+  const SMALL = { uid: "vlt:fixture:small", name: "small", total: 2 };
+  const tagUid = "tag:vlt:fixture:small:5f2a9c1e";
+  const fm = "note:vlt:fixture:small:aa01";
+  const inline = "note:vlt:fixture:small:aa02";
+  const neighbour = "note:vlt:fixture:small:aa03";
+  const secInline = `sec:${inline}:4:c0ffee`;
+  const secFm = `sec:${fm}:3:beef01`;
+  const headFm = `head:${fm}:overview:2`;
+  const contextBodies: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/api/v1/symbol/")) symbolRequests.push(request.url());
+  });
+  await page.route("**/api/v1/symbol/**", (route) =>
+    route.fulfill({ status: 404, json: { error: "not_found", message: "Symbol not found" } }),
+  );
+  await page.route("**/api/v1/brain/vaults", (route) => fulfillVaults(route, [SMALL]));
+  await page.route("**/api/v1/brain/tags", (route) =>
+    route.fulfill({ json: [{ uid: tagUid, vault_uid: SMALL.uid, name: "alpha" }] }),
+  );
+  await page.route("**/api/v1/brain/notes?**", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { "x-total-count": String(SMALL.total) },
+      body: JSON.stringify(Array.from({ length: SMALL.total }, (_, i) => note(SMALL, i))),
+    }),
+  );
+  await page.route("**/api/v1/brain/context", (route) => {
+    const body = route.request().postDataJSON();
+    contextBodies.push(body);
+    const seeds: string[] = body?.seeds ?? [];
+    const tagged = seeds.includes(tagUid);
+    const edge = (source: string, target: string, edge_type: string, confidence: number | null = null) => ({
+      source, target, edge_type, confidence, evidence: null,
+    });
+    return route.fulfill({
+      json: {
+        seeds: tagged
+          ? [{ uid: tagUid, kind: "Tag", title: "alpha", location: "", relevance: 1 }]
+          : [],
+        connected: tagged
+          ? [
+              { uid: fm, kind: "Note/note", title: "Frontmatter tagged note", location: "fm.md", relevance: 0.9 },
+              { uid: inline, kind: "Note/note", title: "Inline tagged note", location: "inline.md", relevance: 0.8 },
+              { uid: neighbour, kind: "Note/note", title: "Untagged neighbour note", location: "neighbour.md", relevance: 0.7 },
+              { uid: headFm, kind: "Heading", title: "Overview", location: "fm.md:2", relevance: 0.6 },
+              { uid: secFm, kind: "Section", title: "Overview", location: "fm.md:3", relevance: 0.5 },
+              { uid: secInline, kind: "Section", title: "Inline tagged note \u2014 body #alpha", location: "inline.md:4", relevance: 0.4 },
+            ]
+          : [],
+        edges: tagged
+          ? [
+              edge(fm, tagUid, "NOTE_TAGGED_WITH"),
+              edge(fm, headFm, "NOTE_HAS_HEADING"),
+              edge(fm, secFm, "NOTE_HAS_SECTION"),
+              edge(inline, secInline, "NOTE_HAS_SECTION"),
+              edge(secInline, tagUid, "SECTION_TAGGED_WITH"),
+              edge(secFm, neighbour, "WIKILINK_TO_NOTE", 1),
+            ]
+          : [],
+        graph_meta: {
+          generation: 1,
+          node_limit: 500,
+          edge_limit: 2000,
+          omitted_nodes: options.truncated ? 120 : 0,
+          omitted_edges: 0,
+          edge_count_relation: "eq",
+          truncated: options.truncated === true,
+          edge_scope: "returned_nodes",
+        },
+      },
+    });
+  });
+  return { tagUid, contextBodies };
+}
+
+async function openAlphaTag(page: import("@playwright/test").Page) {
+  await page.goto("/");
+  const explorer = page.getByTestId("explorer-panel");
+  await explorer.getByRole("tab", { name: "Notes", exact: true }).click();
+  await explorer.getByRole("button", { name: /Tags/ }).click();
+  await explorer.getByRole("button", { name: "# alpha", exact: true }).click();
+}
+
+test("selecting a tag outside the visible graph resolves its label and tagged notes without a symbol request", async ({ page }) => {
+  const symbolRequests: string[] = [];
+  const { tagUid, contextBodies } = await mockTagFixture(page, symbolRequests);
+  await openAlphaTag(page);
+
+  const crumbs = page.getByRole("navigation", { name: "Scene breadcrumbs" });
+  await expect(crumbs).toContainText("alpha");
+  await expect(crumbs).not.toContainText("Not found");
+  const detail = page.getByTestId("detail-panel");
+  await expect(detail).toContainText("alpha");
+  const list = detail.getByRole("list", { name: "Tagged notes" });
+  await expect(list.getByRole("button", { name: "Frontmatter tagged note" })).toBeVisible();
+  await expect(list.getByRole("button", { name: "Inline tagged note" })).toBeVisible();
+  await expect(list.getByRole("button", { name: "Untagged neighbour note" })).toHaveCount(0);
+  await expect(list.getByRole("button", { name: "Overview" })).toHaveCount(0);
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  await expect(detail.getByTestId("tag-notes-incomplete")).toHaveCount(0);
+  expect(symbolRequests.filter((url) => url.includes(encodeURIComponent(tagUid)) || url.includes(tagUid))).toEqual([]);
+  const tagBody = contextBodies.find((body) => ((body as { seeds?: string[] })?.seeds ?? []).includes(tagUid)) as
+    | { workspace?: unknown }
+    | undefined;
+  expect(tagBody).toBeDefined();
+  expect(tagBody?.workspace).toBeUndefined();
+});
+
+test("a tag uid missing from the tag catalog still reports Not found", async ({ page }) => {
+  const symbolRequests: string[] = [];
+  await mockTagFixture(page, symbolRequests);
+  await page.goto(`/?node=${encodeURIComponent("tag:vlt:deleted")}&kind=tag`);
+  const crumbs = page.getByRole("navigation", { name: "Scene breadcrumbs" });
+  await expect(crumbs).toContainText("Not found");
+  expect(symbolRequests).toEqual([]);
+});
+
+test("a tag whose context hit the graph limit says the list may be incomplete", async ({ page }) => {
+  await mockTagFixture(page, [], { truncated: true });
+  await openAlphaTag(page);
+  const detail = page.getByTestId("detail-panel");
+  const notice = detail.getByTestId("tag-notes-incomplete");
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText("Tagged notes beyond the context limit are not shown.");
+  await expect(detail.getByRole("button", { name: "Frontmatter tagged note" })).toBeVisible();
+});
+
 // nw-751: only markdown text wikilinks become navigation controls. Resolution
 // is mocked here: these tests cover UI request encoding, refusal, and focus.
 // release-wikilinks.spec.ts separately exercises the owned real backend.

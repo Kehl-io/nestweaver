@@ -236,7 +236,14 @@ pub fn parse_markdown(rel_path: &str, source: &str) -> Result<ParsedNote, Markdo
     if !sections.is_empty() {
         wikilinks.extend(extract_frontmatter_wikilinks(&frontmatter_json, 0));
     }
-    let mut tags = extract_inline_tags(&masked_sections);
+    // Tags are never taken from wikilink text (`[[T#??? #Child]]`).
+    let tag_body = blank_wikilinks(&masked_body);
+    let tag_lines: Vec<&str> = tag_body.lines().collect();
+    let mut tag_sections = sections.clone();
+    for section in &mut tag_sections {
+        section.text = slice_lines(&tag_lines, section.start_line, section.end_line);
+    }
+    let mut tags = extract_inline_tags(&tag_sections);
     tags.extend(extract_frontmatter_tags(&frontmatter_json));
 
     // 9. Aliases from frontmatter `aliases:`.
@@ -245,8 +252,10 @@ pub fn parse_markdown(rel_path: &str, source: &str) -> Result<ParsedNote, Markdo
     // 10. Code block language tags.
     let code_languages = extract_code_languages(body);
 
-    // 11. Obsidian block references (`^block-id`).
-    let block_refs = extract_block_refs(body);
+    // 11. Obsidian block references (`^block-id`). Scan the masked body so ids
+    // inside code blocks, inline code, math and HTML comments are not block
+    // references; masking preserves line numbers.
+    let block_refs = extract_block_refs(&masked_body);
 
     // nw-185: shift every line number from body-relative to FILE-absolute.
     //
@@ -311,9 +320,9 @@ fn extract_headings(body: &str) -> Vec<RawHeading> {
     let arena = Arena::new();
     let root = parse_document(&arena, body, &Options::default());
 
-    let mut headings = Vec::new();
-    let mut slug_counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-
+    // First pass: collect every heading's text and base slug, so the dedupe
+    // below can avoid a generated suffix that is another heading's own slug.
+    let mut found: Vec<(u8, String, String, u32, u32)> = Vec::new();
     for node in root.descendants() {
         let data = node.data.borrow();
         if let NodeValue::Heading(h) = &data.value {
@@ -322,28 +331,48 @@ fn extract_headings(body: &str) -> Vec<RawHeading> {
                 continue;
             }
             let base_slug = slugify(&text);
-            // Deduplicate: GitHub-style — "heading", "heading-1", "heading-2".
-            let slug = match slug_counts.get(&base_slug).copied() {
-                None => {
-                    slug_counts.insert(base_slug.clone(), 0);
-                    base_slug
-                }
-                Some(n) => {
-                    let next = n + 1;
-                    slug_counts.insert(base_slug.clone(), next);
-                    format!("{base_slug}-{next}")
-                }
-            };
-            let start_line = data.sourcepos.start.line as u32;
-            let end_line = data.sourcepos.end.line as u32;
-            headings.push(RawHeading {
-                level: h.level,
+            found.push((
+                h.level,
                 text,
-                slug,
-                start_line,
-                end_line,
-            });
+                base_slug,
+                data.sourcepos.start.line as u32,
+                data.sourcepos.end.line as u32,
+            ));
         }
+    }
+    let mut used: std::collections::HashSet<String> = found
+        .iter()
+        .filter(|(_, _, base, _, _)| !base.is_empty())
+        .map(|(_, _, base, _, _)| base.clone())
+        .collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_suffix: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+
+    let mut headings = Vec::new();
+    for (level, text, base_slug, start_line, end_line) in found {
+        // A heading with an empty base slug keeps the legacy numbering for
+        // identity (`""`, `-1`, `-2`); the resolver never links to it.
+        // Otherwise the first heading keeps the base slug; a repeat takes the
+        // lowest `base-N` that no heading already owns.
+        let slug = if seen.insert(base_slug.clone()) {
+            base_slug
+        } else {
+            let counter = next_suffix.entry(base_slug.clone()).or_insert(0);
+            loop {
+                *counter += 1;
+                let candidate = format!("{base_slug}-{counter}");
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
+        };
+        headings.push(RawHeading {
+            level,
+            text,
+            slug,
+            start_line,
+            end_line,
+        });
     }
 
     headings
@@ -485,13 +514,18 @@ fn sha256_hex(text: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Drop a leading UTF-8 byte order mark (U+FEFF), if present.
+pub fn strip_bom(source: &str) -> &str {
+    source.strip_prefix('\u{feff}').unwrap_or(source)
+}
+
 /// Split YAML frontmatter (delimited by lines containing exactly `---`) from the
 /// body. Returns `(Some(frontmatter), body)` if present, else `(None, source)`.
 ///
 /// Obsidian/Jekyll convention: file must START with `---\n`, and the next
 /// matching `---\n` ends the block.
 pub fn split_frontmatter(source: &str) -> (Option<&str>, &str) {
-    let trimmed = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let trimmed = strip_bom(source);
     let Some(rest) = trimmed
         .strip_prefix("---\n")
         .or_else(|| trimmed.strip_prefix("---\r\n"))
@@ -782,6 +816,54 @@ fn find_close(bytes: &[u8], from: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Blank every single-line `[[...]]` span (and a leading `!` of an embed) with
+/// spaces, keeping byte offsets, UTF-8 validity and newlines. Used only for the
+/// inline-tag scan, so tag-like text inside a wikilink is not a tag. The final
+/// byte of a blanked span stays `]`: `]` is not a tag boundary, so `[[Note]]#tag`
+/// must stay a non-tag.
+fn blank_wikilinks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    // Start of the text not yet copied to `out`.
+    let mut pos = 0;
+    // The first `]]` and the first newline at or after some earlier scan
+    // start. Each stays the answer for every later start up to its own
+    // position, so it is searched for again only once the scan passes it:
+    // the whole pass is linear however many `[[` share one line.
+    let mut close_at: Option<Option<usize>> = None;
+    let mut newline_at: Option<Option<usize>> = None;
+    while let Some(found) = text[pos..].find("[[") {
+        let open = pos + found;
+        let start = open + 2;
+        if !close_at.is_some_and(|c| c.is_none_or(|at| at >= start)) {
+            close_at = Some(text[start..].find("]]").map(|at| start + at));
+        }
+        if !newline_at.is_some_and(|n| n.is_none_or(|at| at >= start)) {
+            newline_at = Some(text[start..].find('\n').map(|at| start + at));
+        }
+        let line_end = newline_at.flatten().unwrap_or(text.len());
+        match close_at.flatten().filter(|&close| close + 2 <= line_end) {
+            Some(close) => {
+                let mut head = &text[pos..open];
+                let embed = head.ends_with('!');
+                if embed {
+                    head = &head[..head.len() - 1];
+                }
+                out.push_str(head);
+                let span = close + 2 - pos - head.len();
+                out.extend(std::iter::repeat_n(' ', span - 1));
+                out.push(']');
+                pos = close + 2;
+            }
+            None => {
+                out.push_str(&text[pos..start]);
+                pos = start;
+            }
+        }
+    }
+    out.push_str(&text[pos..]);
+    out
 }
 
 /// Mask code blocks, code spans, HTML comments and dollar math while retaining
@@ -2058,6 +2140,49 @@ top 2 body
         assert_eq!(note.headings[1].slug, "notes-1");
     }
 
+    /// nw-957: a generated suffix must never equal another heading's own slug.
+    #[test]
+    fn colliding_generated_suffix_gets_distinct_slugs() {
+        let src = "# Notes\n\n# Notes\n\n# Notes 1\n\n# Notes\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        let slugs: Vec<&str> = note.headings.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(slugs, ["notes", "notes-2", "notes-1", "notes-3"]);
+        let unique: std::collections::HashSet<_> = slugs.iter().collect();
+        assert_eq!(unique.len(), slugs.len());
+    }
+
+    /// nw-957: a punctuation-only heading keeps no lookup slug and does not
+    /// disturb the numbering of real headings.
+    #[test]
+    fn empty_base_slug_headings_keep_legacy_numbering() {
+        let src = "# A\n\n## !!!\n\n## ???\n\n# A\n\n## \u{1F389}\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        let slugs: Vec<&str> = note.headings.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(slugs, ["a", "", "-1", "a-1", "-2"]);
+    }
+
+    /// nw-957: tag-like text inside wikilink text is not a tag; prose is.
+    #[test]
+    fn tags_are_not_taken_from_wikilink_text() {
+        let src = "# T\n\nSee [[T#??? #Child]] and ![[Img#x #Embed]] and [[Plain]] #prose é\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        let names: Vec<&str> = note.tags.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["prose"]);
+        assert_eq!(note.wikilinks.len(), 3);
+    }
+
+    /// nw-957: blanking a wikilink must not create a tag boundary, so a `#tag`
+    /// glued to the closing brackets stays a non-tag.
+    #[test]
+    fn tag_after_wikilink_without_space_is_not_a_tag() {
+        let src =
+            "# T\n\n[[Note]]#a\n\nword[[Note]]#b\n\n![[Img]]#c\n\n#d [[Note]]\n\n[[Note]] #e\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        let mut names: Vec<&str> = note.tags.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["d", "e"]);
+    }
+
     #[test]
     fn slugify_handles_punctuation_and_unicode() {
         assert_eq!(slugify("Hello, World!"), "hello-world");
@@ -2631,6 +2756,44 @@ top 2 body
     }
 
     #[test]
+    fn block_id_inside_fenced_code_is_ignored() {
+        for fence in ["```", "~~~", "```rust"] {
+            let close = if fence.starts_with('~') { "~~~" } else { "```" };
+            let src = format!("# n\n\n{fence}\ncode ^infence\n{close}\n\nreal ^real-id\n");
+            let note = parse_markdown("x.md", &src).unwrap();
+            assert_eq!(
+                note.block_refs,
+                vec![(7, "real-id".to_string())],
+                "fence {fence}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_id_on_its_own_line_after_a_list_is_still_extracted() {
+        let src = "# n\n\n```\ncode ^infence\n```\n\n- one\n- two\n\n^list-id\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        assert_eq!(note.block_refs, vec![(10, "list-id".to_string())]);
+    }
+
+    #[test]
+    fn block_id_directly_after_fence_and_after_inline_code_is_kept() {
+        let src = "# n\n\n```\ncode\n```\n^code-id\n\nsome `code` here ^inline-id\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        assert_eq!(
+            note.block_refs,
+            vec![(6, "code-id".to_string()), (8, "inline-id".to_string())]
+        );
+    }
+
+    #[test]
+    fn block_id_after_math_block_is_kept_and_unterminated_fence_masks_to_end() {
+        let src = "# n\n\n$$\nx = 1\n$$\n^math-id\n\n```\nunterminated ^lost\n\nmore ^also-lost\n";
+        let note = parse_markdown("x.md", src).unwrap();
+        assert_eq!(note.block_refs, vec![(6, "math-id".to_string())]);
+    }
+
+    #[test]
     fn no_block_refs_yields_empty_list() {
         let src = "# n\n\nJust prose, no block refs.\n";
         let note = parse_markdown("x.md", src).unwrap();
@@ -2772,6 +2935,91 @@ top 2 body
 #[cfg(test)]
 mod tag_boundary_tests {
     use super::*;
+
+    /// The previous implementation, kept as the oracle: rescans to the end of
+    /// the line for every `[[`.
+    fn blank_wikilinks_by_rescanning(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(open) = rest.find("[[") {
+            let after = &rest[open + 2..];
+            let line_end = after.find('\n').unwrap_or(after.len());
+            match after[..line_end].find("]]") {
+                Some(close) => {
+                    let mut head = &rest[..open];
+                    let embed = head.ends_with('!');
+                    if embed {
+                        head = &head[..head.len() - 1];
+                    }
+                    out.push_str(head);
+                    let span = open + 2 + close + 2 - head.len();
+                    out.extend(std::iter::repeat_n(' ', span - 1));
+                    out.push(']');
+                    rest = &rest[open + 2 + close + 2..];
+                }
+                None => {
+                    out.push_str(&rest[..open + 2]);
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The single linear pass gives byte-identical output to the rescanning
+    /// version on every combination of the pieces that matter: closed and
+    /// unclosed spans, embeds, a `]]` on a later line, nested and overlapping
+    /// brackets, multi-byte text and line ends.
+    #[test]
+    fn blank_wikilinks_matches_the_rescanning_oracle() {
+        let pieces = [
+            "[[", "]]", "[", "]", "!", "a", "é", "\n", "\r\n", " ", "#t", "|", "[[x]]", "![[y]]",
+        ];
+        let mut cases = vec![
+            String::new(),
+            "[[a]] [[b".to_string(),
+            "[[a\n]] [[b]]".to_string(),
+            "x [[[a]]] ![[![b]]]\n[[c".to_string(),
+            "[[a]]#tag word[[b]]#c ![[d]] #e".to_string(),
+        ];
+        // Every sequence of up to five pieces.
+        let mut stack: Vec<Vec<usize>> = vec![Vec::new()];
+        while let Some(seq) = stack.pop() {
+            cases.push(seq.iter().map(|&i| pieces[i]).collect());
+            if seq.len() < 5 {
+                for i in 0..pieces.len() {
+                    let mut next = seq.clone();
+                    next.push(i);
+                    stack.push(next);
+                }
+            }
+        }
+        for case in cases {
+            assert_eq!(
+                blank_wikilinks(&case),
+                blank_wikilinks_by_rescanning(&case),
+                "{case:?}"
+            );
+        }
+    }
+
+    /// One very long line holding hundreds of thousands of `[[` (unclosed,
+    /// closed, or closed only on a later line) is handled in a single linear
+    /// pass: the rescanning version needs about 10^11 byte comparisons for this
+    /// input, so a regression shows as a test that does not finish.
+    #[test]
+    fn blank_wikilinks_is_linear_on_one_long_line() {
+        let unclosed = "[[".repeat(500_000);
+        assert_eq!(blank_wikilinks(&unclosed), unclosed);
+        let later_line = format!("{}\n]]", "[[".repeat(500_000));
+        assert_eq!(blank_wikilinks(&later_line), later_line);
+        let closed = "[[1]],".repeat(200_000);
+        let blanked = blank_wikilinks(&closed);
+        assert_eq!(blanked.len(), closed.len());
+        assert!(blanked.starts_with("    ],"));
+        assert!(!blanked.contains('1'));
+    }
 
     /// nw-167: `](#anchor)` is a markdown in-page link, and `(#F5F5F5)` is a
     /// colour literal. Neither is a tag. Accepting `(` as a tag boundary made

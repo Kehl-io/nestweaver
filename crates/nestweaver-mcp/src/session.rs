@@ -134,12 +134,47 @@ pub fn run_stdio(dispatch: impl FnMut(&Request, &CancelFlag) -> Value) -> anyhow
     )
 }
 
+/// Per-connection admission gate for stdio dispatch (nw-612). A connection is
+/// admitted when an `initialize` request has returned a success frame; until
+/// then `tools/list` and `tools/call` are refused with `INVALID_REQUEST` and
+/// never reach the wrapped dispatcher. `initialize` and `ping` are always
+/// served, unknown methods keep their own error, and the id-less
+/// `notifications/initialized` never reaches dispatch at all. State lives in
+/// the gate, so each connection (one `run_stdio` call) is isolated.
+#[derive(Debug, Default)]
+pub struct InitGate {
+    initialized: bool,
+}
+
+impl InitGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Serve `req` through `dispatch`, or refuse it if the connection has not
+    /// completed `initialize`. `dispatch` is not called on a refusal.
+    pub fn run(&mut self, req: &Request, dispatch: impl FnOnce() -> Value) -> Value {
+        if !self.initialized && matches!(req.method.as_str(), "tools/list" | "tools/call") {
+            return failure(
+                req.id.clone().unwrap_or(Value::Null),
+                error_code::INVALID_REQUEST,
+                "server not initialized: send `initialize` first",
+            );
+        }
+        let response = dispatch();
+        if req.method == "initialize" && response.get("error").is_none() {
+            self.initialized = true;
+        }
+        response
+    }
+}
+
 /// One stdio frame as read by [`read_frame`].
 enum FrameRead {
     /// A complete line, without its `\n` / `\r\n` terminator.
     Line(Vec<u8>),
     /// A line longer than the frame limit; its bytes were discarded. Carries
-    /// the line's full length.
+    /// the payload length, excluding the line terminator.
     Oversized(usize),
 }
 
@@ -154,6 +189,20 @@ fn read_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<O
     let mut line = Vec::new();
     let mut length = 0usize;
     let mut oversized = false;
+    // A trailing CR is held back until the next byte shows whether it is the
+    // CR of a CRLF terminator (excluded from the frame) or payload.
+    let mut pending_cr = false;
+    let append = |line: &mut Vec<u8>, length: &mut usize, oversized: &mut bool, bytes: &[u8]| {
+        *length = length.saturating_add(bytes.len());
+        if !*oversized {
+            if *length > max_bytes {
+                *oversized = true;
+                *line = Vec::new();
+            } else {
+                line.extend_from_slice(bytes);
+            }
+        }
+    };
     loop {
         let available = match reader.fill_buf() {
             Ok(available) => available,
@@ -161,25 +210,31 @@ fn read_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<O
             Err(error) => return Err(error),
         };
         if available.is_empty() {
-            if length == 0 {
+            if length == 0 && !pending_cr {
                 return Ok(None);
             }
             break;
         }
-        let (chunk, terminated) = match available.iter().position(|byte| *byte == b'\n') {
+        let (mut chunk, terminated) = match available.iter().position(|byte| *byte == b'\n') {
             Some(index) => (&available[..index], true),
             None => (available, false),
         };
-        length = length.saturating_add(chunk.len());
-        if !oversized {
-            if length > max_bytes {
-                oversized = true;
-                line = Vec::new();
-            } else {
-                line.extend_from_slice(chunk);
-            }
-        }
         let consumed = chunk.len() + usize::from(terminated);
+        if pending_cr {
+            if chunk.is_empty() && terminated {
+                // CR then LF: the CR belongs to the terminator.
+                reader.consume(consumed);
+                break;
+            }
+            pending_cr = false;
+            append(&mut line, &mut length, &mut oversized, b"\r");
+        }
+        if chunk.last() == Some(&b'\r') {
+            chunk = &chunk[..chunk.len() - 1];
+            // Terminated here means the CR sits right before the LF.
+            pending_cr = !terminated;
+        }
+        append(&mut line, &mut length, &mut oversized, chunk);
         reader.consume(consumed);
         if terminated {
             break;
@@ -187,9 +242,6 @@ fn read_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<O
     }
     if oversized {
         return Ok(Some(FrameRead::Oversized(length)));
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
     }
     Ok(Some(FrameRead::Line(line)))
 }
@@ -464,6 +516,149 @@ mod tests {
         )
     }
 
+    /// Run `lines` through a gated in-memory connection. Returns every output
+    /// frame in order and the methods that reached the wrapped dispatcher.
+    fn run_gated(lines: &[Value]) -> (Vec<Value>, Vec<String>) {
+        let (writer, output) = writer();
+        let input = lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        let mut reached = Vec::new();
+        let mut gate = InitGate::new();
+        run_with_io(std::io::Cursor::new(input), writer, |req, _| {
+            gate.run(req, || {
+                reached.push(req.method.clone());
+                match req.method.as_str() {
+                    "initialize" | "tools/list" | "tools/call" => {
+                        json!({"jsonrpc":"2.0","id":req.id,"result":{}})
+                    }
+                    other => failure(
+                        req.id.clone().unwrap_or(Value::Null),
+                        error_code::METHOD_NOT_FOUND,
+                        format!("unknown {other}"),
+                    ),
+                }
+            })
+        })
+        .unwrap();
+        let frames = output.try_iter().collect();
+        (frames, reached)
+    }
+
+    fn req(id: u64, method: &str, params: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+    }
+    fn init(id: u64) -> Value {
+        req(
+            id,
+            "initialize",
+            json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
+        )
+    }
+    fn call(id: u64) -> Value {
+        req(id, "tools/call", json!({"name":"brain_status"}))
+    }
+
+    /// nw-612: before `initialize`, tools/list and tools/call are -32600 and
+    /// nothing reaches the dispatcher; ping and unknown methods are unchanged.
+    #[test]
+    fn tools_are_refused_before_initialize_and_never_dispatched() {
+        let (frames, reached) = run_gated(&[
+            req(1, "tools/list", json!({})),
+            call(2),
+            req(3, "ping", json!({})),
+            req(4, "no/such/method", json!({})),
+        ]);
+        assert_eq!(frames.len(), 4, "{frames:?}");
+        // `ping` is answered by the reader thread, so output order across
+        // control and dispatched frames is not fixed: look frames up by id.
+        let by_id = |id: u64| frames.iter().find(|f| f["id"] == id).unwrap().clone();
+        let frames = [by_id(1), by_id(2), by_id(3), by_id(4)];
+        for (frame, id) in frames[..2].iter().zip([1, 2]) {
+            assert_eq!(frame["id"], id, "{frame}");
+            assert_eq!(frame["error"]["code"], -32600, "{frame}");
+            assert_eq!(
+                frame["error"]["message"],
+                "server not initialized: send `initialize` first"
+            );
+        }
+        assert!(frames[2].get("error").is_none(), "{}", frames[2]);
+        assert_eq!(frames[3]["error"]["code"], -32601, "{}", frames[3]);
+        assert_eq!(reached, vec!["no/such/method"], "tools reached dispatch");
+    }
+
+    /// nw-612: the usual handshake, a repeated initialize and an initialize in
+    /// the same batch as the tool requests all admit; notifications get no
+    /// frame.
+    #[test]
+    fn tools_are_served_after_initialize() {
+        let (frames, reached) = run_gated(&[
+            init(1),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            req(2, "tools/list", json!({})),
+            call(3),
+            init(4),
+            call(5),
+        ]);
+        assert_eq!(frames.len(), 5, "{frames:?}");
+        assert!(
+            frames.iter().all(|f| f.get("error").is_none()),
+            "{frames:?}"
+        );
+        assert_eq!(
+            reached,
+            [
+                "initialize",
+                "tools/list",
+                "tools/call",
+                "initialize",
+                "tools/call"
+            ]
+        );
+
+        let (writer, output) = writer();
+        let batch = json!([init(1), req(2, "tools/list", json!({}))]).to_string();
+        let mut gate = InitGate::new();
+        run_with_io(std::io::Cursor::new(batch), writer, |req, _| {
+            gate.run(req, || json!({"jsonrpc":"2.0","id":req.id,"result":{}}))
+        })
+        .unwrap();
+        let frames = output.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(frames[0].get("error").is_none(), "{frames}");
+        assert!(frames[1].get("error").is_none(), "{frames}");
+    }
+
+    /// nw-612: an initialize that fails (invalid params never reach dispatch;
+    /// an error frame from dispatch is the other shape) does not admit.
+    #[test]
+    fn a_failed_initialize_does_not_admit() {
+        let (frames, _) = run_gated(&[
+            req(1, "initialize", json!([])),
+            req(2, "tools/list", json!({})),
+        ]);
+        assert_eq!(frames[0]["error"]["code"], -32602, "{frames:?}");
+        assert_eq!(frames[1]["error"]["code"], -32600, "{frames:?}");
+
+        let mut gate = InitGate::new();
+        let init_req: Request = serde_json::from_value(init(1)).unwrap();
+        let list_req: Request = serde_json::from_value(req(2, "tools/list", json!({}))).unwrap();
+        let failed = gate.run(&init_req, || failure(json!(1), -32603, "boom"));
+        assert_eq!(failed["error"]["code"], -32603);
+        let refused = gate.run(&list_req, || panic!("must not dispatch"));
+        assert_eq!(refused["error"]["code"], -32600);
+    }
+
+    /// nw-612: admission is per connection.
+    #[test]
+    fn initialize_on_one_connection_does_not_admit_another() {
+        let (first, _) = run_gated(&[init(1), req(2, "tools/list", json!({}))]);
+        assert!(first[1].get("error").is_none(), "{first:?}");
+        let (second, reached) = run_gated(&[req(1, "tools/list", json!({}))]);
+        assert_eq!(second[0]["error"]["code"], -32600, "{second:?}");
+        assert!(reached.is_empty());
+    }
+
     #[test]
     fn no_id_mutations_and_invalid_params_never_reach_dispatch_in_batches() {
         let (writer, output) = writer();
@@ -599,6 +794,93 @@ mod tests {
             Some(FrameRead::Line(line)) if line == b"last"
         ));
         assert!(read_frame(&mut reader, 8).unwrap().is_none());
+    }
+
+    /// nw-979: the CR of a CRLF terminator is not payload, so LF and CRLF
+    /// frames of equal length get the same outcome at the limit, including
+    /// when the CR and LF land in different `fill_buf` chunks.
+    #[test]
+    fn read_frame_counts_crlf_like_lf() {
+        let max = 32usize;
+        let at_limit = vec![b'a'; max];
+        let over = vec![b'a'; max + 1];
+        for capacity in [8192usize, 33, 32, 5, 1] {
+            for (payload, terminator, accepted) in [
+                (&at_limit, &b"\n"[..], true),
+                (&at_limit, &b"\r\n"[..], true),
+                (&over, &b"\n"[..], false),
+                (&over, &b"\r\n"[..], false),
+            ] {
+                let mut input = payload.clone();
+                input.extend_from_slice(terminator);
+                input.extend_from_slice(b"next\n");
+                let mut reader =
+                    std::io::BufReader::with_capacity(capacity, std::io::Cursor::new(input));
+                match read_frame(&mut reader, max).unwrap() {
+                    Some(FrameRead::Line(line)) => {
+                        assert!(accepted, "cap {capacity} {terminator:?} accepted");
+                        assert_eq!(&line, payload, "cap {capacity} {terminator:?}");
+                    }
+                    Some(FrameRead::Oversized(n)) => {
+                        assert!(!accepted, "cap {capacity} {terminator:?} refused");
+                        assert_eq!(n, max + 1, "length excludes the terminator");
+                    }
+                    None => panic!("unexpected EOF"),
+                }
+                assert!(matches!(
+                    read_frame(&mut reader, max).unwrap(),
+                    Some(FrameRead::Line(line)) if line == b"next"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn read_frame_keeps_interior_and_eof_carriage_returns_honest() {
+        let max = 8usize;
+        // An interior CR followed by more bytes past the limit is oversized.
+        for capacity in [8192usize, 9, 1] {
+            let mut input = vec![b'a'; max];
+            input.extend_from_slice(b"\rb\n");
+            let mut reader =
+                std::io::BufReader::with_capacity(capacity, std::io::Cursor::new(input));
+            assert!(matches!(
+                read_frame(&mut reader, max).unwrap(),
+                Some(FrameRead::Oversized(10))
+            ));
+        }
+        // A CR not followed by LF at EOF is stripped, as before.
+        let mut reader = std::io::Cursor::new(b"abc\r".to_vec());
+        assert!(matches!(
+            read_frame(&mut reader, max).unwrap(),
+            Some(FrameRead::Line(line)) if line == b"abc"
+        ));
+        // CR CR LF: only the last CR is the terminator.
+        let mut reader =
+            std::io::BufReader::with_capacity(2, std::io::Cursor::new(b"ab\r\r\n".to_vec()));
+        assert!(matches!(
+            read_frame(&mut reader, max).unwrap(),
+            Some(FrameRead::Line(line)) if line == b"ab\r"
+        ));
+    }
+
+    #[test]
+    fn a_crlf_frame_at_the_limit_is_dispatched_not_refused() {
+        let (writer, output) = writer();
+        let frame = br#"{"jsonrpc":"2.0","id":7,"method":"x/y"}"#;
+        let mut input = frame.to_vec();
+        input.extend_from_slice(b"\r\n");
+        run_with_io_limited(
+            std::io::Cursor::new(input),
+            writer,
+            frame.len(),
+            |req, _| json!({"jsonrpc":"2.0","id":req.id,"result":{"ok":true}}),
+        )
+        .unwrap();
+        let reply = output.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reply["id"], 7, "{reply}");
+        assert_eq!(reply["result"], json!({"ok":true}), "{reply}");
+        assert!(output.try_recv().is_err(), "unexpected extra frame");
     }
 
     #[test]

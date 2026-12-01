@@ -1571,7 +1571,7 @@ pub struct ManifestInfo {
 }
 ```
 
-`parse_manifest(repo_path)` tries each known format in order, first match wins:
+`parse_manifest(repo_path)` reads every known root manifest format it finds, in the order below. The first one found supplies `package_name`; `dependencies` is the ordered, de-duplicated union across all of them, and the other manifests' package names are kept in `additional_package_names`:
 
 | Format | Detection | What's extracted |
 |---|---|---|

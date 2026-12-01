@@ -289,6 +289,14 @@ pub struct VaultDerivationHttp {
 }
 
 impl AppState {
+    /// Whether this daemon serves a read-only snapshot replica. The same
+    /// signal the capabilities route reports as `read_only`.
+    pub fn is_read_only_replica(&self) -> bool {
+        self.vault_derivation
+            .get()
+            .is_some_and(|config| config.read_only)
+    }
+
     pub fn admit_vault_derivation(&self) -> Result<(), crate::error::ApiError> {
         let Some(config) = self.vault_derivation.get() else {
             return Ok(());
@@ -388,6 +396,10 @@ pub struct PendingDevice {
 /// resources (store, queue depth, drain state) that the admin API needs.
 pub struct AdminState {
     pub runtime_repo_configs: nestweaver_engine::worker::RuntimeRepoConfigs,
+    /// nw-932: canonical ids of repos whose settings-only reload enqueue
+    /// failed. The runtime settings are swapped before reconciliation, so a
+    /// second identical reload sees no change; this set carries the retry.
+    pub reload_enqueue_debt: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub admin_token: String,
     /// Configured org-wide query (read) token, handed to developers on
     /// device-flow approval. `None` when the server runs without query auth.

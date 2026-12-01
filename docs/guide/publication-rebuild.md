@@ -41,6 +41,16 @@ upgrading. Markdown derivation version 4 updates eligible vaults on daemon
 startup. For any vault still reporting stale derivation, run
 `nestweaver brain refresh <vault>` with its usual configuration and database.
 
+This release uses resolver generation 25 and parsed-cache version 19, again
+with the same LadybugDB engine and storage format. Force re-index each
+repository once; the parser and resolver changes alter persisted symbols and
+edges, so rejecting the old parse cache does not repair a stored graph. The
+manifest sidecar fingerprint is unchanged. Markdown derivation version 5
+re-derives eligible vaults on daemon startup for heading-path anchors,
+duplicate heading slugs, tags and block references; run
+`nestweaver brain refresh <vault>` for any vault that still reports stale
+derivation.
+
 ## Canonical ranking scope
 
 Indexing, code watching, publication rebuild and lazy ranking all use the

@@ -12,11 +12,11 @@ cp examples/minimal-instance.toml nestweaver-instance.toml
 nestweaver config validate nestweaver-instance.toml
 ```
 
-`config validate` parses the file and also checks what parsing alone does not:
-the `[embedding]` retrieval weights must be non-negative and sum to 1.0, and no
-two `[[repos]]` entries may share a `name` (case-insensitive) or a `url`. A
-violation exits 1 (`--json`: `"valid": false`). A config file larger than 4 MiB
-is refused on every route.
+`config validate` parses the file and also checks what parsing alone does not: the `[embedding]` retrieval weights must be finite, non-negative and sum to 1.0, and no two `[[repos]]` entries may share a `name` (case-insensitive) or a `url`. A violation exits 1 (`--json`: `"valid": false`). Two `url`s count as the same when they name the same local directory. Absolute paths that exist are compared after symlinks, `.` and `..` are resolved. Other local paths are compared after `.` segments and trailing slashes are dropped. Remote URLs (`https://…`, `git@host:path`, `file://…`) and paths that start with `~` are compared as written. A relative path is never compared with an absolute one.
+
+The daemon applies the same rules when it starts, when `daemon restart` or the automatic restart after an upgrade prepares a replacement, and when the admin API reloads the config. A negative or non-finite weight, or a duplicate `url`, stops it. The daemon refuses to start. A restart is refused before the running daemon is stopped. A reload leaves the running config in place. Weights that do not sum to 1.0, and a duplicate `name`, only print a warning at daemon start, because the daemon ranks by the weights' proportions; `config validate` still rejects them. While a daemon runs, an edit that adds a duplicate `url` makes `index` and `watch` refuse until the file is fixed.
+
+A config file larger than 4 MiB, or one that is not a regular file (a FIFO, socket, device or directory), is refused on every route, including process substitution (`--config <(…)`) and `/dev/stdin`: write the config to a file. A FIFO, socket or device given as `--db` is refused the same way, before any database or lock file is created.
 
 It contains every required setting and no repository declarations:
 
@@ -919,7 +919,10 @@ doesn't declare what the repo publishes).
 
 The parsed data is saved as a JSON sidecar (`<db>.manifests.json`) and
 loaded by `suggest-links`. When repo A's dependency list includes repo B's
-package name, a high-confidence `package-dependency` link is suggested.
+package name, a high-confidence `package-dependency` link is suggested. Every
+recognised root manifest in a repo contributes (for example both `package.json`
+and `Cargo.toml`): their dependencies are unioned, and a dependency matches any
+of the repo's package names, not only the first manifest's.
 
 See `examples/manifests/` for complete examples of each format.
 
@@ -1211,6 +1214,12 @@ components = ["device-onboarding", "user-auth"]
 
 If your vault has a `Projects/<slug>/` folder containing a `<slug>.md` entry
 note, NestWeaver detects it as an implicit project during vault indexing.
+
+Detection never follows a symlink, as vault indexing does not: a project folder,
+an entry note or a container folder that is a symlink (including a dangling one)
+is not a project. `nestweaver detect-implicit-projects --dry-run` lists these as
+`skipped_symlink` (each with its `position`: `container`, `folder` or
+`entry_note`), separate from folders skipped for a missing entry note.
 
 ## Cross-Domain Configuration
 

@@ -111,7 +111,7 @@ fn assert_wire_tool_contract(wire: &Value, full: &Value) {
                 let summary = wire[key]
                     .as_str()
                     .unwrap()
-                    .strip_suffix(" _meta.stale_repos=federation lag. See stale_check.")
+                    .strip_suffix(" _meta.stale_repos=federation lag.")
                     .expect("wire description must disclose federation staleness");
                 assert!(summary.len() <= 200, "compact summary exceeds its budget");
             }

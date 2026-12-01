@@ -74,6 +74,29 @@ fn closed_stderr_preserves_semantic_cli_exits() {
     );
 }
 
+// nw-826: a spent count-patterns budget exits 75 through the real CLI and
+// daemon. Locally and in CI the CLI takes the standard daemon route (the
+// fixture strips NESTWEAVER_* so no bypass variable is present).
+#[test]
+fn daemon_count_patterns_exit_75_through_real_cli_and_daemon() {
+    let _fixture_guard = release_fixture_guard();
+    let result = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/count_patterns_exit.py"
+        ))
+        .arg("--binary")
+        .arg(env!("CARGO_BIN_EXE_nestweaver"))
+        .output()
+        .expect("run count-patterns exit daemon fixture");
+    assert!(
+        result.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[test]
 fn backing_file_admission_release_fixture() {
     let _fixture_guard = release_fixture_guard();

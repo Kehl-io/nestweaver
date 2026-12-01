@@ -559,6 +559,19 @@ enum CliDiagnostic {
     )]
     EmptyDatabase,
 
+    /// nw-974. `pr-impact` without `--files` asks git which files changed, and
+    /// git cannot answer outside a work tree. Which files changed is
+    /// information only the caller can supply.
+    #[error("Not a git repository: {path}")]
+    #[diagnostic(
+        code(nestweaver::not_a_git_repository),
+        help(
+            "Pass --files <a.rs,b.rs> to name the changed files, or run \
+             `nestweaver pr-impact` from inside a git work tree."
+        )
+    )]
+    NotAGitRepository { path: String },
+
     /// The database file is present but could not be opened. NEVER conflate
     /// this with `db_not_found`: suggesting `index --repo` at a path that
     /// already holds a database invites the user to write over their own data
@@ -1475,6 +1488,10 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
                 remedy: remedy.clone(),
             }
             .into(),
+            // nw-974. Raised directly by `pr-impact` before any database work.
+            CliDiagnostic::NotAGitRepository { path } => {
+                CliDiagnostic::NotAGitRepository { path: path.clone() }.into()
+            }
             // Every other variant is currently produced BY this function rather
             // than raised as an error, so there is nothing to pass through.
             // A variant that starts being raised directly adds its arm here.
@@ -1839,9 +1856,7 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
     // engine's message is better than the replacement in every case, so it
     // falls through to `General` and is printed verbatim.
 
-    if lower.contains("database is empty")
-        || (lower.contains("empty") && lower.contains("graph") && !lower.contains("not found"))
-    {
+    if lower.contains("database is empty") {
         return CliDiagnostic::EmptyDatabase.into();
     }
 
@@ -3196,11 +3211,51 @@ fn parse_non_blank_seed(value: &str) -> Result<String, String> {
     }
 }
 
+/// nw-974. `pr-impact` without `--files` needs a git work tree to ask. When git
+/// ran and said this is not one, refuse with a typed diagnostic instead of
+/// letting `git diff`'s usage text reach the classifier. Only git's own
+/// "false" answer or its "not a git repository" message refuses; a git binary
+/// that cannot be spawned, or any other failure (dubious ownership and the
+/// like), falls through to the existing error path.
+fn refuse_outside_git_work_tree(repo_root: &std::path::Path) -> anyhow::Result<()> {
+    // `rev-parse` never reads working-tree contents, so plain isolation is
+    // enough (and GIT_DIR / GIT_WORK_TREE are left alone, as for `git diff`).
+    let mut command = nestweaver_engine::git_cmd::isolated_git();
+    command
+        .current_dir(repo_root)
+        .args(["rev-parse", "--is-inside-work-tree"]);
+    let Ok(output) = nestweaver_engine::git_cmd::run_git_with_timeout(
+        command,
+        std::time::Duration::from_secs(30),
+    ) else {
+        return Ok(());
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    let says_false = output.status.success() && stdout.trim() == "false";
+    if says_false || stderr.contains("not a git repository") {
+        return Err(anyhow::Error::new(CliDiagnostic::NotAGitRepository {
+            path: repo_root.display().to_string(),
+        }));
+    }
+    Ok(())
+}
+
 /// `pr-impact --files`: must name at least one file. `--files ""` (or only
 /// commas) used to fail later as exit 1.
 fn parse_changed_files_list(value: &str) -> Result<String, String> {
     if value.split(',').all(|file| file.trim().is_empty()) {
         Err("--files must name at least one file (omit it to auto-detect via git diff)".to_string())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+/// A project name, alias or UID: blank is a usage error (exit 64) on every
+/// route (nw-980), because it would otherwise match the first project.
+fn parse_non_blank_project_name(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("project name must be non-empty".to_string())
     } else {
         Ok(value.to_string())
     }
@@ -3862,14 +3917,114 @@ fn decode_hybrid_regex_result(
 /// `clusters` already emits `resolution`; this is the same disclosure on the
 /// command that TAKES an id, which is the one where a silent switch actually
 /// misleads.
-fn single_cluster_payload(community: &serde_json::Value, resolution: f64) -> serde_json::Value {
+fn single_cluster_payload(
+    community: &serde_json::Value,
+    resolution: f64,
+    staleness: Option<&ClusterStaleDisclosure>,
+) -> serde_json::Value {
     let mut payload = community.clone();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("resolution".to_string(), serde_json::json!(resolution));
+        // nw-662: the id is the STORED id; `stale` only says the sidecar was
+        // computed from an older graph. Absent when fresh.
+        if let Some(stale) = staleness {
+            obj.insert("stale".to_string(), serde_json::json!(true));
+            obj.insert(
+                "sidecar_generation".to_string(),
+                serde_json::json!(stale.sidecar_generation),
+            );
+        }
     }
     payload
 }
 
+/// nw-662: a clusters sidecar that no longer matches the graph, as the CLI
+/// discloses it. Built from the engine's verdict on the direct route and from
+/// the `clusters_stale` key on the daemon route, so both render one shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClusterStaleDisclosure {
+    /// `None`: the sidecar predates the generation marker.
+    sidecar_generation: Option<u64>,
+}
+
+impl ClusterStaleDisclosure {
+    fn from_staleness(staleness: Option<nestweaver_engine::ClusterStaleness>) -> Option<Self> {
+        staleness.map(|s| Self {
+            sidecar_generation: s.sidecar_generation,
+        })
+    }
+
+    /// Present only when the tool said `clusters_stale: true`.
+    fn from_wire(value: &serde_json::Value) -> Option<Self> {
+        (value
+            .get("clusters_stale")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true))
+        .then(|| Self {
+            sidecar_generation: value
+                .get("clusters_sidecar_generation")
+                .and_then(serde_json::Value::as_u64),
+        })
+    }
+
+    fn text_note(&self) -> String {
+        let generation = self.sidecar_generation.map_or_else(
+            || "an unknown generation".to_string(),
+            |g| format!("generation {g}"),
+        );
+        format!(
+            "Note: the clusters sidecar was computed at {generation}, not the current graph; \
+             cluster ids are the stored ones. Run `nestweaver clusters` to refresh."
+        )
+    }
+}
+
+/// The graph generation persisted for `db`, read from the plain-decimal
+/// `<selected db>.generation` file without opening the store (so a live
+/// daemon's write lock cannot block it). `None` when the file is absent or
+/// unparseable: callers then make no staleness claim.
+fn read_current_graph_generation(db: &std::path::Path) -> Option<u64> {
+    let selected = selected_db_path(db).ok()?;
+    std::fs::read_to_string(nestweaver_engine::sidecar_path(&selected, ".generation"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Read the sidecar the `cluster <id>` command resolves ids against, with a
+/// staleness verdict when the current generation is known. Never recomputes.
+fn read_cluster_sidecar(
+    db_path: &std::path::Path,
+    pinned: Option<f64>,
+    current_generation: Option<u64>,
+) -> anyhow::Result<
+    Option<(
+        nestweaver_engine::ClusteringOutput,
+        Option<ClusterStaleDisclosure>,
+    )>,
+> {
+    let Some(current) = current_generation else {
+        let plain = match pinned {
+            Some(resolution) => {
+                nestweaver_engine::load_clusters_for_resolution(db_path, resolution)?
+            }
+            None => load_clusters(db_path)?,
+        };
+        return Ok(plain.map(|output| (output, None)));
+    };
+    let checked = match pinned {
+        Some(resolution) => {
+            nestweaver_engine::load_clusters_for_resolution_checked(db_path, resolution, current)?
+        }
+        None => nestweaver_engine::load_clusters_checked(db_path, current)?,
+    };
+    Ok(checked
+        .map(|(output, staleness)| (output, ClusterStaleDisclosure::from_staleness(staleness))))
+}
+
+// One argument per disclosure channel of the ranking envelope.
+#[allow(clippy::too_many_arguments)]
 fn print_ranking_json<T: serde::Serialize>(
     key: &str,
     rows: &T,
@@ -3878,8 +4033,13 @@ fn print_ranking_json<T: serde::Serialize>(
     bounds: &RankingBounds,
     publication_wire: Option<&serde_json::Value>,
     db_path: Option<&std::path::Path>,
+    clusters_stale: Option<&ClusterStaleDisclosure>,
 ) -> anyhow::Result<()> {
     let mut payload = ranking_json_payload(key, rows, staleness, daemon_meta, bounds);
+    if let Some(stale) = clusters_stale {
+        payload["clusters_stale"] = serde_json::json!(true);
+        payload["clusters_sidecar_generation"] = serde_json::json!(stale.sidecar_generation);
+    }
     apply_cli_publication_disclosure(&mut payload, publication_wire, db_path);
     print_json_payload(&payload)
 }
@@ -4661,6 +4821,27 @@ fn render_investigate_hydrate_text(payload: &serde_json::Value) -> String {
 /// every run of a fresh install; printing them as warnings trained readers to
 /// skip the block. They are still disclosed — as a count with the flag that
 /// reveals them — so text never says less than JSON about what exists.
+/// nw-698: the `detect-changes` count line. Names the changed-symbol and
+/// process counts and, separately, the transitive-dependent count. The
+/// dependent count is never borrowed from another field: a payload without
+/// `dependent_symbol_count` (an older daemon, a restricted caller, a failed
+/// run) renders it as unavailable, and a `gte` relation renders a floor.
+fn detect_changes_count_line(payload: &serde_json::Value) -> String {
+    let changed = payload["changed_symbol_count"]
+        .as_u64()
+        .or_else(|| payload["affected_symbol_count"].as_u64())
+        .unwrap_or(0);
+    let processes = payload["affected_process_count"].as_u64().unwrap_or(0);
+    let dependents = match payload["dependent_symbol_count"].as_u64() {
+        None => "transitive dependents unavailable".to_string(),
+        Some(n) if payload["dependent_symbol_count_relation"].as_str() == Some("gte") => {
+            format!("at least {n} transitive dependents")
+        }
+        Some(n) => format!("{n} transitive dependents"),
+    };
+    format!("Changed: {changed} symbols, {processes} processes; {dependents}")
+}
+
 fn print_change_notifications(payload: &serde_json::Value, indent: &str, show_notes: bool) {
     let mut folded = 0usize;
     for note in payload
@@ -4902,6 +5083,67 @@ fn brain_impact_org_tier(payload: &serde_json::Value) -> Option<&serde_json::Val
         return None;
     }
     payload.get("org_wide_impact")
+}
+
+#[cfg(test)]
+mod detect_changes_count_line_tests {
+    use super::detect_changes_count_line;
+    use serde_json::json;
+
+    #[test]
+    fn detect_changes_count_line_names_an_exact_dependent_count() {
+        let payload = json!({
+            "changed_symbol_count": 1,
+            "affected_process_count": 2,
+            "dependent_symbol_count": 5,
+            "dependent_symbol_count_relation": "eq",
+        });
+        assert_eq!(
+            detect_changes_count_line(&payload),
+            "Changed: 1 symbols, 2 processes; 5 transitive dependents"
+        );
+    }
+
+    #[test]
+    fn detect_changes_count_line_marks_a_lower_bound() {
+        let payload = json!({
+            "changed_symbol_count": 1,
+            "affected_process_count": 2,
+            "dependent_symbol_count": 5,
+            "dependent_symbol_count_relation": "gte",
+        });
+        assert_eq!(
+            detect_changes_count_line(&payload),
+            "Changed: 1 symbols, 2 processes; at least 5 transitive dependents"
+        );
+    }
+
+    #[test]
+    fn detect_changes_count_line_never_borrows_another_field_for_dependents() {
+        let payload = json!({
+            "affected_symbol_count": 3,
+            "blast_radius": 4,
+            "affected_process_count": 1,
+        });
+        assert_eq!(
+            detect_changes_count_line(&payload),
+            "Changed: 3 symbols, 1 processes; transitive dependents unavailable"
+        );
+    }
+
+    #[test]
+    fn detect_changes_count_line_reports_a_null_dependent_count_as_unavailable() {
+        let payload = json!({
+            "changed_symbol_count": 2,
+            "affected_process_count": 0,
+            "dependent_symbol_count": null,
+            "dependent_symbol_count_relation": null,
+        });
+        assert_eq!(
+            detect_changes_count_line(&payload),
+            "Changed: 2 symbols, 0 processes; transitive dependents unavailable"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8968,6 +9210,8 @@ enum Commands {
         dry_run: bool,
         #[arg(long, help = "Path to the database file")]
         db: Option<PathBuf>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
 
     /// Get context for a project: all notes and symbols, ranked by PPR
@@ -8976,6 +9220,7 @@ enum Commands {
     )]
     ProjectContext {
         /// Project name, alias, or UID
+        #[arg(value_parser = parse_non_blank_project_name)]
         name: String,
         #[arg(
             long,
@@ -10085,8 +10330,9 @@ enum DaemonAction {
     /// With `--db`, only that database's records are pruned and legacy
     /// records are left alone. A registry that cannot be swept is a warning.
     Gc {
-        /// Report what the authority-registry sweep would remove, and change
-        /// nothing. Skips the launch-agent and directory sweeps.
+        /// Report what every sweep (launch agents, daemon directories and the
+        /// authority registry) would remove, keep, spare or leave
+        /// unidentified, and change nothing.
         #[arg(long)]
         dry_run: bool,
         /// Sweep this registry directory instead of the account's (scratch
@@ -10465,6 +10711,8 @@ enum BrainCommands {
         config: Option<PathBuf>,
         #[arg(long, help = "Additional glob patterns to ignore (comma-separated)")]
         ignore: Option<String>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
     /// List all indexed vaults with their note counts.
     List {
@@ -10640,6 +10888,8 @@ enum BrainCommands {
             help = "Path to instance config (TOML) — uses its instance_id and db field"
         )]
         config: Option<PathBuf>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
     /// Rebuild the Tantivy BM25 search index from the current graph
     /// state. Use after a fresh `brain add`, or to recover from an
@@ -10650,6 +10900,8 @@ enum BrainCommands {
             help = "Path to the database file [env: NESTWEAVER_DB] [default: ./nestweaver.lbug]"
         )]
         db: Option<PathBuf>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
     /// Search notes, headings, and sections by keyword. Uses BM25
     /// full-text search when a Tantivy index exists, falls back to
@@ -15050,13 +15302,74 @@ fn process_argv(pid: i32) -> Option<Vec<String>> {
 /// pidfile flock cross-checked against the socket peer — so a LEGACY
 /// fork-based macOS daemon whose socket is missing can no longer be identified
 /// by cmdline, and `daemon stop` will refuse it where it once acted. The
-/// launchd path (`launchd::stop_and_uninstall`) runs first and is unaffected,
+/// launchd path (`launchd::stop_and_uninstall_observed`) runs first and is unaffected,
 /// as are the pidfile-PID and socket-peer paths whenever a socket exists.
 /// `sysctl KERN_PROCARGS2` would restore it; I could not write or verify that
 /// on Linux, so I am surfacing the trade rather than guessing at it.
 #[cfg(not(target_os = "linux"))]
 fn process_argv(_pid: i32) -> Option<Vec<String>> {
     None
+}
+
+/// nw-659. Ask the daemon for its in-flight writer through the status RPC,
+/// with a short bound. Any failure to get an answer is `Unreachable`, which
+/// proves uncertainty, not a wedge. `fn run` is synchronous, so a private
+/// runtime is safe here.
+#[cfg(target_os = "macos")]
+fn launchd_drain_state(db_path: &std::path::Path) -> nestweaver_daemon::launchd::DrainState {
+    use nestweaver_daemon::launchd::DrainState;
+    let answer = block_on_bounded(std::time::Duration::from_secs(2), async {
+        match nestweaver_client::DaemonClient::connect_existing(db_path).await {
+            Ok(mut client) => client.brain_runtime_status().await,
+            Err(error) => Err(error),
+        }
+    });
+    match answer {
+        Some(Ok(status)) => DrainState::Reachable {
+            write_holder: status.write_holder,
+            holder_seconds: status.write_holder_seconds,
+        },
+        _ => DrainState::Unreachable,
+    }
+}
+
+/// Run `future` to completion on a private runtime, giving up after `bound`.
+/// `None` means the runtime could not be built or the bound passed.
+///
+/// The timer is created inside the runtime. `tokio::time::timeout` registers
+/// with the runtime's time driver when it is constructed, so building it as an
+/// argument to `block_on`, before the runtime is entered, panics with "there
+/// is no reactor running". That mistake shipped to CI once in the macOS-only
+/// caller above, which no Linux build compiles; this helper is compiled and
+/// tested on every platform so the pattern cannot regress unseen.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn block_on_bounded<F: std::future::Future>(
+    bound: std::time::Duration,
+    future: F,
+) -> Option<F::Output> {
+    let rt = tokio::runtime::Runtime::new().ok()?;
+    rt.block_on(async { tokio::time::timeout(bound, future).await.ok() })
+}
+
+#[cfg(test)]
+mod block_on_bounded_tests {
+    use super::block_on_bounded;
+    use std::time::Duration;
+
+    #[test]
+    fn a_ready_future_is_returned_from_a_plain_thread() {
+        // Called with no runtime entered, as `fn run` calls it.
+        assert_eq!(
+            block_on_bounded(Duration::from_secs(5), async { 7 }),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn a_future_that_outlives_the_bound_gives_none() {
+        let never = std::future::pending::<()>();
+        assert_eq!(block_on_bounded(Duration::from_millis(20), never), None);
+    }
 }
 
 /// Return the argv of `pid` when it is verifiably a nestweaver daemon serving
@@ -16490,12 +16803,14 @@ fn require_openable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
 fn no_bytes_refusal(db_path: &std::path::Path) -> anyhow::Error {
     let regular_file = std::fs::metadata(db_path).is_ok_and(|meta| meta.is_file());
     if !regular_file {
-        return anyhow::anyhow!(
+        // Typed like the sibling refusals so `--json` gets the database envelope.
+        return DbAdmissionRefused(format!(
             "{} is not a NestWeaver database (it is not a regular file, and it \
              yields no bytes to read). Point --db at a `.lbug` file, or run \
              `nestweaver index --repo <path> --db <new path>` to create one.",
             db_path.display()
-        );
+        ))
+        .into();
     }
     anyhow::Error::new(CliDiagnostic::DatabaseNoSchema {
         path: db_path.display().to_string(),
@@ -16504,6 +16819,43 @@ fn no_bytes_refusal(db_path: &std::path::Path) -> anyhow::Error {
             db_path.display()
         ),
     })
+}
+
+#[cfg(test)]
+mod empty_graph_classifier_tests {
+    use super::*;
+
+    /// nw-974. A message that merely mentions "empty" and "graph" (git's usage
+    /// text did) is not an empty database; only the literal sentence is.
+    #[test]
+    fn empty_and_graph_words_do_not_mean_an_empty_database() {
+        let code = |message: &str| {
+            into_diagnostic(anyhow::anyhow!("{message}"))
+                .code()
+                .map(|code| code.to_string())
+                .unwrap_or_default()
+        };
+        assert_ne!(
+            code("git diff failed: usage: git diff --no-index ... empty graph"),
+            "nestweaver::empty_db"
+        );
+        assert_eq!(code("Database is empty"), "nestweaver::empty_db");
+    }
+}
+
+#[cfg(test)]
+mod non_blank_project_name_tests {
+    use super::*;
+
+    #[test]
+    fn project_name_parser_rejects_blank_and_keeps_names() {
+        assert!(parse_non_blank_project_name("").is_err());
+        assert!(parse_non_blank_project_name("  \t").is_err());
+        assert_eq!(
+            parse_non_blank_project_name(" my-project ").as_deref(),
+            Ok(" my-project ")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -18335,6 +18687,43 @@ fn diagnostic_width() -> Option<usize> {
         .filter(|width| *width > 0)
 }
 
+/// Long names of every hidden argument in the command tree that is not also
+/// visible somewhere (nw-975).
+fn hidden_long_args(root: &clap::Command) -> std::collections::HashSet<String> {
+    let mut hidden = std::collections::HashSet::new();
+    let mut visible = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(command) = stack.pop() {
+        for arg in command.get_arguments() {
+            let Some(long) = arg.get_long() else { continue };
+            if arg.is_hide_set() {
+                hidden.insert(long.to_string());
+            } else {
+                visible.insert(long.to_string());
+            }
+        }
+        stack.extend(command.get_subcommands());
+    }
+    hidden.retain(|long| !visible.contains(long));
+    hidden
+}
+
+/// Drop clap's "similar argument exists" suggestion when it names a hidden
+/// flag, so unknown-argument errors do not advertise CI-only options (nw-975).
+fn strip_hidden_arg_suggestion(error: &mut clap::Error) {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if error.kind() != ErrorKind::UnknownArgument {
+        return;
+    }
+    let Some(ContextValue::String(suggested)) = error.get(ContextKind::SuggestedArg) else {
+        return;
+    };
+    let long = suggested.trim_start_matches('-').to_string();
+    if hidden_long_args(&Cli::command()).contains(&long) {
+        error.remove(ContextKind::SuggestedArg);
+    }
+}
+
 fn main() {
     // Install miette as the global error/panic report handler for rich
     // diagnostics (colours, help text, error codes) on supported terminals.
@@ -18362,7 +18751,8 @@ fn main() {
     // already prints them to stdout.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => {
+        Err(mut error) => {
+            strip_hidden_arg_suggestion(&mut error);
             let code = match error.kind() {
                 clap::error::ErrorKind::DisplayHelp
                 | clap::error::ErrorKind::DisplayVersion
@@ -18505,7 +18895,10 @@ fn main() {
             } else {
                 EXIT_ERROR
             };
-            let admission_refused = e.chain().any(|cause| cause.is::<DbAdmissionRefused>());
+            let admission_refused = e.chain().any(|cause| {
+                cause.is::<DbAdmissionRefused>()
+                    || cause.is::<nestweaver_engine::publication::SpecialDatabaseAnchor>()
+            });
             let report = into_diagnostic(e);
             if argv_requests_json()
                 && let Some(envelope) = db_problem_json_envelope(admission_refused, &report)
@@ -18952,6 +19345,307 @@ fn no_daemon_allowed() -> bool {
 /// `--track-interactions --no-track-interactions` to whichever came last, so
 /// "both set" is last-wins rather than an error. The explicit-off branch is
 /// still checked first so that ordering can never resolve to on-by-accident.
+/// Append one formatted line to `out`.
+macro_rules! push_line {
+    ($out:expr, $($arg:tt)*) => {{
+        $out.push_str(&format!($($arg)*));
+        $out.push('\n');
+    }};
+}
+
+/// The directory-sweep summary of `daemon gc`, shared by the real run (from
+/// what it did) and `--dry-run` (from what it would do), so the two cannot
+/// word the same facts differently. `dry_run` only changes the verbs.
+fn render_daemon_gc_report(
+    report: &nestweaver_daemon::lifecycle::DaemonGcReport,
+    dry_run: bool,
+) -> String {
+    let mut out = String::new();
+    let count_in = |root: nestweaver_daemon::lifecycle::GcRoot| {
+        report.removed.iter().filter(|(r, _)| *r == root).count()
+    };
+    if report.removed.is_empty() {
+        push_line!(
+            out,
+            "No orphaned daemon directories found ({} kept, {} spared, {} unidentified).",
+            report.kept.len(),
+            report.spared.len(),
+            report.unidentified.len()
+        );
+    } else {
+        push_line!(
+            out,
+            "{} {} orphaned daemon director(ies), reclaiming {} \
+             ({} state, {} runtime, {} socket-fallback); \
+             kept {}, spared {}, {} unidentified.",
+            if dry_run { "Would remove" } else { "Removed" },
+            report.removed.len(),
+            format_bytes(report.reclaimed_bytes),
+            count_in(nestweaver_daemon::lifecycle::GcRoot::PersistentState),
+            count_in(nestweaver_daemon::lifecycle::GcRoot::RuntimeDir),
+            count_in(nestweaver_daemon::lifecycle::GcRoot::SocketFallback),
+            report.kept.len(),
+            report.spared.len(),
+            report.unidentified.len()
+        );
+    }
+    // A squatted fallback root is skipped, never swept — say so
+    // rather than letting "clean" imply it was checked.
+    if report.socket_fallback_root_untrusted {
+        push_line!(
+            out,
+            "  skipped: the /tmp socket fallback root is not a directory owned \
+             by this user (possible squat) — left for its owner or root."
+        );
+    }
+    // Report each proof as its own fact. They are not exclusive
+    // — a healthy daemon holds BOTH its database write lock and
+    // its pidfile flock — so no line may be computed by
+    // subtracting one list from another, and an empty list says
+    // nothing at all rather than printing a zero.
+    if !report.spared_database_write_lock.is_empty() {
+        push_line!(
+            out,
+            "  spared (database write lock held): {}",
+            report.spared_database_write_lock.len()
+        );
+        for (instance, pid) in &report.spared_database_write_lock {
+            match pid {
+                Some(pid) => push_line!(out, "    {instance}: held by PID {pid}"),
+                None => {
+                    push_line!(out, "    {instance}: held, but the kernel named no holder")
+                }
+            }
+        }
+    }
+    if !report.spared_spawnlock.is_empty() {
+        push_line!(
+            out,
+            "  spared (spawn handshake active): {}",
+            report.spared_spawnlock.len()
+        );
+    }
+    if !report.spared_pidfile_lock.is_empty() {
+        push_line!(
+            out,
+            "  spared (pidfile lock held): {}",
+            report.spared_pidfile_lock.len()
+        );
+    }
+    // nw-088 leg (1). These are ALREADY counted in `spared` and, usually,
+    // `spared_pidfile_lock` above — this line adds the one fact those could
+    // not state: the process gc is correctly declining to touch is serving a
+    // database that no longer exists, so sparing it is not "healthy daemon,
+    // leave it alone" but "leaked daemon, and here is how to reclaim it".
+    if !report.spared_daemon_database_gone.is_empty() {
+        push_line!(
+            out,
+            "  spared (daemon alive, but its database is gone): {}",
+            report.spared_daemon_database_gone.len()
+        );
+        for (instance, db_path) in &report.spared_daemon_database_gone {
+            push_line!(
+                out,
+                "    {instance}: {} no longer exists — reclaim with `nestweaver daemon --db {} stop`",
+                db_path.display(),
+                db_path.display()
+            );
+        }
+    }
+    // NOT evidence of ownership — evidence that we could not
+    // tell. Kept on its own line so it can never be read as
+    // "something holds this".
+    if !report.spared_database_unreadable.is_empty() {
+        push_line!(
+            out,
+            "  spared (database lock state unreadable — spared conservatively): {}",
+            report.spared_database_unreadable.len()
+        );
+    }
+    // Surfaced rather than folded into "kept": these are
+    // instances the sweep could not identify, so they will
+    // never be reclaimed until something can name their
+    // database. Silence here would be the same dishonesty this
+    // item exists to fix.
+    if !report.unidentified.is_empty() {
+        push_line!(
+            out,
+            "  left alone (database not identifiable from its metadata file or log): {}",
+            report.unidentified.len()
+        );
+    }
+    out
+}
+
+/// The launch-agent summary of `daemon gc`, shared by the real run and
+/// `--dry-run` for the same reason as [`render_daemon_gc_report`]. Takes plain
+/// data so it is compiled and tested on every platform; only the thin
+/// wrapper that feeds it from the launchd types is macOS-gated.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn render_agent_gc_summary(
+    removed: &[String],
+    kept: usize,
+    spared: &[String],
+    unreadable: &[String],
+    dry_run: bool,
+) -> String {
+    let mut out = String::new();
+    if removed.is_empty() {
+        push_line!(
+            out,
+            "No orphaned launch agents found ({} kept, {} spared).",
+            kept,
+            spared.len()
+        );
+    } else {
+        push_line!(
+            out,
+            "{} {} orphaned launch agent(s); kept {} live, spared {}.",
+            if dry_run { "Would remove" } else { "Removed" },
+            removed.len(),
+            kept,
+            spared.len()
+        );
+        for label in removed {
+            push_line!(
+                out,
+                "  {}: {label}",
+                if dry_run { "would remove" } else { "removed" }
+            );
+        }
+    }
+    // A live daemon still holds the pidfile lock even though its
+    // DB path is currently missing (e.g. an unmounted volume) —
+    // reaping it would kill a healthy daemon, so it was spared.
+    for label in spared {
+        push_line!(out, "  spared (live daemon, DB path missing): {label}");
+    }
+    for label in unreadable {
+        push_line!(out, "  left alone (plist could not be read): {label}");
+    }
+    out
+}
+
+/// One line per launch agent the sweep looked at (verb, label, reason), plus
+/// what a dry run cannot predict. Dry run only: the real run reports the same
+/// decisions through [`render_agent_gc_summary`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn render_agent_gc_lines(lines: &[(&str, &str, &str)]) -> String {
+    let mut out = String::new();
+    for (verb, label, reason) in lines {
+        push_line!(out, "    {verb}: {label} ({reason})");
+    }
+    push_line!(
+        out,
+        "  not predicted (launch agents): the real run re-reads each plist and probes its \
+         daemon's pidfile lock immediately before booting the agent out; a changed or \
+         unreadable plist, or a live daemon, leaves the agent alone."
+    );
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn render_agent_gc_report(report: &nestweaver_daemon::launchd::GcReport, dry_run: bool) -> String {
+    render_agent_gc_summary(
+        &report.removed,
+        report.kept.len(),
+        &report.spared,
+        &report.unreadable,
+        dry_run,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn render_agent_gc_items(plan: &nestweaver_daemon::launchd::AgentGcPlan) -> String {
+    let lines: Vec<(&str, &str, &str)> = plan
+        .entries()
+        .iter()
+        .map(|entry| (entry.dry_run_verb(), entry.label(), entry.reason()))
+        .collect();
+    render_agent_gc_lines(&lines)
+}
+
+/// One line per daemon instance the sweep looked at, with its reason and the
+/// directories involved. Dry run only: the real run reports the same
+/// decisions through [`render_daemon_gc_report`].
+fn render_daemon_gc_items(plan: &nestweaver_daemon::lifecycle::DaemonGcPlan) -> String {
+    use nestweaver_daemon::lifecycle::{DaemonGcDisposition, GcRoot};
+    let mut out = String::new();
+    for item in plan.items() {
+        let verb = match item.disposition() {
+            DaemonGcDisposition::Remove if item.pidfile_lock_checked_at_apply() => {
+                "would remove unless locked"
+            }
+            DaemonGcDisposition::Remove => "would remove",
+            DaemonGcDisposition::Keep => "keep",
+            DaemonGcDisposition::Spare => "spare",
+            DaemonGcDisposition::Unidentified => "unidentified",
+        };
+        push_line!(out, "    {verb}: {} ({})", item.instance(), item.reason());
+        if item.disposition() == DaemonGcDisposition::Remove {
+            for (root, path) in item.locations() {
+                let root = match root {
+                    GcRoot::PersistentState => "state",
+                    GcRoot::RuntimeDir => "runtime",
+                    GcRoot::SocketFallback => "socket-fallback",
+                };
+                push_line!(out, "      {root}: {}", path.display());
+            }
+        }
+    }
+    out
+}
+
+/// Everything `daemon gc --dry-run` prints for the launch-agent and
+/// daemon-directory sweeps. Plans only: nothing is removed, booted out,
+/// created or modified.
+fn render_daemon_gc_dry_run(db: Option<&Path>) -> Result<String, anyhow::Error> {
+    let mut out = String::new();
+    push_line!(
+        out,
+        "Dry run: nothing is removed, booted out, created or modified, and the directory \
+         and launch-agent previews take no lock; each line below is what a real \
+         `daemon gc` would do."
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let plan = nestweaver_daemon::launchd::plan_orphaned_agents_for(db);
+        out.push_str(&render_agent_gc_report(&plan.predicted_report(), true));
+        out.push_str(&render_agent_gc_items(&plan));
+    }
+    #[cfg(not(target_os = "macos"))]
+    push_line!(out, "No launch agents to sweep (launchd is macOS-only).");
+    let plan = nestweaver_daemon::lifecycle::plan_daemon_gc(db)
+        .context("plan orphaned daemon directories")?;
+    out.push_str(&render_daemon_gc_plan_preview(&plan));
+    Ok(out)
+}
+
+/// The directory-sweep half of the dry run, from a plan.
+fn render_daemon_gc_plan_preview(plan: &nestweaver_daemon::lifecycle::DaemonGcPlan) -> String {
+    let mut out = render_daemon_gc_report(&plan.predicted_report(), true);
+    let unless_locked = plan
+        .items()
+        .iter()
+        .filter(|item| item.pidfile_lock_checked_at_apply())
+        .count();
+    if unless_locked > 0 {
+        push_line!(
+            out,
+            "  unless locked: {unless_locked} of the instance(s) to remove depend on a pidfile \
+             lock that only the real run probes; each is spared if a daemon holds it."
+        );
+    }
+    out.push_str(&render_daemon_gc_items(plan));
+    push_line!(
+        out,
+        "  not predicted: a spawn handshake, a pidfile lock or an ownership change; the real \
+         run takes the spawn handshake and probes both locks immediately before deleting each \
+         instance, and spares it if anything holds it."
+    );
+    out
+}
+
 /// `daemon gc` — sweep orphaned daemon runtime state.
 ///
 /// With `--db PATH`, only that database's instance is considered. Omitting
@@ -18962,39 +19656,25 @@ fn run_daemon_gc(
     dry_run: bool,
     authority_registry: Option<&Path>,
 ) -> Result<(i32, Option<String>), anyhow::Error> {
-    if dry_run || authority_registry.is_some() {
+    if authority_registry.is_some() {
         if dry_run {
-            println!("Dry run: launch-agent and daemon-directory sweeps skipped.");
+            println!(
+                "Dry run: a --authority-registry run previews that registry only; the \
+                 launch-agent and daemon-directory sweeps are not part of it."
+            );
         }
         print_authority_gc(db.as_deref(), dry_run, authority_registry)?;
+        return Ok((EXIT_SUCCESS, None));
+    }
+    if dry_run {
+        print!("{}", render_daemon_gc_dry_run(db.as_deref())?);
+        print_authority_gc(db.as_deref(), true, None)?;
         return Ok((EXIT_SUCCESS, None));
     }
     #[cfg(target_os = "macos")]
     {
         let report = nestweaver_daemon::launchd::gc_orphaned_agents_for(db.as_deref())?;
-        if report.removed.is_empty() {
-            println!(
-                "No orphaned launch agents found ({} kept, {} spared).",
-                report.kept.len(),
-                report.spared.len()
-            );
-        } else {
-            println!(
-                "Removed {} orphaned launch agent(s); kept {} live, spared {}.",
-                report.removed.len(),
-                report.kept.len(),
-                report.spared.len()
-            );
-            for label in &report.removed {
-                println!("  removed: {label}");
-            }
-        }
-        // A live daemon still holds the pidfile lock even though its
-        // DB path is currently missing (e.g. an unmounted volume) —
-        // reaping it would kill a healthy daemon, so it was spared.
-        for label in &report.spared {
-            println!("  spared (live daemon, DB path missing): {label}");
-        }
+        print!("{}", render_agent_gc_report(&report, false));
     }
     #[cfg(not(target_os = "macos"))]
     println!("No launch agents to sweep (launchd is macOS-only).");
@@ -19010,108 +19690,7 @@ fn run_daemon_gc(
         None => nestweaver_daemon::lifecycle::gc_orphaned_daemon_dirs(),
     }
     .context("sweep orphaned daemon directories")?;
-    let count_in = |root: nestweaver_daemon::lifecycle::GcRoot| {
-        report.removed.iter().filter(|(r, _)| *r == root).count()
-    };
-    if report.removed.is_empty() {
-        println!(
-            "No orphaned daemon directories found ({} kept, {} spared, {} unidentified).",
-            report.kept.len(),
-            report.spared.len(),
-            report.unidentified.len()
-        );
-    } else {
-        println!(
-            "Removed {} orphaned daemon director(ies), reclaiming {} \
-             ({} state, {} runtime, {} socket-fallback); \
-             kept {}, spared {}, {} unidentified.",
-            report.removed.len(),
-            format_bytes(report.reclaimed_bytes),
-            count_in(nestweaver_daemon::lifecycle::GcRoot::PersistentState),
-            count_in(nestweaver_daemon::lifecycle::GcRoot::RuntimeDir),
-            count_in(nestweaver_daemon::lifecycle::GcRoot::SocketFallback),
-            report.kept.len(),
-            report.spared.len(),
-            report.unidentified.len()
-        );
-    }
-    // A squatted fallback root is skipped, never swept — say so
-    // rather than letting "clean" imply it was checked.
-    if report.socket_fallback_root_untrusted {
-        println!(
-            "  skipped: the /tmp socket fallback root is not a directory owned \
-             by this user (possible squat) — left for its owner or root."
-        );
-    }
-    // Report each proof as its own fact. They are not exclusive
-    // — a healthy daemon holds BOTH its database write lock and
-    // its pidfile flock — so no line may be computed by
-    // subtracting one list from another, and an empty list says
-    // nothing at all rather than printing a zero.
-    if !report.spared_database_write_lock.is_empty() {
-        println!(
-            "  spared (database write lock held): {}",
-            report.spared_database_write_lock.len()
-        );
-        for (instance, pid) in &report.spared_database_write_lock {
-            match pid {
-                Some(pid) => println!("    {instance}: held by PID {pid}"),
-                None => {
-                    println!("    {instance}: held, but the kernel named no holder")
-                }
-            }
-        }
-    }
-    if !report.spared_spawnlock.is_empty() {
-        println!(
-            "  spared (spawn handshake active): {}",
-            report.spared_spawnlock.len()
-        );
-    }
-    if !report.spared_pidfile_lock.is_empty() {
-        println!(
-            "  spared (pidfile lock held): {}",
-            report.spared_pidfile_lock.len()
-        );
-    }
-    // nw-088 leg (1). These are ALREADY counted in `spared` and, usually,
-    // `spared_pidfile_lock` above — this line adds the one fact those could
-    // not state: the process gc is correctly declining to touch is serving a
-    // database that no longer exists, so sparing it is not "healthy daemon,
-    // leave it alone" but "leaked daemon, and here is how to reclaim it".
-    if !report.spared_daemon_database_gone.is_empty() {
-        println!(
-            "  spared (daemon alive, but its database is gone): {}",
-            report.spared_daemon_database_gone.len()
-        );
-        for (instance, db_path) in &report.spared_daemon_database_gone {
-            println!(
-                "    {instance}: {} no longer exists — reclaim with `nestweaver daemon --db {} stop`",
-                db_path.display(),
-                db_path.display()
-            );
-        }
-    }
-    // NOT evidence of ownership — evidence that we could not
-    // tell. Kept on its own line so it can never be read as
-    // "something holds this".
-    if !report.spared_database_unreadable.is_empty() {
-        println!(
-            "  spared (database lock state unreadable — spared conservatively): {}",
-            report.spared_database_unreadable.len()
-        );
-    }
-    // Surfaced rather than folded into "kept": these are
-    // instances the sweep could not identify, so they will
-    // never be reclaimed until something can name their
-    // database. Silence here would be the same dishonesty this
-    // item exists to fix.
-    if !report.unidentified.is_empty() {
-        println!(
-            "  left alone (database not identifiable from daemon.log): {}",
-            report.unidentified.len()
-        );
-    }
+    print!("{}", render_daemon_gc_report(&report, false));
     if let Some(warning) = authority_gc_warning(db.as_deref(), None) {
         eprintln!("warning: {warning}");
     }
@@ -19158,6 +19737,183 @@ fn print_authority_gc(
         prune.errors,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod daemon_gc_preview_tests {
+    use super::*;
+    use nestweaver_daemon::lifecycle::{DaemonGcRoots, plan_orphaned_daemon_dirs};
+
+    /// nw-785. The dry-run text for the directory sweep names what a real run
+    /// would remove, keep and leave unidentified, with reasons, and no longer
+    /// claims the sweeps were skipped. Explicit scratch roots: no environment
+    /// is touched.
+    #[test]
+    fn daemon_gc_dry_run_previews_the_directory_sweep() {
+        let scratch = tempfile::tempdir().unwrap();
+        let roots = DaemonGcRoots {
+            state: scratch.path().join("state"),
+            runtime: Some(scratch.path().join("runtime")),
+            socket_fallback: scratch.path().join("fallback"),
+        };
+        let write_state = |id: &str, boot: Option<&str>| {
+            let dir = roots.state.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(db) = boot {
+                std::fs::write(
+                    dir.join("daemon.log"),
+                    format!("[daemon] starting for {db} (instance label-{id})\n"),
+                )
+                .unwrap();
+            }
+        };
+        write_state("aaaaaaaa", Some("/nonexistent-root-31337/brain.lbug"));
+        write_state("bbbbbbbb", Some("/bin/sh"));
+        write_state("cccccccc", None);
+
+        let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+        let text = render_daemon_gc_plan_preview(&plan);
+
+        assert!(
+            text.contains("Would remove 1 orphaned daemon director(ies)"),
+            "{text}"
+        );
+        assert!(text.contains("would remove: aaaaaaaa ("), "{text}");
+        assert!(
+            text.contains("keep: bbbbbbbb (database still present)"),
+            "{text}"
+        );
+        assert!(text.contains("unidentified: cccccccc ("), "{text}");
+        assert!(
+            text.contains("not identifiable from its metadata file or log"),
+            "{text}"
+        );
+        assert!(!text.contains("daemon.log)"), "{text}");
+        assert!(!text.contains("sweeps skipped"), "{text}");
+        assert!(
+            roots.state.join("aaaaaaaa").exists(),
+            "a dry run removes nothing"
+        );
+    }
+
+    /// nw-785. An instance that only the pidfile lock can decide is printed as
+    /// "would remove unless locked", with the recorded PID as a hint, and the
+    /// summary says why. An instance with no pidfile is a plain removal.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_gc_dry_run_names_an_instance_only_the_pidfile_lock_can_decide() {
+        let scratch = tempfile::tempdir().unwrap();
+        let roots = DaemonGcRoots {
+            state: scratch.path().join("state"),
+            runtime: Some(scratch.path().join("runtime")),
+            socket_fallback: scratch.path().join("fallback"),
+        };
+        for (id, db) in [
+            ("aaaaaaaa", "/nonexistent-root-31337/a.lbug"),
+            ("bbbbbbbb", "/nonexistent-root-31337/b.lbug"),
+        ] {
+            let dir = roots.state.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("daemon.log"),
+                format!("[daemon] starting for {db} (instance label-{id})\n"),
+            )
+            .unwrap();
+        }
+        let runtime = roots.runtime.as_ref().unwrap().join("aaaaaaaa");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("daemon.pid"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+
+        let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+        let text = render_daemon_gc_plan_preview(&plan);
+        assert!(
+            text.contains("would remove unless locked: aaaaaaaa ("),
+            "{text}"
+        );
+        assert!(text.contains("which is running"), "{text}");
+        assert!(
+            text.contains("  unless locked: 1 of the instance(s) to remove"),
+            "{text}"
+        );
+        assert!(text.contains("would remove: bbbbbbbb ("), "{text}");
+        assert!(text.contains("no pidfile"), "{text}");
+        assert!(
+            text.contains(
+                "not predicted: a spawn handshake, a pidfile lock or an ownership change"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("skipped"), "{text}");
+    }
+
+    /// nw-785. The launch-agent text is built by ungated functions over plain
+    /// data so this platform tests what a Mac prints.
+    #[test]
+    fn agent_gc_text_covers_every_verb() {
+        let removed = vec!["io.kehl.nestweaver.aaaaaaaa".to_string()];
+        let spared = vec!["io.kehl.nestweaver.cccccccc".to_string()];
+        let unreadable = vec!["io.kehl.nestweaver.eeeeeeee".to_string()];
+
+        let dry = render_agent_gc_summary(&removed, 2, &spared, &unreadable, true);
+        assert!(dry.contains("Would remove 1 orphaned launch agent(s); kept 2 live, spared 1."));
+        assert!(dry.contains("  would remove: io.kehl.nestweaver.aaaaaaaa"));
+        assert!(
+            dry.contains("  spared (live daemon, DB path missing): io.kehl.nestweaver.cccccccc")
+        );
+        assert!(
+            dry.contains("  left alone (plist could not be read): io.kehl.nestweaver.eeeeeeee"),
+            "{dry}"
+        );
+
+        let real = render_agent_gc_summary(&removed, 2, &spared, &unreadable, false);
+        assert!(real.contains("Removed 1 orphaned launch agent(s)"));
+        assert!(real.contains("  removed: io.kehl.nestweaver.aaaaaaaa"));
+        assert!(real.contains("left alone (plist could not be read)"));
+
+        let none = render_agent_gc_summary(&[], 1, &[], &[], true);
+        assert_eq!(
+            none,
+            "No orphaned launch agents found (1 kept, 0 spared).\n"
+        );
+
+        let lines = render_agent_gc_lines(&[
+            (
+                "would remove",
+                "io.kehl.nestweaver.aaaaaaaa",
+                "database is under a temp directory",
+            ),
+            (
+                "would remove unless live",
+                "io.kehl.nestweaver.dddddddd",
+                "database gone",
+            ),
+            (
+                "keep",
+                "io.kehl.nestweaver.bbbbbbbb",
+                "database still present",
+            ),
+            ("spare", "io.kehl.nestweaver.cccccccc", "live"),
+            (
+                "leave alone",
+                "io.kehl.nestweaver.eeeeeeee",
+                "plist could not be read; left alone",
+            ),
+        ]);
+        for expected in [
+            "    would remove: io.kehl.nestweaver.aaaaaaaa (database is under a temp directory)",
+            "    would remove unless live: io.kehl.nestweaver.dddddddd (database gone)",
+            "    keep: io.kehl.nestweaver.bbbbbbbb (",
+            "    spare: io.kehl.nestweaver.cccccccc (",
+            "    leave alone: io.kehl.nestweaver.eeeeeeee (plist could not be read; left alone)",
+            "  not predicted (launch agents): the real run re-reads each plist and probes its daemon's pidfile lock immediately before booting the agent out; a changed or unreadable plist, or a live daemon, leaves the agent alone.",
+        ] {
+            assert!(lines.contains(expected), "missing {expected:?} in {lines}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -21813,6 +22569,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // rather than re-derived from `hubs`, because deriving it from
                     // an already-cut list can only ever produce `truncated: false`.
                     let bounds = RankingBounds::from_daemon_response(&value);
+                    // nw-662: the tool says when its cluster ids came from a
+                    // stale sidecar; carry that to both renderings.
+                    let clusters_stale = ClusterStaleDisclosure::from_wire(&value);
+                    if !json && let Some(stale) = &clusters_stale {
+                        eprintln!("{}", stale.text_note());
+                    }
                     if json {
                         // nw-308: the daemon route is the DEFAULT route, so the
                         // payload disclosure has to be here as well as on the
@@ -21825,6 +22587,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             &bounds,
                             Some(&value),
                             None,
+                            clusters_stale.as_ref(),
                         )?;
                     } else if hubs.is_empty() {
                         println!("No hub nodes found (graph may be empty).");
@@ -21911,9 +22674,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             let bounds = RankingBounds::from_hubs(&found);
             let mut hubs = found.hubs;
 
-            // Attach cluster IDs if clustering sidecar exists.
-            if let Ok(Some(clustering)) = load_clusters(&db_path) {
+            // Attach cluster IDs if clustering sidecar exists. nw-662: a
+            // sidecar from another graph generation still supplies its stored
+            // ids, and is disclosed rather than recomputed.
+            let mut clusters_stale = None;
+            if let Ok(Some((clustering, staleness))) =
+                nestweaver_engine::load_clusters_checked(&db_path, store.graph_generation())
+            {
                 attach_cluster_ids(&mut hubs, &clustering);
+                clusters_stale = ClusterStaleDisclosure::from_staleness(staleness);
+            }
+            if !json && let Some(stale) = &clusters_stale {
+                eprintln!("{}", stale.text_note());
             }
 
             // nw-124: hub ranking is precisely what nw-103's import fan-out
@@ -21935,6 +22707,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     &bounds,
                     None,
                     Some(&db_path),
+                    clusters_stale.as_ref(),
                 )?;
             } else if hubs.is_empty() {
                 println!("No hub nodes found (graph may be empty).");
@@ -22023,6 +22796,10 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // was not told" rather than a fabricated `false`.
                         let bounds = RankingBounds::from_daemon_response(&value);
                         let publication_wire = value.clone();
+                        let clusters_stale = ClusterStaleDisclosure::from_wire(&value);
+                        if !json && let Some(stale) = &clusters_stale {
+                            eprintln!("{}", stale.text_note());
+                        }
                         let bridges: Vec<nestweaver_engine::BridgeNode> =
                             match strip_hybrid_meta(value).get("bridges").cloned() {
                                 Some(serde_json::Value::Null) | None => Vec::new(),
@@ -22040,6 +22817,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 &bounds,
                                 Some(&publication_wire),
                                 None,
+                                clusters_stale.as_ref(),
                             )?;
                         } else if bridges.is_empty() {
                             println!("No bridge nodes found (graph may be empty).");
@@ -22139,8 +22917,16 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             warn_stale_resolver_rankings(&store);
 
             // Attach community connection info if clustering sidecar exists.
-            if let Ok(Some(clustering)) = load_clusters(&db_path) {
+            // nw-662: stale sidecars are disclosed, never recomputed.
+            let mut clusters_stale = None;
+            if let Ok(Some((clustering, staleness))) =
+                nestweaver_engine::load_clusters_checked(&db_path, store.graph_generation())
+            {
                 attach_communities(&mut bridges, &clustering, &store);
+                clusters_stale = ClusterStaleDisclosure::from_staleness(staleness);
+            }
+            if !json && let Some(stale) = &clusters_stale {
+                eprintln!("{}", stale.text_note());
             }
 
             if json {
@@ -22152,6 +22938,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     &bounds,
                     None,
                     Some(&db_path),
+                    clusters_stale.as_ref(),
                 )?;
             } else if bridges.is_empty() {
                 println!("No bridge nodes found (graph may be empty).");
@@ -22828,40 +23615,41 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // sidecar, so a later `clusters --resolution` at a DIFFERENT
             // resolution can never reinterpret this answer out from under the
             // caller the way the unkeyed sidecar could.
-            let output = if let Some(pinned) = resolution {
-                match nestweaver_engine::load_clusters_for_resolution(&db_path, pinned)? {
-                    Some(cached) => cached,
+            // nw-662: the current generation lets a stale sidecar be
+            // disclosed. It comes from the plain-decimal generation file, NOT
+            // from opening the store, so a live daemon never blocks this read.
+            // When the file cannot be read the sidecar is served with no
+            // staleness claim and no note. Staleness never triggers a
+            // recompute, because that would renumber the ids this command
+            // exists to resolve. The store is opened only to compute a
+            // missing sidecar.
+            let current_generation = read_current_graph_generation(&db_path);
+            let (output, cluster_stale) =
+                match read_cluster_sidecar(&db_path, resolution, current_generation)? {
+                    Some(found) => found,
                     None => {
-                        out.status(&format!(
-                            "No cached clusters at resolution={pinned}; computing..."
-                        ));
                         let store = open_store(Some(&db_path))?;
-                        let computed = compute_clusters(&store, pinned)?;
+                        let store = &store;
+                        let computed = if let Some(pinned) = resolution {
+                            out.status(&format!(
+                                "No cached clusters at resolution={pinned}; computing..."
+                            ));
+                            compute_clusters(store, pinned)?
+                        } else {
+                            out.status(
+                                "No cached clusters found; computing with default resolution...",
+                            );
+                            // F-DC-7: the same single authority `clusters` uses. This
+                            // is the command that RESOLVES the IDs the others emit, so
+                            // a private copy of the rule here is the one that decides
+                            // whether their output is addressable at all.
+                            let default_res = nestweaver_engine::default_cluster_resolution(store);
+                            compute_clusters(store, default_res)?
+                        };
                         save_clusters(&db_path, &computed, store.graph_generation())?;
-                        computed
+                        (computed, None)
                     }
-                }
-            } else {
-                // Load cached clusters from the canonical (unkeyed, last-writer-wins)
-                // sidecar. If none exist, compute them.
-                match load_clusters(&db_path)? {
-                    Some(cached) => cached,
-                    None => {
-                        out.status(
-                            "No cached clusters found; computing with default resolution...",
-                        );
-                        let store = open_store(Some(&db_path))?;
-                        // F-DC-7: the same single authority `clusters` uses. This
-                        // is the command that RESOLVES the IDs the others emit, so
-                        // a private copy of the rule here is the one that decides
-                        // whether their output is addressable at all.
-                        let default_res = nestweaver_engine::default_cluster_resolution(&store);
-                        let computed = compute_clusters(&store, default_res)?;
-                        save_clusters(&db_path, &computed, store.graph_generation())?;
-                        computed
-                    }
-                }
-            };
+                };
 
             // Find the matching community: try numeric ID first, then name prefix.
             let community = if let Ok(id) = id_or_name.parse::<u32>() {
@@ -22878,8 +23666,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 Some(c) => {
                     if json {
                         // nw-401: name the resolution this answer came from.
-                        let payload =
-                            single_cluster_payload(&serde_json::to_value(c)?, output.resolution);
+                        let payload = single_cluster_payload(
+                            &serde_json::to_value(c)?,
+                            output.resolution,
+                            cluster_stale.as_ref(),
+                        );
                         println!("{}", serde_json::to_string_pretty(&payload)?);
                     } else {
                         println!("Cluster [{}]: {}", c.id, c.name);
@@ -22887,6 +23678,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // Cluster IDs are not stable across resolutions, so the
                         // human surface has to say which one produced this id.
                         println!("  Resolution: {}", output.resolution);
+                        if let Some(stale) = &cluster_stale {
+                            println!("  {}", stale.text_note());
+                        }
                         println!();
                         println!("  Key files:");
                         for f in &c.key_files {
@@ -23289,12 +24083,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     payload["status"].as_str().unwrap_or("unknown"),
                     payload["gate_state"].as_str().unwrap_or("unknown")
                 );
-                println!(
-                    "Affected: {} symbols, {} processes (blast radius {})",
-                    payload["affected_symbol_count"].as_u64().unwrap_or(0),
-                    payload["affected_process_count"].as_u64().unwrap_or(0),
-                    payload["blast_radius"].as_u64().unwrap_or(0)
-                );
+                println!("{}", detect_changes_count_line(&payload));
                 // nw-544: real levels via the blast-radius renderer; notes
                 // (now contributed by blast radius) fold unless --verbose.
                 print_change_notifications(&payload, "", out.verbose);
@@ -23830,11 +24619,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     .map(|s| PathBuf::from(s.trim()))
                     .collect()
             } else if let Some(ref base_ref) = base {
+                refuse_outside_git_work_tree(&repo_root)?;
                 out.status(&format!(
                     "Detecting changed files via git diff {base_ref}..."
                 ));
                 changed_files_from_git(&repo_root, Some(base_ref)).context("git diff")?
             } else {
+                refuse_outside_git_work_tree(&repo_root)?;
                 out.status("No --files given, detecting via git diff...");
                 changed_files_from_git(&repo_root, None).context("git diff")?
             };
@@ -26887,11 +27678,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             recency_half_life_days,
             no_embed,
         } => {
-            // An empty name would fall through to the UID-substring match and silently resolve
-            // to the first project — reject it up front (guards both the daemon and direct paths).
-            if name.trim().is_empty() {
-                anyhow::bail!("project name must be non-empty");
-            }
+            // A blank name is rejected by clap (`parse_non_blank_project_name`)
+            // before routing: it would otherwise fall through to the
+            // UID-substring match and resolve to the first project.
             // Concise orientation by default (research-backed — see ADR
             // server-mode-remainder-decisions); --detailed, or
             // --response-format detailed, opts into the full record.
@@ -27341,7 +28130,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             Ok((EXIT_SUCCESS, None))
         }
 
-        Commands::DetectImplicitProjects { vault, dry_run, db } => {
+        Commands::DetectImplicitProjects {
+            vault,
+            dry_run,
+            db,
+            json,
+        } => {
             let print_skipped =
                 |skipped: &[nestweaver_engine::project::ImplicitProjectMissingEntry]| {
                     for candidate in skipped {
@@ -27349,6 +28143,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         println!(
                             "Skipped {:?}: expected {:?} or {:?}",
                             candidate.folder, named, overview
+                        );
+                    }
+                };
+            let print_symlinks =
+                |skipped: &[nestweaver_engine::project::ImplicitProjectSymlinkSkip]| {
+                    for skip in skipped {
+                        println!(
+                            "Skipped {:?}: symlink at {} position (indexing does not follow symlinks)",
+                            skip.path, skip.position
                         );
                     }
                 };
@@ -27390,6 +28193,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // projects detected" — that is a claim about the vault,
                     // made from a failure to read the response.
                     let payload = unwrap_hybrid_payload(value);
+                    if json {
+                        let document = cli::brain::detect_implicit_projects_json_from_daemon(
+                            &payload, dry_run,
+                        )?;
+                        return cli::brain::finish_detect_implicit_projects_json(&document);
+                    }
                     let detected: Vec<String> = if payload.is_array() {
                         // Backward compatibility with pre-publication-outcome
                         // daemons.
@@ -27412,6 +28221,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         let skipped = serde_json::from_value::<Vec<_>>(skipped.clone())
                             .context("decode skipped implicit project folders")?;
                         print_skipped(&skipped);
+                    }
+                    if dry_run && let Some(skipped) = payload.get("skipped_symlink") {
+                        let skipped = serde_json::from_value::<Vec<_>>(skipped.clone())
+                            .context("decode symlink-skipped implicit project paths")?;
+                        print_symlinks(&skipped);
                     }
                     let degraded = publication.and_then(|value| value["disposition"].as_str())
                         == Some("committed_degraded");
@@ -27469,6 +28283,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 dry_run,
             )?;
 
+            if json {
+                let document =
+                    cli::brain::detect_implicit_projects_json_document(&detected, dry_run)?;
+                return cli::brain::finish_detect_implicit_projects_json(&document);
+            }
             if detected.projects.is_empty() {
                 println!(
                     "No implicit projects detected in {} (looked under {})",
@@ -27491,6 +28310,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             }
             if dry_run {
                 print_skipped(&detected.skipped_missing_entry);
+                print_symlinks(&detected.skipped_symlink);
             }
             for warning in &detected.publication.warnings {
                 eprintln!(
@@ -28780,20 +29600,22 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             // overlaying a second registration on a job that
                             // may still be alive.
                             if agent_plan == LaunchAgentPlan::Install {
-                                nestweaver_daemon::launchd::stop_and_uninstall(&instance_id)
-                                    .with_context(|| {
-                                        format!(
-                                            "cannot install a new launchd agent for {} while the \
+                                nestweaver_daemon::launchd::stop_and_uninstall_observed(
+                                    &instance_id,
+                                    &format!("nestweaver daemon --db {} stop", db_path.display()),
+                                    &mut || launchd_drain_state(&db_path),
+                                )
+                                .with_context(|| {
+                                    format!(
+                                        "cannot install a new launchd agent for {} while the \
                                          previous registration has not confirmed it stopped — \
                                          verify with `launchctl print gui/{}/{}`, then retry \
                                          `daemon start`",
-                                            db_path.display(),
-                                            unsafe { libc::getuid() },
-                                            nestweaver_daemon::lifecycle::launchd_label(
-                                                &instance_id
-                                            ),
-                                        )
-                                    })?;
+                                        db_path.display(),
+                                        unsafe { libc::getuid() },
+                                        nestweaver_daemon::lifecycle::launchd_label(&instance_id),
+                                    )
+                                })?;
                             }
 
                             // nw-359 leg (1). Nothing above this point proved
@@ -29473,14 +30295,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // retry loop, whose own result was thrown away — so a
                     // wedged launchd job that never actually went away still
                     // made `daemon stop` print "Daemon stopped." and exit 0.
-                    // `stop_and_uninstall` now performs this exact bounded
+                    // `stop_and_uninstall_observed` now performs this exact bounded
                     // wait itself and returns `Err` when it cannot confirm
                     // absence, so `?` is the only signal this arm needs:
                     // reaching `true` below is now proof, not an assumption.
                     #[cfg(target_os = "macos")]
                     let launchd_stopped = if nestweaver_daemon::launchd::is_running(&instance_id) {
                         eprintln!("Stopping daemon via launchd...");
-                        nestweaver_daemon::launchd::stop_and_uninstall(&instance_id)?;
+                        nestweaver_daemon::launchd::stop_and_uninstall_observed(
+                            &instance_id,
+                            &format!("nestweaver daemon --db {} stop", db_path.display()),
+                            &mut || launchd_drain_state(&db_path),
+                        )?;
                         true
                     } else {
                         false
@@ -31203,6 +32029,7 @@ mod cli_help_contract_tests {
             CliDiagnostic::RepoPathNotFound { .. } => "repo_not_found",
             CliDiagnostic::RepoPathNotADirectory { .. } => "repo_not_a_directory",
             CliDiagnostic::EmptyDatabase => "empty_db",
+            CliDiagnostic::NotAGitRepository { .. } => "not_a_git_repository",
             CliDiagnostic::DatabaseUnavailable { .. } => "db_unavailable",
             CliDiagnostic::DatabaseWalUnreplayed { .. } => "db_wal_unreplayed",
             CliDiagnostic::DatabaseCorrupt { .. } => "db_corrupt",
@@ -31252,6 +32079,15 @@ mod cli_help_contract_tests {
                 CliDiagnostic::EmptyDatabase,
                 Clears::Never,
                 WriteRemedy::Barred,
+                Remedy::Invocation,
+            ),
+            // nw-974: git cannot name changed files outside a work tree.
+            (
+                CliDiagnostic::NotAGitRepository { path: sample("r") },
+                Clears::Never,
+                WriteRemedy::Barred,
+                // The help names `nestweaver pr-impact`, so the harness
+                // requires `Invocation` (an `Instruction` may not name one).
                 Remedy::Invocation,
             ),
             // The one genuinely transient case: a live holder of the write lock
@@ -31467,7 +32303,7 @@ mod cli_help_contract_tests {
         // this equality is what then forces it into the inventory too.
         assert_eq!(
             inventory.len(),
-            15,
+            16,
             "a `CliDiagnostic` variant was added or removed without \
              classifying it here"
         );
@@ -31490,6 +32326,32 @@ mod cli_help_contract_tests {
             .expect("spawn CLI-tree thread")
             .join()
             .expect("CLI-tree thread panicked")
+    }
+
+    /// nw-975: clap suggests hidden long flags (`--no-daemon`) for typos.
+    #[test]
+    fn hidden_arg_suggestion_is_stripped_for_hidden_flags_only() {
+        on_big_stack(|| {
+            let hidden = hidden_long_args(&Cli::command());
+            assert!(hidden.contains("no-daemon"), "{hidden:?}");
+            assert!(!hidden.contains("verbose"), "{hidden:?}");
+
+            let mut error = Cli::try_parse_from(["nestweaver", "--no-daem"])
+                .err()
+                .expect("parse error");
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+            assert!(error.to_string().contains("no-daemon"), "precondition");
+            strip_hidden_arg_suggestion(&mut error);
+            assert!(!error.to_string().contains("no-daemon"), "{error}");
+
+            let mut visible = Cli::try_parse_from(["nestweaver", "--verbos"])
+                .err()
+                .expect("parse error");
+            let before = visible.to_string();
+            strip_hidden_arg_suggestion(&mut visible);
+            assert_eq!(before, visible.to_string());
+            assert!(before.contains("--verbose"), "{before}");
+        });
     }
 
     /// Walk the whole clap tree, returning (help gaps, commands seen, args seen).
@@ -31962,7 +32824,7 @@ mod cli_help_contract_tests {
             }
             twins
         });
-        let listing = nestweaver_mcp::tools::tool_list(false);
+        let listing = nestweaver_mcp::tools::tool_list(false, false);
         let tools = listing["tools"].as_array().expect("registered tools");
         assert!(tools.len() >= 30, "registry coverage must not be vacuous");
         let missing: Vec<_> = tools
@@ -32054,7 +32916,7 @@ mod cli_help_contract_tests {
     /// the Hole 2 fix means the parse genuinely turned on the bound.
     #[test]
     fn cli_flags_enforce_the_bounds_their_mcp_schema_twins_declare() {
-        let listing = nestweaver_mcp::tools::tool_list(false);
+        let listing = nestweaver_mcp::tools::tool_list(false, false);
         let mut schema_by_tool: std::collections::HashMap<String, serde_json::Value> =
             std::collections::HashMap::new();
         for tool in listing["tools"].as_array().expect("tool list") {
@@ -33466,6 +34328,16 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
             .to_string();
         assert!(error.contains("not a NestWeaver database"), "{error}");
         assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    /// nw-980: the character-device refusal is the typed admission refusal, so
+    /// `--json` keeps its database envelope. Returning an untyped error here
+    /// fails it.
+    #[cfg(unix)]
+    #[test]
+    fn a_character_device_refusal_is_a_typed_db_admission_refusal() {
+        let error = no_bytes_refusal(std::path::Path::new("/dev/null"));
+        assert!(error.is::<DbAdmissionRefused>(), "{error:#}");
     }
 
     /// nw-385 COUNTERWEIGHT for the create path, which must keep today's
@@ -34917,11 +35789,8 @@ mod render_daemon_embed_outcome_tests {
         assert!(!joined.contains("run `nestweaver embed`"), "{lines:?}");
     }
 
-    /// `restart_required` (the SEPARATE identity-repair path, nw-488 follow-up,
-    /// out of scope for nw-484) is the one case that legitimately still
-    /// prints restart text — pinned so the nw-484 "no restart" guarantees
-    /// above are known not to have silently swallowed this real, unrelated
-    /// case.
+    /// An older daemon still answers an identity repair with
+    /// `restart_required`; the CLI keeps its restart line for that peer.
     #[test]
     fn restart_required_still_prints_its_own_restart_line() {
         let resp = nestweaver_proto::EmbedResponse {
@@ -34934,6 +35803,53 @@ mod render_daemon_embed_outcome_tests {
             render_daemon_embed_outcome(&resp, std::time::Duration::from_secs(1), false);
         assert_eq!(exit, EXIT_SUCCESS);
         assert!(lines.iter().any(|line| line.contains("Restart the daemon")));
+    }
+
+    /// nw-488: a current daemon reloads the model itself, so the repair
+    /// response carries no restart advice and the CLI says so.
+    #[test]
+    fn identity_repair_without_restart_required_prints_no_restart_text() {
+        let resp = nestweaver_proto::EmbedResponse {
+            restart_required: false,
+            identity_repaired: true,
+            discarded_embeddings: 5,
+            ..Default::default()
+        };
+        let (lines, exit) =
+            render_daemon_embed_outcome(&resp, std::time::Duration::from_secs(1), false);
+        assert_eq!(exit, EXIT_SUCCESS);
+        let joined = lines.join("\n");
+        assert!(joined.contains("Discarded 5 embedding(s)"), "{lines:?}");
+        assert!(joined.contains("nestweaver embed --force"), "{lines:?}");
+        assert!(
+            !joined.to_ascii_lowercase().contains("restart"),
+            "{lines:?}"
+        );
+        assert!(
+            !joined.starts_with("Done:") && !joined.contains("Done:"),
+            "{lines:?}"
+        );
+    }
+
+    /// nw-488: a repair request answered with the all-zero, not-repaired shape
+    /// means the identity was readable. A plain embed over an empty scope has
+    /// the same shape and must keep printing its normal summary.
+    #[test]
+    fn identity_repair_noop_says_nothing_was_repaired() {
+        let resp = nestweaver_proto::EmbedResponse::default();
+        let (lines, exit) =
+            render_embed_request_outcome(&resp, true, std::time::Duration::from_secs(1), false);
+        assert_eq!(exit, EXIT_SUCCESS);
+        assert_eq!(
+            lines,
+            vec!["The embedding identity is readable; nothing was repaired.".to_string()]
+        );
+        let (plain, _) =
+            render_embed_request_outcome(&resp, false, std::time::Duration::from_secs(1), false);
+        assert!(
+            plain.iter().any(|line| line.starts_with("Done:")),
+            "{plain:?}"
+        );
     }
 
     #[test]
@@ -44646,7 +45562,7 @@ mod include_components_tri_state_tests {
     /// tool does. Restating `true` in two places is how these routes diverged.
     #[test]
     fn the_direct_path_default_matches_the_tools_documented_default() {
-        let schema = nestweaver_mcp::tools::tool_list(false);
+        let schema = nestweaver_mcp::tools::tool_list(false, false);
         let tool = schema["tools"]
             .as_array()
             .expect("tool list")
@@ -45178,7 +46094,7 @@ mod nw401_cluster_disclosure_tests {
             "members": [],
             "key_files": []
         });
-        let payload = super::single_cluster_payload(&community, 0.3);
+        let payload = super::single_cluster_payload(&community, 0.3, None);
         assert_eq!(
             payload["resolution"],
             serde_json::json!(0.3),
@@ -45187,6 +46103,104 @@ mod nw401_cluster_disclosure_tests {
         // The community's own fields survive alongside it.
         assert_eq!(payload["id"], serde_json::json!(0));
         assert_eq!(payload["name"], serde_json::json!("src"));
+    }
+
+    /// nw-662: `cluster <id>` against a sidecar from another graph generation
+    /// (or a legacy one) still returns the STORED community under its stored
+    /// id, flagged `stale`; a fresh sidecar carries no flag.
+    #[test]
+    fn cluster_lookup_discloses_a_stale_sidecar_without_renumbering() {
+        use nestweaver_engine::{ClusterMember, ClusteringOutput, CommunityInfo, save_clusters};
+
+        let output = ClusteringOutput {
+            resolution: 0.5,
+            modularity: 0.4,
+            communities: vec![CommunityInfo {
+                id: 41,
+                name: "stored".to_string(),
+                cohesion: 0.9,
+                member_count: 1,
+                members: vec![ClusterMember {
+                    uid: "a".to_string(),
+                    name: "a".to_string(),
+                    file_path: "src/a.rs".to_string(),
+                    kind: "Function".to_string(),
+                }],
+                key_files: vec![],
+            }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("graph.lbug");
+        save_clusters(&db_path, &output, 5).unwrap();
+
+        for pinned in [None, Some(0.5)] {
+            let (found, stale) = super::read_cluster_sidecar(&db_path, pinned, Some(5))
+                .unwrap()
+                .unwrap();
+            assert!(stale.is_none(), "fresh sidecar must not be flagged");
+            let community = serde_json::to_value(&found.communities[0]).unwrap();
+            let payload = super::single_cluster_payload(&community, found.resolution, None);
+            assert!(payload.get("stale").is_none(), "{payload}");
+
+            let (found, stale) = super::read_cluster_sidecar(&db_path, pinned, Some(6))
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.communities[0].id, 41, "ids are never renumbered");
+            let community = serde_json::to_value(&found.communities[0]).unwrap();
+            let payload =
+                super::single_cluster_payload(&community, found.resolution, stale.as_ref());
+            assert_eq!(payload["id"], serde_json::json!(41));
+            assert_eq!(payload["stale"], serde_json::json!(true));
+            assert_eq!(payload["sidecar_generation"], serde_json::json!(5));
+        }
+
+        // Legacy sidecar: no generation marker reads as stale.
+        std::fs::write(
+            nestweaver_engine::cluster_dispatch::sidecar_path(&db_path),
+            serde_json::to_string(&output).unwrap(),
+        )
+        .unwrap();
+        let (_, stale) = super::read_cluster_sidecar(&db_path, None, Some(5))
+            .unwrap()
+            .unwrap();
+        let community = serde_json::to_value(&output.communities[0]).unwrap();
+        let payload = super::single_cluster_payload(&community, 0.5, stale.as_ref());
+        assert_eq!(payload["stale"], serde_json::json!(true));
+        assert!(payload["sidecar_generation"].is_null());
+
+        // Unknown current generation: served, with no claim either way.
+        let (_, unchecked) = super::read_cluster_sidecar(&db_path, None, None)
+            .unwrap()
+            .unwrap();
+        assert!(unchecked.is_none());
+    }
+
+    /// nw-662: the CLI ranking payload carries the same keys as the MCP tool,
+    /// only when stale, on the daemon wire and on the direct route.
+    #[test]
+    fn cluster_stale_disclosure_round_trips_the_tool_keys() {
+        let fresh = serde_json::json!({ "hubs": [] });
+        assert!(super::ClusterStaleDisclosure::from_wire(&fresh).is_none());
+        let stale = serde_json::json!({
+            "clusters_stale": true,
+            "clusters_sidecar_generation": 3
+        });
+        assert_eq!(
+            super::ClusterStaleDisclosure::from_wire(&stale)
+                .unwrap()
+                .sidecar_generation,
+            Some(3)
+        );
+        let legacy = serde_json::json!({
+            "clusters_stale": true,
+            "clusters_sidecar_generation": null
+        });
+        assert_eq!(
+            super::ClusterStaleDisclosure::from_wire(&legacy)
+                .unwrap()
+                .sidecar_generation,
+            None
+        );
     }
 }
 

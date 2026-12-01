@@ -393,7 +393,14 @@ use std::path::Path;
 /// 24 — Parser query repairs and Rust module-path matching change stored
 ///      symbols and CALLS edges. Cache 18 reparses; force reindex once to
 ///      replace persisted parser facts and resolver edges.
-pub const RESOLVER_GENERATION: u32 = 24;
+/// 25 — nw-798/nw-964/nw-965/nw-867/nw-963/nw-869: TS constructor parameter
+///      properties become class fields, Rust format-string captures add
+///      ACCESSES edges, parser line-range and symbol-set repairs, Go
+///      parenthesized-composite and typed-slice element receivers resolve, and
+///      no cross-language same-directory CALLS edges or one-line-function
+///      call ownership. Cache 19 reparses; force reindex once to replace
+///      persisted symbols and resolver edges.
+pub const RESOLVER_GENERATION: u32 = 25;
 
 /// An unrecorded repo reads as generation 0, so the current generation must
 /// stay above it — otherwise the pre-fix data this module exists to flag would

@@ -1009,7 +1009,7 @@ pub(crate) fn hybrid_catalogue_reply(
         .as_ref()
         .and_then(|params| params.get("cursor"))
         .and_then(serde_json::Value::as_str);
-    match nestweaver_mcp::tools::tool_list_page(lite, cursor) {
+    match nestweaver_mcp::tools::tool_list_page(lite, false, cursor) {
         Ok(page) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":page}),
         Err(message) => {
             serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}})
@@ -1227,8 +1227,11 @@ pub(crate) fn run_mcp_hybrid(
         .copied()
         .collect();
 
+    let mut gate = nestweaver_mcp::session::InitGate::new();
     nestweaver_mcp::session::run_stdio(|request, cancel| {
-        dispatch_hybrid_mcp_request(&mut hybrid, &rt, lite, &write_tools, request, cancel)
+        gate.run(request, || {
+            dispatch_hybrid_mcp_request(&mut hybrid, &rt, lite, &write_tools, request, cancel)
+        })
     })
 }
 
@@ -1348,7 +1351,7 @@ mod hybrid_catalogue_tests {
                     let summary = wire[key]
                         .as_str()
                         .unwrap()
-                        .strip_suffix(" _meta.stale_repos=federation lag. See stale_check.")
+                        .strip_suffix(" _meta.stale_repos=federation lag.")
                         .expect("wire description must disclose federation staleness");
                     assert!(summary.len() <= 200, "compact summary exceeds its budget");
                 }
@@ -1359,7 +1362,7 @@ mod hybrid_catalogue_tests {
 
     #[test]
     fn first_page_contains_complete_hybrid_catalogue_and_cursor_errors_are_correlated() {
-        let full = nestweaver_mcp::tools::tool_list(false);
+        let full = nestweaver_mcp::tools::tool_list(false, false);
         let expected = full["tools"].as_array().unwrap();
         assert_eq!(expected.len(), 43, "complete default hybrid profile");
         let request = nestweaver_mcp::protocol::validate_request(json!({

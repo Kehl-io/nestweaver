@@ -356,6 +356,129 @@ fn arm_disconnect_cancel(cancel: Arc<AtomicBool>) -> tokio_util::sync::DropGuard
     token.drop_guard()
 }
 
+/// The operator's explicit overall index timeout:
+/// `NESTWEAVER_INDEX_TIMEOUT_SECS` when it is set to a positive number.
+fn explicit_index_timeout_from_env() -> Option<std::time::Duration> {
+    nestweaver_schema::env::env_parse::<u64>("NESTWEAVER_INDEX_TIMEOUT_SECS")
+        .filter(|s| *s > 0)
+        .map(std::time::Duration::from_secs)
+}
+
+/// Overall timeout for an IndexRepo RPC: `NESTWEAVER_INDEX_TIMEOUT_SECS`,
+/// default 1800 s (nw-977). IndexVault does not use the default; see
+/// `vault_index_expiry`.
+fn index_timeout_from_env() -> std::time::Duration {
+    explicit_index_timeout_from_env().unwrap_or(std::time::Duration::from_secs(1800))
+}
+
+/// The expiry for an IndexVault RPC, with the duration to print if it fires.
+///
+/// nw-977 decision: IndexVault cancels on disconnect; an overall timeout
+/// applies only when the operator set one, because a vault index's realistic
+/// long wait is the write-gate queue behind an embed or a large index, which
+/// 12.2.9 let finish. With no explicit timeout the expiry never resolves (and
+/// the duration, printed only when the expiry fires, is never shown).
+fn vault_index_expiry(explicit: Option<std::time::Duration>) -> (std::time::Duration, IndexExpiry) {
+    match explicit {
+        Some(timeout) => (timeout, Box::pin(tokio::time::sleep(timeout))),
+        None => (
+            std::time::Duration::ZERO,
+            Box::pin(std::future::pending::<()>()),
+        ),
+    }
+}
+
+/// What ends an index RPC by timeout: resolves when the overall timeout has
+/// elapsed. The RPCs pass a sleep of `NESTWEAVER_INDEX_TIMEOUT_SECS`; tests pass
+/// a future they fire by hand so ordering never depends on a clock.
+type IndexExpiry = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+#[cfg(test)]
+thread_local! {
+    /// nw-977 test probe: the flag of the watchdog most recently spawned on
+    /// this thread, so a test can observe the flag without reading it from
+    /// the request thread.
+    static LAST_INDEX_CANCEL_FLAG: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// How long the index watchdog waits to queue its timeout announcement on a
+/// full progress stream before it sets the cancel flag regardless.
+const INDEX_ANNOUNCEMENT_SEND_BOUND: Duration = Duration::from_secs(1);
+
+/// Cooperative cancellation for an otherwise uncancelable `spawn_blocking`
+/// index (IndexRepo and IndexVault, nw-977). A watchdog trips the returned flag
+/// when `expiry` resolves OR when the requesting client disconnects; the engine
+/// observes it at the pre-write boundary and aborts without a partial write.
+/// The returned `done` sender lets the watchdog tear down as soon as the index
+/// finishes: dropping it releases the watchdog's extra stream sender, which
+/// would otherwise keep the client's response stream open forever.
+fn spawn_index_cancel_watchdog(
+    tx: &tokio::sync::mpsc::Sender<Result<IndexProgress, Status>>,
+    index_timeout: std::time::Duration,
+    expiry: IndexExpiry,
+) -> (Arc<AtomicBool>, tokio::sync::oneshot::Sender<()>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    LAST_INDEX_CANCEL_FLAG.with(|slot| *slot.borrow_mut() = Some(cancel.clone()));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let cancel = cancel.clone();
+        let watch_tx = tx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = expiry => {
+                    tracing::warn!(?index_timeout, "index exceeded timeout; cancelling");
+                    // nw-127: previously the watchdog set the flag and said
+                    // nothing, so the client's stream simply ended and it
+                    // reported "index progress stream ended before
+                    // completion" — indistinguishable from a crash, and
+                    // reported as a FAILURE for an index that (because
+                    // cancellation is cooperative and only observed at the
+                    // pre-write boundary) may still be running and may still
+                    // succeed. Send a NON-TERMINAL warning instead: the
+                    // progress tracker treats Done|Error as terminal, so a
+                    // terminal Error here would make the run's own late
+                    // Writing/Done events be rejected as AfterTerminal and
+                    // misreport a committed index as failed. The genuine
+                    // terminal event still follows and says whether the run
+                    // aborted before writing or committed anyway.
+                    // Bounded: a client that stopped draining its stream must not
+                    // hold the cancel off. Past the bound the flag is set anyway.
+                    let _ = tokio::time::timeout(
+                        INDEX_ANNOUNCEMENT_SEND_BOUND,
+                        watch_tx.send(Ok(IndexProgress {
+                            message: format!(
+                                "index exceeded the {}s timeout and cancellation was requested \
+                                 (raise NESTWEAVER_INDEX_TIMEOUT_SECS). Cancellation is \
+                                 cooperative and is only observed at the next pre-write \
+                                 boundary, so this run may still commit — the final stream \
+                                 event will say whether it aborted before writing or \
+                                 committed anyway.",
+                                index_timeout.as_secs()
+                            ),
+                            ..Default::default()
+                        })),
+                    )
+                    .await;
+                    // Queue the announcement BEFORE tripping the flag: the
+                    // request can only act on the flag once it is set, so its
+                    // cancel-caused terminal event can never overtake the
+                    // announcement (which the client would reject as an event
+                    // after a terminal one).
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                _ = watch_tx.closed() => {
+                    // Client dropped the progress stream — stop wasting CPU.
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                _ = done_rx => { /* index finished on its own; nothing to cancel */ }
+            }
+        });
+    }
+    (cancel, done_tx)
+}
+
 fn list_contracts_impl(
     store: &GraphStore,
     repo_filter: Option<&str>,
@@ -1472,6 +1595,27 @@ fn acquire_search_mutation_gate(
     Ok(guard)
 }
 
+/// [`acquire_search_mutation_gate`] for a request that can be cancelled
+/// (nw-977): the wait for the gate ends when `cancel` is set, and a lease is
+/// never returned for a cancelled request. Cancellation is decided BEFORE the
+/// debt is renewed, so a cancelled request leaves the debt it already had.
+/// Once this returns a lease the request is committed to its write.
+fn acquire_search_mutation_gate_cancellable(
+    state: &DaemonState,
+    operation: &'static str,
+    admission: &mut SearchDebtAdmission,
+    cancel: &AtomicBool,
+) -> Result<WriteLease, anyhow::Error> {
+    let Some(guard) = state
+        .write_gate
+        .blocking_lock_cancellable(operation, cancel)
+    else {
+        return Err(nestweaver_engine::index_md::VaultIndexCancelled.into());
+    };
+    *admission = establish_search_reconciliation_debt_after(state, operation, Some(*admission))?;
+    Ok(guard)
+}
+
 /// A registration refusal happens before any graph write. Recording it as
 /// search debt would make the next read treat an unchanged corpus as diverged.
 /// Returns true when `error` is that kind of refusal and the fresh debt from
@@ -1486,6 +1630,10 @@ fn search_debt_after_prewrite_refusal(
         .is_some()
         || error
             .downcast_ref::<nestweaver_engine::vault_registration::DuplicateVaultName>()
+            .is_some()
+        // nw-977: cancelled before the write gate, so nothing was written.
+        || error
+            .downcast_ref::<nestweaver_engine::index_md::VaultIndexCancelled>()
             .is_some();
     if !refused {
         return false;
@@ -2011,7 +2159,16 @@ fn disclose_manifest_recovery(
     value: &mut serde_json::Value,
     status: &nestweaver_engine::manifest::ManifestRecoveryStatus,
 ) {
-    let message = status.error.as_ref().map(|error| error.message.clone());
+    // nw-823: while recovery is still retrying a moved generation, no
+    // publisher may leak the force-reindex remedy. `blocked`, an exhausted
+    // budget and a stable generation keep the message as published.
+    let message = status.error.as_ref().map(|error| {
+        if manifest_recovery::recovery_is_actively_retrying(status) {
+            manifest_recovery::transient_recovery_message(&error.reason, &error.message)
+        } else {
+            error.message.clone()
+        }
+    });
     value["manifest_recovery"] = serde_json::json!({
         "state": status.state,
         "attempts": status.attempts,
@@ -2117,6 +2274,15 @@ pub(crate) struct EmbeddingRuntimeStatus {
     metal_compiled: bool,
     fallback_used: bool,
 }
+
+/// nw-488: how long an explicit identity repair waits for the main loop to
+/// load the model before answering `unavailable`. There is no existing
+/// model-load timeout in the daemon, so this is its own bound; the load
+/// itself keeps running in the main loop after the handler stops waiting.
+const EMBEDDING_REPAIR_RELOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Closing sentence of every error returned after a successful repair.
+const REPAIR_ALREADY_DONE: &str = "Do not repeat --repair-identity: the repair is already done.";
 
 const EMBEDDING_IDENTITY_REMEDIATION: &str = "repair or restore the recorded embedding model/pipeline metadata, or intentionally rebuild all embeddings from a verified source; --force cannot bypass an unreadable identity";
 
@@ -2695,9 +2861,21 @@ fn load_daemon_instance_config(
 )> {
     match config_path {
         None => Ok((None, EffectiveConfigProvenance::CompiledDefaults)),
-        Some(path) => match nestweaver_engine::InstanceConfig::from_file(path) {
-            Ok(config) => {
+        Some(path) => match nestweaver_engine::InstanceConfig::from_file_validated(path) {
+            Ok((config, warnings)) => {
                 let provenance = configured_provenance(path)?;
+                for warning in &warnings {
+                    eprintln!(
+                        "[daemon] warning: --config {}: {warning} (`nestweaver config validate` \
+                         rejects this; the daemon starts anyway)",
+                        path.display()
+                    );
+                    tracing::warn!(
+                        config = %path.display(),
+                        %warning,
+                        "instance config breaks a validate-only rule"
+                    );
+                }
                 tracing::info!(
                     config = %path.display(),
                     "loaded instance config (ranking, response, features)"
@@ -2735,9 +2913,25 @@ fn current_repo_eligibility_config(
     match &state.effective_config {
         EffectiveConfigProvenance::CompiledDefaults => Ok(state.instance_cfg.clone()),
         EffectiveConfigProvenance::Configured(path) => {
+            // nw-838: only the duplicate-url rule applies on this path. It
+            // never reads the weights, so a weight edit must not block `index`
+            // or `watch`. A rejected reload leaves the running config in place.
             let config = nestweaver_engine::InstanceConfig::from_file(path).with_context(|| {
                 format!("reload repository eligibility from {}", path.display())
             })?;
+            let duplicates: Vec<String> = config
+                .semantic_problems()
+                .into_iter()
+                .filter(|problem| problem.rule == nestweaver_engine::SemanticRule::DuplicateRepoUrl)
+                .map(|problem| problem.message)
+                .collect();
+            if !duplicates.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "{}; the running daemon keeps its startup config until the file is fixed",
+                    duplicates.join("; ")
+                ))
+                .with_context(|| format!("reload repository eligibility from {}", path.display()));
+            }
             // Invalid patterns must fail before watcher registration can replace
             // a healthy incumbent, rather than failing in the spawned worker.
             for repo in &config.repos {
@@ -4465,6 +4659,328 @@ struct EmbedOnChangeState {
 }
 
 impl DaemonService {
+    /// `IndexVault` with an explicit watchdog. `expiry` resolves when the
+    /// overall timeout elapses (the RPC passes a sleep of `index_timeout`, the
+    /// explicit `NESTWEAVER_INDEX_TIMEOUT_SECS` value, or a future that never
+    /// resolves when none is set; tests pass a future they fire by hand so
+    /// ordering never depends on a clock).
+    async fn index_vault_with_expiry(
+        &self,
+        request: Request<IndexVaultRequest>,
+        index_timeout: std::time::Duration,
+        expiry: IndexExpiry,
+    ) -> Result<Response<ProgressStream>, Status> {
+        if let Some(crate::auth::IsAdmin(false)) | None =
+            request.extensions().get::<crate::auth::IsAdmin>()
+        {
+            return Err(Status::permission_denied("admin token required"));
+        }
+        let req = request.into_inner();
+        let vault_path = PathBuf::from(&req.vault_path);
+        // The refusal `index_repo` applies: a vault is a specific folder,
+        // never a system root, a home directory or a pseudo-filesystem.
+        let resolved = vault_path
+            .canonicalize()
+            .unwrap_or_else(|_| vault_path.clone());
+        if is_unsafe_index_root(&resolved) {
+            return Err(Status::invalid_argument(format!(
+                "refusing to index vault '{}': system roots, home directories and \
+                 pseudo-filesystems are not sources; pass a specific folder",
+                resolved.display()
+            )));
+        }
+        // A defaulted name is resolved by the engine: a registered vault
+        // keeps its stored name, a new one takes its directory's.
+        let vault_name = if req.vault_name_defaulted {
+            String::new()
+        } else {
+            req.vault_name.clone()
+        };
+        validate_request_source_name(&vault_name)?;
+        let extra_patterns = req.extra_ignore_patterns.clone();
+        let instance_id = resolve_effective_instance_id(&req.instance_id, &self.state)?;
+        let note_limits = resolve_request_note_limits(req.max_note_bytes, &self.state)?;
+        let state = self.state.clone();
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
+
+        let guard = ConnectionGuard::write(&self.state)?;
+        let write_lock = self.state.write_gate.clone();
+        // nw-977: the index watchdog. One flag per request, tripped on
+        // client disconnect, or on the overall timeout when
+        // NESTWEAVER_INDEX_TIMEOUT_SECS is set (IndexRepo always has one). The engine honours it
+        // only before the write gate is taken (parse throttle waits, the
+        // write-headroom reserve, and the gate acquisition below); once the
+        // gate is held it is never read again.
+        let (cancel, done_tx) = spawn_index_cancel_watchdog(&tx, index_timeout, expiry);
+        tokio::task::spawn_blocking(move || {
+            // Admission spans scan and write; the engine owns the gate so it
+            // can yield to a watcher publication without an AB-BA deadlock.
+            let _connection_guard = guard;
+            // Dropped when the request ends, which releases the watchdog's
+            // stream sender so the response can terminate.
+            let _done = done_tx;
+            let _ = tx.blocking_send(Ok(IndexProgress {
+                phase: Phase::Discovering as i32,
+                message: format!("Scanning vault {}", vault_path.display()),
+                files_processed: 0,
+                files_total: 0,
+                symbols_found: 0,
+                ..Default::default()
+            }));
+
+            // nw-684 review: an unreadable or invalid `.brainignore` refuses
+            // the index by name BEFORE any sidecar is written — no search
+            // debt, no code-link debt for an index that never ran.
+            if let Err(error) = nestweaver_engine::load_brain_ignore(&vault_path, &extra_patterns) {
+                let _ = tx.blocking_send(Ok(IndexProgress {
+                    phase: Phase::Error as i32,
+                    message: format!("IndexVault refused: {error:#}"),
+                    ..Default::default()
+                }));
+                return;
+            }
+
+            let indexed_before = indexed_search_rows_before(&state);
+            let mut search_admission = match establish_search_reconciliation_debt(
+                &state,
+                "index_vault",
+            ) {
+                Ok(admission) => admission,
+                Err(error) => {
+                    let _ = tx.blocking_send(Ok(IndexProgress {
+                            phase: Phase::Error as i32,
+                            message: format!(
+                                "IndexVault refused before graph mutation because durable search-reconciliation debt could not be established: {error:#}"
+                            ),
+                            ..Default::default()
+                        }));
+                    return;
+                }
+            };
+
+            let index_result = run_full_vault_refresh_with_bridge_debt(
+                &state,
+                &format!("full index of vault {}", vault_path.display()),
+                || {
+                    nestweaver_engine::index_md::index_markdown_directory_with_store_and_write_gate_cancellable(
+                        &state.store,
+                        &vault_path,
+                        &state.db_path,
+                        &instance_id,
+                        &vault_name,
+                        &extra_patterns,
+                        note_limits,
+                        Some(cancel.as_ref()),
+                        || {
+                            acquire_search_mutation_gate_cancellable(
+                                &state,
+                                "index_vault",
+                                &mut search_admission,
+                                &cancel,
+                            )
+                        },
+                    )
+                },
+            );
+            // nw-977: a request cancelled before the write gate wrote nothing.
+            // It has no postflight to run and must not take the gate for one:
+            // settle the debt it recorded for the attempt and end.
+            if let Err(error) = &index_result
+                && error
+                    .downcast_ref::<nestweaver_engine::index_md::VaultIndexCancelled>()
+                    .is_some()
+            {
+                search_debt_after_prewrite_refusal(&state, error, search_admission);
+                let _ = tx.blocking_send(Ok(IndexProgress {
+                    phase: Phase::Error as i32,
+                    message: "IndexVault cancelled before the write gate (client disconnected or \
+                              the index timeout elapsed); nothing was written"
+                        .to_string(),
+                    ..Default::default()
+                }));
+                return;
+            }
+            let _postflight_gate = write_lock.blocking_lock("index_vault_postflight");
+
+            match index_result {
+                Ok(result) => {
+                    let skipped_files = index_skip_details(&result.index.skipped);
+                    // nw-585: indexed without frontmatter -- disclosed, but
+                    // not a skip and not a coverage gap.
+                    let frontmatter_unparsed =
+                        index_skip_details(&result.index.frontmatter_unparsed);
+                    let skipped_count = skipped_files.len();
+                    // nw-196 review (N2): `.brainignore`-only skips are
+                    // complete coverage, the rule `brain refresh --json` uses.
+                    let coverage_status = if nestweaver_engine::index_md::vault_coverage_degraded(
+                        &result.index.skipped,
+                    ) {
+                        CoverageStatus::Degraded as i32
+                    } else {
+                        CoverageStatus::Complete as i32
+                    };
+                    let _ = tx.blocking_send(Ok(IndexProgress {
+                        frontmatter_unparsed: frontmatter_unparsed.clone(),
+                        phase: Phase::Writing as i32,
+                        message: format!(
+                            "Indexed {} notes, {} headings, {} sections",
+                            result.index.notes_count,
+                            result.index.headings_count,
+                            result.index.sections_count
+                        ),
+                        files_processed: result.index.notes_count as u64,
+                        files_total: result.index.notes_count as u64,
+                        symbols_found: result.index.headings_count as u64,
+                        skipped_count: skipped_count as u64,
+                        skipped_files: skipped_files.clone(),
+                        coverage_status,
+                        trigram_refresh: None,
+                        exclusion_inventory: None,
+                    }));
+
+                    let mutation = indexed_search_mutation(
+                        indexed_before,
+                        &state.store,
+                        IndexedSearchMutationScope::MayIncludeVaultFiles,
+                    );
+                    if let Err(error) = finish_search_reconciliation(
+                        &state,
+                        mutation,
+                        "index_vault",
+                        search_admission,
+                    ) {
+                        tracing::error!(error = %error, "search reconciliation failed after vault indexing");
+                        let _ = tx.blocking_send(Ok(IndexProgress {
+                            phase: Phase::Error as i32,
+                            message: format!(
+                                "IndexVault committed graph changes but BM25 search reconciliation failed and remains durably pending: {error:#}"
+                            ),
+                            files_processed: result.index.notes_count as u64,
+                            files_total: result.index.notes_count as u64,
+                            symbols_found: result.index.headings_count as u64,
+                            ..Default::default()
+                        }));
+                        return;
+                    }
+
+                    if let Some(message) =
+                        degraded_graph_publication_message("IndexVault", &result.publication)
+                    {
+                        let _ = tx.blocking_send(Ok(IndexProgress {
+                            frontmatter_unparsed: frontmatter_unparsed.clone(),
+                            phase: Phase::Error as i32,
+                            message,
+                            files_processed: result.index.notes_count as u64,
+                            files_total: result.index.notes_count as u64,
+                            symbols_found: result.index.headings_count as u64,
+                            skipped_count: skipped_count as u64,
+                            skipped_files,
+                            coverage_status,
+                            trigram_refresh: None,
+                            exclusion_inventory: None,
+                        }));
+                        return;
+                    }
+
+                    let stamp = match vault_derivation::stamp_index_success(
+                        &state,
+                        &vault_path,
+                        &extra_patterns,
+                        note_limits.max_note_bytes(),
+                        &result,
+                    ) {
+                        Ok(stamp) => stamp,
+                        Err(error) => {
+                            let _ = tx.blocking_send(Ok(IndexProgress {
+                                frontmatter_unparsed: frontmatter_unparsed.clone(),
+                                phase: Phase::Error as i32,
+                                message: format!(
+                                    "IndexVault committed graph and search but could not persist Markdown derivation: {error:#}"
+                                ),
+                                files_processed: result.index.notes_count as u64,
+                                files_total: result.index.notes_count as u64,
+                                symbols_found: result.index.headings_count as u64,
+                                skipped_count: skipped_count as u64,
+                                skipped_files,
+                                coverage_status,
+                                trigram_refresh: None,
+                                exclusion_inventory: None,
+                            }));
+                            return;
+                        }
+                    };
+
+                    // `brain list` reads this as "Last indexed"; without it the
+                    // column falls back to the newest note mtime.
+                    if let Err(error) = nestweaver_engine::record_last_indexed_at(
+                        &state.db_path,
+                        &result.index.vault_uid,
+                    ) {
+                        tracing::warn!(%error, "failed to record vault index timestamp");
+                    }
+
+                    // DONE phase. nw-651: a coverage gap is disclosed (the
+                    // skip rows, degraded coverage), not a failure — say why
+                    // derivation was left un-Current instead of erroring.
+                    let mut message =
+                        nestweaver_engine::index_md::format_markdown_refresh_summary(&result);
+                    if stamp == vault_derivation::IndexStamp::WithheldForCoverageGap {
+                        message.push_str(&derivation_withheld_note(&result.index.skipped));
+                    }
+                    // nw-977: the run holds the gate, so a cancel that arrived
+                    // meanwhile was ignored and the index committed; say so, as
+                    // IndexRepo does. The flag is read here only after the
+                    // write, so it cannot change what was written.
+                    if cancel.load(Ordering::Acquire) {
+                        message.push_str(
+                            " Cancellation was requested but the vault index had already taken \
+                             the write gate and COMMITTED.",
+                        );
+                    }
+                    let _ = tx.blocking_send(Ok(IndexProgress {
+                        frontmatter_unparsed: frontmatter_unparsed.clone(),
+                        phase: Phase::Done as i32,
+                        message,
+                        files_processed: result.index.notes_count as u64,
+                        files_total: result.index.notes_count as u64,
+                        symbols_found: result.index.headings_count as u64,
+                        skipped_count: skipped_count as u64,
+                        skipped_files,
+                        coverage_status,
+                        trigram_refresh: None,
+                        exclusion_inventory: None,
+                    }));
+                }
+                Err(e) => {
+                    if !search_debt_after_prewrite_refusal(&state, &e, search_admission) {
+                        let error = anyhow::anyhow!("IndexVault graph mutation failed: {e:#}");
+                        if let Err(marker_error) =
+                            record_search_reconciliation_failure(&state, "index_vault", &error)
+                        {
+                            tracing::error!(
+                                error = %marker_error,
+                                "failed to update durable search debt after IndexVault error"
+                            );
+                        }
+                    }
+                    let _ = tx.blocking_send(Ok(IndexProgress {
+                        phase: Phase::Error as i32,
+                        message: format!("IndexVault failed: {e:#}"),
+                        files_processed: 0,
+                        files_total: 0,
+                        symbols_found: 0,
+                        ..Default::default()
+                    }));
+                }
+            }
+        });
+
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
+    }
+
     pub fn new(state: Arc<DaemonState>) -> Self {
         Self { state }
     }
@@ -6115,7 +6631,16 @@ fn run_full_vault_refresh_with_bridge_debt<T>(
     refresh: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let result = refresh();
-    nestweaver_engine::code_links::mark_code_links_pending(&state.db_path, reason);
+    // nw-977: a refresh cancelled before the write gate replaced nothing, so
+    // it owes no code-link rebuild.
+    let cancelled_before_write = result.as_ref().err().is_some_and(|error| {
+        error
+            .downcast_ref::<nestweaver_engine::index_md::VaultIndexCancelled>()
+            .is_some()
+    });
+    if !cancelled_before_write {
+        nestweaver_engine::code_links::mark_code_links_pending(&state.db_path, reason);
+    }
     result
 }
 
@@ -8411,6 +8936,14 @@ impl NestWeaverDaemon for DaemonService {
         }
         let req = request.into_inner();
         let state = self.state.clone();
+        // A replica cannot index: a code watcher against its read-only backing
+        // store could only fail every batch (nw-888). Serving the UI itself
+        // stays allowed.
+        if state.read_only && req.watch {
+            return Err(Status::failed_precondition(
+                "this daemon serves a read-only snapshot replica; ServeUi watch is not available",
+            ));
+        }
         let requested_watch = if req.watch && !req.watch_repo_path.is_empty() {
             let repo_path =
                 PathBuf::from(&req.watch_repo_path)
@@ -8644,7 +9177,12 @@ impl NestWeaverDaemon for DaemonService {
         .flatten();
         let manifest_runtime = Arc::clone(&state.manifest_recovery);
         let mut web_router = nestweaver_web::create_router(app_state);
-        if let Some(admin_state) = state.admin_state.get() {
+        // A replica mounts no admin router. `admin_state` is only ever set on a
+        // writable daemon, and this nested router sits outside the UI write
+        // gate, so the condition is repeated here as hardening (nw-888).
+        if !state.read_only
+            && let Some(admin_state) = state.admin_state.get()
+        {
             let device_router = nestweaver_web::create_device_flow_router(admin_state.clone());
             web_router = web_router.nest("/auth", device_router);
             let admin_router = nestweaver_web::create_admin_router(admin_state.clone());
@@ -8874,65 +9412,13 @@ impl NestWeaverDaemon for DaemonService {
         let write_lock = self.state.write_gate.clone();
 
         // Cooperative cancellation for the otherwise-uncancelable spawn_blocking
-        // index. A watchdog trips this flag when the index exceeds an overall
-        // timeout OR when the requesting client disconnects; the engine observes
-        // it at the pre-write boundary and aborts without a partial write. The
-        // `done` oneshot lets the watchdog tear down as soon as the index
-        // finishes — otherwise its extra stream sender would keep the client's
-        // response stream open forever.
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let index_timeout = std::time::Duration::from_secs(
-            nestweaver_schema::env::env_parse::<u64>("NESTWEAVER_INDEX_TIMEOUT_SECS")
-                .filter(|s| *s > 0)
-                .unwrap_or(1800),
+        // index: see `spawn_index_cancel_watchdog`.
+        let index_timeout = index_timeout_from_env();
+        let (cancel_for_index, done_tx) = spawn_index_cancel_watchdog(
+            &tx,
+            index_timeout,
+            Box::pin(tokio::time::sleep(index_timeout)),
         );
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        {
-            let cancel = cancel.clone();
-            let watch_tx = tx.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(index_timeout) => {
-                        tracing::warn!(?index_timeout, "index exceeded timeout; cancelling");
-                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                        // nw-127: previously the watchdog set the flag and said
-                        // nothing, so the client's stream simply ended and it
-                        // reported "index progress stream ended before
-                        // completion" — indistinguishable from a crash, and
-                        // reported as a FAILURE for an index that (because
-                        // cancellation is cooperative and only observed at the
-                        // pre-write boundary) may still be running and may still
-                        // succeed. Send a NON-TERMINAL warning instead: the
-                        // progress tracker treats Done|Error as terminal, so a
-                        // terminal Error here would make the run's own late
-                        // Writing/Done events be rejected as AfterTerminal and
-                        // misreport a committed index as failed. The genuine
-                        // terminal event still follows and says whether the run
-                        // aborted before writing or committed anyway.
-                        let _ = watch_tx
-                            .send(Ok(IndexProgress {
-                                message: format!(
-                                    "index exceeded the {}s timeout and cancellation was requested \
-                                     (raise NESTWEAVER_INDEX_TIMEOUT_SECS). Cancellation is \
-                                     cooperative and is only observed at the next pre-write \
-                                     boundary, so this run may still commit — the final stream \
-                                     event will say whether it aborted before writing or \
-                                     committed anyway.",
-                                    index_timeout.as_secs()
-                                ),
-                                ..Default::default()
-                            }))
-                            .await;
-                    }
-                    _ = watch_tx.closed() => {
-                        // Client dropped the progress stream — stop wasting CPU.
-                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    _ = done_rx => { /* index finished on its own; nothing to cancel */ }
-                }
-            });
-        }
-        let cancel_for_index = cancel;
 
         tokio::task::spawn_blocking(move || {
             // Drain accounting stays on for the whole RPC. The write gate is
@@ -9326,275 +9812,9 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         request: Request<IndexVaultRequest>,
     ) -> Result<Response<Self::IndexVaultStream>, Status> {
-        if let Some(crate::auth::IsAdmin(false)) | None =
-            request.extensions().get::<crate::auth::IsAdmin>()
-        {
-            return Err(Status::permission_denied("admin token required"));
-        }
-        let req = request.into_inner();
-        let vault_path = PathBuf::from(&req.vault_path);
-        // The refusal `index_repo` applies: a vault is a specific folder,
-        // never a system root, a home directory or a pseudo-filesystem.
-        let resolved = vault_path
-            .canonicalize()
-            .unwrap_or_else(|_| vault_path.clone());
-        if is_unsafe_index_root(&resolved) {
-            return Err(Status::invalid_argument(format!(
-                "refusing to index vault '{}': system roots, home directories and \
-                 pseudo-filesystems are not sources; pass a specific folder",
-                resolved.display()
-            )));
-        }
-        // A defaulted name is resolved by the engine: a registered vault
-        // keeps its stored name, a new one takes its directory's.
-        let vault_name = if req.vault_name_defaulted {
-            String::new()
-        } else {
-            req.vault_name.clone()
-        };
-        validate_request_source_name(&vault_name)?;
-        let extra_patterns = req.extra_ignore_patterns.clone();
-        let instance_id = resolve_effective_instance_id(&req.instance_id, &self.state)?;
-        let note_limits = resolve_request_note_limits(req.max_note_bytes, &self.state)?;
-        let state = self.state.clone();
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
-
-        let guard = ConnectionGuard::write(&self.state)?;
-        let write_lock = self.state.write_gate.clone();
-        tokio::task::spawn_blocking(move || {
-            // Admission spans scan and write; the engine owns the gate so it
-            // can yield to a watcher publication without an AB-BA deadlock.
-            let _connection_guard = guard;
-            let _ = tx.blocking_send(Ok(IndexProgress {
-                phase: Phase::Discovering as i32,
-                message: format!("Scanning vault {}", vault_path.display()),
-                files_processed: 0,
-                files_total: 0,
-                symbols_found: 0,
-                ..Default::default()
-            }));
-
-            // nw-684 review: an unreadable or invalid `.brainignore` refuses
-            // the index by name BEFORE any sidecar is written — no search
-            // debt, no code-link debt for an index that never ran.
-            if let Err(error) = nestweaver_engine::load_brain_ignore(&vault_path, &extra_patterns) {
-                let _ = tx.blocking_send(Ok(IndexProgress {
-                    phase: Phase::Error as i32,
-                    message: format!("IndexVault refused: {error:#}"),
-                    ..Default::default()
-                }));
-                return;
-            }
-
-            let indexed_before = indexed_search_rows_before(&state);
-            let mut search_admission = match establish_search_reconciliation_debt(
-                &state,
-                "index_vault",
-            ) {
-                Ok(admission) => admission,
-                Err(error) => {
-                    let _ = tx.blocking_send(Ok(IndexProgress {
-                            phase: Phase::Error as i32,
-                            message: format!(
-                                "IndexVault refused before graph mutation because durable search-reconciliation debt could not be established: {error:#}"
-                            ),
-                            ..Default::default()
-                        }));
-                    return;
-                }
-            };
-
-            let index_result = run_full_vault_refresh_with_bridge_debt(
-                &state,
-                &format!("full index of vault {}", vault_path.display()),
-                || {
-                    nestweaver_engine::index_md::index_markdown_directory_with_store_and_write_gate(
-                        &state.store,
-                        &vault_path,
-                        &state.db_path,
-                        &instance_id,
-                        &vault_name,
-                        &extra_patterns,
-                        note_limits,
-                        || {
-                            acquire_search_mutation_gate(
-                                &state,
-                                "index_vault",
-                                &mut search_admission,
-                            )
-                        },
-                    )
-                },
-            );
-            let _postflight_gate = write_lock.blocking_lock("index_vault_postflight");
-
-            match index_result {
-                Ok(result) => {
-                    let skipped_files = index_skip_details(&result.index.skipped);
-                    // nw-585: indexed without frontmatter -- disclosed, but
-                    // not a skip and not a coverage gap.
-                    let frontmatter_unparsed =
-                        index_skip_details(&result.index.frontmatter_unparsed);
-                    let skipped_count = skipped_files.len();
-                    // nw-196 review (N2): `.brainignore`-only skips are
-                    // complete coverage, the rule `brain refresh --json` uses.
-                    let coverage_status = if nestweaver_engine::index_md::vault_coverage_degraded(
-                        &result.index.skipped,
-                    ) {
-                        CoverageStatus::Degraded as i32
-                    } else {
-                        CoverageStatus::Complete as i32
-                    };
-                    let _ = tx.blocking_send(Ok(IndexProgress {
-                        frontmatter_unparsed: frontmatter_unparsed.clone(),
-                        phase: Phase::Writing as i32,
-                        message: format!(
-                            "Indexed {} notes, {} headings, {} sections",
-                            result.index.notes_count,
-                            result.index.headings_count,
-                            result.index.sections_count
-                        ),
-                        files_processed: result.index.notes_count as u64,
-                        files_total: result.index.notes_count as u64,
-                        symbols_found: result.index.headings_count as u64,
-                        skipped_count: skipped_count as u64,
-                        skipped_files: skipped_files.clone(),
-                        coverage_status,
-                        trigram_refresh: None,
-                        exclusion_inventory: None,
-                    }));
-
-                    let mutation = indexed_search_mutation(
-                        indexed_before,
-                        &state.store,
-                        IndexedSearchMutationScope::MayIncludeVaultFiles,
-                    );
-                    if let Err(error) = finish_search_reconciliation(
-                        &state,
-                        mutation,
-                        "index_vault",
-                        search_admission,
-                    ) {
-                        tracing::error!(error = %error, "search reconciliation failed after vault indexing");
-                        let _ = tx.blocking_send(Ok(IndexProgress {
-                            phase: Phase::Error as i32,
-                            message: format!(
-                                "IndexVault committed graph changes but BM25 search reconciliation failed and remains durably pending: {error:#}"
-                            ),
-                            files_processed: result.index.notes_count as u64,
-                            files_total: result.index.notes_count as u64,
-                            symbols_found: result.index.headings_count as u64,
-                            ..Default::default()
-                        }));
-                        return;
-                    }
-
-                    if let Some(message) =
-                        degraded_graph_publication_message("IndexVault", &result.publication)
-                    {
-                        let _ = tx.blocking_send(Ok(IndexProgress {
-                            frontmatter_unparsed: frontmatter_unparsed.clone(),
-                            phase: Phase::Error as i32,
-                            message,
-                            files_processed: result.index.notes_count as u64,
-                            files_total: result.index.notes_count as u64,
-                            symbols_found: result.index.headings_count as u64,
-                            skipped_count: skipped_count as u64,
-                            skipped_files,
-                            coverage_status,
-                            trigram_refresh: None,
-                            exclusion_inventory: None,
-                        }));
-                        return;
-                    }
-
-                    let stamp = match vault_derivation::stamp_index_success(
-                        &state,
-                        &vault_path,
-                        &extra_patterns,
-                        note_limits.max_note_bytes(),
-                        &result,
-                    ) {
-                        Ok(stamp) => stamp,
-                        Err(error) => {
-                            let _ = tx.blocking_send(Ok(IndexProgress {
-                                frontmatter_unparsed: frontmatter_unparsed.clone(),
-                                phase: Phase::Error as i32,
-                                message: format!(
-                                    "IndexVault committed graph and search but could not persist Markdown derivation: {error:#}"
-                                ),
-                                files_processed: result.index.notes_count as u64,
-                                files_total: result.index.notes_count as u64,
-                                symbols_found: result.index.headings_count as u64,
-                                skipped_count: skipped_count as u64,
-                                skipped_files,
-                                coverage_status,
-                                trigram_refresh: None,
-                                exclusion_inventory: None,
-                            }));
-                            return;
-                        }
-                    };
-
-                    // `brain list` reads this as "Last indexed"; without it the
-                    // column falls back to the newest note mtime.
-                    if let Err(error) = nestweaver_engine::record_last_indexed_at(
-                        &state.db_path,
-                        &result.index.vault_uid,
-                    ) {
-                        tracing::warn!(%error, "failed to record vault index timestamp");
-                    }
-
-                    // DONE phase. nw-651: a coverage gap is disclosed (the
-                    // skip rows, degraded coverage), not a failure — say why
-                    // derivation was left un-Current instead of erroring.
-                    let mut message =
-                        nestweaver_engine::index_md::format_markdown_refresh_summary(&result);
-                    if stamp == vault_derivation::IndexStamp::WithheldForCoverageGap {
-                        message.push_str(&derivation_withheld_note(&result.index.skipped));
-                    }
-                    let _ = tx.blocking_send(Ok(IndexProgress {
-                        frontmatter_unparsed: frontmatter_unparsed.clone(),
-                        phase: Phase::Done as i32,
-                        message,
-                        files_processed: result.index.notes_count as u64,
-                        files_total: result.index.notes_count as u64,
-                        symbols_found: result.index.headings_count as u64,
-                        skipped_count: skipped_count as u64,
-                        skipped_files,
-                        coverage_status,
-                        trigram_refresh: None,
-                        exclusion_inventory: None,
-                    }));
-                }
-                Err(e) => {
-                    if !search_debt_after_prewrite_refusal(&state, &e, search_admission) {
-                        let error = anyhow::anyhow!("IndexVault graph mutation failed: {e:#}");
-                        if let Err(marker_error) =
-                            record_search_reconciliation_failure(&state, "index_vault", &error)
-                        {
-                            tracing::error!(
-                                error = %marker_error,
-                                "failed to update durable search debt after IndexVault error"
-                            );
-                        }
-                    }
-                    let _ = tx.blocking_send(Ok(IndexProgress {
-                        phase: Phase::Error as i32,
-                        message: format!("IndexVault failed: {e:#}"),
-                        files_processed: 0,
-                        files_total: 0,
-                        symbols_found: 0,
-                        ..Default::default()
-                    }));
-                }
-            }
-        });
-
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+        let (index_timeout, expiry) = vault_index_expiry(explicit_index_timeout_from_env());
+        self.index_vault_with_expiry(request, index_timeout, expiry)
+            .await
     }
 
     type RefreshVaultSinceStream = ProgressStream;
@@ -11461,13 +11681,11 @@ impl NestWeaverDaemon for DaemonService {
                 "tool unset_extension failed: invalid JSON in args_json: {e}"
             ))
         })?;
-        let uid = args
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                Status::invalid_argument("tool unset_extension failed: 'uid' must be a string")
-            })?
-            .to_string();
+        // Exactly one of `uid` and `uid_digest` addresses the entry.
+        let target =
+            nestweaver_engine::extensions::UnsetTarget::from_args(&args).map_err(|problem| {
+                Status::invalid_argument(format!("tool unset_extension failed: {problem}"))
+            })?;
         let key = args
             .get("key")
             .and_then(|v| v.as_str())
@@ -11482,19 +11700,21 @@ impl NestWeaverDaemon for DaemonService {
         })?;
 
         self.run_metadata_mutation("unset_extension", move || {
-            let (uid, key) = (uid.as_str(), key.as_str());
-            let removed = nestweaver_engine::remove_extension_key_durable(&db_path, uid, key)
-                .map_err(|e| Status::internal(format!("tool unset_extension failed: {e:#}")))?;
-
-            let result_json = serde_json::json!({
-                "uid": uid,
-                "key": key,
-                // `removed: false` is a legitimate outcome, not an error: the
-                // property was already absent. The CLI distinguishes the two.
-                "removed": removed,
-                "status": if removed { "removed" } else { "absent" },
-            })
-            .to_string();
+            let result_json =
+                nestweaver_engine::extensions::unset_extension_durable(&db_path, &target, &key)
+                    .map_err(|e| match e {
+                        nestweaver_engine::extensions::UnsetExtensionError::Ambiguous => {
+                            Status::failed_precondition(format!("tool unset_extension failed: {e}"))
+                        }
+                        nestweaver_engine::extensions::UnsetExtensionError::Storage(_) => {
+                            Status::internal(format!("tool unset_extension failed: {e}"))
+                        }
+                    })?
+                    .to_string();
+            // The response is bounded (an over-limit uid is acknowledged by
+            // digest, not echoed) so a committed removal cannot be reported as
+            // a failure because its own echo overflowed the output budget.
+            // `removed: false` is a legitimate outcome, not an error.
             Ok::<_, Status>(JsonResponse { result_json })
         })
         .await
@@ -12106,6 +12326,10 @@ impl NestWeaverDaemon for DaemonService {
                     serde_json::to_value(detected.skipped_missing_entry).map_err(|error| {
                         Status::internal(format!("serialization failed: {error:#}"))
                     })?;
+                payload["skipped_symlink"] = serde_json::to_value(detected.skipped_symlink)
+                    .map_err(|error| {
+                        Status::internal(format!("serialization failed: {error:#}"))
+                    })?;
             }
             serde_json::to_string(&payload)
                 .map_err(|error| Status::internal(format!("serialization failed: {error:#}")))
@@ -12353,6 +12577,12 @@ impl NestWeaverDaemon for DaemonService {
             };
 
             let scopes = embedding_scopes(&scope)?;
+            // nw-488: a repair request only acts on an identity that is really
+            // unreadable. When it is readable (for example a retry after the
+            // first repair), reset nothing and run no pass.
+            if repair_identity && self.state.store.embedding_identity_error().is_none() {
+                return Ok(Response::new(EmbedResponse::default()));
+            }
             if !repair_identity {
                 require_verified_embedding_runtime_identity(
                     &self.state.store,
@@ -12372,9 +12602,15 @@ impl NestWeaverDaemon for DaemonService {
                         let store = self.state.store.clone();
                         let discarded = self
                             .run_unary_mutation("repair_embedding_identity", move || {
+                                // Re-check under the write gate: a concurrent
+                                // repair may have fixed the identity since the
+                                // check at the top of the handler.
+                                if store.embedding_identity_error().is_none() {
+                                    return Ok(None);
+                                }
                                 store
                                     .reset_embedding_space_for_identity_repair()
-                                    .map(|count| count as u64)
+                                    .map(|count| Some(count as u64))
                                     .map_err(|error| {
                                         Status::internal(format!(
                                             "reset unreadable embedding identity: {error}"
@@ -12382,12 +12618,115 @@ impl NestWeaverDaemon for DaemonService {
                                     })
                             })
                             .await?;
-                        return Ok(Response::new(EmbedResponse {
-                            identity_repaired: true,
-                            restart_required: true,
-                            discarded_embeddings: discarded,
-                            ..EmbedResponse::default()
-                        }));
+                        let Some(discarded) = discarded else {
+                            return Ok(Response::new(EmbedResponse::default()));
+                        };
+                        // nw-488: the reset is committed and the write gate is
+                        // released (`run_unary_mutation` returned). Hand the model
+                        // load to the main loop through the same reload channel
+                        // the seeding branch uses. The reload servicer coalesces
+                        // requests and skips the load when the runtime is already
+                        // ready, so a repair-triggered reload racing a config
+                        // reload is idempotent. No lock is held across these
+                        // awaits and the handler never loads the model itself.
+                        let mut shutdown_sub = self.state.shutdown_tx.subscribe();
+                        let repaired = format!(
+                            "the embedding identity was repaired ({discarded} embedding(s) discarded)"
+                        );
+                        let external_backend = self
+                            .state
+                            .instance_cfg
+                            .as_ref()
+                            .is_some_and(|cfg| cfg.embedding.external_endpoint.is_some());
+                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                        let sent = tokio::select! {
+                            sent = self
+                                .state
+                                .embedding_reload_tx
+                                .send(EmbeddingReloadRequest { reply: reply_tx }) => Some(sent.is_ok()),
+                            _ = shutdown_sub.changed() => None,
+                        };
+                        match sent {
+                            Some(true) => {}
+                            Some(false) => {
+                                return Err(Status::unavailable(format!(
+                                    "{repaired}, but the daemon reload channel is closed so the \
+                                     model was not loaded; restart the daemon to load the \
+                                     configured embedding model. {REPAIR_ALREADY_DONE}"
+                                )));
+                            }
+                            None => {
+                                return Err(Status::unavailable(format!(
+                                    "{repaired}, but the daemon is shutting down so the model was \
+                                     not loaded; restart the daemon to load the configured \
+                                     embedding model. {REPAIR_ALREADY_DONE}"
+                                )));
+                            }
+                        }
+                        let reload_outcome = tokio::select! {
+                            result = tokio::time::timeout(EMBEDDING_REPAIR_RELOAD_TIMEOUT, reply_rx) => {
+                                match result {
+                                    Ok(result) => result,
+                                    Err(_) => {
+                                        // The reload request stays queued with
+                                        // the main loop; only this handler stops
+                                        // waiting for its answer.
+                                        return Err(Status::unavailable(format!(
+                                            "{repaired}; the model load was requested and is \
+                                             still in progress after {} seconds. Check \
+                                             `nestweaver daemon status`. {REPAIR_ALREADY_DONE}",
+                                            EMBEDDING_REPAIR_RELOAD_TIMEOUT.as_secs()
+                                        )));
+                                    }
+                                }
+                            }
+                            _ = shutdown_sub.changed() => {
+                                return Err(Status::unavailable(format!(
+                                    "{repaired}; a model reload was requested but the daemon is \
+                                     shutting down, so the result is unknown; restart the daemon \
+                                     to load the configured embedding model. {REPAIR_ALREADY_DONE}"
+                                )));
+                            }
+                        };
+                        return match reload_outcome {
+                            Ok(EmbeddingReloadOutcome::Loaded(_)) => {
+                                Ok(Response::new(EmbedResponse {
+                                    identity_repaired: true,
+                                    restart_required: false,
+                                    discarded_embeddings: discarded,
+                                    ..EmbedResponse::default()
+                                }))
+                            }
+                            Ok(EmbeddingReloadOutcome::Unavailable(reload_status)) => {
+                                let detail = if reload_status.error.is_empty() {
+                                    "no error detail recorded"
+                                } else {
+                                    reload_status.error.as_str()
+                                };
+                                let hint = if external_backend {
+                                    "Check the configured embedding endpoint and model."
+                                } else {
+                                    "If the model is not cached, run `nestweaver embed` to \
+                                     download it."
+                                };
+                                Err(Status::failed_precondition(format!(
+                                    "{repaired}, but loading the embedding model failed: \
+                                     {detail}. {hint} {REPAIR_ALREADY_DONE}"
+                                )))
+                            }
+                            Ok(EmbeddingReloadOutcome::ShuttingDown) => {
+                                Err(Status::unavailable(format!(
+                                    "{repaired}, but the daemon is shutting down so the model was \
+                                     not loaded; restart the daemon to load the configured \
+                                     embedding model. {REPAIR_ALREADY_DONE}"
+                                )))
+                            }
+                            Err(_) => Err(Status::unavailable(format!(
+                                "{repaired}, but the reload request was dropped before it was \
+                                 answered, so the reload result is unknown. Check \
+                                 `nestweaver daemon status`. {REPAIR_ALREADY_DONE}"
+                            ))),
+                        };
                     }
                     None => {
                         // nw-484: recover in ONE command. `nestweaver embed`
@@ -13955,6 +14294,18 @@ async fn accept_tls_with_timeout(
 /// memory/FDs. A semaphore with this many permits backpressures the accept
 /// loop instead.
 const MAX_INFLIGHT_HANDSHAKES: usize = 256;
+
+/// Per-connection service for the daemon-terminated MCP TLS listener.
+///
+/// Serving a router straight through hyper does not populate
+/// `ConnectInfo<SocketAddr>` the way the plaintext listener's
+/// `into_make_service_with_connect_info` does, so the device-flow `/auth` rate
+/// limiter and the unauthenticated-MCP limiter would fall back to
+/// client-supplied `X-Forwarded-For`/`X-Real-IP`. This injects the direct TCP
+/// peer, so both listeners key those limiters on the same unspoofable value.
+fn mcp_tls_connection_service(router: axum::Router, peer: std::net::SocketAddr) -> axum::Router {
+    router.layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+}
 
 /// Run one TLS handshake while holding `permit` for its whole duration, so the
 /// caller's semaphore bounds how many handshakes run concurrently (the permit
@@ -15622,6 +15973,9 @@ pub async fn run_server(
     }
     let requested_db_path = lifecycle::canonical_db_path(db_path);
     let base_db_path = nestweaver_engine::publication::instance_anchor_database(&requested_db_path);
+    // nw-838: refuse a FIFO, socket or device anchor before the publication
+    // root or its lock exist.
+    nestweaver_engine::publication::refuse_special_database_anchor(&base_db_path)?;
     let publication_root = nestweaver_engine::publication::default_publication_root(&base_db_path);
     // Serialize CURRENT resolution plus GraphStore open with rollback/prune/CAS.
     // Once the graph's write lock is held, a rollback owner can observe this
@@ -15703,6 +16057,17 @@ pub async fn run_server(
     // lifetime; released on drop. A daemonize child proves it inherited the
     // launcher's lock instead of trying to acquire a conflicting second flock.
     let _pid_guard = claim_instance_lock(&instance_id)?;
+
+    // nw-616: record the database, config and idle timeout where `inspect-runtime`
+    // and `daemon gc` can read them even when the log is empty. Written only
+    // after the instance lock is ours, so a stale record is replaced by the
+    // owner and never by a duplicate that was just refused. Identification
+    // only; a failure never stops the daemon.
+    if let Err(error) =
+        lifecycle::write_daemon_meta(&log_dir_path, &db_path, config_path, idle_timeout)
+    {
+        tracing::warn!(%error, "could not write daemon metadata; logs remain the fallback");
+    }
 
     // Record how this daemon ends, and read how the previous one did. Armed
     // under the instance lock, which is what makes a leftover sentinel mean
@@ -15829,7 +16194,9 @@ pub async fn run_server(
             format!("failed to open snapshot read-only at {}", db_path.display())
         })?;
         require_snapshot_replica_schema(&store, &db_path)?;
-        store
+        // The one place a daemon serves a replica: mark the handle so derived
+        // cache writes (clusters, summary, PageRank) are skipped (nw-888).
+        store.into_snapshot_replica()
     } else {
         let authority = write_authority
             .as_deref()
@@ -16923,6 +17290,7 @@ pub async fn run_server(
         {
             let admin_state = std::sync::Arc::new(nestweaver_web::state::AdminState {
                 runtime_repo_configs: runtime_repo_configs.clone(),
+                reload_enqueue_debt: Default::default(),
                 admin_token: admin_tok.clone(),
                 auth_token: opts.auth_token.clone(),
                 device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -17147,10 +17515,10 @@ pub async fn run_server(
 
                 tracing::info!("TLS enabled for TCP server and MCP HTTP");
                 tracing::warn!(
-                    "TLS mode: MCP HTTP rate limiter uses per-token buckets instead of per-IP \
-                     because ConnectInfo is unavailable over TLS; all clients sharing the same \
-                     bearer token share one rate-limit bucket. Terminate TLS at a trusted \
-                     reverse proxy that sets X-Forwarded-For for per-IP granularity."
+                    "TLS mode: /auth and unauthenticated MCP requests are rate limited per \
+                     direct TCP peer IP (forwarded-for headers are ignored); authenticated MCP \
+                     requests are limited per bearer token. Behind a TLS-passthrough or other \
+                     L4 proxy, all of its clients share the proxy's IP bucket."
                 );
                 eprintln!("[daemon] TLS enabled for TCP server and MCP HTTP");
                 Some((Some(tonic_tls), tls_acceptor))
@@ -17240,17 +17608,24 @@ pub async fn run_server(
                             ));
                         }
                         Some(stream) = handshake_rx.recv() => {
-                            // Serving the router directly via hyper here does not
-                            // populate `ConnectInfo<SocketAddr>`, so the nested
-                            // device-flow `/auth` rate limiter (`auth_rate_limit_key`)
-                            // can't see the direct peer IP over TLS and falls back to
-                            // the proxy-supplied `X-Forwarded-For`/`X-Real-IP` (client
-                            // spoofable) or a single global bucket. The limiter's key
-                            // map is bounded, so a spoofed-XFF flood degrades to a
-                            // global cap rather than unbounded growth — matching the
-                            // MCP limiter's documented TLS fallback below. Terminate
-                            // TLS at a trusted proxy that sets XFF for per-IP fidelity.
-                            let svc = mcp_router.clone();
+                            // Serving the router directly via hyper does not
+                            // populate `ConnectInfo<SocketAddr>`, so read the
+                            // direct peer from the TLS stream and inject it per
+                            // connection (as the plaintext listener does). The
+                            // `/auth` limiter and the unauthenticated-MCP limiter
+                            // then key on the TCP peer, never on a client-supplied
+                            // `X-Forwarded-For`/`X-Real-IP`. Without a peer we drop
+                            // the connection rather than serve it unkeyed.
+                            let peer = match stream.get_ref().0.peer_addr() {
+                                Ok(peer) => peer,
+                                Err(error) => {
+                                    tracing::debug!(
+                                        "MCP TLS connection dropped: peer address unavailable: {error}"
+                                    );
+                                    continue;
+                                }
+                            };
+                            let svc = mcp_tls_connection_service(mcp_router.clone(), peer);
                             let mut connection_shutdown = mcp_shutdown_rx.clone();
                             connections.spawn(async move {
                                 let hyper_svc =
@@ -17294,12 +17669,12 @@ pub async fn run_server(
                 while connections.join_next().await.is_some() {}
             } else {
                 // `into_make_service_with_connect_info` populates
-                // `ConnectInfo<SocketAddr>` so the MCP rate limiter can key
-                // pre-session requests (e.g. `initialize`) on the peer IP.
-                // The TLS branch above serves connections directly via hyper
-                // and cannot supply ConnectInfo, so over TLS the limiter falls
-                // back to the bearer identity — still a stable key, just
-                // coarser (residual: no per-IP granularity for TLS clients).
+                // `ConnectInfo<SocketAddr>` so the `/auth` limiter and the MCP
+                // rate limiter can key unauthenticated requests (e.g.
+                // `initialize`) on the direct peer IP. The TLS branch above
+                // serves connections directly via hyper and injects the same
+                // peer per connection (`mcp_tls_connection_service`), so both
+                // listeners key on the TCP peer.
                 axum::serve(
                     mcp_listener,
                     mcp_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -19093,6 +19468,7 @@ credential_method = "gh"
                 package_name: Some(package_name.to_string()),
                 dependencies: Vec::new(),
                 entry_files: Vec::new(),
+                ..Default::default()
             },
         );
         nestweaver_engine::save_manifest_cache_for_db(&manifests, &state.store, &state.db_path)
@@ -19260,6 +19636,7 @@ credential_method = "gh"
                         package_name: Some("survivor".into()),
                         dependencies: vec![],
                         entry_files: vec!["src/main.rs".into()],
+                        ..Default::default()
                     },
                 );
             }
@@ -19849,6 +20226,406 @@ credential_method = "gh"
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// nw-977: an IndexVault has no overall timeout unless one is set
+    /// explicitly; an explicit one expires after its duration.
+    #[tokio::test(start_paused = true)]
+    async fn vault_index_has_no_timeout_unless_one_is_set() {
+        let (_, expiry) = vault_index_expiry(None);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(7 * 24 * 3600), expiry)
+                .await
+                .is_err(),
+            "no explicit timeout: the expiry must never fire"
+        );
+        let (shown, expiry) = vault_index_expiry(Some(Duration::from_secs(5)));
+        assert_eq!(shown, Duration::from_secs(5));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), expiry)
+                .await
+                .is_ok(),
+            "an explicit timeout expires after its duration"
+        );
+    }
+
+    /// nw-977 rig: start an IndexVault RPC whose "timeout" is a future the
+    /// test fires by hand, so ordering never depends on a clock. Dropping the
+    /// returned receiver is the client disconnect.
+    async fn start_index_vault_with_manual_expiry(
+        state: &Arc<DaemonState>,
+        root: &Path,
+    ) -> (
+        tokio::sync::mpsc::Receiver<Result<IndexProgress, Status>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let service = DaemonService::new(state.clone());
+        let mut request = Request::new(IndexVaultRequest {
+            vault_path: root.display().to_string(),
+            vault_name: "vault".to_string(),
+            ..Default::default()
+        });
+        request.extensions_mut().insert(crate::auth::IsAdmin(true));
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let expiry = Box::pin(async move {
+            // A dropped sender is not an expiry.
+            if fired.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        });
+        let rx = service
+            .index_vault_with_expiry(request, Duration::from_secs(1800), expiry)
+            .await
+            .unwrap()
+            .into_inner()
+            .into_inner();
+        (rx, fire)
+    }
+
+    fn one_note_vault() -> (tempfile::TempDir, PathBuf) {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::write(root.join("A.md"), "# A\n\nalpha body\n").unwrap();
+        (vault, root)
+    }
+
+    /// Everything a cancelled or finished request must have released.
+    fn assert_nothing_leaked(state: &DaemonState) {
+        assert_eq!(state.write_gate.waiting(), 0, "no queued gate waiter left");
+        assert!(
+            state.store.index_publication_owner_snapshot().is_none(),
+            "no publication lease left"
+        );
+        assert!(
+            load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none(),
+            "no search debt left behind"
+        );
+    }
+
+    /// nw-977: the shared watchdog trips its flag when the client drops the
+    /// progress stream (the disconnect IndexRepo and IndexVault both rely on).
+    #[tokio::test]
+    async fn index_watchdog_trips_the_flag_when_the_client_disconnects() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
+        let (flag, _done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(std::future::pending::<()>()),
+        );
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "an idle request is not cancelled"
+        );
+        drop(rx);
+        assert!(
+            eventually(|| flag.load(Ordering::Acquire)).await,
+            "a dropped stream must trip the flag"
+        );
+    }
+
+    /// nw-977: the expiry announces the timeout and trips the flag, and a
+    /// finished request is never cancelled afterwards.
+    #[tokio::test]
+    async fn index_watchdog_announces_the_timeout_and_trips_the_flag() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let (flag, _done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(async move {
+                let _ = fired.await;
+            }),
+        );
+        fire.send(()).unwrap();
+        let event = rx.recv().await.unwrap().unwrap();
+        assert!(event.message.contains("exceeded the 1800s timeout"));
+        assert!(
+            eventually(|| flag.load(Ordering::Acquire)).await,
+            "the flag is set right after the announcement is queued"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
+        let (flag, done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(std::future::pending::<()>()),
+        );
+        drop(done);
+        tokio::task::yield_now().await;
+        assert!(!flag.load(Ordering::Acquire), "finishing is not cancelling");
+    }
+
+    /// nw-977: the announcement is queued BEFORE the flag is set, so the
+    /// request can never send a cancel-caused terminal event ahead of it.
+    /// The channel is full, so the watchdog's send blocks; the flag must stay
+    /// unset until that send has completed.
+    #[tokio::test(start_paused = true)]
+    async fn index_watchdog_queues_the_announcement_before_setting_the_flag() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(1);
+        tx.send(Ok(IndexProgress {
+            message: "filler".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let (flag, _done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(async move {
+                let _ = fired.await;
+            }),
+        );
+        fire.send(()).unwrap();
+        // Current-thread runtime: these yields run the watchdog until its
+        // send is parked on the full channel.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "the flag must not be set while the announcement is still unqueued"
+        );
+        assert_eq!(rx.recv().await.unwrap().unwrap().message, "filler");
+        let event = rx.recv().await.unwrap().unwrap();
+        assert!(event.message.contains("exceeded the 1800s timeout"));
+        assert!(eventually(|| flag.load(Ordering::Acquire)).await);
+    }
+
+    /// nw-977: a full progress stream that is never drained cannot hold the
+    /// cancel off: once the bounded announcement send times out the flag is
+    /// set anyway. Removing the timeout (awaiting the send unbounded) leaves
+    /// the flag unset forever and fails this test.
+    #[tokio::test(start_paused = true)]
+    async fn index_watchdog_trips_the_flag_when_the_stream_is_full_and_undrained() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(1);
+        tx.send(Ok(IndexProgress {
+            message: "filler".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let (flag, _done) = spawn_index_cancel_watchdog(
+            &tx,
+            Duration::from_secs(1800),
+            Box::pin(async move {
+                let _ = fired.await;
+            }),
+        );
+        fire.send(()).unwrap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "the flag waits for the bounded send, not longer"
+        );
+        // The paused clock jumps past the bound while the stream stays full.
+        tokio::time::sleep(INDEX_ANNOUNCEMENT_SEND_BOUND * 2).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            flag.load(Ordering::Acquire),
+            "a full, undrained stream must not hold the cancel flag off"
+        );
+    }
+
+    /// nw-977 (a) + (c): a client that disconnects while its IndexVault waits
+    /// for the write gate never takes the gate, writes nothing, leaves no debt,
+    /// and the next request proceeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_vault_client_disconnect_while_waiting_for_the_gate_never_takes_it() {
+        let state = test_state_with_writer();
+        let (_vault, root) = one_note_vault();
+        let generation = state.store.graph_generation();
+        let held = state.write_gate.lock("test_holder").await;
+
+        let (rx, _fire) = start_index_vault_with_manual_expiry(&state, &root).await;
+        assert!(
+            eventually(|| state.write_gate.waiting() == 1).await,
+            "the request must be queued on the write gate"
+        );
+        drop(rx); // client disconnect
+        assert!(
+            eventually(|| state.write_gate.waiting() == 0).await,
+            "a disconnected request must leave the gate queue"
+        );
+        assert_eq!(
+            state.write_gate.holder_snapshot().map(|(what, _)| what),
+            Some("test_holder".to_string()),
+            "the cancelled request never took the gate"
+        );
+        assert!(
+            eventually(|| load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none())
+            .await,
+            "the debt recorded for the cancelled attempt is settled"
+        );
+        assert_eq!(state.store.count_notes().unwrap(), 0, "no indexing work");
+        assert_eq!(state.store.graph_generation(), generation);
+        drop(held);
+
+        // (c): nothing leaked; a following request proceeds to completion.
+        let events =
+            tokio::time::timeout(Duration::from_secs(20), index_vault_via_rpc(&state, &root))
+                .await
+                .expect("a request after a cancelled one must not block");
+        assert!(events.iter().any(|event| event.phase == Phase::Done as i32));
+        assert_eq!(state.store.count_notes().unwrap(), 1);
+        assert_nothing_leaked(&state);
+    }
+
+    /// nw-977 (d) + (a) + (c): the timeout behaves like a disconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_vault_timeout_while_waiting_for_the_gate_never_takes_it() {
+        let state = test_state_with_writer();
+        let (_vault, root) = one_note_vault();
+        let generation = state.store.graph_generation();
+        let held = state.write_gate.lock("test_holder").await;
+
+        let (mut rx, fire) = start_index_vault_with_manual_expiry(&state, &root).await;
+        assert!(eventually(|| state.write_gate.waiting() == 1).await);
+        fire.send(()).unwrap();
+
+        let mut events = Vec::new();
+        let terminal = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = rx.recv().await {
+                events.push(event.unwrap());
+            }
+        })
+        .await;
+        assert!(
+            terminal.is_ok(),
+            "a timed-out request must end while the gate is still held elsewhere"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.message.contains("exceeded the 1800s timeout")),
+            "the timeout is announced like IndexRepo's: {events:?}"
+        );
+        let last = events.last().expect("a terminal event");
+        assert_eq!(last.phase, Phase::Error as i32, "{last:?}");
+        assert!(last.message.contains("cancelled"), "{last:?}");
+        assert!(
+            events.iter().all(|event| event.phase != Phase::Done as i32),
+            "no success was reported"
+        );
+        assert_eq!(
+            state.write_gate.holder_snapshot().map(|(what, _)| what),
+            Some("test_holder".to_string()),
+            "the timed-out request never took the gate"
+        );
+        assert_eq!(state.store.count_notes().unwrap(), 0);
+        assert_eq!(state.store.graph_generation(), generation);
+        drop(held);
+
+        let events =
+            tokio::time::timeout(Duration::from_secs(20), index_vault_via_rpc(&state, &root))
+                .await
+                .expect("a request after a timed-out one must not block");
+        assert!(events.iter().any(|event| event.phase == Phase::Done as i32));
+        assert_eq!(state.store.count_notes().unwrap(), 1);
+        assert_nothing_leaked(&state);
+    }
+
+    /// nw-977 (b) + (d): a request that already holds the gate completes
+    /// normally even though the timeout fires (same flag as a disconnect).
+    /// The request is parked just after taking the gate by the search-debt
+    /// lock, which the gate closure takes right after the gate; the test fires
+    /// the expiry only once the request is observed holding the gate, and
+    /// waits for the timeout announcement (sent after the flag is set).
+    // The global search-debt lock is held across awaits on purpose: it only
+    // parks the request thread at a known point after the gate is taken.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_vault_timeout_after_the_gate_is_held_completes_normally() {
+        let state = test_state_with_writer();
+        let (_vault, root) = one_note_vault();
+        let held = state.write_gate.lock("test_holder").await;
+
+        let (mut rx, fire) = start_index_vault_with_manual_expiry(&state, &root).await;
+        assert!(eventually(|| state.write_gate.waiting() == 1).await);
+        // The request is parked on the gate, so it holds no debt lock now.
+        let debt_lock = SEARCH_DEBT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drop(held);
+        assert!(
+            eventually(|| {
+                state
+                    .write_gate
+                    .holder_snapshot()
+                    .is_some_and(|(what, _)| what == "index_vault")
+            })
+            .await,
+            "the request must be holding the write gate"
+        );
+
+        let flag = LAST_INDEX_CANCEL_FLAG
+            .with(|slot| slot.borrow().clone())
+            .expect("the request spawned its watchdog on this thread");
+        assert!(!flag.load(Ordering::Acquire));
+        fire.send(()).unwrap();
+        // The announcement is queued before the flag is stored, so wait for
+        // the flag itself: it is set while the gate is held.
+        assert!(
+            eventually(|| flag.load(Ordering::Acquire)).await,
+            "the timeout must trip the flag while the gate is held"
+        );
+        assert!(
+            state
+                .write_gate
+                .holder_snapshot()
+                .is_some_and(|(what, _)| what == "index_vault"),
+            "the request still holds the gate when the flag is set"
+        );
+        let mut events = Vec::new();
+        loop {
+            let event = rx.recv().await.expect("the timeout announcement").unwrap();
+            let announced = event.message.contains("exceeded the 1800s timeout");
+            events.push(event);
+            if announced {
+                break;
+            }
+        }
+        drop(debt_lock); // let the held request continue into its write
+
+        let tail = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = rx.recv().await {
+                events.push(event.unwrap());
+            }
+        })
+        .await;
+        assert!(tail.is_ok(), "the request must finish");
+        assert!(
+            events.iter().any(|event| event.phase == Phase::Done as i32),
+            "a request holding the gate completes normally: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.phase != Phase::Error as i32),
+            "and reports no error: {events:?}"
+        );
+        let done = events
+            .iter()
+            .find(|event| event.phase == Phase::Done as i32)
+            .expect("a Done event");
+        assert!(
+            done.message
+                .contains("Cancellation was requested but the vault index had already taken the write gate and COMMITTED"),
+            "Done says the run committed despite the cancel: {done:?}"
+        );
+        assert_eq!(state.store.count_notes().unwrap(), 1, "the write landed");
+        assert!(
+            state.write_gate.holder_snapshot().is_none(),
+            "gate released"
+        );
+        assert_nothing_leaked(&state);
     }
 
     async fn index_vault_via_rpc(state: &Arc<DaemonState>, root: &Path) -> Vec<IndexProgress> {
@@ -21220,6 +21997,37 @@ repos = ["alpha"]
             DerivationPhase::Current
         );
         vault_derivation::admit_tool(&state, "backlinks").unwrap();
+    }
+
+    /// nw-959: a symlink-only vault and a default-prune-only vault stream a
+    /// terminal `Complete` coverage with their rows still listed; an
+    /// oversized-looking real loss is covered by the engine tests.
+    #[tokio::test]
+    async fn index_vault_reports_complete_coverage_for_symlink_and_pruned_dir_skips() {
+        let state = test_state_with_writer();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("A.md"), "# A\n").unwrap();
+        std::fs::write(root.join("real/inner.md"), "# Inner\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("linked-dir")).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::write(root.join("node_modules/pkg.md"), "# Pkg\n").unwrap();
+
+        let progress = index_vault_via_rpc(&state, &root).await;
+        let last = progress.last().expect("IndexVault streamed progress");
+        assert_eq!(last.phase, Phase::Done as i32, "{}", last.message);
+        assert_eq!(last.skipped_count, 2, "{last:?}");
+        assert_eq!(
+            last.coverage_status,
+            CoverageStatus::Complete as i32,
+            "{last:?}"
+        );
+        let paths: Vec<&str> = last.skipped_files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            paths.contains(&"linked-dir") && paths.contains(&"node_modules"),
+            "{paths:?}"
+        );
     }
 
     #[tokio::test]
@@ -24608,6 +25416,7 @@ repos = ["alpha"]
                     package_name: Some("app-package".to_string()),
                     dependencies: vec!["dependency-package".to_string()],
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -24616,6 +25425,7 @@ repos = ["alpha"]
                     package_name: Some("dependency-package".to_string()),
                     dependencies: Vec::new(),
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
         ]);
@@ -24654,6 +25464,7 @@ repos = ["alpha"]
                     package_name: Some("legacy-app-package".to_string()),
                     dependencies: vec!["legacy-dependency-package".to_string()],
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -24662,6 +25473,7 @@ repos = ["alpha"]
                     package_name: Some("legacy-dependency-package".to_string()),
                     dependencies: Vec::new(),
                     entry_files: Vec::new(),
+                    ..Default::default()
                 },
             ),
         ]);
@@ -27231,6 +28043,11 @@ repos = ["alpha"]
                 "entry_notes": ["missing-entry.md", "_Overview.md"],
             }])
         );
+        assert_eq!(
+            preview["skipped_symlink"],
+            serde_json::json!([]),
+            "the dry-run payload carries the symlink disclosure, empty when none"
+        );
         assert!(preview["projects"].as_array().is_some_and(|projects| {
             projects
                 .iter()
@@ -28243,6 +29060,130 @@ repos = ["alpha"]
         drop(clients);
     }
 
+    /// The real `/auth` router, built exactly as production mounts it: the
+    /// device-flow router `create_device_flow_router` returns (with its own
+    /// per-IP limiter layering) nested under `/auth`.
+    fn auth_limiter_router() -> axum::Router {
+        let store = std::sync::Arc::new(nestweaver_store::GraphStore::in_memory().unwrap());
+        let state = std::sync::Arc::new(nestweaver_web::state::AdminState {
+            runtime_repo_configs: Default::default(),
+            reload_enqueue_debt: Default::default(),
+            admin_token: "test-admin-token".to_string(),
+            auth_token: None,
+            device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            daemon_store: store,
+            tantivy: None,
+            instance_id: "test".to_string(),
+            start_time: std::time::Instant::now(),
+            active_reads: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            active_writes: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            shutdown_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mcp_sessions: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            drained: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            indexing_queue_depth: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            db_path: std::path::PathBuf::from("unused.lbug"),
+            config_path: None,
+            scheduler_tx: None,
+            webhook_allowed_repos: None,
+            webhook_repo_branches: None,
+            webhook_repo_urls: None,
+            write_gate: None,
+            job_queue: None,
+            resolver: nestweaver_web::state::system_resolver(),
+            advertised_authority: None,
+        });
+        axum::Router::new().nest("/auth", nestweaver_web::create_device_flow_router(state))
+    }
+
+    /// POST /auth/device with a forged `X-Forwarded-For`; returns the status.
+    async fn post_auth_device_with_xff(app: &axum::Router, xff: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/auth/device")
+            .header("x-forwarded-for", xff)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn mcp_tls_service_keys_auth_rate_limit_on_peer_not_forwarded_for() {
+        let peer: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+
+        // Control: without the peer, a rotating X-Forwarded-For picks a fresh
+        // bucket every time and is never throttled.
+        let raw = auth_limiter_router();
+        for i in 0..(nestweaver_web::routes::admin::AUTH_RATE_PER_MIN + 1) {
+            let status = post_auth_device_with_xff(&raw, &format!("203.0.113.{i}")).await;
+            assert_ne!(
+                status,
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "control request {i}"
+            );
+        }
+
+        // With the peer injected, the forged header cannot choose the bucket.
+        let app = mcp_tls_connection_service(auth_limiter_router(), peer);
+        for i in 0..nestweaver_web::routes::admin::AUTH_RATE_PER_MIN {
+            let status = post_auth_device_with_xff(&app, &format!("203.0.113.{i}")).await;
+            assert_ne!(
+                status,
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "request {i}"
+            );
+        }
+        let status = post_auth_device_with_xff(&app, "198.51.100.200").await;
+        assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn mcp_tls_service_buckets_are_per_peer() {
+        let limiter_router = auth_limiter_router();
+        let first =
+            mcp_tls_connection_service(limiter_router.clone(), "127.0.0.1:5000".parse().unwrap());
+        let second = mcp_tls_connection_service(limiter_router, "127.0.0.2:5000".parse().unwrap());
+        for _ in 0..nestweaver_web::routes::admin::AUTH_RATE_PER_MIN {
+            assert_ne!(
+                post_auth_device_with_xff(&first, "203.0.113.1").await,
+                axum::http::StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        assert_eq!(
+            post_auth_device_with_xff(&first, "203.0.113.1").await,
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_ne!(
+            post_auth_device_with_xff(&second, "203.0.113.1").await,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "a different peer must not be throttled by the first peer's bucket"
+        );
+    }
+
+    /// nw-886: the TLS accept arm must key the `/auth` and MCP limiters on the
+    /// direct peer. The accept loop needs a live listener, so this pins the
+    /// wiring in the source: the router handed to hyper must come from
+    /// `mcp_tls_connection_service` with the stream's peer. The needle is
+    /// built from two literals so this test's own text does not match it;
+    /// removing or bypassing the call in the accept arm leaves no match.
+    #[test]
+    fn the_tls_accept_arm_injects_the_direct_peer() {
+        let source = include_str!("server.rs");
+        let needle = concat!("mcp_tls_connection_service(", "mcp_router.clone(), peer)");
+        assert_eq!(
+            source.matches(needle).count(),
+            1,
+            "the TLS accept arm no longer wraps the MCP router with the direct peer"
+        );
+        let reads_peer = concat!("get_ref().0.", "peer_addr()");
+        assert!(
+            source.contains(reads_peer),
+            "the TLS accept arm no longer reads the peer from the TLS stream"
+        );
+    }
+
     #[tokio::test]
     async fn tls_handshake_completes_for_valid_client() {
         // Sanity: a real TLS client completes the handshake well within the
@@ -29036,6 +29977,160 @@ repos = ["alpha"]
                 .all(|task| task.id != watcher_id),
             "StopUI must await and remove its retained watcher task"
         );
+    }
+
+    /// How the store behind `indexed_state_with` is opened.
+    #[derive(Clone, Copy, Debug)]
+    enum TestHandle {
+        /// A read-only handle marked as a snapshot replica, `read_only = true`.
+        Replica,
+        /// A plain read-only handle on a normal database, not a replica.
+        PlainReadOnly,
+        ReadWrite,
+    }
+
+    /// nw-888: a daemon state over an indexed on-disk store, either a
+    /// read-only snapshot replica (read-only handle, `read_only = true`) or
+    /// the writable control.
+    fn indexed_state_over(replica: bool) -> (tempfile::TempDir, Arc<DaemonState>) {
+        indexed_state_with(if replica {
+            TestHandle::Replica
+        } else {
+            TestHandle::ReadWrite
+        })
+    }
+
+    fn indexed_state_with(handle: TestHandle) -> (tempfile::TempDir, Arc<DaemonState>) {
+        let replica = matches!(handle, TestHandle::Replica);
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("repo");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("main.js"),
+            "function greet(n){return hello(n);}\nfunction hello(n){return n;}\n",
+        )
+        .unwrap();
+        let db_path = dir.path().join("graph.lbug");
+        let repo_url = format!("file://{}", src.display());
+        nestweaver_engine::index_directory(&src, &db_path, "test", &repo_url, "local").unwrap();
+        let store = Arc::new(match handle {
+            TestHandle::Replica => GraphStore::open_read_only_without_migration(&db_path)
+                .unwrap()
+                .into_snapshot_replica(),
+            TestHandle::PlainReadOnly => {
+                GraphStore::open_read_only_without_migration(&db_path).unwrap()
+            }
+            TestHandle::ReadWrite => GraphStore::open_or_create(&db_path).unwrap(),
+        });
+        let mut state = test_state_with_writer();
+        let state_mut = Arc::get_mut(&mut state).expect("sole test-state owner");
+        state_mut.store = store;
+        state_mut.selected_db_path = db_path.clone();
+        state_mut.db_path = db_path;
+        state_mut.read_only = replica;
+        (dir, state)
+    }
+
+    /// nw-888: on a read-only replica `ServeUi` with `watch` is refused, so
+    /// no code watcher is registered; `ServeUi` without `watch` still starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_ui_watch_is_refused_on_a_read_only_replica() {
+        let (_dir, state) = indexed_state_over(true);
+        let service = DaemonService::new(state.clone());
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("seed.rs"), "fn seed() {}\n").unwrap();
+        let mut request = Request::new(ServeUiRequest {
+            port: u32::from(free_port()),
+            open_browser: false,
+            watch: true,
+            watch_repo_path: repo.path().to_string_lossy().into_owned(),
+            watch_instance_id: String::new(),
+        });
+        request.extensions_mut().insert(crate::auth::IsAdmin(true));
+        let error = service.serve_ui(request).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("read-only"), "{error}");
+        assert!(
+            state.watcher_tasks.lock().unwrap().is_empty(),
+            "no watcher may be registered on a replica"
+        );
+        assert!(state.ui_server.lock().unwrap().is_none());
+
+        let ok = service
+            .serve_ui(admin_serve_ui_request(free_port()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ok.ok, "ServeUi without watch stays allowed: {}", ok.message);
+        let mut stop = Request::new(StopUiRequest {});
+        stop.extensions_mut().insert(crate::auth::IsAdmin(true));
+        assert!(service.stop_ui(stop).await.unwrap().into_inner().ok);
+    }
+
+    /// nw-888: `clusters` and `get_summary` through the daemon answer on a
+    /// snapshot replica and create no derived sidecar. A plain read-only
+    /// handle on a normal database is not a replica and persists both, as does
+    /// the writable control.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replica_clusters_and_summary_answer_without_creating_sidecars() {
+        let names = |dir: &std::path::Path| -> std::collections::BTreeSet<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        for handle in [
+            TestHandle::Replica,
+            TestHandle::PlainReadOnly,
+            TestHandle::ReadWrite,
+        ] {
+            let replica = matches!(handle, TestHandle::Replica);
+            let (dir, state) = indexed_state_with(handle);
+            let service = DaemonService::new(state);
+            let before = names(dir.path());
+            let clusters = service
+                .clusters(Request::new(JsonRequest {
+                    args_json: "{}".to_string(),
+                }))
+                .await
+                .unwrap_or_else(|error| panic!("clusters ({handle:?}): {error}"));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&clusters.into_inner().result_json)
+                    .is_ok()
+            );
+            let summary = service
+                .get_summary(Request::new(JsonRequest {
+                    args_json: r#"{"level":"file"}"#.to_string(),
+                }))
+                .await
+                .unwrap_or_else(|error| panic!("get_summary ({handle:?}): {error}"));
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&summary.into_inner().result_json)
+                    .is_ok()
+            );
+            let dispatched = service
+                .dispatch_tool_json(
+                    "get_summary",
+                    serde_json::json!({"level": "file"}),
+                    &tonic::Extensions::new(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("dispatch get_summary ({handle:?}): {error}"));
+            assert!(dispatched.is_object());
+            let created: Vec<String> = names(dir.path()).difference(&before).cloned().collect();
+            if replica {
+                assert!(created.is_empty(), "a replica created files: {created:?}");
+            } else {
+                assert!(
+                    created.iter().any(|name| name.contains("clusters")),
+                    "{handle:?}: the clusters sidecar is written: {created:?}"
+                );
+                assert!(
+                    created.iter().any(|name| name.contains("summar")),
+                    "{handle:?}: the summary sidecar is written: {created:?}"
+                );
+            }
+        }
     }
 
     /// nw-258(a). The daemon writes this sidecar and never reloaded it, so
@@ -30116,6 +31211,270 @@ unskip = ["vendor"]
         assert!(status.get("warnings").is_none());
     }
 
+    /// nw-823: the raw stale-generation problem recovery used to publish.
+    fn stale_generation_problem(
+        state: &DaemonState,
+    ) -> nestweaver_engine::manifest::ManifestUnavailable {
+        nestweaver_engine::manifest::ManifestUnavailable::new(
+            nestweaver_engine::manifest::ManifestUnavailableReason::StaleGeneration,
+            state.store.graph_generation() + 2,
+            "repo_manifest stale artifact generation 10897, expected 10899; re-index with \
+             `nestweaver index --repo <path> --force`",
+        )
+    }
+
+    /// nw-823: while recovery is retrying a moved generation, `brain status`
+    /// must not tell the user to force-reindex, in the error and in the
+    /// warning text.
+    #[test]
+    fn disclose_manifest_recovery_hides_force_advice_while_retrying() {
+        for (name, delay) in [
+            ("running", None),
+            ("deferred", Some(30)),
+            ("retry_scheduled", Some(2)),
+        ] {
+            let state = test_state_with_writer();
+            state.manifest_recovery.publish_with(
+                name,
+                1,
+                delay,
+                Some(stale_generation_problem(&state)),
+                false,
+            );
+            let mut status = serde_json::json!({});
+            super::disclose_manifest_recovery(&mut status, &state.manifest_recovery.status());
+            let error = status["manifest_recovery"]["error"].as_str().unwrap();
+            assert!(error.contains("generation moved"), "{name}: {error}");
+            assert!(error.contains("recovery is retrying"), "{name}: {error}");
+            assert!(
+                error.contains("10897") && error.contains("10899"),
+                "{name}: {error}"
+            );
+            let mut texts = vec![error.to_string()];
+            if let Some(warning) = status["warnings"][0]["warning"].as_str() {
+                texts.push(warning.to_string());
+            } else {
+                assert_eq!(name, "running", "{name} must warn");
+            }
+            for text in texts {
+                assert!(!text.contains("--force"), "{name}: {text}");
+                assert!(!text.contains("re-index"), "{name}: {text}");
+            }
+        }
+    }
+
+    /// nw-823: a status published through plain `publish` says nothing about
+    /// the generation, so it is a stable one and shows the remedy even with
+    /// attempts left. Only the recovery loop's own publisher claims a moving
+    /// generation.
+    #[test]
+    fn disclose_manifest_recovery_shows_the_remedy_for_a_plain_publish() {
+        let remedy = "re-index with `nestweaver index --repo <path> --force`";
+        for (name, attempts, delay) in [
+            ("running", 1, None),
+            ("retry_scheduled", 1, Some(2)),
+            ("deferred", 2, Some(30)),
+        ] {
+            let state = test_state_with_writer();
+            state.manifest_recovery.publish(
+                name,
+                attempts,
+                delay,
+                Some(stale_generation_problem(&state)),
+            );
+            let (error, _) = disclosed_recovery(&state);
+            assert!(error.contains(remedy), "{name}: {error}");
+            assert!(!error.contains("generation moved"), "{name}: {error}");
+        }
+    }
+
+    fn disclosed_recovery(state: &DaemonState) -> (String, Option<String>) {
+        let mut status = serde_json::json!({});
+        super::disclose_manifest_recovery(&mut status, &state.manifest_recovery.status());
+        (
+            status["manifest_recovery"]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            status["warnings"][0]["warning"]
+                .as_str()
+                .map(str::to_string),
+        )
+    }
+
+    /// nw-823 COUNTERWEIGHT: every state where recovery cannot or will not
+    /// succeed by retrying keeps the real remedy, in the error and the
+    /// warning.
+    #[test]
+    fn disclose_manifest_recovery_keeps_the_remedy_when_not_retrying() {
+        let state = test_state_with_writer();
+        let remedy = "re-index with `nestweaver index --repo <path> --force`";
+        // Blocked: retries are exhausted.
+        state
+            .manifest_recovery
+            .publish("blocked", 3, None, Some(stale_generation_problem(&state)));
+        let (error, warning) = disclosed_recovery(&state);
+        assert!(error.contains(remedy), "{error}");
+        assert!(warning.unwrap().contains(remedy));
+        // Deferred with the budget spent (the cooldown before it rearms).
+        state.manifest_recovery.publish(
+            "deferred",
+            3,
+            Some(30),
+            Some(stale_generation_problem(&state)),
+        );
+        let (error, warning) = disclosed_recovery(&state);
+        assert!(error.contains(remedy), "{error}");
+        assert!(warning.unwrap().contains(remedy));
+        // Running or scheduled, but the generation did not move since the
+        // previous attempt: a stable stale artifact.
+        for (name, delay) in [("running", None), ("retry_scheduled", Some(2))] {
+            state.manifest_recovery.publish_with(
+                name,
+                2,
+                delay,
+                Some(stale_generation_problem(&state)),
+                true,
+            );
+            let (error, _) = disclosed_recovery(&state);
+            assert!(error.contains(remedy), "{name}: {error}");
+            assert!(!error.contains("generation moved"), "{name}: {error}");
+        }
+        // A non-retryable corruption keeps its whole message.
+        let corrupt = nestweaver_engine::manifest::ManifestUnavailable::new(
+            nestweaver_engine::manifest::ManifestUnavailableReason::Corrupt,
+            state.store.graph_generation(),
+            "invalid artifact envelope; re-index with `nestweaver index --repo <path> --force`",
+        );
+        state
+            .manifest_recovery
+            .publish("running", 1, None, Some(corrupt.clone()));
+        let (error, _) = disclosed_recovery(&state);
+        assert_eq!(error, corrupt.message);
+    }
+
+    /// nw-823: `publish_attempt` is the recovery loop's publisher. A moved
+    /// generation publishes the transient text, a stable one and `blocked`
+    /// publish the remedy, and no state shows neither.
+    #[test]
+    fn recovery_attempts_publish_transient_text_only_while_the_generation_moves() {
+        let remedy = "re-index with `nestweaver index --repo <path> --force`";
+        use super::manifest_recovery::GenerationTrend::{Moving, Stable, StillChanging};
+        for (name, attempts, moving, transient) in [
+            ("running", 1, Moving, true),
+            ("running", 3, Moving, true),
+            ("running", 2, Stable, false),
+            ("retry_scheduled", 1, Moving, true),
+            ("retry_scheduled", 2, Stable, false),
+            ("blocked", 3, Moving, false),
+            ("blocked", 3, Stable, false),
+            ("blocked", 3, StillChanging, false),
+        ] {
+            let state = test_state_with_writer();
+            super::manifest_recovery::publish_attempt(
+                &state.manifest_recovery,
+                name,
+                attempts,
+                None,
+                stale_generation_problem(&state),
+                moving,
+            );
+            let (error, _) = disclosed_recovery(&state);
+            let case = format!("{name} attempt {attempts} {moving:?}: {error}");
+            assert_eq!(
+                error.contains("generation moved; recovery is retrying"),
+                transient,
+                "{case}"
+            );
+            assert_eq!(error.contains(remedy), !transient, "{case}");
+            assert!(error.contains("10897") && error.contains("10899"), "{case}");
+        }
+    }
+
+    /// nw-823: a nested reconcile/store error carrying the stale-generation
+    /// advice is sanitised while another attempt is coming and kept raw once
+    /// blocked.
+    #[test]
+    fn recovery_attempt_sanitises_nested_stale_advice_only_while_retrying() {
+        let nested = "repo_manifest stale artifact generation 4, expected 6; re-index with \
+                      `nestweaver index --repo <path> --force`";
+        for (name, attempts, expect_remedy) in [("retry_scheduled", 1, false), ("blocked", 3, true)]
+        {
+            let state = test_state_with_writer();
+            super::manifest_recovery::publish_attempt(
+                &state.manifest_recovery,
+                name,
+                attempts,
+                None,
+                nestweaver_engine::manifest::ManifestUnavailable::new(
+                    nestweaver_engine::manifest::ManifestUnavailableReason::PendingSourceChange,
+                    state.store.graph_generation(),
+                    nested,
+                ),
+                super::manifest_recovery::GenerationTrend::Moving,
+            );
+            let (error, warning) = disclosed_recovery(&state);
+            assert_eq!(error.contains("--force"), expect_remedy, "{name}: {error}");
+            assert_eq!(
+                warning.unwrap().contains("--force"),
+                expect_remedy,
+                "{name}"
+            );
+            assert!(
+                error.contains("stale artifact generation 4, expected 6"),
+                "{error}"
+            );
+        }
+    }
+
+    /// nw-823: a generation bumped between the two captures of one
+    /// reconciliation is the existing retry, and its published status shows
+    /// no remedy.
+    #[tokio::test]
+    async fn a_generation_moved_mid_derivation_is_a_retry_without_a_remedy() {
+        let state = test_state_with_writer();
+        manifest_recovery_fixture(&state);
+        nestweaver_engine::manifest::mark_manifest_reconciliation_pending(
+            &state.db_path,
+            "repository index",
+        )
+        .unwrap();
+        let before = super::manifest_recovery::capture(
+            &state,
+            super::manifest_recovery::REPO_CAPTURE_BUDGET,
+        )
+        .unwrap();
+        state.store.bump_graph_generation();
+        let guard = ConnectionGuard::write(&state).unwrap();
+        let lease = state.write_gate.lock("manifest_reconciliation").await;
+        let owned = MutationWorkerOwnership {
+            _write_lease: lease,
+            _connection_guard: guard,
+        };
+        let result = super::manifest_recovery::reconcile(&state, before);
+        drop(owned);
+        let message = format!("{:#}", result.expect_err("a moved generation must retry"));
+        assert!(
+            message
+                .contains("manifest sources changed during derivation; retrying a fresh snapshot"),
+            "{message}"
+        );
+        super::manifest_recovery::publish_attempt(
+            &state.manifest_recovery,
+            "retry_scheduled",
+            1,
+            Some(1),
+            nestweaver_engine::manifest::ManifestUnavailable::new(
+                nestweaver_engine::manifest::ManifestUnavailableReason::PendingSourceChange,
+                state.store.graph_generation(),
+                message,
+            ),
+            super::manifest_recovery::GenerationTrend::Moving,
+        );
+        let (error, warning) = disclosed_recovery(&state);
+        assert!(!error.contains("--force") && !warning.unwrap().contains("--force"));
+    }
+
     /// D3 review: the per-repo budget had no pass-level cap, so the write
     /// gate could be held for repos x 60 s x 2 captures. Every capture under
     /// the gate now shares one pass budget, started once the gate is held.
@@ -31186,6 +32545,118 @@ credential_method = "gh"
             message.contains("explicitly supplied config must be honored"),
             "{message}"
         );
+    }
+
+    const BAD_WEIGHTS: &str =
+        "\n[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n";
+
+    const NEGATIVE_WEIGHTS: &str =
+        "\n[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n";
+    const DUPLICATE_URLS: &str = "\n[[repos]]\nurl = \"https://example.com/org/a\"\n[[repos]]\nurl = \"https://example.com/org/a\"\n";
+
+    /// The fixture's text with `extra` appended; a `[[repos]]` table cannot sit
+    /// next to the fixture's inline `repos = []`, so that line is dropped.
+    fn provenance_config_with(config_path: &Path, extra: &str) {
+        let text = std::fs::read_to_string(config_path)
+            .unwrap()
+            .replace("repos = []\n", "");
+        std::fs::write(config_path, format!("{text}{extra}")).unwrap();
+    }
+
+    /// nw-838: daemon start refuses a negative weight and a duplicate url,
+    /// while weights that only miss the 1.0 sum start with a warning.
+    #[test]
+    fn load_daemon_instance_config_refuses_runtime_rules_and_warns_on_weight_sum() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("instance.toml");
+        write_provenance_test_config(&config_path, dir.path());
+        assert!(load_daemon_instance_config(Some(&config_path), false).is_ok());
+
+        provenance_config_with(&config_path, BAD_WEIGHTS);
+        assert!(
+            load_daemon_instance_config(Some(&config_path), false).is_ok(),
+            "a weight sum other than 1.0 only warns"
+        );
+
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(&config_path, NEGATIVE_WEIGHTS);
+        let error = load_daemon_instance_config(Some(&config_path), false).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("non-negative"), "{message}");
+        assert!(message.contains("--config"), "{message}");
+
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(&config_path, DUPLICATE_URLS);
+        let error = load_daemon_instance_config(Some(&config_path), false).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("duplicate [[repos]] url"), "{message}");
+        assert!(message.contains("--config"), "{message}");
+
+        // A duplicate name alone only warns.
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(
+            &config_path,
+            "\n[[repos]]\nurl = \"https://example.com/org/a\"\nname = \"same\"\n\
+             [[repos]]\nurl = \"https://example.com/org/b\"\nname = \"same\"\n",
+        );
+        assert!(load_daemon_instance_config(Some(&config_path), false).is_ok());
+    }
+
+    /// nw-838: an eligibility reload checks only the duplicate-url rule, so a
+    /// weight edit cannot block `index` or `watch`; a duplicate url is
+    /// rejected and the running daemon keeps its startup config.
+    #[test]
+    fn eligibility_reload_rejects_semantically_invalid_config_and_keeps_serving() {
+        let Ok(mut state) = Arc::try_unwrap(test_state_with_writer()) else {
+            panic!("the test state has one owner");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("instance.toml");
+        write_provenance_test_config(&config_path, dir.path());
+        let (config, provenance) = load_daemon_instance_config(Some(&config_path), false).unwrap();
+        state.instance_cfg = config;
+        state.effective_config = provenance;
+        assert!(current_repo_eligibility_config(&state).unwrap().is_some());
+
+        provenance_config_with(&config_path, BAD_WEIGHTS);
+        assert!(
+            current_repo_eligibility_config(&state).is_ok(),
+            "this path never reads the weights"
+        );
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(&config_path, NEGATIVE_WEIGHTS);
+        assert!(current_repo_eligibility_config(&state).is_ok());
+
+        write_provenance_test_config(&config_path, dir.path());
+        provenance_config_with(&config_path, DUPLICATE_URLS);
+        let error = current_repo_eligibility_config(&state).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("duplicate [[repos]] url"), "{message}");
+        assert!(message.contains("keeps its startup config"), "{message}");
+        assert_eq!(
+            state.instance_cfg.as_ref().unwrap().instance_id,
+            "provenance-test",
+            "the running config is untouched"
+        );
+    }
+
+    /// nw-838: a FIFO given as --config is refused without blocking.
+    #[cfg(unix)]
+    #[test]
+    fn load_daemon_instance_config_refuses_a_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("instance.toml");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_daemon_instance_config(Some(&fifo), false).map(|_| ()));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("daemon config load blocked on a FIFO");
+        assert!(format!("{:#}", result.unwrap_err()).contains("regular file"));
     }
 
     /// nw-483: build a `test_state_with_writer()` state whose `instance_cfg`
@@ -32467,9 +33938,17 @@ external_model = "external-model"
         );
     }
 
+    /// Build a degraded-identity state (unreadable embedding metadata, one
+    /// stored vector) with a live reload-channel receiver. The returned
+    /// `TempDir` must outlive the test.
     #[cfg(feature = "embed")]
-    #[tokio::test]
-    async fn explicit_daemon_identity_repair_discards_unverified_space() {
+    fn degraded_identity_state() -> (
+        Arc<DaemonState>,
+        Arc<GraphStore>,
+        std::path::PathBuf,
+        tokio::sync::mpsc::Receiver<EmbeddingReloadRequest>,
+        tempfile::TempDir,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("malformed-embedding.lbug");
         let store = GraphStore::open_or_create(&db_path).unwrap();
@@ -32487,12 +33966,17 @@ external_model = "external-model"
         let degraded = Arc::new(GraphStore::open(&db_path).unwrap());
         assert!(degraded.embedding_identity_error().is_some());
 
-        let mut state = test_state_with_writer();
+        let (mut state, rx) = test_state_with_writer_generation(None);
         let state_mut = Arc::get_mut(&mut state).expect("test state must be uniquely owned");
         state_mut.store = Arc::clone(&degraded);
         state_mut.selected_db_path = db_path.clone();
         state_mut.db_path = db_path;
-        let service = DaemonService::new(state);
+        // The caller keeps `dir` alive for the duration of the test.
+        (state, degraded, embedding_path, rx, dir)
+    }
+
+    #[cfg(feature = "embed")]
+    fn identity_repair_request() -> Request<EmbedRequest> {
         let mut request = Request::new(EmbedRequest {
             scope: "all".to_string(),
             force: true,
@@ -32500,15 +33984,413 @@ external_model = "external-model"
             repair_identity: true,
         });
         request.extensions_mut().insert(crate::auth::IsAdmin(true));
+        request
+    }
 
-        let response = service.embed(request).await.unwrap().into_inner();
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn explicit_daemon_identity_repair_discards_unverified_space() {
+        let (state, degraded, embedding_path, rx, _dir) = degraded_identity_state();
+        let loader_calls = Arc::new(AtomicU32::new(0));
+        let servicer =
+            spawn_fake_reload_servicer(Arc::clone(&state), rx, Arc::clone(&loader_calls));
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let response = service
+            .embed(identity_repair_request())
+            .await
+            .unwrap()
+            .into_inner();
         assert!(response.identity_repaired);
-        assert!(response.restart_required);
+        assert!(
+            !response.restart_required,
+            "the main-loop reload replaces the restart advice"
+        );
         assert_eq!(response.discarded_embeddings, 1);
         assert_eq!(degraded.embedding_identity_error(), None);
         assert_eq!(degraded.get_embedding_pipeline().unwrap(), None);
         assert_eq!(degraded.embedding_count(), 0);
         assert!(!embedding_path.exists());
+        assert_eq!(loader_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.embedding_runtime.status().state, "ready");
+        assert!(state.write_gate.holder_snapshot().is_none());
+        servicer.abort();
+    }
+
+    /// nw-488 review: a repeated `--repair-identity` against an identity that
+    /// is already readable must discard nothing, whether the model has since
+    /// loaded (vectors embedded since the repair survive) or not.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_on_readable_identity_after_repair_discards_nothing() {
+        let (state, degraded, _path, rx, _dir) = degraded_identity_state();
+        let loader_calls = Arc::new(AtomicU32::new(0));
+        let servicer =
+            spawn_fake_reload_servicer(Arc::clone(&state), rx, Arc::clone(&loader_calls));
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let first = service
+            .embed(identity_repair_request())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(first.identity_repaired);
+        assert_eq!(first.discarded_embeddings, 1);
+        assert_eq!(state.embedding_runtime.status().state, "ready");
+
+        // A vector embedded after the repair must survive a retried repair.
+        degraded.set_embedding_metadata("new-model", 3).unwrap();
+        assert!(degraded.add_embedding("symbol:new", vec![0.1, 0.2, 0.3]));
+        assert_eq!(degraded.embedding_count(), 1);
+
+        let second = service
+            .embed(identity_repair_request())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!second.identity_repaired, "nothing needed repairing");
+        assert_eq!(second.discarded_embeddings, 0);
+        assert!(!second.restart_required);
+        assert_eq!(degraded.embedding_count(), 1, "the new vector survives");
+        assert_eq!(loader_calls.load(Ordering::Relaxed), 1);
+        servicer.abort();
+    }
+
+    /// Same guard with no model loaded: the destructive reset is skipped.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_on_readable_identity_without_model_discards_nothing() {
+        let (state, rx) = test_state_with_writer_generation(None);
+        let loader_calls = Arc::new(AtomicU32::new(0));
+        let servicer =
+            spawn_fake_reload_servicer(Arc::clone(&state), rx, Arc::clone(&loader_calls));
+        state.store.set_embedding_metadata("kept-model", 3).unwrap();
+        assert!(
+            state
+                .store
+                .add_embedding("symbol:kept", vec![0.1, 0.2, 0.3])
+        );
+        assert_eq!(state.store.embedding_identity_error(), None);
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let response = service
+            .embed(identity_repair_request())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!response.identity_repaired);
+        assert_eq!(response.discarded_embeddings, 0);
+        assert!(!response.restart_required);
+        assert_eq!(state.store.embedding_count(), 1);
+        assert!(state.store.get_embedding_metadata().unwrap().is_some());
+        assert_eq!(loader_calls.load(Ordering::Relaxed), 0);
+        servicer.abort();
+    }
+
+    /// The reload servicer reports a failed load: the identity stays repaired
+    /// but the RPC must say the load failed, never ready, never restart.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_reports_reload_failure() {
+        let (state, degraded, _path, mut rx, _dir) = degraded_identity_state();
+        let servicer_state = Arc::clone(&state);
+        let servicer = tokio::spawn(async move {
+            let mut shutdown = servicer_state.shutdown_tx.subscribe();
+            while let Some(first) = rx.recv().await {
+                let failing_state = Arc::clone(&servicer_state);
+                let load = async move {
+                    let mut status = failing_state.embedding_runtime.status();
+                    status.state = "failed".to_string();
+                    status.error = "model files are missing".to_string();
+                    failing_state.embedding_runtime.publish_unavailable(status);
+                    Err(EmbeddingLoadFailure::default())
+                };
+                service_embedding_reloads(&servicer_state, first, &mut rx, &mut shutdown, load)
+                    .await;
+            }
+        });
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a failed load must not be reported as success");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("identity was repaired"));
+        assert!(status.message().contains("model files are missing"));
+        assert_eq!(degraded.embedding_identity_error(), None);
+        assert_ne!(state.embedding_runtime.status().state, "ready");
+        servicer.abort();
+    }
+
+    /// Receiver dropped: the channel is closed, so the response must be an
+    /// error that still tells the operator to restart, never an Ok.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_with_closed_reload_channel_is_unavailable() {
+        let (state, degraded, _path, rx, _dir) = degraded_identity_state();
+        drop(rx);
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a closed reload channel must not report success");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.message().contains("identity was repaired"));
+        assert!(status.message().contains("restart the daemon"));
+        assert_eq!(degraded.embedding_identity_error(), None);
+        assert_ne!(state.embedding_runtime.status().state, "ready");
+    }
+
+    /// Spawn a servicer that takes the first reload request and never answers
+    /// it, standing in for a hung model load. Returns a flag set once the
+    /// request has arrived.
+    #[cfg(feature = "embed")]
+    fn spawn_hung_reload_servicer(
+        mut rx: tokio::sync::mpsc::Receiver<EmbeddingReloadRequest>,
+    ) -> (tokio::task::JoinHandle<()>, Arc<AtomicBool>) {
+        let received = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&received);
+        let handle = tokio::spawn(async move {
+            let _held = rx.recv().await;
+            flag.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        });
+        (handle, received)
+    }
+
+    /// The model load never answers: the handler stops waiting after the
+    /// bound, says the repair is done and the load still in progress, and
+    /// does not claim ready. The paused clock makes the bound instant.
+    #[cfg(feature = "embed")]
+    #[tokio::test(start_paused = true)]
+    async fn identity_repair_reload_timeout_reports_repair_done_and_load_pending() {
+        let (state, degraded, _path, rx, _dir) = degraded_identity_state();
+        let (servicer, received) = spawn_hung_reload_servicer(rx);
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a load that never answers must not report success");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(received.load(Ordering::SeqCst), "the reload was requested");
+        let message = status.message();
+        assert!(message.contains("identity was repaired"), "{message}");
+        assert!(message.contains("1 embedding(s) discarded"), "{message}");
+        assert!(message.contains("still in progress"), "{message}");
+        assert!(message.contains("nestweaver daemon status"), "{message}");
+        assert!(
+            message.ends_with("Do not repeat --repair-identity: the repair is already done."),
+            "{message}"
+        );
+        assert_eq!(degraded.embedding_identity_error(), None);
+        assert_ne!(state.embedding_runtime.status().state, "ready");
+        servicer.abort();
+    }
+
+    /// Shutdown arrives while the handler is still trying to queue the reload
+    /// (the channel is full): the handler gives up with `unavailable`.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_shutdown_during_send_race_is_unavailable() {
+        let (state, degraded, _path, _rx, _dir) = degraded_identity_state();
+        // Fill the reload queue so the handler's send blocks.
+        loop {
+            let (reply, _dropped) = tokio::sync::oneshot::channel();
+            if state
+                .embedding_reload_tx
+                .try_send(EmbeddingReloadRequest { reply })
+                .is_err()
+            {
+                break;
+            }
+        }
+        let baseline = state.shutdown_tx.receiver_count();
+        let service = DaemonService::new(Arc::clone(&state));
+        let call = tokio::spawn(async move { service.embed(identity_repair_request()).await });
+        while state.shutdown_tx.receiver_count() <= baseline {
+            tokio::task::yield_now().await;
+        }
+        state.shutdown_tx.send(true).unwrap();
+
+        let status = call
+            .await
+            .unwrap()
+            .expect_err("shutdown during the send race must not report success");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        let message = status.message();
+        assert!(message.contains("identity was repaired"), "{message}");
+        assert!(message.contains("shutting down"), "{message}");
+        assert!(
+            message.ends_with("the repair is already done."),
+            "{message}"
+        );
+        assert_eq!(degraded.embedding_identity_error(), None);
+    }
+
+    /// Shutdown arrives while the handler waits for the load's answer.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_shutdown_during_reply_wait_is_unavailable() {
+        let (state, _degraded, _path, rx, _dir) = degraded_identity_state();
+        let (servicer, received) = spawn_hung_reload_servicer(rx);
+        let baseline = state.shutdown_tx.receiver_count();
+        let service = DaemonService::new(Arc::clone(&state));
+        let call = tokio::spawn(async move { service.embed(identity_repair_request()).await });
+        while !received.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        assert!(state.shutdown_tx.receiver_count() > baseline);
+        state.shutdown_tx.send(true).unwrap();
+
+        let status = call
+            .await
+            .unwrap()
+            .expect_err("shutdown during the reply wait must not report success");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        let message = status.message();
+        assert!(message.contains("shutting down"), "{message}");
+        assert!(message.contains("result is unknown"), "{message}");
+        assert!(
+            message.ends_with("the repair is already done."),
+            "{message}"
+        );
+        servicer.abort();
+    }
+
+    /// The main loop answers `ShuttingDown`: the error says so.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_shutting_down_outcome_is_unavailable() {
+        let (state, _degraded, _path, mut rx, _dir) = degraded_identity_state();
+        let servicer = tokio::spawn(async move {
+            if let Some(request) = rx.recv().await {
+                let _ = request.reply.send(EmbeddingReloadOutcome::ShuttingDown);
+            }
+        });
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a ShuttingDown outcome must not report success");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        let message = status.message();
+        assert!(message.contains("shutting down"), "{message}");
+        assert!(
+            message.ends_with("the repair is already done."),
+            "{message}"
+        );
+        servicer.abort();
+    }
+
+    /// The reply sender is dropped without an answer: the result is unknown,
+    /// and the error must not claim a shutdown.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_dropped_reply_reports_unknown_result() {
+        let (state, _degraded, _path, mut rx, _dir) = degraded_identity_state();
+        let servicer = tokio::spawn(async move {
+            drop(rx.recv().await);
+        });
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a dropped reload reply must not report success");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        let message = status.message();
+        assert!(message.contains("reload result is unknown"), "{message}");
+        assert!(message.contains("nestweaver daemon status"), "{message}");
+        assert!(!message.contains("shutting down"), "{message}");
+        assert!(
+            message.ends_with("the repair is already done."),
+            "{message}"
+        );
+        servicer.abort();
+    }
+
+    /// An empty load error still produces a readable message, and the hint
+    /// follows the configured backend.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_failed_load_with_empty_error_has_detail_and_backend_hint() {
+        let (mut state, _degraded, _path, mut rx, _dir) = degraded_identity_state();
+        let config = nestweaver_engine::InstanceConfig::from_toml_str(
+            r#"
+instance_id = "repair-external-hint"
+
+[snapshot_storage]
+backend = "local"
+path = "/tmp/snapshots"
+
+[workspace]
+backend = "local"
+path = "/tmp/workspace"
+
+[inference]
+endpoint = "http://localhost:8080"
+embedding_model = "text-embedding-3-small"
+summary_model = "gpt-4o-mini"
+
+[git]
+credential_method = "ssh"
+
+[embedding]
+external_endpoint = "http://127.0.0.1:9"
+external_model = "unavailable-test-model"
+"#,
+        )
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().instance_cfg = Some(Arc::new(config));
+        let servicer = tokio::spawn(async move {
+            if let Some(request) = rx.recv().await {
+                let _ = request.reply.send(EmbeddingReloadOutcome::Unavailable(
+                    EmbeddingRuntimeStatus::default(),
+                ));
+            }
+        });
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a failed load must not report success");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        let message = status.message();
+        assert!(message.contains("no error detail recorded"), "{message}");
+        assert!(!message.contains("failed: ."), "{message}");
+        assert!(message.contains("embedding endpoint"), "{message}");
+        assert!(!message.contains("nestweaver embed"), "{message}");
+        assert!(
+            message.ends_with("the repair is already done."),
+            "{message}"
+        );
+        servicer.abort();
+    }
+
+    /// Shutdown drain: the repair is refused before touching the store.
+    #[cfg(feature = "embed")]
+    #[tokio::test]
+    async fn identity_repair_after_shutdown_started_is_refused() {
+        let (state, degraded, _path, rx, _dir) = degraded_identity_state();
+        let loader_calls = Arc::new(AtomicU32::new(0));
+        let servicer =
+            spawn_fake_reload_servicer(Arc::clone(&state), rx, Arc::clone(&loader_calls));
+        state.shutdown_started.store(true, Ordering::SeqCst);
+        let service = DaemonService::new(Arc::clone(&state));
+
+        let status = service
+            .embed(identity_repair_request())
+            .await
+            .expect_err("a repair during shutdown drain must be refused");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(loader_calls.load(Ordering::Relaxed), 0);
+        assert!(degraded.embedding_identity_error().is_some());
+        servicer.abort();
     }
 
     #[tokio::test]
@@ -34620,6 +36502,202 @@ external_model = "unavailable-test-model"
         );
         assert_eq!(answer["results"][0]["uid"], "sym:y");
         assert_eq!(answer["oversized_entries_omitted"], 1);
+    }
+
+    /// nw-860: a committed removal of a legacy oversized uid must be reported
+    /// as success with a bounded body, never echoed whole (which the MCP
+    /// output budget then turned into a refusal of a removal that happened).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unset_extension_of_a_legacy_oversized_uid_reports_removed_within_budget() {
+        let state = test_state_with_writer();
+        let service = DaemonService::new(state.clone());
+        let huge = "L".repeat(100_000);
+        let mut store = nestweaver_engine::extensions::load_extensions(&state.db_path);
+        nestweaver_engine::extensions::set_property(
+            &mut store,
+            &huge,
+            "team",
+            serde_json::json!("core"),
+        );
+        nestweaver_engine::extensions::set_property(
+            &mut store,
+            "sym:y",
+            "team",
+            serde_json::json!("core"),
+        );
+        nestweaver_engine::extensions::save_extensions(&state.db_path, &store).unwrap();
+
+        let body = service
+            .unset_extension(admin_json_request(
+                serde_json::json!({ "uid": huge, "key": "team" }),
+            ))
+            .await
+            .expect("an oversized legacy uid stays removable")
+            .into_inner()
+            .result_json;
+        assert!(
+            body.len() < 2_048,
+            "response must be bounded, was {} bytes",
+            body.len()
+        );
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["status"], "removed");
+        assert_eq!(body["removed"], true);
+        assert!(body.get("uid").is_none(), "{body}");
+        let after = nestweaver_engine::extensions::load_extensions(&state.db_path);
+        assert!(
+            !after.contains_key(&huge),
+            "the sidecar must no longer hold the entry"
+        );
+        assert!(after.contains_key("sym:y"));
+
+        // An ordinary uid is unchanged: echoed, removed true.
+        let ordinary: serde_json::Value = serde_json::from_str(
+            &service
+                .unset_extension(admin_json_request(
+                    serde_json::json!({ "uid": "sym:y", "key": "team" }),
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .result_json,
+        )
+        .unwrap();
+        assert_eq!(ordinary["uid"], "sym:y");
+        assert_eq!(ordinary["status"], "removed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unset_extension_by_uid_digest_removes_exactly_one_oversized_entry() {
+        let state = test_state_with_writer();
+        let service = DaemonService::new(state.clone());
+        let shared = "P".repeat(64);
+        let first = format!("{shared}{}", "a".repeat(3_000));
+        let second = format!("{shared}{}", "b".repeat(3_000));
+        let mut store = nestweaver_engine::extensions::load_extensions(&state.db_path);
+        for uid in [&first, &second] {
+            nestweaver_engine::extensions::set_property(
+                &mut store,
+                uid,
+                "team",
+                serde_json::json!("core"),
+            );
+        }
+        nestweaver_engine::extensions::set_property(
+            &mut store,
+            "sym:ok",
+            "team",
+            serde_json::json!("core"),
+        );
+        nestweaver_engine::extensions::save_extensions(&state.db_path, &store).unwrap();
+        let load = || nestweaver_engine::extensions::load_extensions(&state.db_path);
+        let digest_of = |uid: &str| nestweaver_engine::hash::blake3_hex(uid);
+
+        // The handle comes from query_extensions, not from knowing the uid.
+        let listing: serde_json::Value = serde_json::from_str(
+            &service
+                .query_extensions(Request::new(JsonRequest {
+                    args_json: serde_json::json!({ "key": "team", "value": "core" }).to_string(),
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .result_json,
+        )
+        .unwrap();
+        let listed: Vec<String> = listing["oversized_entries"]
+            .as_array()
+            .expect("oversized_entries")
+            .iter()
+            .map(|entry| entry["uid_digest"].as_str().unwrap().to_string())
+            .collect();
+        assert!(listed.contains(&digest_of(&first)) && listed.contains(&digest_of(&second)));
+
+        // Forged and ordinary-uid digests delete nothing.
+        for forged in ["0".repeat(64), digest_of("sym:ok")] {
+            let body: serde_json::Value = serde_json::from_str(
+                &service
+                    .unset_extension(admin_json_request(
+                        serde_json::json!({ "uid_digest": forged, "key": "team" }),
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .result_json,
+            )
+            .unwrap();
+            assert_eq!(body["status"], "absent", "{body}");
+            assert_eq!(body["removed"], false);
+            assert_eq!(load().len(), 3);
+        }
+        // Malformed or ambiguous addressing is refused.
+        for bad in [
+            serde_json::json!({ "uid_digest": "abc", "key": "team" }),
+            serde_json::json!({ "uid": "sym:ok", "uid_digest": digest_of(&first), "key": "team" }),
+            serde_json::json!({ "key": "team" }),
+        ] {
+            let status = service
+                .unset_extension(admin_json_request(bad))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+            assert_eq!(load().len(), 3);
+        }
+        // Controls: reserved key and non-admin are still refused.
+        let reserved = service
+            .unset_extension(admin_json_request(
+                serde_json::json!({ "uid_digest": digest_of(&first), "key": "last_indexed_at" }),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(reserved.code(), tonic::Code::InvalidArgument);
+        let mut non_admin = Request::new(JsonRequest {
+            args_json: serde_json::json!({ "uid_digest": digest_of(&first), "key": "team" })
+                .to_string(),
+        });
+        non_admin
+            .extensions_mut()
+            .insert(crate::auth::IsAdmin(false));
+        assert_eq!(
+            service.unset_extension(non_admin).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(load().len(), 3);
+
+        let body: serde_json::Value = serde_json::from_str(
+            &service
+                .unset_extension(admin_json_request(
+                    serde_json::json!({ "uid_digest": digest_of(&first), "key": "team" }),
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .result_json,
+        )
+        .unwrap();
+        assert_eq!(body["status"], "removed", "{body}");
+        let after = load();
+        assert!(!after.contains_key(&first));
+        assert!(
+            after.contains_key(&second),
+            "the same-prefix entry survives"
+        );
+        assert!(after.contains_key("sym:ok"));
+
+        // A stale handle (already removed) deletes nothing.
+        let stale: serde_json::Value = serde_json::from_str(
+            &service
+                .unset_extension(admin_json_request(
+                    serde_json::json!({ "uid_digest": digest_of(&first), "key": "team" }),
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .result_json,
+        )
+        .unwrap();
+        assert_eq!(stale["status"], "absent");
+        assert_eq!(load().len(), 2);
     }
 
     /// QA: an error echoing a long input (a 2 MB `flow_trace` name) overflowed

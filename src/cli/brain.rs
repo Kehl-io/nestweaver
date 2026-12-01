@@ -160,6 +160,7 @@ pub(crate) fn run_brain(
             db,
             config,
             ignore,
+            json,
         } => {
             if let Some(code) = refuse_invalid_source_name(name.as_deref()) {
                 return Ok((code, None));
@@ -241,7 +242,9 @@ pub(crate) fn run_brain(
                 // files skipped with no way to learn why, because the daemon
                 // serves this by default.
                 let mut skipped_files: Vec<nestweaver_proto::IndexSkipDetail> = Vec::new();
-                rt.block_on(async {
+                // nw-972: the Done event, for `--json` (same capture as `brain refresh`).
+                let mut terminal: Option<nestweaver_proto::IndexProgress> = None;
+                let done_message = rt.block_on(async {
                     let stream = client.inner_mut().index_vault(req).await?.into_inner();
                     consume_cli_index_progress(stream, |progress| {
                         let phase_name = match progress.phase {
@@ -261,9 +264,28 @@ pub(crate) fn run_brain(
                         if !progress.skipped_files.is_empty() {
                             skipped_files = progress.skipped_files.clone();
                         }
+                        if progress.phase == nestweaver_proto::Phase::Done as i32 {
+                            terminal = Some(progress.clone());
+                        }
                     })
                     .await
                 })?;
+                if json {
+                    // An older daemon may send no skip rows on its Done event;
+                    // fall back to the rows seen on any event, and to the
+                    // stream's own terminal message.
+                    let (message, skipped, unparsed) =
+                        add_json_rows_from_daemon(terminal.as_ref(), &skipped_files, &done_message);
+                    return finish_vault_refresh(
+                        true,
+                        false,
+                        &vault_name,
+                        false,
+                        &message,
+                        &skipped,
+                        &unparsed,
+                    );
+                }
                 if !skipped_files.is_empty() {
                     out.status(&format!("Skipped {} file(s):", skipped_files.len()));
                     for file in &skipped_files {
@@ -319,7 +341,10 @@ pub(crate) fn run_brain(
 
             let notes_count = result.notes_count;
 
-            if result.notes_count == 0 {
+            if json {
+                // Stdout carries only the JSON document; the human sentences
+                // are in its `message`.
+            } else if result.notes_count == 0 {
                 // The Vault node was created, but no markdown files were
                 // found. Tell the user clearly rather than print a row of
                 // zeros that looks like an indexing bug.
@@ -393,6 +418,28 @@ pub(crate) fn run_brain(
             }
 
             let stats = format!("{} notes in {}", notes_count, format_elapsed(t0.elapsed()));
+            if json {
+                let (code, _) = finish_vault_refresh(
+                    true,
+                    false,
+                    &result.vault_name,
+                    false,
+                    &nestweaver_engine::index_md::format_markdown_refresh_summary(&full_refresh),
+                    &result
+                        .skipped
+                        .iter()
+                        .map(RefreshSkipRow::from_engine)
+                        .collect::<Vec<_>>(),
+                    &result
+                        .frontmatter_unparsed
+                        .iter()
+                        .map(RefreshSkipRow::from_engine)
+                        .collect::<Vec<_>>(),
+                )?;
+                if code != EXIT_SUCCESS {
+                    return Ok((code, Some(stats)));
+                }
+            }
             Ok((EXIT_SUCCESS, Some(stats)))
         }
 
@@ -1021,373 +1068,23 @@ pub(crate) fn run_brain(
             require_openable_db(&db_path)?;
 
             // ── daemon guard ──────────────────────────────────────
-            if let Some(value) = try_hybrid_json_rpc_checked(
+            let value = if let Some(value) = try_hybrid_json_rpc_checked(
                 use_daemon,
                 &db_path,
                 config.as_deref(),
                 "stale_check",
                 serde_json::json!({}),
             )? {
-                // Emit the exact JSON shape the direct path
-                // produces (the hybrid `_meta` envelope — whose background
-                // `stale_repos` verdict could contradict the tool's fresh
-                // `any_stale` — is replaced by a top-level `stale_repos`
-                // computed from the actual stale list).
-                let urls_where = |field: &str| -> Vec<serde_json::Value> {
-                    value
-                        .get("repos")
-                        .and_then(|v| v.as_array())
-                        .map(|repos| {
-                            repos
-                                .iter()
-                                .filter(|r| r[field].as_bool().unwrap_or(false))
-                                .filter_map(|r| r["url"].as_str().map(serde_json::Value::from))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let stale_urls = urls_where("is_stale");
-                // nw-163: `stale_repos` narrowed along with `is_stale`, so it
-                // no longer names an `incomplete` or `missing` repo — yet those
-                // still exit 2, and the CI recipe tells a job to re-index what
-                // this array names. `needs_reindex_repos` is the actionable
-                // set; `stale_repos` stays behind-HEAD only.
-                let needs_reindex_urls = urls_where("needs_reindex");
-                // nw-370: read the daemon's OWN per-row verdict rather than
-                // recomputing one. The client refuses to talk to a
-                // version-mismatched daemon at all — it restarts it (see
-                // `NestweaverClient::connect`) — so the daemon serving this
-                // reply is always this binary's own `tool_stale_check`, and a
-                // client-side fallback here would be dead code pretending to
-                // be a safety net.
-                let resolver_stale_urls = urls_where("resolver_stale");
-                let any_stale = value
-                    .get("any_stale")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                // Falls back to `any_stale` only for an older daemon that does
-                // not send the field — never silently reports "nothing to do".
-                let any_needs_reindex = value
-                    .get("any_needs_reindex")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(any_stale);
-
-                if json {
-                    let normalized = serde_json::json!({
-                        "repo_count": value.get("repo_count").cloned().unwrap_or(serde_json::json!(0)),
-                        "any_stale": any_stale,
-                        "any_needs_reindex": any_needs_reindex,
-                        "stale_repos": stale_urls,
-                        "needs_reindex_repos": needs_reindex_urls,
-                        "resolver_stale_repos": resolver_stale_urls,
-                        "repos": value.get("repos").cloned().unwrap_or_else(|| serde_json::json!([])),
-                    });
-                    println!("{}", serde_json::to_string_pretty(&normalized)?);
-                } else {
-                    let repo_count = value
-                        .get("repo_count")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let repos = value
-                        .get("repos")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-
-                    if repos.is_empty() {
-                        println!("No repos indexed.");
-                    } else {
-                        println!(
-                            "Stale check: {} repo(s), {}",
-                            repo_count,
-                            // Gated on the union, not `any_stale`: an `incomplete`
-                            // repo exits 2, and a banner reading "up to date"
-                            // above that exit code is the exact dishonesty this
-                            // contract exists to remove.
-                            if any_needs_reindex {
-                                "NEEDS REINDEX"
-                            } else {
-                                "up to date"
-                            }
-                        );
-                        for r in &repos {
-                            println!("{}", stale_check_row_line(r));
-                        }
-                    }
-                }
-                // nw-370: the remedy, on stderr in BOTH modes — the same
-                // channel and the same renderer `hubs`/`bridges` use, so the
-                // migration instruction cannot drift between the command that
-                // detects the condition and the commands that suffer from it.
-                // A `--json` gate reads `resolver_stale_repos`; stdout stays
-                // pure JSON either way.
-                //
-                // This route knows the denominator (`repo_count` is on the
-                // payload), unlike the `hubs` daemon route, so it passes
-                // `Some` rather than printing a floor.
-                let resolver_stale_names: Vec<String> = resolver_stale_urls
-                    .iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect();
-                if let Some(note) = nestweaver_engine::resolver_generation::staleness_note_for(
-                    &resolver_stale_names,
-                    value
-                        .get("repo_count")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as usize),
-                ) {
-                    eprintln!("warning: {note}");
-                }
-                // Stale-check is a freshness gate — exit non-zero when stale.
-                //
-                // nw-370: generation staleness reuses EXIT_NEEDS_REINDEX (2)
-                // rather than taking a fifth code. `2` already means "at least
-                // one repo needs re-indexing", the remedy is identical, and
-                // `docs/ci-integration.md` plus the shipped pre-push hook
-                // already gate on it — so every existing CI gate catches the
-                // 9.0.0 migration with no edit. A new code would be silently
-                // ignored by exactly the gates that need to fire, which is the
-                // opposite of what a migration signal is for. Callers that
-                // must distinguish the states read `status` /
-                // `resolver_stale_repos`, which is what those fields are for.
-                return Ok((
-                    if any_needs_reindex {
-                        EXIT_NEEDS_REINDEX
-                    } else {
-                        EXIT_SUCCESS
-                    },
-                    None,
-                ));
-            }
-
-            let store = open_store(Some(&db_path))?;
-            // A freshness GATE that cannot read the database must fail, not
-            // report "No repos indexed." and exit 0. The daemon path already
-            // propagates this; only the direct path swallowed it.
-            let repos = store
-                .list_repos(None)
-                .map_err(|error| anyhow::anyhow!("list repos: {error}"))?;
-
-            // nw-370: the fourth rung. See `tool_stale_check` — the two
-            // routes must answer identically, so this is the same decision
-            // made from the same computation.
-            //
-            // `ResolverStaleness::from_store` is the existing direct-route
-            // constructor (`hubs`, `bridges`), which wraps
-            // `ResolverGenerations::stale_repos`, the sole computation
-            // (nw-358). No fourth decider is added here; this reads the same
-            // verdict and joins it to the rows by uid.
-            let resolver_stale: std::collections::HashSet<String> =
-                ResolverStaleness::from_store(&store)
-                    .stale_repos
-                    .into_iter()
-                    .collect();
-
-            let mut any_stale = false;
-            let mut any_needs_reindex = false;
-            let mut results: Vec<serde_json::Value> = Vec::new();
-
-            for repo in &repos {
-                // A local working tree that no longer exists on disk is
-                // unverifiable — flag it `[missing]` and count it as stale
-                // instead of silently reporting `[ok]`.
-                let local_missing = repo
-                    .local_root()
-                    .map(|p| !std::path::Path::new(p).exists())
-                    .unwrap_or(false);
-
-                // nw-266: the `else` here was a hardcoded `None`, while the
-                // MCP route asked the REMOTE. `local_root()` is `None`
-                // whenever `root_path` is empty and the url is not `file://`,
-                // which is exactly the case `remote_head` exists to serve — so
-                // the CLI reported `ok` and exited 0 for a repo the daemon
-                // called stale, and a CI gate built on it passed.
-                //
-                // Third divergence in this function pair, after nw-163
-                // (`is_stale`) and nw-256 (`commits_behind`). Both of those
-                // fixes left a comment saying the routes must not drift, and
-                // the next divergence appeared underneath it — so the decision
-                // now lives in one place both routes CALL.
-                let current_head = nestweaver_engine::repo_head::current_head(
-                    local_missing,
-                    repo.local_root(),
-                    &repo.url,
-                );
-
-                // nw-256: `Option<u64>`, mirroring `tool_stale_check`. The
-                // note directly below is about `is_stale` diverging between
-                // these two routes for exactly this reason; #310 fixed the
-                // daemon side of the COUNT and left this one on
-                // `unwrap_or(0)`, so the same defect recurred in the same
-                // function pair. A failed `git rev-list` means "could not
-                // count", and this branch is only reached when HEAD already
-                // differs from the indexed SHA — so a zero here is a
-                // self-contradiction ("stale, 0 commits behind"), not an
-                // answer. The decision lives in `repo_head::commits_behind`,
-                // which `list-repos` also calls.
-                let commits_behind = nestweaver_engine::repo_head::commits_behind(
-                    current_head.as_deref(),
-                    repo.local_root(),
-                    &repo.indexed_sha,
-                    repo.staleness_commits_behind,
-                );
-                // nw-163: BEHIND HEAD and nothing else — a deleted working
-                // tree is `status: "missing"` and `needs_reindex: true`, not
-                // "stale". The daemon path (`tool_stale_check`) was changed to
-                // this and the direct path was not, so the same repo answered
-                // `is_stale: true` without a daemon and `false` with one.
-                let is_stale = match &current_head {
-                    Some(head) => head != &repo.indexed_sha,
-                    // The working tree is GONE, so HEAD is unknowable and
-                    // "behind HEAD" cannot be asserted. The stored counter is
-                    // a leftover from the last successful check; reporting it
-                    // as staleness presents a stale guess as a fact. `status`
-                    // says "missing" and `needs_reindex` is true, which is the
-                    // actionable truth.
-                    None if local_missing => false,
-                    // An uncountable distance is not a claim of zero: if HEAD
-                    // is unknown AND the stored counter cannot be read,
-                    // staleness is simply not assertable here.
-                    None => commits_behind.is_some_and(|behind| behind > 0),
-                };
-                // A repo whose SHA was committed but whose content never
-                // landed (interrupted index) compares equal to HEAD yet
-                // serves an empty graph — flag it stale so the gate catches
-                // it. Mirrors the daemon path's `stale_check` tool; errors
-                // propagate (a gate that cannot answer must fail).
-                let content_missing = store
-                    .repo_index_incomplete(repo)
-                    .map_err(|e| anyhow::anyhow!("repo_index_incomplete: {e}"))?;
-                let empty_complete = store
-                    .repo_index_empty_complete(repo)
-                    .map_err(|e| anyhow::anyhow!("repo_index_empty_complete: {e}"))?;
-
-                // nw-163: `is_stale` means BEHIND HEAD and nothing else; the
-                // actionable union lives in `needs_reindex`. Mirrors
-                // `tool_stale_check` exactly — the two paths must not drift.
-                //
-                // nw-370: `outdated_resolver` sits BELOW the three git-derived
-                // states, matching `tool_stale_check`. `resolver_stale` on the
-                // row keeps the fact visible when that precedence reports a git
-                // reason instead.
-                let repo_resolver_stale = resolver_stale.contains(&repo.uid);
-                let status = if local_missing {
-                    "missing"
-                } else if content_missing {
-                    "incomplete"
-                } else if empty_complete {
-                    "no_indexable_content"
-                } else if is_stale {
-                    "stale"
-                } else if repo_resolver_stale {
-                    "outdated_resolver"
-                } else {
-                    "ok"
-                };
-                let needs_reindex = status != "ok" && status != "no_indexable_content";
-                if is_stale {
-                    any_stale = true;
-                }
-                if needs_reindex {
-                    any_needs_reindex = true;
-                }
-
-                results.push(serde_json::json!({
-                    // nw-634: `uid`/`root_path`/`name`/`display_name`,
-                    // matching `tool_stale_check` exactly — same fields, same
-                    // resolver (`nestweaver_engine::repo_display_name`), so a
-                    // caller cannot tell which route answered.
-                    "uid": repo.uid,
-                    "root_path": repo.root_path,
-                    "name": repo.name,
-                    "display_name": nestweaver_engine::repo_display_name(repo),
-                    "url": repo.url,
-                    "indexed_sha": repo.indexed_sha,
-                    "current_head": current_head,
-                    "is_stale": is_stale,
-                    // nw-370: independent of `is_stale`, matching
-                    // `tool_stale_check`.
-                    "resolver_stale": repo_resolver_stale,
-                    "needs_reindex": needs_reindex,
-                    "staleness_commits_behind": commits_behind,
-                    "status": status,
-                }));
-            }
-
-            if json {
-                // Include the actual stale list so `any_stale: true`
-                // never sits next to an empty stale set.
-                let urls_where = |field: &str| -> Vec<serde_json::Value> {
-                    results
-                        .iter()
-                        .filter(|r| r[field].as_bool().unwrap_or(false))
-                        .filter_map(|r| r["url"].as_str().map(serde_json::Value::from))
-                        .collect()
-                };
-                let stale_urls = urls_where("is_stale");
-                let needs_reindex_urls = urls_where("needs_reindex");
-                // nw-370: NOT folded into `stale_repos` — that key means
-                // behind-HEAD here and generation-stale on `hub_nodes`, and
-                // merging the two populations under one name is how those
-                // surfaces would start contradicting each other.
-                let resolver_stale_urls = urls_where("resolver_stale");
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "repo_count": repos.len(),
-                        "any_stale": any_stale,
-                        "any_needs_reindex": any_needs_reindex,
-                        "stale_repos": stale_urls,
-                        "needs_reindex_repos": needs_reindex_urls,
-                        "resolver_stale_repos": resolver_stale_urls,
-                        "repos": results,
-                    }))?
-                );
-            } else if repos.is_empty() {
-                println!("No repos indexed.");
+                value
             } else {
-                println!(
-                    "Stale check: {} repo(s), {}",
-                    repos.len(),
-                    // Gated on the union, not `any_stale`: an `incomplete`
-                    // repo exits 2, and a banner reading "up to date"
-                    // above that exit code is the exact dishonesty this
-                    // contract exists to remove.
-                    if any_needs_reindex {
-                        "NEEDS REINDEX"
-                    } else {
-                        "up to date"
-                    }
-                );
-                for r in &results {
-                    println!("{}", stale_check_row_line(r));
-                }
-            }
-            // nw-370: same note, same renderer, same stream as the daemon
-            // route above. This route holds the store, so the denominator is
-            // exact.
-            let resolver_stale_names: Vec<String> = results
-                .iter()
-                .filter(|r| r["resolver_stale"].as_bool().unwrap_or(false))
-                .filter_map(|r| r["url"].as_str().map(String::from))
-                .collect();
-            if let Some(note) = nestweaver_engine::resolver_generation::staleness_note_for(
-                &resolver_stale_names,
-                Some(repos.len()),
-            ) {
-                eprintln!("warning: {note}");
-            }
-            // Stale-check is a freshness gate — exit non-zero when stale.
-            // nw-370: see the daemon route for why generation staleness reuses
-            // EXIT_NEEDS_REINDEX rather than taking a code of its own.
-            Ok((
-                if any_needs_reindex {
-                    EXIT_NEEDS_REINDEX
-                } else {
-                    EXIT_SUCCESS
-                },
-                None,
-            ))
+                // nw-661: the direct route runs the SAME `tool_stale_check`
+                // the daemon serves (unrestricted, `visible = None`, as this
+                // route always was) and hands its document to the shared
+                // renderer, so there is exactly one row builder.
+                let store = open_store(Some(&db_path))?;
+                direct_stale_check_document(&store, &db_path)?
+            };
+            Ok((render_stale_check(&value, json)?, None))
         }
 
         BrainCommands::Watch {
@@ -2132,6 +1829,7 @@ pub(crate) fn run_brain(
             instance,
             db,
             config,
+            json,
         } => {
             // The SAME two helpers `brain add` and `brain refresh` use, so all
             // three resolve a pinned config identically. Hand-rolling
@@ -2243,11 +1941,22 @@ pub(crate) fn run_brain(
                     }
                 }
                 if uids_to_remove.is_empty() {
-                    eprintln!(
+                    let message = format!(
                         "Error: no vault with instance '{instance_id}' found at {canon_str}.\n  \
                          Run `nestweaver brain status` to see registered vaults and their instance ids,\n  \
                          then re-run with the correct --instance (or omit --instance to clean up every row at this path)."
                     );
+                    // `--json` carries the message in its document on stdout
+                    // only, as `brain context` does.
+                    if json {
+                        print_brain_json(&brain_remove_not_found_payload(
+                            &canon_str,
+                            Some(instance_id),
+                            &message,
+                        ))?;
+                    } else {
+                        eprintln!("{message}");
+                    }
                     return Ok((EXIT_NOT_FOUND, None));
                 }
             } else {
@@ -2278,13 +1987,30 @@ pub(crate) fn run_brain(
                     }
                 };
                 if forgotten > 0 {
-                    println!(
-                        "No vault in the graph at {canon_str}; forgot {forgotten} registration(s) \
-                         it had lost."
-                    );
+                    if json {
+                        print_brain_json(&brain_remove_payload(&BrainRemoveOutcome {
+                            status: "registration_forgotten",
+                            vault: path.file_name().and_then(|s| s.to_str()).unwrap_or("vault"),
+                            path: &canon_str,
+                            rows_cleaned: 0,
+                            notes_dropped: 0,
+                            reconciliation_failures: &[],
+                            forgotten_registrations: forgotten,
+                        }))?;
+                    } else {
+                        println!(
+                            "No vault in the graph at {canon_str}; forgot {forgotten} registration(s) \
+                             it had lost."
+                        );
+                    }
                     return Ok((EXIT_SUCCESS, None));
                 }
-                println!("No vault found at {canon_str}; 0 row(s) cleaned.");
+                if json {
+                    let message = format!("No vault found at {canon_str}; 0 row(s) cleaned.");
+                    print_brain_json(&brain_remove_not_found_payload(&canon_str, None, &message))?;
+                } else {
+                    println!("No vault found at {canon_str}; 0 row(s) cleaned.");
+                }
                 return Ok((EXIT_NOT_FOUND, None));
             }
 
@@ -2348,7 +2074,26 @@ pub(crate) fn run_brain(
             // the misses a stale index after an ADD causes. It was already
             // handled one layer down, and I did not check before adding a
             // second writer.
-            if reconciliation_failures.is_empty() {
+            if json {
+                print_brain_json(&brain_remove_payload(&BrainRemoveOutcome {
+                    status: "removed",
+                    vault: &vault_name,
+                    path: &canon_str,
+                    rows_cleaned,
+                    notes_dropped: total_dropped,
+                    reconciliation_failures: &reconciliation_failures,
+                    forgotten_registrations: 0,
+                }))?;
+                if !reconciliation_failures.is_empty() {
+                    eprintln!(
+                        "WARNING: {} post-commit step(s) failed, so `brain search` may keep \
+                         returning notes from this vault. Run `nestweaver brain reindex-search` \
+                         to clear them:\n  {}",
+                        reconciliation_failures.len(),
+                        reconciliation_failures.join("\n  ")
+                    );
+                }
+            } else if reconciliation_failures.is_empty() {
                 println!(
                     "Removed vault '{vault_name}' ({total_dropped} note(s) dropped, \
                      {rows_cleaned} row(s) cleaned). Search index rebuilt."
@@ -2367,7 +2112,7 @@ pub(crate) fn run_brain(
             Ok((EXIT_SUCCESS, None))
         }
 
-        BrainCommands::ReindexSearch { db } => {
+        BrainCommands::ReindexSearch { db, json } => {
             let base_db = db.unwrap_or_else(default_db_path);
             let db_path = selected_db_path(&base_db)?;
             require_openable_db(&db_path)?;
@@ -2389,11 +2134,19 @@ pub(crate) fn run_brain(
                                 match rpc {
                                     Ok(resp) => {
                                         let sidecar = tantivy_sidecar_path_for(&db_path);
-                                        println!(
-                                            "Tantivy reindex complete: {} document(s) at {} (via daemon)",
-                                            resp.document_count,
-                                            sidecar.display()
-                                        );
+                                        if json {
+                                            print_brain_json(&brain_reindex_search_payload(
+                                                resp.document_count as u64,
+                                                &sidecar,
+                                                "daemon",
+                                            ))?;
+                                        } else {
+                                            println!(
+                                                "Tantivy reindex complete: {} document(s) at {} (via daemon)",
+                                                resp.document_count,
+                                                sidecar.display()
+                                            );
+                                        }
                                         return Ok((EXIT_SUCCESS, None));
                                     }
                                     Err(status) => {
@@ -2458,10 +2211,18 @@ pub(crate) fn run_brain(
             let count = idx
                 .reindex_from_store(&store)
                 .with_context(|| "reindex Tantivy from store")?;
-            println!(
-                "Tantivy reindex complete: {count} document(s) at {}",
-                sidecar.display()
-            );
+            if json {
+                print_brain_json(&brain_reindex_search_payload(
+                    count as u64,
+                    &sidecar,
+                    "direct",
+                ))?;
+            } else {
+                println!(
+                    "Tantivy reindex complete: {count} document(s) at {}",
+                    sidecar.display()
+                );
+            }
             Ok((EXIT_SUCCESS, None))
         }
 
@@ -2808,6 +2569,15 @@ pub(crate) fn run_brain(
                     other => other?,
                 };
                 if let Some(result_json) = context_response {
+                    // nw-969: the hybrid layer turns an upstream miss into an
+                    // `Ok` not-found payload, which has no `connected`.
+                    if let Some(error) = brain_context_not_found_from_payload(&result_json) {
+                        let candidates = value_did_you_mean(&result_json);
+                        return Ok((
+                            report_brain_context_not_found_with(&error, json, &seeds, &candidates)?,
+                            None,
+                        ));
+                    }
                     if payload_is_ambiguous(&result_json) {
                         let label = seeds.first().map(String::as_str).unwrap_or("seed");
                         return report_ambiguous_name_payload(
@@ -3726,6 +3496,11 @@ pub(crate) struct RefreshSkipRow {
     observed_bytes: Option<u64>,
     limit_bytes: Option<u64>,
     excluded_by_request: bool,
+    /// nw-959: whether this row is a coverage loss, from the engine's one
+    /// predicate (`skip_degrades_coverage`). Drives `coverage_status` and
+    /// `--fail-on-skip`, so this route cannot disagree with the summary, MCP
+    /// and daemon.
+    degrades_coverage: bool,
 }
 
 impl RefreshSkipRow {
@@ -3737,6 +3512,12 @@ impl RefreshSkipRow {
             observed_bytes: row.observed_bytes,
             limit_bytes: row.limit_bytes,
             excluded_by_request: nestweaver_engine::index_md::skip_wire_excluded_by_request(
+                &row.reason_code,
+                &row.detail,
+            ),
+            // The wire row carries the code and the reason, so the flag is
+            // computed here from them; a missing or unknown code degrades.
+            degrades_coverage: nestweaver_engine::index_md::skip_wire_degrades_coverage(
                 &row.reason_code,
                 &row.detail,
             ),
@@ -3754,6 +3535,10 @@ impl RefreshSkipRow {
             observed_bytes: row.observed_bytes,
             limit_bytes: row.limit_bytes,
             excluded_by_request: nestweaver_engine::index_md::skip_excluded_by_request(
+                row.reason_code,
+                &row.reason,
+            ),
+            degrades_coverage: nestweaver_engine::index_md::skip_degrades_coverage(
                 row.reason_code,
                 &row.reason,
             ),
@@ -3775,12 +3560,357 @@ impl RefreshSkipRow {
     }
 }
 
+/// nw-661: the direct (no-daemon) `stale-check` document — the shared
+/// `stale_check` tool's own payload, so the two CLI routes cannot drift.
+///
+/// A store that cannot be read fails here rather than rendering as
+/// `No repos indexed.`: a freshness gate that cannot answer must not pass.
+pub(crate) fn direct_stale_check_document(
+    store: &nestweaver_store::GraphStore,
+    db_path: &std::path::Path,
+) -> anyhow::Result<serde_json::Value> {
+    // The tool reads the resolver-generation evidence next to the database.
+    nestweaver_mcp::tools::set_current_db_path(db_path.to_path_buf());
+    nestweaver_mcp::tools::dispatch_cli(store, None, "stale_check", serde_json::json!({}), None)
+}
+
+/// Rebuild the `stale-check --json` document from the tool payload: the hybrid
+/// `_meta` envelope (whose background `stale_repos` verdict could contradict
+/// the tool's fresh `any_stale`) is replaced by top-level URL lists computed
+/// from the actual rows.
+fn normalize_stale_check(value: &serde_json::Value) -> serde_json::Value {
+    let urls_where = |field: &str| -> Vec<serde_json::Value> {
+        value
+            .get("repos")
+            .and_then(|v| v.as_array())
+            .map(|repos| {
+                repos
+                    .iter()
+                    .filter(|r| r[field].as_bool().unwrap_or(false))
+                    .filter_map(|r| r["url"].as_str().map(serde_json::Value::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let any_stale = value
+        .get("any_stale")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // Falls back to `any_stale` only for an older daemon that does not send
+    // the field — never silently reports "nothing to do".
+    let any_needs_reindex = value
+        .get("any_needs_reindex")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(any_stale);
+    serde_json::json!({
+        "repo_count": value.get("repo_count").cloned().unwrap_or(serde_json::json!(0)),
+        "any_stale": any_stale,
+        "any_needs_reindex": any_needs_reindex,
+        // nw-163: behind-HEAD only; `needs_reindex_repos` is the actionable
+        // set (it also names `incomplete` and `missing` repos).
+        "stale_repos": urls_where("is_stale"),
+        "needs_reindex_repos": urls_where("needs_reindex"),
+        // nw-370: NOT folded into `stale_repos` — that key means behind-HEAD
+        // here and generation-stale on `hub_nodes`. Read from the row's own
+        // verdict rather than recomputed: the client refuses a
+        // version-mismatched daemon, so the reply is this binary's own tool.
+        "resolver_stale_repos": urls_where("resolver_stale"),
+        "repos": value.get("repos").cloned().unwrap_or_else(|| serde_json::json!([])),
+    })
+}
+
+/// Render a `stale_check` tool payload (from either route) and return the
+/// exit code: `EXIT_NEEDS_REINDEX` when any repo needs re-indexing.
+fn render_stale_check(value: &serde_json::Value, json: bool) -> anyhow::Result<i32> {
+    let normalized = normalize_stale_check(value);
+    let any_needs_reindex = normalized["any_needs_reindex"].as_bool().unwrap_or(false);
+    let repo_count = normalized["repo_count"].as_u64().unwrap_or(0);
+    let repos = normalized["repos"].as_array().cloned().unwrap_or_default();
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&normalized)?);
+    } else if repos.is_empty() {
+        println!("No repos indexed.");
+    } else {
+        println!(
+            "Stale check: {} repo(s), {}",
+            repo_count,
+            // Gated on the union, not `any_stale`: an `incomplete` repo exits
+            // 2, and a banner reading "up to date" above that exit code is
+            // the exact dishonesty this contract exists to remove.
+            if any_needs_reindex {
+                "NEEDS REINDEX"
+            } else {
+                "up to date"
+            }
+        );
+        for r in &repos {
+            println!("{}", stale_check_row_line(r));
+        }
+    }
+    // nw-370: the remedy, on stderr in BOTH modes — the same channel and the
+    // same renderer `hubs`/`bridges` use. A `--json` gate reads
+    // `resolver_stale_repos`; stdout stays pure JSON either way.
+    let resolver_stale_names: Vec<String> = normalized["resolver_stale_repos"]
+        .as_array()
+        .map(|urls| {
+            urls.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(note) = nestweaver_engine::resolver_generation::staleness_note_for(
+        &resolver_stale_names,
+        normalized["repo_count"].as_u64().map(|n| n as usize),
+    ) {
+        eprintln!("warning: {note}");
+    }
+    // Stale-check is a freshness gate — exit non-zero when stale.
+    //
+    // nw-370: generation staleness reuses EXIT_NEEDS_REINDEX (2) rather than
+    // taking a fifth code. `2` already means "at least one repo needs
+    // re-indexing", the remedy is identical, and `docs/ci-integration.md` plus
+    // the shipped pre-push hook already gate on it. Callers that must
+    // distinguish the states read `status` / `resolver_stale_repos`.
+    Ok(if any_needs_reindex {
+        EXIT_NEEDS_REINDEX
+    } else {
+        EXIT_SUCCESS
+    })
+}
+
+#[cfg(test)]
+mod stale_check_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn repo(uid: &str, url: &str, sha: &str, root: Option<&str>) -> nestweaver_schema::Repo {
+        nestweaver_schema::Repo {
+            uid: uid.to_string(),
+            url: url.to_string(),
+            indexed_sha: sha.to_string(),
+            staleness_commits_behind: 0,
+            instance_id: "test".to_string(),
+            name: None,
+            root_path: root.map(str::to_string),
+        }
+    }
+
+    /// nw-661: the direct route's document IS the tool's, with every row
+    /// built by `tool_stale_check` — including repos that share a URL, which
+    /// are told apart by uid.
+    #[test]
+    fn direct_stale_check_document_equals_tool_payload() {
+        let store = nestweaver_store::GraphStore::in_memory().expect("in_memory store");
+        let gone = tempfile::tempdir().unwrap();
+        let gone_path = gone.path().display().to_string();
+        let live = tempfile::tempdir().unwrap();
+        let live_path = live.path().display().to_string();
+        store
+            .insert_repo(&repo(
+                "repo:gone",
+                &format!("file://{gone_path}"),
+                "abc",
+                Some(&gone_path),
+            ))
+            .unwrap();
+        std::fs::remove_dir_all(gone.path()).unwrap();
+        // Two repos sharing one URL (different instances / roots).
+        for uid in ["repo:dup-a", "repo:dup-b"] {
+            store
+                .insert_repo(&repo(
+                    uid,
+                    "https://example.test/dup",
+                    "abc",
+                    Some(&live_path),
+                ))
+                .unwrap();
+        }
+
+        let db_path = std::path::Path::new("unused.lbug");
+        let document = direct_stale_check_document(&store, db_path).unwrap();
+        let tool =
+            nestweaver_mcp::tools::dispatch_cli(&store, None, "stale_check", json!({}), None)
+                .unwrap();
+        assert_eq!(document, tool);
+
+        let rows = document["repos"].as_array().unwrap();
+        assert_eq!(document["repo_count"], json!(3), "{document}");
+        let by_uid = |uid: &str| rows.iter().find(|r| r["uid"] == uid).unwrap();
+        assert_eq!(by_uid("repo:gone")["status"], "missing", "{document}");
+        assert_eq!(by_uid("repo:gone")["needs_reindex"], true, "{document}");
+        assert_eq!(rows.len(), 3, "{document}");
+        assert_eq!(by_uid("repo:dup-a")["url"], by_uid("repo:dup-b")["url"]);
+        assert_ne!(by_uid("repo:dup-a")["uid"], by_uid("repo:dup-b")["uid"]);
+        assert_eq!(document["any_needs_reindex"], true, "{document}");
+    }
+
+    /// The renderer's normaliser derives the URL lists from the rows, so a
+    /// payload's own (possibly contradictory) summaries cannot leak through.
+    #[test]
+    fn normalized_stale_check_derives_lists_from_rows() {
+        let payload = json!({
+            "repo_count": 2,
+            "any_stale": true,
+            "stale_repos": ["https://wrong.example/x"],
+            "repos": [
+                {"uid": "a", "url": "https://example.test/dup", "is_stale": true,
+                 "needs_reindex": true, "resolver_stale": false, "status": "stale"},
+                {"uid": "b", "url": "https://example.test/dup", "is_stale": false,
+                 "needs_reindex": true, "resolver_stale": true, "status": "missing"},
+            ],
+        });
+        let normalized = normalize_stale_check(&payload);
+        assert_eq!(
+            normalized["stale_repos"],
+            json!(["https://example.test/dup"])
+        );
+        assert_eq!(
+            normalized["needs_reindex_repos"],
+            json!(["https://example.test/dup", "https://example.test/dup"])
+        );
+        assert_eq!(
+            normalized["resolver_stale_repos"],
+            json!(["https://example.test/dup"])
+        );
+        // Older daemons without `any_needs_reindex` fall back to `any_stale`.
+        assert_eq!(normalized["any_needs_reindex"], json!(true));
+    }
+
+    /// Human row lines, with expectations copied from the pre-nw-661
+    /// `stale_check_row_line` (unchanged by that commit).
+    #[test]
+    fn stale_check_row_line_human_output_is_unchanged() {
+        let row =
+            |status: &str, stale: bool, head: serde_json::Value, behind: serde_json::Value| {
+                json!({
+                    "url": "https://example.test/r",
+                    "indexed_sha": "abcdef0123456789",
+                    "current_head": head,
+                    "status": status,
+                    "is_stale": stale,
+                    "staleness_commits_behind": behind,
+                })
+            };
+        let head = || json!("1234567890abcdef");
+        let unavailable = "  (commits behind: unavailable — could not be counted)";
+        let base = "https://example.test/r  indexed=abcdef01  HEAD=12345678";
+        assert_eq!(
+            stale_check_row_line(&row("ok", false, head(), json!(0))),
+            format!("  [ok] {base}")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("stale", true, head(), json!(3))),
+            format!("  [STALE] {base}  (3 commits behind)")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("stale", true, head(), json!(null))),
+            format!("  [STALE] {base}{unavailable}")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("missing", true, json!(null), json!(null))),
+            format!(
+                "  [missing] https://example.test/r  indexed=abcdef01  HEAD=unknown{unavailable}"
+            )
+        );
+        assert_eq!(
+            stale_check_row_line(&row("incomplete", false, head(), json!(0))),
+            format!("  [incomplete] {base}")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("no_indexable_content", false, head(), json!(0))),
+            format!("  [empty] {base}  (indexed successfully; no eligible source files)")
+        );
+        assert_eq!(
+            stale_check_row_line(&row("outdated_resolver", false, head(), json!(0))),
+            format!("  [OLD-RESOLVER] {base}  (edges built by an older resolver — re-index)")
+        );
+    }
+
+    #[test]
+    fn render_stale_check_exit_codes() {
+        let ok_row = json!({"uid": "a", "url": "https://example.test/a", "indexed_sha": "abcdef0123",
+            "current_head": "abcdef0123", "status": "ok", "is_stale": false,
+            "needs_reindex": false, "resolver_stale": false});
+        let bad_row = json!({"uid": "a", "url": "https://example.test/a", "indexed_sha": "abcdef0123",
+            "current_head": "abcdef0123", "status": "outdated_resolver", "is_stale": false,
+            "needs_reindex": true, "resolver_stale": true});
+        // (a)
+        let a = json!({"repo_count": 1, "any_stale": false, "any_needs_reindex": false,
+            "repos": [ok_row]});
+        assert_eq!(render_stale_check(&a, true).unwrap(), EXIT_SUCCESS);
+        // (b)
+        let b = json!({"repo_count": 1, "any_stale": false, "any_needs_reindex": true,
+            "repos": [bad_row.clone()]});
+        assert_eq!(render_stale_check(&b, true).unwrap(), EXIT_NEEDS_REINDEX);
+        // (c)
+        let c = json!({"repo_count": 0, "any_stale": false, "any_needs_reindex": false,
+            "repos": []});
+        assert_eq!(render_stale_check(&c, true).unwrap(), EXIT_SUCCESS);
+        assert_eq!(render_stale_check(&c, false).unwrap(), EXIT_SUCCESS);
+        // (d) older daemon: no `any_needs_reindex` key
+        let d = json!({"repo_count": 1, "any_stale": true, "repos": [ok_row]});
+        assert_eq!(render_stale_check(&d, true).unwrap(), EXIT_NEEDS_REINDEX);
+        // (e) resolver-stale is the only problem
+        let e = json!({"repo_count": 1, "any_stale": false, "any_needs_reindex": true,
+            "repos": [bad_row]});
+        assert_eq!(render_stale_check(&e, true).unwrap(), EXIT_NEEDS_REINDEX);
+    }
+
+    #[test]
+    fn normalize_stale_check_document_shape() {
+        let payload = json!({
+            "repo_count": 2,
+            "any_stale": true,
+            "stale_repos": ["https://wrong.example/x"],
+            "_meta": {"stale_repos": ["https://wrong.example/y"]},
+            "repos": [
+                {"uid": "a", "url": "https://example.test/dup", "is_stale": true,
+                 "needs_reindex": true, "resolver_stale": false, "status": "stale"},
+                {"uid": "b", "url": "https://example.test/dup", "is_stale": false,
+                 "needs_reindex": true, "resolver_stale": true, "status": "missing"},
+            ],
+        });
+        let normalized = normalize_stale_check(&payload);
+        let mut keys: Vec<&str> = normalized
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected = vec![
+            "repo_count",
+            "any_stale",
+            "any_needs_reindex",
+            "stale_repos",
+            "needs_reindex_repos",
+            "resolver_stale_repos",
+            "repos",
+        ];
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert!(normalized.get("_meta").is_none());
+
+        let empty = normalize_stale_check(&json!({}));
+        assert_eq!(empty["repo_count"], json!(0));
+        assert_eq!(empty["any_stale"], json!(false));
+        assert_eq!(empty["any_needs_reindex"], json!(false));
+        for key in ["stale_repos", "needs_reindex_repos", "resolver_stale_repos"] {
+            assert_eq!(empty[key], json!([]), "{key}");
+        }
+        assert_eq!(empty["repos"], json!([]));
+    }
+}
+
 /// Render a finished `brain refresh`'s `--json` payload and pick its exit
 /// code (nw-196). The text summary is printed by each route as before.
 ///
 /// `--fail-on-skip` mirrors `index --fail-on-skip` (exit 1), except that a row
-/// excluded by request (`.brainignore`) never fails the run: the same shared
-/// predicate that fills `excluded_by_request` decides it.
+/// that is not a coverage loss (`.brainignore`, symlink, default-pruned
+/// directory, configured exclude) never fails the run: the engine's
+/// `skip_degrades_coverage` predicate decides it (nw-959), the same one the
+/// summary, MCP and daemon use. `excluded_by_request` keeps its own meaning.
 pub(crate) fn finish_vault_refresh(
     json: bool,
     fail_on_skip: bool,
@@ -3790,10 +3920,8 @@ pub(crate) fn finish_vault_refresh(
     skipped: &[RefreshSkipRow],
     frontmatter_unparsed: &[RefreshSkipRow],
 ) -> anyhow::Result<(i32, Option<String>)> {
-    let unrequested = skipped
-        .iter()
-        .filter(|row| !row.excluded_by_request)
-        .count();
+    let unrequested = skipped.iter().filter(|row| row.degrades_coverage).count();
+    let excluded_by_request = skipped.iter().filter(|row| row.excluded_by_request).count();
     if json {
         println!(
             "{}",
@@ -3802,7 +3930,7 @@ pub(crate) fn finish_vault_refresh(
                 "mode": if incremental { "since" } else { "full" },
                 "coverage_status": if unrequested > 0 { "degraded" } else { "complete" },
                 "skipped_count": skipped.len(),
-                "excluded_by_request_count": skipped.len() - unrequested,
+                "excluded_by_request_count": excluded_by_request,
                 "skipped_files": skipped.iter().map(|row| row.to_json(true)).collect::<Vec<_>>(),
                 "frontmatter_unparsed": frontmatter_unparsed
                     .iter()
@@ -3820,6 +3948,89 @@ pub(crate) fn finish_vault_refresh(
         },
         None,
     ))
+}
+
+#[cfg(test)]
+mod refresh_coverage_tests {
+    use super::{EXIT_ERROR, EXIT_SUCCESS, RefreshSkipRow, finish_vault_refresh};
+    use nestweaver_engine::index_md::{SkipReasonCode, SkippedFile};
+
+    fn engine_row(code: SkipReasonCode, reason: &str) -> RefreshSkipRow {
+        RefreshSkipRow::from_engine(&SkippedFile::new("p", code, reason))
+    }
+
+    fn wire_row(code: &str, detail: &str) -> RefreshSkipRow {
+        RefreshSkipRow::from_wire(&nestweaver_proto::IndexSkipDetail {
+            path: "p".to_string(),
+            reason_code: code.to_string(),
+            detail: detail.to_string(),
+            ..Default::default()
+        })
+    }
+
+    /// `(json status line is not printed here)`: the exit code and the row
+    /// flags are what `coverage_status` and `--fail-on-skip` derive from.
+    fn exit_for(rows: &[RefreshSkipRow]) -> (i32, bool) {
+        let degraded = rows.iter().any(|row| row.degrades_coverage);
+        let (code, _) = finish_vault_refresh(false, true, "v", false, "m", rows, &[]).unwrap();
+        (code, degraded)
+    }
+
+    const SYMLINK: &str =
+        "symlink to a directory is not followed, so nothing through it is indexed";
+    const IGNORE_FILE: &str = "ignore file `.gitignore` could not be applied (bad glob)";
+
+    #[test]
+    fn symlink_only_skips_are_complete_and_pass_fail_on_skip() {
+        for rows in [
+            vec![engine_row(SkipReasonCode::Unsupported, SYMLINK)],
+            vec![wire_row("unsupported", SYMLINK)],
+        ] {
+            assert_eq!(exit_for(&rows), (EXIT_SUCCESS, false));
+            assert!(!rows[0].excluded_by_request);
+        }
+    }
+
+    #[test]
+    fn oversized_row_degrades_and_fails_on_skip() {
+        for rows in [
+            vec![
+                engine_row(SkipReasonCode::Unsupported, SYMLINK),
+                engine_row(SkipReasonCode::Oversized, "too large"),
+            ],
+            vec![wire_row("oversized", "too large")],
+        ] {
+            assert_eq!(exit_for(&rows), (EXIT_ERROR, true));
+        }
+    }
+
+    #[test]
+    fn ignore_file_not_applied_row_degrades() {
+        for row in [
+            engine_row(SkipReasonCode::Ignored, IGNORE_FILE),
+            wire_row("ignored", IGNORE_FILE),
+        ] {
+            assert_eq!(exit_for(&[row]), (EXIT_ERROR, true));
+        }
+    }
+
+    #[test]
+    fn wire_row_with_a_missing_or_unknown_code_degrades() {
+        // An older or newer peer's row never reads cleaner than it is.
+        for code in ["", "not-a-code"] {
+            assert_eq!(exit_for(&[wire_row(code, SYMLINK)]), (EXIT_ERROR, true));
+        }
+    }
+
+    #[test]
+    fn brainignore_row_keeps_excluded_by_request_and_stays_complete() {
+        let row = engine_row(
+            SkipReasonCode::Ignored,
+            nestweaver_engine::index_md::BRAINIGNORE_SKIP_REASON,
+        );
+        assert!(row.excluded_by_request);
+        assert_eq!(exit_for(&[row]), (EXIT_SUCCESS, false));
+    }
 }
 
 /// 12.1.1 review: the daemon's manifest-recovery state (D3) and its last
@@ -4075,22 +4286,44 @@ pub(crate) fn report_brain_context_not_found(
     json: bool,
     seeds: &[String],
 ) -> anyhow::Result<i32> {
-    let message = brain_context_not_found_message(error);
     // nw-113: a qualified seed that named nothing carries the same
     // `path::name` suggestions `impact` gives.
     let candidates = envelope_did_you_mean(error);
+    report_brain_context_not_found_with(error, json, seeds, &candidates)
+}
+
+/// nw-969: an `Ok` payload with `status: "not_found"` as the error the
+/// not-found report takes, or `None` for any other payload.
+pub(crate) fn brain_context_not_found_from_payload(
+    payload: &serde_json::Value,
+) -> Option<anyhow::Error> {
+    if payload.get("status").and_then(|v| v.as_str()) != Some("not_found") {
+        return None;
+    }
+    let message = payload
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("No seeds resolved.");
+    Some(anyhow::anyhow!(message.to_string()))
+}
+
+fn report_brain_context_not_found_with(
+    error: &anyhow::Error,
+    json: bool,
+    seeds: &[String],
+    candidates: &[String],
+) -> anyhow::Result<i32> {
+    let message = brain_context_not_found_message(error);
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&brain_context_not_found_payload(
-                &message,
-                seeds,
-                &candidates
+                &message, seeds, candidates
             ))?
         );
     } else {
         eprintln!("{message}");
-        eprint_did_you_mean(&candidates);
+        eprint_did_you_mean(candidates);
     }
     Ok(EXIT_NOT_FOUND)
 }
@@ -4207,6 +4440,30 @@ mod brain_context_not_found_tests {
         assert_eq!(payload["status"], "empty");
         assert_ne!(payload["error"], "not found");
         assert_eq!(payload["empty_seeds"], serde_json::json!(["vlt:x"]));
+    }
+
+    /// nw-969: a hybrid `Ok` not-found payload is reported, not decoded as a
+    /// `BrainContextResult` (which fails with `missing field connected`).
+    #[test]
+    fn a_not_found_payload_is_reported_not_decoded() {
+        let payload = serde_json::json!({
+            "status": "not_found",
+            "message": ENGINE,
+            "_meta": {"sources": ["local"]},
+        });
+        let error = brain_context_not_found_from_payload(&payload).expect("not_found payload");
+        let message = brain_context_not_found_message(&error);
+        assert!(message.contains("nestweaver investigate"), "{message}");
+        assert!(!message.contains("missing field"), "{message}");
+        let seeds = vec!["how does auth work".to_string()];
+        assert_eq!(
+            report_brain_context_not_found_with(&error, true, &seeds, &[]).unwrap(),
+            EXIT_NOT_FOUND
+        );
+        // COUNTERWEIGHT: a real result is not a miss.
+        assert!(
+            brain_context_not_found_from_payload(&serde_json::json!({"connected": []})).is_none()
+        );
     }
 
     /// COUNTERWEIGHT: the direct route's bare engine error is used as is.
@@ -4647,5 +4904,294 @@ mod timestamp_provenance_tests {
             ),
             "unavailable"
         );
+    }
+}
+
+// ── nw-972: `--json` documents for brain add / remove / reindex-search and
+// detect-implicit-projects ───────────────────────────────────────────────────
+
+/// Print one JSON document on stdout, pretty-printed like the sibling
+/// `brain list --json` / `brain refresh --json` output.
+fn print_brain_json(value: &serde_json::Value) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+/// The rows and message for a daemon-routed `brain add --json`: the Done event
+/// when the daemon sent one with rows, else the rows seen on any event and the
+/// stream's own terminal message (an older daemon).
+fn add_json_rows_from_daemon(
+    terminal: Option<&nestweaver_proto::IndexProgress>,
+    seen_skipped: &[nestweaver_proto::IndexSkipDetail],
+    done_message: &str,
+) -> (String, Vec<RefreshSkipRow>, Vec<RefreshSkipRow>) {
+    let skipped_wire = match terminal {
+        Some(done) if !done.skipped_files.is_empty() => &done.skipped_files[..],
+        _ => seen_skipped,
+    };
+    let message = terminal.map_or(done_message, |done| done.message.as_str());
+    (
+        message.to_string(),
+        skipped_wire.iter().map(RefreshSkipRow::from_wire).collect(),
+        terminal
+            .map(|done| {
+                done.frontmatter_unparsed
+                    .iter()
+                    .map(RefreshSkipRow::from_wire)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// What a finished `brain remove` did, for [`brain_remove_payload`].
+struct BrainRemoveOutcome<'a> {
+    /// `removed` or `registration_forgotten`.
+    status: &'a str,
+    vault: &'a str,
+    path: &'a str,
+    rows_cleaned: usize,
+    notes_dropped: usize,
+    reconciliation_failures: &'a [String],
+    forgotten_registrations: usize,
+}
+
+fn brain_remove_payload(outcome: &BrainRemoveOutcome<'_>) -> serde_json::Value {
+    serde_json::json!({
+        "status": outcome.status,
+        "vault": outcome.vault,
+        "path": outcome.path,
+        "rows_cleaned": outcome.rows_cleaned,
+        "notes_dropped": outcome.notes_dropped,
+        "search_index_rebuilt": outcome.reconciliation_failures.is_empty(),
+        "reconciliation_failures": outcome.reconciliation_failures,
+        "forgotten_registrations": outcome.forgotten_registrations,
+    })
+}
+
+/// The not-found envelope, shaped like `brain context`'s
+/// ([`brain_context_not_found_payload`]): `error`, `status`, `message`.
+fn brain_remove_not_found_payload(
+    path: &str,
+    instance: Option<&str>,
+    message: &str,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "error": "not found",
+        "status": "not_found",
+        "path": path,
+        "message": message,
+    });
+    if let Some(instance) = instance {
+        payload["instance"] = instance.into();
+    }
+    payload
+}
+
+fn brain_reindex_search_payload(
+    document_count: u64,
+    sidecar: &std::path::Path,
+    route: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "document_count": document_count,
+        "sidecar": sidecar.display().to_string(),
+        "route": route,
+    })
+}
+
+/// The `publication` object the daemon's `detect_implicit_projects` returns,
+/// for the direct route so both routes print one shape.
+fn implicit_project_publication_json(
+    publication: &nestweaver_engine::manifest::GraphMutationPublicationOutcome,
+) -> serde_json::Value {
+    use nestweaver_engine::manifest::GraphMutationPublicationDisposition as Disposition;
+    let disposition = match publication.disposition {
+        Disposition::ConfirmedNoChange => "confirmed_no_change",
+        Disposition::CommittedComplete => "committed_complete",
+        Disposition::CommittedDegraded => "committed_degraded",
+    };
+    serde_json::json!({
+        "disposition": disposition,
+        "generation_before": publication.generation_before,
+        "generation_after": publication.generation_after,
+        "warnings": publication.warnings.iter().map(|warning| {
+            serde_json::json!({"stage": warning.stage, "message": warning.message})
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// `detect-implicit-projects --json` from the direct route's engine result.
+/// The skip lists are a dry-run disclosure; an apply prints them empty so both
+/// modes and both routes share one shape.
+pub(crate) fn detect_implicit_projects_json_document(
+    detected: &nestweaver_engine::project::ImplicitProjectDetectionResult,
+    dry_run: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let (missing, symlinks) = if dry_run {
+        (
+            serde_json::to_value(&detected.skipped_missing_entry)?,
+            serde_json::to_value(&detected.skipped_symlink)?,
+        )
+    } else {
+        (serde_json::json!([]), serde_json::json!([]))
+    };
+    Ok(serde_json::json!({
+        "dry_run": dry_run,
+        "projects": detected.projects,
+        "skipped_missing_entry": missing,
+        "skipped_symlink": symlinks,
+        "publication": implicit_project_publication_json(&detected.publication),
+    }))
+}
+
+/// `detect-implicit-projects --json` from the daemon's payload. A pre-publication
+/// daemon answers a bare array of slugs; it becomes the same object with a
+/// `null` publication.
+pub(crate) fn detect_implicit_projects_json_from_daemon(
+    payload: &serde_json::Value,
+    dry_run: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let projects = if payload.is_array() {
+        payload.clone()
+    } else {
+        payload["projects"].clone()
+    };
+    let projects: Vec<String> = serde_json::from_value(projects)
+        .context("decode detected implicit projects from the daemon")?;
+    let list = |key: &str| {
+        payload
+            .get(key)
+            .filter(|value| value.is_array())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]))
+    };
+    Ok(serde_json::json!({
+        "dry_run": dry_run,
+        "projects": projects,
+        "skipped_missing_entry": list("skipped_missing_entry"),
+        "skipped_symlink": list("skipped_symlink"),
+        "publication": payload.get("publication").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+}
+
+/// Print the `detect-implicit-projects` document and pick the exit code: a
+/// degraded publication stays `EXIT_ERROR`, with its warnings on stderr, as in
+/// the text mode.
+pub(crate) fn finish_detect_implicit_projects_json(
+    document: &serde_json::Value,
+) -> anyhow::Result<(i32, Option<String>)> {
+    print_brain_json(document)?;
+    let publication = &document["publication"];
+    if let Some(warnings) = publication["warnings"].as_array() {
+        for warning in warnings {
+            eprintln!(
+                "Warning: graph mutation committed, but publication stage '{}' is degraded: {}",
+                warning["stage"].as_str().unwrap_or("unknown"),
+                warning["message"].as_str().unwrap_or("unknown failure")
+            );
+        }
+    }
+    let degraded = publication["disposition"].as_str() == Some("committed_degraded");
+    Ok((if degraded { EXIT_ERROR } else { EXIT_SUCCESS }, None))
+}
+
+#[cfg(test)]
+mod brain_json_document_tests {
+    use super::*;
+
+    #[test]
+    fn remove_payload_reports_search_index_state_from_the_failures() {
+        let ok = brain_remove_payload(&BrainRemoveOutcome {
+            status: "removed",
+            vault: "v",
+            path: "/p",
+            rows_cleaned: 1,
+            notes_dropped: 3,
+            reconciliation_failures: &[],
+            forgotten_registrations: 0,
+        });
+        assert_eq!(ok["search_index_rebuilt"], true);
+        assert_eq!(ok["notes_dropped"], 3);
+        let failures = ["tantivy: locked".to_string()];
+        let degraded = brain_remove_payload(&BrainRemoveOutcome {
+            status: "removed",
+            vault: "v",
+            path: "/p",
+            rows_cleaned: 1,
+            notes_dropped: 3,
+            reconciliation_failures: &failures,
+            forgotten_registrations: 0,
+        });
+        assert_eq!(degraded["search_index_rebuilt"], false);
+        assert_eq!(
+            degraded["reconciliation_failures"],
+            serde_json::json!(["tantivy: locked"])
+        );
+    }
+
+    #[test]
+    fn not_found_payload_carries_the_instance_only_when_given() {
+        let plain = brain_remove_not_found_payload("/p", None, "gone");
+        assert_eq!(plain["error"], "not found");
+        assert_eq!(plain["status"], "not_found");
+        assert!(plain.get("instance").is_none());
+        let scoped = brain_remove_not_found_payload("/p", Some("i"), "gone");
+        assert_eq!(scoped["instance"], "i");
+    }
+
+    #[test]
+    fn reindex_payload_names_the_route() {
+        let value = brain_reindex_search_payload(4, std::path::Path::new("/s"), "daemon");
+        assert_eq!(value["document_count"], 4);
+        assert_eq!(value["route"], "daemon");
+        assert_eq!(value["sidecar"], "/s");
+    }
+
+    #[test]
+    fn detect_from_a_legacy_daemon_array_has_the_object_shape() {
+        let value =
+            detect_implicit_projects_json_from_daemon(&serde_json::json!(["a", "b"]), false)
+                .unwrap();
+        assert_eq!(value["projects"], serde_json::json!(["a", "b"]));
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["skipped_missing_entry"], serde_json::json!([]));
+        assert_eq!(value["skipped_symlink"], serde_json::json!([]));
+        assert!(value["publication"].is_null());
+    }
+
+    #[test]
+    fn detect_from_the_daemon_keeps_symlink_skips_and_publication() {
+        let payload = serde_json::json!({
+            "projects": [],
+            "skipped_symlink": [{"path": "Workspaces/L", "position": "folder"}],
+            "publication": {"disposition": "committed_degraded", "warnings": [
+                {"stage": "s", "message": "m"}]},
+        });
+        let value = detect_implicit_projects_json_from_daemon(&payload, true).unwrap();
+        assert_eq!(value["skipped_symlink"][0]["position"], "folder");
+        assert_eq!(value["publication"]["disposition"], "committed_degraded");
+        assert_eq!(value["dry_run"], true);
+    }
+
+    #[test]
+    fn add_rows_prefer_the_done_event_and_fall_back_to_seen_rows() {
+        let seen = [nestweaver_proto::IndexSkipDetail {
+            path: "a.md".into(),
+            reason_code: "oversized".into(),
+            detail: "big".into(),
+            ..Default::default()
+        }];
+        let (message, skipped, unparsed) = add_json_rows_from_daemon(None, &seen, "done");
+        assert_eq!(message, "done");
+        assert_eq!(skipped.len(), 1);
+        assert!(unparsed.is_empty());
+        let done = nestweaver_proto::IndexProgress {
+            message: "from done".into(),
+            ..Default::default()
+        };
+        let (message, skipped, _) = add_json_rows_from_daemon(Some(&done), &seen, "done");
+        assert_eq!(message, "from done");
+        assert_eq!(skipped.len(), 1);
     }
 }

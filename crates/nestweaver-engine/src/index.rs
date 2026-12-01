@@ -2915,6 +2915,22 @@ pub(crate) const IGNORE_FILE_ROW_PREFIX: &str = "ignore file `";
 /// symlink row from a walk row (a linked directory resolves as a directory).
 pub(crate) const SYMLINK_ROW_PREFIX: &str = "symlink to a ";
 
+/// Start of the reason on a vault directory pruned by the default skip-dir
+/// policy (nw-959: the coverage predicate matches it, so the wording lives in
+/// one place).
+pub(crate) const VAULT_PRUNED_DIR_ROW_PREFIX: &str =
+    "directory pruned by vault indexing's default skip-dir policy";
+
+/// Starts of the reasons on rows for paths a configured `[[repos]] exclude`
+/// glob pruned (nw-959: the vault coverage predicate matches them, so the
+/// producer and the predicate share one spelling).
+pub(crate) const CONFIGURED_DIR_EXCLUDE_ROW_PREFIX: &str =
+    "directory pruned before enumeration by a configured";
+pub(crate) const CONFIGURED_FILE_EXCLUDE_PATTERN_ROW_PREFIX: &str =
+    "file pruned during enumeration by the configured";
+pub(crate) const CONFIGURED_FILE_EXCLUDE_ROW_PREFIX: &str =
+    "file pruned during enumeration by a configured";
+
 /// A symlink the walk did not follow. Only a VAULT discloses it, and only
 /// when it could hold a note: a link to a directory, or a Markdown-named link
 /// to a file. A code repo keeps its long-standing silent skip (links there are
@@ -3072,9 +3088,10 @@ pub(crate) fn disclose_pruned_dir(
                 .map_or(".", |(parent, _)| parent)
         )
     } else if pruned.reason == crate::content_reader::CONFIGURED_EXCLUDE_REASON {
-        "directory pruned before enumeration by a configured `[[repos]] exclude` \
-         glob; drop or narrow that pattern to index it"
-            .to_string()
+        format!(
+            "{CONFIGURED_DIR_EXCLUDE_ROW_PREFIX} `[[repos]] exclude` \
+             glob; drop or narrow that pattern to index it"
+        )
     } else if pruned.reason == crate::content_reader::CONFIGURED_FILE_EXCLUDE_REASON {
         // nw-437. Same remedy as the directory case above (drop or narrow the
         // pattern) but named at FILE granularity, and — unlike the directory
@@ -3084,12 +3101,13 @@ pub(crate) fn disclose_pruned_dir(
         // back to the generic wording rather than fail if it is ever absent.
         match pruned.matched_pattern {
             Some(pattern) => format!(
-                "file pruned during enumeration by the configured `[[repos]] exclude` \
+                "{CONFIGURED_FILE_EXCLUDE_PATTERN_ROW_PREFIX} `[[repos]] exclude` \
                  glob `{pattern}`; drop or narrow that pattern to index it"
             ),
-            None => "file pruned during enumeration by a configured `[[repos]] exclude` \
-                      glob; drop or narrow that pattern to index it"
-                .to_string(),
+            None => format!(
+                "{CONFIGURED_FILE_EXCLUDE_ROW_PREFIX} `[[repos]] exclude` \
+                 glob; drop or narrow that pattern to index it"
+            ),
         }
     } else {
         match caller {
@@ -3108,7 +3126,7 @@ pub(crate) fn disclose_pruned_dir(
             // indexing config surface — even though it narrows coverage
             // further rather than restoring what this specific policy pruned.
             SkipDirCaller::Vault => format!(
-                "directory pruned by vault indexing's default skip-dir policy \
+                "{VAULT_PRUNED_DIR_ROW_PREFIX} \
                  ({}); there is no `[[repos]] unskip` for vaults — that config \
                  governs code repos only. Rename the directory if it holds \
                  notes you want indexed; vault-specific indexing exclusions \
@@ -9675,16 +9693,48 @@ fn prepare_missing_committed_sources(
                     PreparedIncrementalOutcome::PolicySkipped(SkippedFile::new(
                         path.to_string_lossy().into_owned(),
                         SkipReasonCode::ReadError,
-                        format!(
-                            "committed source could not be read or parsed ({error:#}), so it \
-                             is not in the graph; restore it and re-run the index"
-                        ),
+                        committed_source_unreadable_reason(reader, &path, &error),
                     )),
                 );
             }
         }
     }
     Ok(prepared)
+}
+
+/// The `ReadError` text for a committed source the restore pass could not
+/// prepare. A path whose error chain holds an `io::ErrorKind::NotFound` is
+/// gone from the working tree (deleted or renamed since HEAD), so "restore it"
+/// alone would send the user to resurrect a file they removed on purpose.
+/// Readers with no filesystem metadata never produce that error, so they keep
+/// the generic wording.
+fn committed_source_unreadable_reason(
+    reader: &dyn crate::content_reader::ContentReader,
+    path: &Path,
+    error: &anyhow::Error,
+) -> String {
+    // A dangling symlink also fails with NotFound, but the link itself still
+    // exists: only a path that `symlink_metadata` cannot find is deleted.
+    let gone = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    }) && matches!(
+        std::fs::symlink_metadata(reader.root().join(path)),
+        Err(io) if io.kind() == std::io::ErrorKind::NotFound
+    );
+    if gone {
+        format!(
+            "committed source is gone from the working tree (deleted or renamed since HEAD) \
+             ({error:#}), so it is not in the graph; commit the deletion (or `git rm` it) to \
+             clear this, or restore it and re-run the index"
+        )
+    } else {
+        format!(
+            "committed source could not be read or parsed ({error:#}), so it is not in the \
+             graph; restore it and re-run the index"
+        )
+    }
 }
 
 /// Oversized and minified sources are policy skips. Stat them instead of
@@ -12898,6 +12948,92 @@ mod tests {
             1
         );
         assert!(run().skipped_files.is_empty());
+    }
+
+    fn restore_pass_skip_reason(repo: &Path, sha: &str, path: &str) -> String {
+        let store = GraphStore::in_memory().unwrap();
+        let reader = crate::content_reader::FilesystemReader::new(repo);
+        let local_root = repo.display().to_string();
+        let result = index_into_store(
+            &reader,
+            &store,
+            "test",
+            "https://example.test/tracked-source-remedy",
+            sha,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&local_root),
+        )
+        .unwrap();
+        let skipped = result
+            .skipped_files
+            .iter()
+            .find(|skipped| skipped.path == path)
+            .unwrap_or_else(|| panic!("{path} must be disclosed: {:?}", result.skipped_files));
+        assert_eq!(skipped.reason_code, SkipReasonCode::ReadError);
+        skipped.reason.clone()
+    }
+
+    #[test]
+    fn deleted_tracked_source_remedy_names_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("kept.py"), "def kept():\n    return 1\n").unwrap();
+        fs::write(repo.join("gone.py"), "def gone():\n    return 2\n").unwrap();
+        let git = commit_all_in(&repo, "initial");
+        let sha = git(&["rev-parse", "HEAD"]);
+        fs::remove_file(repo.join("gone.py")).unwrap();
+        let reason = restore_pass_skip_reason(&repo, &sha, "gone.py");
+        assert!(reason.contains("deleted or renamed"), "{reason}");
+        assert!(reason.contains("commit the deletion"), "{reason}");
+    }
+
+    /// The restore pass never lists a symlink today (a link is not a parsed
+    /// source), so this exercises the wording decision directly: a NotFound
+    /// from stat-ing a link whose target is gone must not read as a deletion.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_tracked_symlink_remedy_keeps_restore_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink("missing_target.py", repo.join("link.py")).unwrap();
+        let reader = crate::content_reader::FilesystemReader::new(&repo);
+        let not_found = || {
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))
+                .context("stat failed")
+        };
+        let link = committed_source_unreadable_reason(&reader, Path::new("link.py"), &not_found());
+        assert!(link.contains("restore it and re-run the index"), "{link}");
+        assert!(!link.contains("commit the deletion"), "{link}");
+        let absent =
+            committed_source_unreadable_reason(&reader, Path::new("absent.py"), &not_found());
+        assert!(absent.contains("commit the deletion"), "{absent}");
+    }
+
+    #[test]
+    fn unreadable_tracked_source_remedy_keeps_restore_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("pkg")).unwrap();
+        fs::write(repo.join("kept.py"), "def kept():\n    return 1\n").unwrap();
+        fs::write(repo.join("pkg/mod.py"), "def modded():\n    return 2\n").unwrap();
+        let git = commit_all_in(&repo, "initial");
+        let sha = git(&["rev-parse", "HEAD"]);
+        // The directory becomes a plain file: stat fails with "not a
+        // directory", which is not a deletion.
+        fs::remove_dir_all(repo.join("pkg")).unwrap();
+        fs::write(repo.join("pkg"), "not a directory\n").unwrap();
+        let reason = restore_pass_skip_reason(&repo, &sha, "pkg/mod.py");
+        assert!(
+            reason.contains("restore it and re-run the index"),
+            "{reason}"
+        );
+        assert!(!reason.contains("deleted or renamed"), "{reason}");
     }
 
     /// A committed file missing from the graph and deleted in the worktree

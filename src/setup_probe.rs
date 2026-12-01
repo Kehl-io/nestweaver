@@ -97,7 +97,7 @@ async fn probe(
             listed = response(&mut output, id).await?;
         }
         let lite = args.iter().any(|arg| arg == "--lite");
-        let catalogue = nestweaver_mcp::tools::tool_list(lite);
+        let catalogue = nestweaver_mcp::tools::tool_list(lite, false);
         let mut expected: Vec<String> = catalogue["tools"].as_array().context("invalid built-in catalogue")?
             .iter().filter_map(|tool| tool["name"].as_str().map(String::from)).collect();
         if let Some(selection) = args.windows(2).find(|pair| pair[0] == "--tools") {
@@ -488,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn probe_walks_catalogue_pages_and_rejects_bad_continuations() {
         let dir = tempfile::tempdir().unwrap();
-        let catalogue = nestweaver_mcp::tools::tool_list(true);
+        let catalogue = nestweaver_mcp::tools::tool_list(true, false);
         let tools = catalogue["tools"].as_array().unwrap();
         let first = json!({"tools":&tools[..3],"nextCursor":"page-3"});
         let last = json!({"tools":&tools[3..]});
@@ -518,7 +518,7 @@ mod tests {
     #[tokio::test]
     async fn probe_stalled_later_page_obeys_original_timeout() {
         let dir = tempfile::tempdir().unwrap();
-        let catalogue = nestweaver_mcp::tools::tool_list(true);
+        let catalogue = nestweaver_mcp::tools::tool_list(true, false);
         let tools = catalogue["tools"].as_array().unwrap();
         let args = paged_mock(
             dir.path(),

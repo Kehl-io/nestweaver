@@ -15,7 +15,7 @@ import subprocess
 import tarfile
 import time
 
-from isolated_daemon import IsolatedDaemon
+from isolated_daemon import IsolatedDaemon, resolve_native_executable
 
 
 CORPUS_COMMIT = "809b0e1fa3185c9f4e9b8a825430086c54075328"
@@ -42,9 +42,9 @@ def save(fixture, name, payload):
 
 
 class CorpusDaemon(IsolatedDaemon):
-    def __init__(self, old_binary, candidate):
-        super().__init__(old_binary, timeout=120)
-        self.candidate = Path(candidate).resolve(strict=True)
+    def __init__(self, old_binary, candidate, scratch_root=None):
+        super().__init__(old_binary, timeout=120, scratch_root=scratch_root)
+        self.candidate = resolve_native_executable(candidate)
         self.repo = self.root / "nestweaver-audit-corpus"
         self.env["NESTWEAVER_INDEX_TIMEOUT_SECS"] = "600"
         self.env["NESTWEAVER_RPC_TIMEOUT_SECS"] = "600"
@@ -68,7 +68,8 @@ class CorpusDaemon(IsolatedDaemon):
                     pass  # daemon may atomically replace a sidecar between entries
                 if size > 2 * GIB:
                     raise RuntimeError("owned fixture exceeded 2 GiB; stop and preserve evidence")
-        assert free >= 20 * GIB, "less than 20 GiB free; stop and preserve evidence"
+        assert free >= 20 * GIB, (f"less than 20 GiB free on {self.root}: {free} bytes "
+                                  f"available, {20 * GIB} required; stop and preserve evidence")
         return {"fixture_bytes": size, "free_bytes": free}
 
     def run(self, *args, **kwargs):
@@ -288,8 +289,9 @@ def main():
     parser.add_argument("--old-binary", required=True)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--source-repo", required=True)
+    parser.add_argument("--scratch-root", help="Fixture scratch base (default $NW_FIXTURE_SCRATCH_ROOT or /tmp)")
     args = parser.parse_args()
-    fixture = CorpusDaemon(args.old_binary, args.binary)
+    fixture = CorpusDaemon(args.old_binary, args.binary, scratch_root=args.scratch_root)
     print(f"Fixed-corpus evidence: {fixture.root}", flush=True)
     with fixture:
         export_corpus(fixture, args.source_repo)

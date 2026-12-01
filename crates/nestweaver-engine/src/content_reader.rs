@@ -634,6 +634,20 @@ pub const SYMLINK_TARGET_DIR: &str = "directory";
 /// [`SYMLINK_REASON`] detail: the link is dangling or cannot be resolved.
 pub const SYMLINK_TARGET_UNRESOLVED: &str = "unresolved";
 
+/// The one definition of "a link the vault indexer does not follow": the file
+/// type of a directory entry or of a `symlink_metadata` result (never of a
+/// followed `metadata`). The full walk, the watcher path and implicit project
+/// detection all ask it, so they cannot drift apart (nw-937).
+pub(crate) fn is_unfollowed_symlink(file_type: std::fs::FileType) -> bool {
+    file_type.is_symlink()
+}
+
+/// [`is_unfollowed_symlink`] for the path itself, without resolving it. A
+/// dangling link and a missing path differ: only the former is a symlink.
+pub(crate) fn path_is_unfollowed_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| is_unfollowed_symlink(meta.file_type()))
+}
+
 /// One [`SYMLINK_REASON`] row for the symlink at `abs` (`rel` below the root).
 pub(crate) fn symlink_row(abs: &Path, rel: &Path) -> SkippedDir {
     let target = match std::fs::metadata(abs) {
@@ -1367,7 +1381,7 @@ impl ContentReader for FilesystemReader {
                 tracing::warn!("walk ignore-file error: {err}");
                 self.record_walk_rows(classify_walk_error(err, &self.repo_path));
             }
-            if entry.file_type().is_some_and(|ft| ft.is_symlink())
+            if entry.file_type().is_some_and(is_unfollowed_symlink)
                 && let Ok(rel) = entry.path().strip_prefix(&self.repo_path)
             {
                 if let Ok(mut pruned) = self.skipped_dirs.lock() {

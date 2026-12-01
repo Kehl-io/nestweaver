@@ -51,36 +51,58 @@ function previews(page: Page) {
   ];
 }
 
-test("source previews refresh stable coordinates only after committed graph updates", async ({ page }) => {
+// Shared setup for the independent source-refresh scenarios: native SSE, a
+// controllable source revision, request/owner counters, and the initial
+// preview assertion.
+async function openSourceHarness(page: Page) {
   await observeEvents(page);
-  let revision = "source-before-index";
-  let requests = 0;
-  const owners: string[] = [];
+  const state = { revision: "source-before-index", requests: 0, owners: [] as string[] };
   await page.route("**/api/v1/source?*", async (route) => {
-    requests += 1;
-    owners.push(new URL(route.request().url()).searchParams.get("repo") ?? "");
+    state.requests += 1;
+    state.owners.push(new URL(route.request().url()).searchParams.get("repo") ?? "");
     const response = await route.fetch();
     const source = await response.json();
-    await route.fulfill({ response, json: { ...source, lines: [revision] } });
+    await route.fulfill({ response, json: { ...source, lines: [state.revision] } });
   });
   await selectSource(page);
-  for (const preview of previews(page)) await expect(preview).toContainText(revision);
-  const baseline = requests;
-  revision = "source-after-index";
+  for (const preview of previews(page)) await expect(preview).toContainText(state.revision);
+  return { state, baseline: state.requests };
+}
+
+test("heartbeat and rank-only events do not refetch source previews", async ({ page }) => {
+  const { state, baseline } = await openSourceHarness(page);
+  state.revision = "source-after-index";
   // Neither a heartbeat nor a rank-only change commits source changes.
   await emit(page, "watcher:status");
   await emit(page, "pagerank:recomputed");
+  // The real SSE coalescer has a 400ms quiet window.
+  await page.waitForTimeout(650);
+  expect(state.requests).toBe(baseline);
+  for (const preview of previews(page)) await expect(preview).toContainText("source-before-index");
+});
+
+test("layout-only Force Scale change does not refetch source previews", async ({ page }) => {
+  const { state, baseline } = await openSourceHarness(page);
+  state.revision = "source-after-index";
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("slider", { name: "Force Scale" }).fill("4.5");
   await renderedFrame(page);
   // The real SSE coalescer has a 400ms quiet window.
   await page.waitForTimeout(650);
-  expect(requests).toBe(baseline);
+  expect(state.requests).toBe(baseline);
   for (const preview of previews(page)) await expect(preview).toContainText("source-before-index");
+});
+
+test("committed graph update refreshes both source previews with owner identity", async ({ page }) => {
+  const { state, baseline } = await openSourceHarness(page);
+  // No late initial request may be in flight when the revision flips, or it
+  // would be served the new revision and pass without an event-driven refetch.
+  expect(state.requests).toBe(baseline);
+  state.revision = "source-after-index";
   await emit(page);
-  for (const preview of previews(page)) await expect(preview).toContainText(revision);
-  expect(requests).toBeGreaterThan(baseline);
-  expect(owners.every((owner) => owner.length > 0)).toBeTruthy();
+  for (const preview of previews(page)) await expect(preview).toContainText(state.revision);
+  expect(state.requests).toBeGreaterThan(baseline);
+  expect(state.owners.every((owner) => owner.length > 0)).toBeTruthy();
 });
 
 test("late source replies from an older committed epoch cannot replace newer previews", async ({ page }) => {

@@ -1033,6 +1033,11 @@ fn backing_file_identity(path: &Path) -> Option<(u64, u64)> {
 pub struct GraphStore {
     pub(crate) db: ReopenableDatabase,
     access_mode: GraphStoreAccessMode,
+    /// True only for the handle a daemon opens over a materialized read-only
+    /// snapshot. It is an explicit marker, not inferred from `access_mode`: a
+    /// plain read-only handle on an ordinary database is not a replica and
+    /// still persists its derived caches (nw-888).
+    snapshot_replica: bool,
     pub(crate) pagerank_cache: Mutex<Option<HashMap<String, f64>>>,
     /// Algorithm and scope fingerprint for the scores currently held in
     /// `pagerank_cache`. It is persisted with the scores so a loader cannot
@@ -2318,6 +2323,7 @@ impl GraphStore {
         let store = GraphStore {
             db: ReopenableDatabase::new(db),
             access_mode: GraphStoreAccessMode::ReadWrite,
+            snapshot_replica: false,
             pagerank_cache: Mutex::new(None),
             pagerank_artifact_fingerprint: Mutex::new(None),
             pagerank_declared_parameters: Mutex::new(None),
@@ -2416,6 +2422,7 @@ impl GraphStore {
         let store = GraphStore {
             db: ReopenableDatabase::new(db),
             access_mode: GraphStoreAccessMode::ReadWrite,
+            snapshot_replica: false,
             pagerank_cache: Mutex::new(None),
             pagerank_artifact_fingerprint: Mutex::new(None),
             pagerank_declared_parameters: Mutex::new(None),
@@ -2499,6 +2506,7 @@ impl GraphStore {
         let store = GraphStore {
             db: ReopenableDatabase::new(db),
             access_mode: GraphStoreAccessMode::ReadWrite,
+            snapshot_replica: false,
             pagerank_cache: Mutex::new(None),
             pagerank_artifact_fingerprint: Mutex::new(None),
             pagerank_declared_parameters: Mutex::new(None),
@@ -2718,6 +2726,7 @@ impl GraphStore {
         let store = GraphStore {
             db: ReopenableDatabase::new(db),
             access_mode: GraphStoreAccessMode::ReadOnly,
+            snapshot_replica: false,
             pagerank_cache: Mutex::new(None),
             pagerank_artifact_fingerprint: Mutex::new(None),
             pagerank_declared_parameters: Mutex::new(None),
@@ -2801,6 +2810,7 @@ impl GraphStore {
         let store = GraphStore {
             db: ReopenableDatabase::new(db),
             access_mode: GraphStoreAccessMode::ReadWrite,
+            snapshot_replica: false,
             pagerank_cache: Mutex::new(None),
             pagerank_artifact_fingerprint: Mutex::new(None),
             pagerank_declared_parameters: Mutex::new(None),
@@ -2845,6 +2855,21 @@ impl GraphStore {
     /// a read-only handle with a boolean argument.
     pub fn access_mode(&self) -> GraphStoreAccessMode {
         self.access_mode
+    }
+
+    /// Mark this handle as the store of a read-only snapshot replica. Called
+    /// once, right after the daemon opens the replica's store; every other
+    /// open path, `open_read_only` included, leaves it unset.
+    #[must_use]
+    pub fn into_snapshot_replica(mut self) -> Self {
+        self.snapshot_replica = true;
+        self
+    }
+
+    /// True when this handle serves a read-only snapshot replica, which must
+    /// not write derived cache files (clusters, summary, PageRank sidecars).
+    pub fn is_snapshot_replica(&self) -> bool {
+        self.snapshot_replica
     }
 
     pub fn is_read_write(&self) -> bool {

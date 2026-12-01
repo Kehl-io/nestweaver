@@ -45,6 +45,14 @@ class FootprintTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "storage exceeded 256 MiB"):
             self.check_bounds(fixture)
 
+    def test_low_capacity_refusal_names_root_available_and_required(self):
+        fixture = self.fixture([])
+        fixture.root = Path("selected-root")
+        with patch.object(publication.shutil, "disk_usage",
+                          return_value=SimpleNamespace(free=4242)):
+            with self.assertRaisesRegex(RuntimeError, "selected-root.*4242.*21474836480"):
+                fixture.check_bounds()
+
     def test_permission_and_io_errors_are_not_treated_as_disappearance(self):
         for error in (PermissionError(errno.EACCES, "not readable"),
                       OSError(errno.EIO, "metadata read failed")):
