@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FileText, Link2, SearchCode } from "lucide-react";
 import { api } from "../../api/client";
-import { isFileSelection, isNoteSelection, isSymbolKind } from "../../api/kinds";
+import { isFileSelection, isNoteSelection, isSymbolKind, isTagSelection } from "../../api/kinds";
 import { ambiguousCandidates, sourceErrorText } from "../../api/source";
 import type { NoteDetail, SourceResponse, SymbolCandidate, SymbolDetail } from "../../api/types";
 import { useStore } from "../../stores";
@@ -11,6 +11,7 @@ import { RepoPicker } from "../detail/RepoPicker";
 import { KindBadge } from "../shared/KindBadge";
 import { NodeNotFound } from "../shared/NodeNotFound";
 import { fetchSymbol, isNotFoundError } from "../../api/symbolQuery";
+import { useNodePreview } from "../../hooks/useNodePreview";
 import { useSymbolQueryGeneration } from "../../hooks/useSymbolQuery";
 
 interface SourceEvidencePanelProps {
@@ -55,6 +56,13 @@ export function SourceEvidencePanel({
   const detailFocus = useStore((s) => s.detailFocus);
   // Re-read the selection after a graph update drops the shared cache.
   const symbolGeneration = useSymbolQueryGeneration();
+  // A tag has no evidence of its own, but the pane still names it (nw-988):
+  // the name is the cheap catalog lookup the detail panel already shares.
+  const tagPreview = useNodePreview(
+    isTagSelection(selectedNodeId, selectedNodeKind) ? selectedNodeId : null,
+    selectedNodeKind,
+  );
+  const tagName = tagPreview.data?.type === "tag" ? tagPreview.data.tag.name : null;
   const [symbolDetail, setSymbolDetail] = useState<SymbolDetail | null>(null);
   const [noteDetail, setNoteDetail] = useState<NoteDetail | null>(null);
   const [fileSymbols, setFileSymbols] = useState<SymbolCandidate[]>([]);
@@ -261,6 +269,7 @@ export function SourceEvidencePanel({
     note?.title ??
     (hasFileEvidence ? fileLabel : null) ??
     graphEvidence?.label ??
+    tagName ??
     "No selection";
   const kind =
     symbol?.kind ??

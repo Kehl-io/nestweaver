@@ -53,7 +53,7 @@ function excerptFor(data: PreviewData, fallback: KnowledgeCardNode): string {
   }
 
   if (data.type === "tag") {
-    return `${data.notes.length} tagged note${data.notes.length === 1 ? "" : "s"}${data.incomplete ? " shown; more are beyond the context limit" : ""}.`;
+    return `Notes tagged ${data.tag.name}.`;
   }
 
   const preview = stripFrontmatterAndHeadings(data.detail.body);

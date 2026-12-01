@@ -1,26 +1,41 @@
 import { useNodePreview } from "../../hooks/useNodePreview";
+import { useTagNotes } from "../../hooks/useTagNotes";
 import { useStore } from "../../stores";
 
-/** A notes-vault tag: its name and the notes carrying it (nw-968). */
+/** A notes-vault tag: its name and the notes carrying it (nw-968, nw-988). */
 export function TagDetail({ uid, kind }: { uid: string; kind: string | null }) {
   const selectNode = useStore((s) => s.selectNode);
-  const { data, loading, error, notFound } = useNodePreview(uid, kind);
-  const tag = data?.type === "tag" ? data : null;
+  // The name comes from the tag catalog; the notes come from their own read.
+  // A failing list therefore keeps the heading (and the breadcrumb).
+  const preview = useNodePreview(uid, kind);
+  const list = useTagNotes(uid);
+  const tag = preview.data?.type === "tag" ? preview.data.tag : null;
+  const notFound = preview.notFound || list.notFound;
+  const total = list.total ?? list.notes.length;
+  const status =
+    list.notes.length < total
+      ? `Showing ${list.notes.length} of ${total} notes.`
+      : `${total} note${total === 1 ? "" : "s"}.`;
   return (
     <div className="space-y-2 p-4">
       <p className="text-[10px] font-medium uppercase tracking-wide text-[var(--color-text-muted)]">
         Tag
       </p>
       {tag ? (
+        <h2 className="break-words text-sm font-semibold text-[var(--color-text)]">{tag.name}</h2>
+      ) : (
+        <p className="text-xs text-[var(--color-text-muted)]">
+          {notFound ? "Tag not found." : preview.loading ? "Loading tag..." : preview.error}
+        </p>
+      )}
+      {notFound ? null : (
         <>
-          <h2 className="break-words text-sm font-semibold text-[var(--color-text)]">
-            {tag.tag.name}
-          </h2>
-          {tag.notes.length === 0 ? (
-            <p className="text-xs text-[var(--color-text-muted)]">No tagged notes.</p>
-          ) : (
+          {list.loading ? (
+            <p className="text-xs text-[var(--color-text-muted)]">Loading notes...</p>
+          ) : null}
+          {list.notes.length > 0 ? (
             <ul aria-label="Tagged notes">
-              {tag.notes.map((note) => (
+              {list.notes.map((note) => (
                 <li key={note.uid}>
                   <button
                     type="button"
@@ -32,17 +47,46 @@ export function TagDetail({ uid, kind }: { uid: string; kind: string | null }) {
                 </li>
               ))}
             </ul>
-          )}
-          {tag.incomplete ? (
-            <p className="text-xs text-[var(--color-text-muted)]" data-testid="tag-notes-incomplete">
-              Tagged notes beyond the context limit are not shown.
+          ) : !list.loading && !list.error ? (
+            <p className="text-xs text-[var(--color-text-muted)]">No tagged notes.</p>
+          ) : null}
+          {!list.loading && list.notes.length > 0 ? (
+            <p
+              className="text-xs text-[var(--color-text-muted)]"
+              data-testid="tag-notes-status"
+              aria-live="polite"
+            >
+              {status}
             </p>
           ) : null}
+          {list.error ? (
+            <div role="alert" className="space-y-1 text-xs text-red-500" data-testid="tag-notes-error">
+              <p>
+                {list.notes.length > 0
+                  ? "More notes could not be loaded."
+                  : "The notes for this tag could not be loaded."}
+              </p>
+              <p className="break-words text-[var(--color-text-muted)]">{list.error}</p>
+              <button
+                type="button"
+                onClick={list.retry}
+                className="text-[var(--color-graph-selection)] hover:underline"
+              >
+                Retry
+              </button>
+            </div>
+          ) : list.nextAfter !== null ? (
+            <button
+              type="button"
+              onClick={list.loadMore}
+              aria-busy={list.loadingMore}
+              aria-disabled={list.loadingMore}
+              className="text-xs text-[var(--color-graph-selection)] hover:underline aria-disabled:opacity-50"
+            >
+              {list.loadingMore ? "Loading..." : "Load more"}
+            </button>
+          ) : null}
         </>
-      ) : (
-        <p className="text-xs text-[var(--color-text-muted)]">
-          {loading ? "Loading tag..." : notFound ? "Tag not found." : error}
-        </p>
       )}
       <p className="break-all font-mono text-[10px] text-[var(--color-text-muted)]" title="Node UID">
         {uid}

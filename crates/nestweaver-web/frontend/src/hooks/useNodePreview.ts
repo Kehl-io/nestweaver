@@ -2,7 +2,7 @@ import { fetchAfterInitialGraphBaseline } from "../sse/initialReadBarrier";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, apiErrorFromBody } from "../api/errors";
 import { isFileSelection, isNoteSelection, isTagSelection } from "../api/kinds";
-import { api } from "../api/client";
+import { clearTagCatalog, lookupTag } from "./tagCatalog";
 import { fetchSymbol, isNotFoundError } from "../api/symbolQuery";
 import { useStore } from "../stores";
 import { useSymbolQueryGeneration } from "./useSymbolQuery";
@@ -17,14 +17,14 @@ import type {
 export type PreviewData =
   | { type: "symbol"; detail: SymbolDetail; sourceLines: string[]; sourceState?: "available" | "unsupported" | "unavailable" }
   | { type: "note"; detail: NoteDetail }
-  | { type: "tag"; tag: Tag; notes: { uid: string; title: string }[]; incomplete: boolean }
+  | { type: "tag"; tag: Tag }
   | { type: "file"; path: string; symbols: SymbolCandidate[]; sourceLines: string[] }
   | null;
 
 const cache = new Map<string, PreviewData>();
 const CACHE_MAX = 10;
 
-export function clearNodePreviews(): void { cache.clear(); }
+export function clearNodePreviews(): void { cache.clear(); clearTagCatalog(); }
 
 function cacheSet(key: string, value: PreviewData) {
   if (cache.size >= CACHE_MAX) {
@@ -126,33 +126,12 @@ export function useNodePreview(
           const result: PreviewData = { type: "note", detail };
           if (isCurrent()) { cacheSet(nodeId, result); setData(result); }
         } else if (isTag) {
-          // Tags are not symbols: resolve them from the tag catalog so a
-          // selection never asks /api/v1/symbol/<tag-uid> (nw-968).
-          const tags = await api.brainTags({ signal: controller.signal });
-          const tag = tags.find((candidate) => candidate.uid === nodeId);
-          if (!tag) throw new ApiError(404, "Tag not found");
-          // All scope: the tag catalog is unscoped, and project/repo workspace
-          // filters drop tag nodes, which would hide every membership edge.
-          const context = await api.brainContext([nodeId], null, "all", null, controller.signal);
-          // `connected` is a ranked neighbourhood (linked untagged notes, headings,
-          // sections), not tag membership. Membership comes from edges only:
-          // note -NOTE_TAGGED_WITH-> tag, or note -NOTE_HAS_SECTION-> sec
-          // -SECTION_TAGGED_WITH-> tag (inline tags).
-          const edges = context.edges ?? [];
-          const taggedSections = new Set(
-            edges.filter((e) => e.edge_type === "SECTION_TAGGED_WITH" && e.target === nodeId).map((e) => e.source),
-          );
-          const members = new Set(
-            edges
-              .filter((e) =>
-                (e.edge_type === "NOTE_TAGGED_WITH" && e.target === nodeId) ||
-                (e.edge_type === "NOTE_HAS_SECTION" && taggedSections.has(e.target)))
-              .map((e) => e.source),
-          );
-          const notes = [...context.seeds, ...context.connected]
-            .filter((node) => members.has(node.uid) && isNoteSelection(node.uid, node.kind))
-            .map((node) => ({ uid: node.uid, title: node.title }));
-          const result: PreviewData = { type: "tag", tag, notes, incomplete: context.graph_meta?.truncated === true };
+          // Tags are not symbols: resolve the name from the tag catalog so a
+          // selection never asks /api/v1/symbol/<tag-uid> (nw-968). The tag's
+          // notes are listed separately (`useTagNotes`), so a failing list
+          // cannot take the name with it (nw-988).
+          const tag = await lookupTag(nodeId);
+          const result: PreviewData = { type: "tag", tag };
           if (isCurrent()) { cacheSet(nodeId, result); setData(result); }
         } else if (isFile) {
           let symbols: SymbolCandidate[] = [];

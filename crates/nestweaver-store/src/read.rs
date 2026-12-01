@@ -2082,6 +2082,125 @@ impl GraphStore {
         Ok(NoteKeysetPage { notes, next_after })
     }
 
+    /// nw-988: one uid-ordered page of the notes carrying a tag, strictly
+    /// after `after`: notes tagged directly (`NOTE_TAGGED_WITH`) plus notes
+    /// with a tagged section (`SECTION_TAGGED_WITH`), each note once. An
+    /// unknown tag lists nothing (the caller owns the 404).
+    ///
+    /// Cost: a direct read by tag, never a context expansion. Each of the two
+    /// queries starts at the one `Tag` node (primary-key match), walks only
+    /// that tag's incoming edges and returns at most `limit` rows, so the work
+    /// depends on how many notes (and tagged sections) carry the tag, and not
+    /// on what those notes link to. The page's `next_after` follows the same
+    /// rule as [`Self::list_notes_after`]: it is the last uid reached, `None`
+    /// when fewer than `limit` notes were left.
+    pub fn list_notes_for_tag_after(
+        &self,
+        tag_uid: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<NoteKeysetPage, StoreError> {
+        Ok(self.tagged_notes_page(tag_uid, after, limit)?.0)
+    }
+
+    /// nw-988: how many distinct notes carry the tag, directly or through a
+    /// section. Reads only uids, from the same two edge walks as the page.
+    pub fn count_notes_for_tag(&self, tag_uid: &str) -> Result<usize, StoreError> {
+        let conn = self.conn()?;
+        let mut uids: HashSet<String> = HashSet::new();
+        for query in [
+            "MATCH (n:Note)-[:NOTE_TAGGED_WITH]->(t:Tag {uid: $tid}) RETURN n.uid",
+            "MATCH (s:Section)-[:SECTION_TAGGED_WITH]->(t:Tag {uid: $tid}) \
+             RETURN DISTINCT s.note_uid",
+        ] {
+            let mut stmt = conn
+                .prepare(query)
+                .map_err(|e| StoreError::Query(format!("prepare: {e}")))?;
+            let result = conn
+                .execute(&mut stmt, vec![("tid", Value::String(tag_uid.to_string()))])
+                .map_err(|e| StoreError::Query(format!("execute: {e}")))?;
+            for row in result {
+                uids.insert(extract_string(&row, 0)?);
+            }
+        }
+        Ok(uids.len())
+    }
+
+    /// The page behind [`Self::list_notes_for_tag_after`], plus how many rows
+    /// the two queries returned: at most `2 * limit`, and exactly the number of
+    /// carriers when the tag has fewer than `limit`. The count is what the
+    /// cost guard asserts on, instead of a wall-clock bound.
+    fn tagged_notes_page(
+        &self,
+        tag_uid: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(NoteKeysetPage, usize), StoreError> {
+        if limit == 0 {
+            return Ok((NoteKeysetPage::default(), 0));
+        }
+        let conn = self.conn()?;
+        let mut params = vec![("tid", Value::String(tag_uid.to_string()))];
+        let (note_filter, section_filter) = match after {
+            Some(after) => {
+                params.push(("after", Value::String(after.to_string())));
+                ("WHERE n.uid > $after", "WHERE s.note_uid > $after")
+            }
+            None => ("", ""),
+        };
+        // LIMIT is inlined (Ladybug/Kuzu does not bind it); a usize from code.
+        let direct = format!(
+            "MATCH (n:Note)-[:NOTE_TAGGED_WITH]->(t:Tag {{uid: $tid}}) {note_filter} \
+             RETURN {NOTE_COLUMNS} ORDER BY n.uid LIMIT {limit}"
+        );
+        // Distinct note uids first (a note with several tagged sections is
+        // one carrier), cut to the page, and only then read the note rows.
+        let inline = format!(
+            "MATCH (s:Section)-[:SECTION_TAGGED_WITH]->(t:Tag {{uid: $tid}}) {section_filter} \
+             WITH DISTINCT s.note_uid AS carrier ORDER BY carrier LIMIT {limit} \
+             MATCH (n:Note {{uid: carrier}}) RETURN {NOTE_COLUMNS} ORDER BY n.uid"
+        );
+        let mut scanned = 0usize;
+        let mut reached: std::collections::BTreeMap<String, Result<Note, StoreError>> =
+            std::collections::BTreeMap::new();
+        for query in [direct, inline] {
+            let mut stmt = conn
+                .prepare(&query)
+                .map_err(|e| StoreError::Query(format!("prepare: {e}")))?;
+            let result = conn
+                .execute(&mut stmt, params.clone())
+                .map_err(|e| StoreError::Query(format!("execute: {e}")))?;
+            for row in result {
+                scanned += 1;
+                // The raw uid, as in `list_notes_after`: the cursor must point
+                // past a row even when that row is too corrupt to return.
+                if let Some(Value::String(uid)) = row.first() {
+                    reached
+                        .entry(uid.clone())
+                        .or_insert_with(|| row_to_note(&row));
+                }
+            }
+        }
+        // Both queries are cut at `limit`, so the first `limit` uids of their
+        // union are exactly the page.
+        let more = reached.len() >= limit;
+        let mut next_after = None;
+        let mut rows = Vec::with_capacity(limit.min(reached.len()));
+        for (uid, note) in reached.into_iter().take(limit) {
+            next_after = Some(uid);
+            rows.push(note);
+        }
+        let (notes, _integrity) =
+            collect_tolerating_corrupt(rows.into_iter(), "list_notes_for_tag")?;
+        Ok((
+            NoteKeysetPage {
+                notes,
+                next_after: if more { next_after } else { None },
+            },
+            scanned,
+        ))
+    }
+
     /// nw-648: note count per vault uid, in one aggregate query. The web
     /// explorer used to count the rows of one 1000-note page per vault, so a
     /// second vault (or anything past the page) was simply absent. A vault
@@ -5770,6 +5889,186 @@ mod corruption_canary_tests {
             extract_opt_string(&row, 0),
             Err(StoreError::CorruptValue { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod tag_listing_tests {
+    //! nw-988: listing a tag's notes is a direct query by tag.
+    use super::*;
+    use nestweaver_schema::{Note, NoteKind, Section, Tag, Vault};
+
+    const VAULT: &str = "vlt:tags";
+    const TAG: &str = "tag:vlt:tags:alpha";
+
+    fn note(i: usize) -> Note {
+        Note {
+            uid: format!("note:{VAULT}:{i:05}"),
+            vault_uid: VAULT.to_string(),
+            file_path: format!("n{i:05}.md"),
+            title: format!("Note {i:05}"),
+            note_kind: NoteKind::General,
+            word_count: 10,
+            content_hash: format!("h{i:05}"),
+            frontmatter: None,
+            frontmatter_raw: None,
+            created_at: None,
+            modified_at: None,
+            pagerank_score: None,
+            embedding: None,
+        }
+    }
+
+    fn section(i: usize) -> Section {
+        Section {
+            uid: format!("sec:{VAULT}:{i:05}"),
+            note_uid: format!("note:{VAULT}:{i:05}"),
+            heading_uid: None,
+            start_line: 1,
+            end_line: 2,
+            text_hash: format!("t{i:05}"),
+            text_content: "body".to_string(),
+            word_count: 1,
+            pagerank_score: None,
+        }
+    }
+
+    fn note_uid(i: usize) -> String {
+        format!("note:{VAULT}:{i:05}")
+    }
+
+    /// Notes `0..total`, a section on each, and the tag `alpha` on the notes
+    /// in `direct` (note-level) and on the sections of the notes in `inline`.
+    fn store_with_tag(
+        total: usize,
+        direct: std::ops::Range<usize>,
+        inline: std::ops::Range<usize>,
+    ) -> GraphStore {
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_vault(&Vault {
+                uid: VAULT.to_string(),
+                name: "tags".to_string(),
+                root_path: "/tmp/tags".to_string(),
+                instance_id: "local".to_string(),
+            })
+            .unwrap();
+        let notes: Vec<Note> = (0..total).map(note).collect();
+        store.batch_insert_notes(&notes).unwrap();
+        let sections: Vec<Section> = (0..total).map(section).collect();
+        store.batch_insert_sections(&sections).unwrap();
+        let uids: Vec<(String, String)> = (0..total)
+            .map(|i| (note_uid(i), format!("sec:{VAULT}:{i:05}")))
+            .collect();
+        let edges: Vec<(&str, &str)> = uids.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
+        store.batch_insert_note_section_edges(&edges).unwrap();
+        store
+            .insert_tag(&Tag {
+                uid: TAG.to_string(),
+                vault_uid: VAULT.to_string(),
+                name: "alpha".to_string(),
+            })
+            .unwrap();
+        let direct_edges: Vec<(&str, &str)> = direct.map(|i| (uids[i].0.as_str(), TAG)).collect();
+        store.batch_insert_note_tag_edges(&direct_edges).unwrap();
+        let inline_edges: Vec<(&str, &str)> = inline.map(|i| (uids[i].1.as_str(), TAG)).collect();
+        store.batch_insert_section_tag_edges(&inline_edges).unwrap();
+        store
+    }
+
+    fn page_through(store: &GraphStore, limit: usize) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..50 {
+            let page = store
+                .list_notes_for_tag_after(TAG, after.as_deref(), limit)
+                .unwrap();
+            seen.extend(page.notes.iter().map(|n| n.uid.clone()));
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => return seen,
+            }
+        }
+        panic!("paging did not reach the end");
+    }
+
+    #[test]
+    fn a_tag_on_1200_notes_is_listed_completely_across_pages_without_duplicates() {
+        // 0..700 tagged directly, 500..1200 tagged only through a section
+        // (500..700 carry both: they must appear once). 100 untagged notes.
+        let store = store_with_tag(1300, 0..700, 500..1200);
+        let seen = page_through(&store, 500);
+        let expected: Vec<String> = (0..1200).map(note_uid).collect();
+        assert_eq!(seen.len(), 1200, "every tagged note, once");
+        assert_eq!(seen, expected, "uid order, no duplicate, no untagged note");
+        assert_eq!(store.count_notes_for_tag(TAG).unwrap(), 1200);
+    }
+
+    #[test]
+    fn a_note_tagged_only_at_section_level_appears_once_and_an_unknown_tag_lists_nothing() {
+        let store = store_with_tag(10, 0..0, 3..4);
+        let page = store.list_notes_for_tag_after(TAG, None, 100).unwrap();
+        assert_eq!(
+            page.notes
+                .iter()
+                .map(|n| n.uid.as_str())
+                .collect::<Vec<_>>(),
+            vec![note_uid(3)]
+        );
+        assert!(page.next_after.is_none());
+        assert!(
+            store
+                .list_notes_for_tag_after("tag:vlt:tags:nope", None, 100)
+                .unwrap()
+                .notes
+                .is_empty()
+        );
+        assert_eq!(store.count_notes_for_tag("tag:vlt:tags:nope").unwrap(), 0);
+    }
+
+    /// Performance guard (nw-988). The listing must cost what the tag carries,
+    /// not what the tagged notes link to: 5 tagged notes, each linked to 200
+    /// untagged ones. The rows the two queries produce are counted, which is
+    /// deterministic, unlike a wall-clock bound.
+    #[test]
+    fn listing_touches_only_the_notes_carrying_the_tag_never_their_links() {
+        let tagged = 5usize;
+        let linked_each = 200usize;
+        let total = tagged + tagged * linked_each + 20;
+        let store = store_with_tag(total, 0..tagged, 0..0);
+        // Wikilink from every section of a tagged note to many OTHER notes.
+        let mut links: Vec<(String, String)> = Vec::new();
+        for t in 0..tagged {
+            for k in 0..linked_each {
+                links.push((
+                    format!("sec:{VAULT}:{t:05}"),
+                    note_uid(tagged + t * linked_each + k),
+                ));
+            }
+        }
+        let link_edges: Vec<(&str, &str, f32, &str, &str)> = links
+            .iter()
+            .map(|(s, n)| (s.as_str(), n.as_str(), 1.0f32, "x", "x"))
+            .collect();
+        store
+            .batch_insert_wikilink_to_note_edges(&link_edges)
+            .unwrap();
+
+        let (page, rows_scanned) = store.tagged_notes_page(TAG, None, 500).unwrap();
+        assert_eq!(page.notes.len(), tagged);
+        assert_eq!(
+            rows_scanned,
+            tagged,
+            "the queries may read only the {tagged} tagged notes, not the {} they link to",
+            tagged * linked_each
+        );
+        assert_eq!(store.count_notes_for_tag(TAG).unwrap(), tagged);
+        assert!(
+            page.notes
+                .iter()
+                .all(|n| n.uid.as_str() < note_uid(tagged).as_str()),
+            "a linked untagged note is never listed"
+        );
     }
 }
 
