@@ -15318,24 +15318,57 @@ fn process_argv(_pid: i32) -> Option<Vec<String>> {
 #[cfg(target_os = "macos")]
 fn launchd_drain_state(db_path: &std::path::Path) -> nestweaver_daemon::launchd::DrainState {
     use nestweaver_daemon::launchd::DrainState;
-    let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return DrainState::Unreachable;
-    };
-    let answer = rt.block_on(tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        async {
-            match nestweaver_client::DaemonClient::connect_existing(db_path).await {
-                Ok(mut client) => client.brain_runtime_status().await,
-                Err(error) => Err(error),
-            }
-        },
-    ));
+    let answer = block_on_bounded(std::time::Duration::from_secs(2), async {
+        match nestweaver_client::DaemonClient::connect_existing(db_path).await {
+            Ok(mut client) => client.brain_runtime_status().await,
+            Err(error) => Err(error),
+        }
+    });
     match answer {
-        Ok(Ok(status)) => DrainState::Reachable {
+        Some(Ok(status)) => DrainState::Reachable {
             write_holder: status.write_holder,
             holder_seconds: status.write_holder_seconds,
         },
         _ => DrainState::Unreachable,
+    }
+}
+
+/// Run `future` to completion on a private runtime, giving up after `bound`.
+/// `None` means the runtime could not be built or the bound passed.
+///
+/// The timer is created inside the runtime. `tokio::time::timeout` registers
+/// with the runtime's time driver when it is constructed, so building it as an
+/// argument to `block_on`, before the runtime is entered, panics with "there
+/// is no reactor running". That mistake shipped to CI once in the macOS-only
+/// caller above, which no Linux build compiles; this helper is compiled and
+/// tested on every platform so the pattern cannot regress unseen.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn block_on_bounded<F: std::future::Future>(
+    bound: std::time::Duration,
+    future: F,
+) -> Option<F::Output> {
+    let rt = tokio::runtime::Runtime::new().ok()?;
+    rt.block_on(async { tokio::time::timeout(bound, future).await.ok() })
+}
+
+#[cfg(test)]
+mod block_on_bounded_tests {
+    use super::block_on_bounded;
+    use std::time::Duration;
+
+    #[test]
+    fn a_ready_future_is_returned_from_a_plain_thread() {
+        // Called with no runtime entered, as `fn run` calls it.
+        assert_eq!(
+            block_on_bounded(Duration::from_secs(5), async { 7 }),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn a_future_that_outlives_the_bound_gives_none() {
+        let never = std::future::pending::<()>();
+        assert_eq!(block_on_bounded(Duration::from_millis(20), never), None);
     }
 }
 
