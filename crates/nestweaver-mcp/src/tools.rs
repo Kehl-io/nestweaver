@@ -550,6 +550,181 @@ fn repo_scope(tool: &str) -> RepoScope {
     }
 }
 
+/// What a tool may return to a caller who may read no vault (F2).
+///
+/// `[authz]` rules grant repositories only. A repository-restricted caller
+/// ([`nestweaver_engine::authz::VaultVisibility::None`]) therefore reads no
+/// vault note, tag, link or statistic from any tool. This is the vault twin of
+/// [`RepoScope`], with the same inverted default: a tool nobody classified
+/// refuses.
+#[derive(Debug, Clone, Copy)]
+enum VaultScope {
+    /// The response is provably free of vault-derived data. The reason is a
+    /// written claim somebody can falsify.
+    NoVaultData(&'static str),
+    /// The arm itself leaves the vault leg out for a restricted caller
+    /// (`brain_search`: no note query, no alias expansion, no note totals).
+    OmittedInArm,
+    /// Refuse before reading anything.
+    FailClosed(&'static str),
+}
+
+/// The reason attached to a tool nobody has classified for vaults.
+const UNDECLARED_TOOL_VAULT_SCOPE: &str = "this tool has no recorded vault-visibility \
+     disposition; a tool must declare one in `vault_scope` before it may answer a \
+     repository-scoped caller";
+
+const VAULT_NOTES_REASON: &str = "vault notes, tags, links and document statistics are \
+     computed over vault content, and [authz] rules grant repositories, not vaults";
+
+const REPO_REFUSED_REASON: &str = "refused for a repository-scoped caller for repository \
+     reasons (see `repo_scope`); a vault is no more visible through it";
+
+/// The vault disposition of every tool in the dispatch table. One match, like
+/// [`repo_scope`], so the count is checkable in one place; the fallback fails
+/// closed.
+fn vault_scope(tool: &str) -> VaultScope {
+    match tool {
+        // The one mixed tool a restricted caller can still use.
+        "brain_search" => VaultScope::OmittedInArm,
+
+        // Code-only: each returns data derived from repositories alone.
+        "brain_impact" | "flow_trace" => VaultScope::NoVaultData(
+            "the restricted walk is limited to symbols of visible repositories and follows \
+             callee edges only; it never reads a note, section or tag",
+        ),
+        "brain_diff" | "affected_tests" | "detect_changes" => VaultScope::NoVaultData(
+            "a git diff or a changed-file list resolved against visible repositories; a vault \
+             name resolves as not found, exactly like a name that does not exist",
+        ),
+        "stale_check" => VaultScope::NoVaultData(
+            "the inventory is filtered to visible repositories and vault derivation debt is \
+             already withheld from a restricted caller",
+        ),
+        "clusters" => VaultScope::NoVaultData(
+            "a restricted caller must name visible repositories; the communities are computed \
+             over their code symbols only",
+        ),
+
+        // The ten tools that answer from vault content.
+        "note_get"
+        | "backlinks"
+        | "brain_broken_links"
+        | "brain_orphan_documents"
+        | "brain_topic_clusters"
+        | "brain_tag_graph"
+        | "brain_doc_stats"
+        | "brain_memory_lint"
+        | "brain_memory_consolidate"
+        | "brain_memory_related" => VaultScope::FailClosed(VAULT_NOTES_REASON),
+
+        // Already refused to a restricted caller by `repo_scope`; the vault
+        // disposition is recorded so the two tables cannot drift.
+        "brain_status"
+        | "brain_context"
+        | "code_context"
+        | "project_context"
+        | "dead_code"
+        | "hub_nodes"
+        | "bridge_nodes"
+        | "regex_search"
+        | "blast_radius"
+        | "read_symbols"
+        | "get_summary"
+        | "count_patterns"
+        | "brain_guide"
+        | "cross_repo_contracts"
+        | "contract_drift"
+        | "investigate"
+        | "investigate_expand"
+        | "investigate_hydrate"
+        | "brain_add_source"
+        | "brain_remove_source"
+        | "prune_stale"
+        | "compact_embeddings"
+        | "set_extension"
+        | "unset_extension"
+        | "query_extensions" => VaultScope::FailClosed(REPO_REFUSED_REASON),
+
+        _ => VaultScope::FailClosed(UNDECLARED_TOOL_VAULT_SCOPE),
+    }
+}
+
+/// Authorization refusal for a tool that would return vault content.
+///
+/// The text is constant and names no vault, note or tag, so a hidden vault, a
+/// note that does not exist and a server with no vault at all refuse
+/// identically.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{tool} is not available to a repository-scoped caller: vault notes are not covered by this caller's authorization; vault content is available to the administrator only. Refusing before reading any vault."
+)]
+pub struct VaultScopeRefused {
+    tool: String,
+}
+
+/// The single admission decision for a caller's visibility: the repository
+/// disposition first (unchanged), then the vault disposition. Called before
+/// canonicalisation, validation, the response cache and in-flight sharing, and
+/// again inside dispatch as defence in depth. The daemon calls it before
+/// vault-derivation admission, so a refusal never depends on hidden vaults.
+pub fn admit_visibility(
+    name: &str,
+    visible: Option<&nestweaver_engine::authz::VisibleRepos>,
+) -> Result<(), anyhow::Error> {
+    use nestweaver_engine::authz::VaultVisibility;
+    if matches!(
+        visible,
+        Some(nestweaver_engine::authz::VisibleRepos::Only(_))
+    ) && let RepoScope::FailClosed(reason) = repo_scope(name)
+    {
+        return Err(RepositoryScopeRefused {
+            tool: name.to_string(),
+            reason,
+        }
+        .into());
+    }
+    match VaultVisibility::for_caller(visible) {
+        VaultVisibility::All => Ok(()),
+        VaultVisibility::None => match vault_scope(name) {
+            VaultScope::FailClosed(reason) => {
+                tracing::debug!(tool = name, reason, "vault content refused");
+                Err(VaultScopeRefused {
+                    tool: name.to_string(),
+                }
+                .into())
+            }
+            VaultScope::NoVaultData(_) | VaultScope::OmittedInArm => Ok(()),
+        },
+    }
+}
+
+/// Whether a tool is refused to a caller who may read no vault. The daemon's
+/// per-RPC table resolves `Tool(name)` through this.
+pub fn tool_refuses_vault_blind_caller(name: &str) -> bool {
+    matches!(vault_scope(name), VaultScope::FailClosed(_))
+}
+
+/// Whether vault-derivation admission applies to this call. A restricted
+/// caller's `NoVaultData` tool reads no vault-derived edge, so a vault that is
+/// not current must not make it refuse.
+pub fn vault_derivation_applies(
+    name: &str,
+    visible: Option<&nestweaver_engine::authz::VisibleRepos>,
+) -> bool {
+    use nestweaver_engine::authz::VaultVisibility;
+    match VaultVisibility::for_caller(visible) {
+        VaultVisibility::All => true,
+        VaultVisibility::None => match vault_scope(name) {
+            VaultScope::NoVaultData(reason) => {
+                tracing::debug!(tool = name, reason, "vault derivation admission skipped");
+                false
+            }
+            VaultScope::OmittedInArm | VaultScope::FailClosed(_) => true,
+        },
+    }
+}
+
 /// Walks a tool response and removes every row whose owning repo is not
 /// visible to the caller.
 ///
@@ -4562,17 +4737,7 @@ pub fn admit_tool_arguments(
     // Refuse before embedding/graph preflights, response caches, and shared
     // flights. Otherwise a scoped caller could receive global preflight details,
     // or a follower could lose the typed authorization error when coalescing.
-    if matches!(
-        visible,
-        Some(nestweaver_engine::authz::VisibleRepos::Only(_))
-    ) && let RepoScope::FailClosed(reason) = repo_scope(name)
-    {
-        return Err(RepositoryScopeRefused {
-            tool: name.to_string(),
-            reason,
-        }
-        .into());
-    }
+    admit_visibility(name, visible)?;
 
     let args = canonicalize_tool_arguments(name, args);
     validate_tool_arguments(name, &args)?;
@@ -4763,8 +4928,10 @@ pub fn dispatch_cancellable(
         if name != "brain_status"
             && let Some(db_path) = store.db_path()
         {
-            nestweaver_engine::index_publication::stamp_watcher_batch_disclosure(
-                db_path, &mut value,
+            nestweaver_engine::index_publication::stamp_watcher_batch_disclosure_for(
+                db_path,
+                &mut value,
+                nestweaver_engine::authz::VaultVisibility::for_caller(visible),
             );
         }
         // nw-670 review M2: a ranked answer while note->code links are owed
@@ -4897,10 +5064,18 @@ pub fn index_compatibility_json(
             }
         }
     }
-    Ok(
-        json!({ "scope": "visible_repositories", "resolver_incompatible_repos": incompatible,
-        "incomplete_repos": incomplete, "vault_refresh_required": vault_refresh_required }),
-    )
+    let mut compatibility = json!({ "scope": "visible_repositories",
+        "resolver_incompatible_repos": incompatible,
+        "incomplete_repos": incomplete, "vault_refresh_required": vault_refresh_required });
+    // F2: `scope` describes which repositories the lists cover. Say separately
+    // that vault content was out of scope, whether or not any vault exists.
+    if nestweaver_engine::authz::VaultVisibility::for_caller(visible)
+        == nestweaver_engine::authz::VaultVisibility::None
+        && let Some(object) = compatibility.as_object_mut()
+    {
+        object.insert("vault_scope".to_string(), json!("withheld"));
+    }
+    Ok(compatibility)
 }
 
 /// Bounded wait for `NESTWEAVER_INDEX_PUBLICATION_WAIT_MS` (default 3000,
@@ -5132,6 +5307,9 @@ fn dispatch_uncached(
              include_bodies."
         ));
     }
+    // Defence in depth for a caller that did not come through
+    // `admit_tool_arguments`.
+    admit_visibility(name, visible)?;
     match repo_scope(name) {
         // The arm takes `visible` itself; nothing to do here.
         RepoScope::EnforcedInArm => {
@@ -5365,6 +5543,11 @@ fn visibility_cache_salt(visible: Option<&nestweaver_engine::authz::VisibleRepos
             "visible_only".hash(&mut hasher);
             for uid in uids {
                 uid.hash(&mut hasher);
+            }
+            // F2: the vault half of the scope. F2b hashes the granted vaults.
+            match nestweaver_engine::authz::VaultVisibility::for_caller(visible) {
+                nestweaver_engine::authz::VaultVisibility::None => "vaults:none".hash(&mut hasher),
+                nestweaver_engine::authz::VaultVisibility::All => {}
             }
             hasher.finish()
         }
@@ -9320,7 +9503,14 @@ fn tool_brain_search(
 
     // Expand the query with taxonomy aliases for better recall.
     let db_path = current_db_path(store).unwrap_or_default();
-    let aliases = load_alias_sidecar(&db_path);
+    // F2: a caller who may read no vault gets no vault-derived query
+    // expansion: the alias sidecar is built from a vault's taxonomy and the
+    // expanded query is echoed back.
+    let vault_visibility = nestweaver_engine::authz::VaultVisibility::for_caller(visible);
+    let aliases = match vault_visibility {
+        nestweaver_engine::authz::VaultVisibility::All => load_alias_sidecar(&db_path),
+        nestweaver_engine::authz::VaultVisibility::None => Default::default(),
+    };
     let query = expand_query_with_aliases(raw_query, &aliases);
 
     // Feature F7 (PRF half): opt in to pseudo-relevance-feedback query
@@ -9330,7 +9520,20 @@ fn tool_brain_search(
     // ── Vault note results ──────────────────────────────────────────────
 
     let mut expansion_terms: Vec<String> = Vec::new();
-    let (grouped_notes, engine) = if let Some(idx) = tantivy {
+    let (grouped_notes, engine) = if vault_visibility
+        == nestweaver_engine::authz::VaultVisibility::None
+    {
+        // F2: no note query, no substring scan, no PRF. There is nothing to
+        // filter, so there is no hole to leave. The engine name does not
+        // depend on whether a BM25 index exists.
+        (
+            GroupedNoteResults {
+                rows: Vec::new(),
+                total: SearchTotal::exact(0),
+            },
+            "symbols",
+        )
+    } else if let Some(idx) = tantivy {
         // Tantivy BM25 path (preferred).
         let (hits, total) = if prf {
             let page = idx
@@ -10612,9 +10815,11 @@ mod brain_search_total_contract_tests {
         )
         .unwrap();
 
-        assert_eq!(result["total_matches"], json!(4));
+        // F2: a repository-restricted caller reads no vault, so the two
+        // fixture notes no longer count: the total is the two visible symbols.
+        assert_eq!(result["total_matches"], json!(2));
         assert_eq!(result["total_matches_relation"], "eq");
-        assert_eq!(result["returned_matches"], json!(4));
+        assert_eq!(result["returned_matches"], json!(2));
         assert!(
             result["results"]
                 .as_array()
@@ -37464,6 +37669,1109 @@ mod repo_visibility_coverage_tests {
             json!(3),
             "{payload}"
         );
+    }
+}
+
+// ── F2: vault content is covered by `[authz]` ───────────────────────────────
+
+/// A repository-restricted caller reads no vault content from any tool.
+///
+/// The rules in `[authz]` grant repositories, so before this change a caller
+/// whose rule matched ZERO repositories still read every vault's note bodies,
+/// tags, links and statistics: the vault tools were declared
+/// `NotRepoScoped`. These tests are driven from the tool catalogue, so a tool
+/// added later that answers a restricted caller with vault data fails here
+/// until somebody classifies it.
+#[cfg(test)]
+mod vault_visibility_coverage_tests {
+    use super::*;
+    use nestweaver_engine::authz::{VaultVisibility, VisibleRepos};
+    use nestweaver_schema::{
+        Heading, Note, NoteKind, Repo, Section, Symbol, SymbolKind, Tag, Vault, Visibility,
+    };
+
+    /// Tokens that appear ONLY in vault data. A marker the caller's own
+    /// argument contains is not a leak (an echoed input), so `leaked` skips it.
+    const VAULT_MARKERS: &[&str] = &[
+        "zephyr-ledger-secret",
+        "Orion",
+        "orion",
+        "classified",
+        "secvault",
+        "vlt:t:sec",
+        "/v/secvault",
+        "ZephyrAlias",
+        "note:",
+    ];
+
+    /// Tools that answer a restricted caller from vault data today and must
+    /// refuse after the fix.
+    const VAULT_FAIL_CLOSED_TOOLS: &[&str] = &[
+        "note_get",
+        "backlinks",
+        "brain_broken_links",
+        "brain_orphan_documents",
+        "brain_topic_clusters",
+        "brain_tag_graph",
+        "brain_doc_stats",
+        "brain_memory_lint",
+        "brain_memory_consolidate",
+        "brain_memory_related",
+    ];
+
+    fn only_alpha() -> VisibleRepos {
+        VisibleRepos::Only(["repo:alpha".to_string()].into_iter().collect())
+    }
+
+    fn restricted_callers() -> Vec<VisibleRepos> {
+        vec![VisibleRepos::Only(Default::default()), only_alpha()]
+    }
+
+    fn note(uid: &str, vault_uid: &str, path: &str, title: &str) -> Note {
+        Note {
+            uid: uid.to_string(),
+            vault_uid: vault_uid.to_string(),
+            file_path: path.to_string(),
+            title: title.to_string(),
+            note_kind: NoteKind::General,
+            word_count: 10,
+            content_hash: format!("hash-{uid}"),
+            frontmatter: None,
+            frontmatter_raw: None,
+            created_at: None,
+            modified_at: None,
+            pagerank_score: None,
+            embedding: None,
+        }
+    }
+
+    fn section(uid: &str, note_uid: &str, text: &str) -> Section {
+        Section {
+            uid: uid.to_string(),
+            note_uid: note_uid.to_string(),
+            heading_uid: None,
+            start_line: 1,
+            end_line: 2,
+            text_hash: format!("th-{uid}"),
+            text_content: text.to_string(),
+            word_count: 3,
+            pagerank_score: None,
+        }
+    }
+
+    /// One visible repository, one secret vault and one public vault. Pass
+    /// `with_secvault = false` for the same store minus the secret vault.
+    fn vault_fixture(store: &GraphStore, with_secvault: bool) {
+        alpha_fixture(store);
+        pubvault_fixture(store);
+        if with_secvault {
+            secvault_fixture(store);
+        }
+    }
+
+    fn alpha_fixture(store: &GraphStore) {
+        let symbol = |uid: &str, name: &str| Symbol {
+            uid: uid.to_string(),
+            name: name.to_string(),
+            kind: SymbolKind::Function,
+            repo_uid: "repo:alpha".to_string(),
+            file_path: "src/alpha.py".to_string(),
+            start_line: 1,
+            end_line: 1,
+            signature: format!("def {name}():"),
+            summary: None,
+            content_hash: format!("h_{uid}"),
+            embedding: None,
+            pagerank_score: Some(0.5),
+            is_entry_point: false,
+            entry_point_kind: None,
+            visibility: Visibility::Inferred,
+            type_info: None,
+            framework_hint: None,
+            canonical_id: None,
+        };
+        store
+            .insert_repo(&Repo {
+                uid: "repo:alpha".to_string(),
+                url: "https://example.test/alpha".to_string(),
+                indexed_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                staleness_commits_behind: 0,
+                instance_id: "inst".to_string(),
+                name: Some("alpha".to_string()),
+                root_path: None,
+            })
+            .unwrap();
+        store
+            .insert_symbol(&symbol("sym:alpha:public", "alphaPublicHelper"))
+            .unwrap();
+        store
+            .insert_symbol(&symbol("sym:alpha:ledger", "ledgerHelper"))
+            .unwrap();
+    }
+
+    fn vault(uid: &str, name: &str, root: &str) -> Vault {
+        Vault {
+            uid: uid.to_string(),
+            name: name.to_string(),
+            root_path: root.to_string(),
+            instance_id: "inst".to_string(),
+        }
+    }
+
+    fn pubvault_fixture(store: &GraphStore) {
+        store
+            .insert_vault(&vault("vlt:t:pub", "pubvault", "/v/pubvault"))
+            .unwrap();
+        store
+            .insert_note(&note(
+                "note:t:index",
+                "vlt:t:pub",
+                "index.md",
+                "Public Index",
+            ))
+            .unwrap();
+        store
+            .insert_vault_note_edge("vlt:t:pub", "note:t:index")
+            .unwrap();
+        store
+            .insert_section(&section(
+                "sec:t:index",
+                "note:t:index",
+                "public handbook text",
+            ))
+            .unwrap();
+        store
+            .batch_insert_note_section_edges(&[("note:t:index", "sec:t:index")])
+            .unwrap();
+    }
+
+    fn secvault_fixture(store: &GraphStore) {
+        store
+            .insert_vault(&vault("vlt:t:sec", "secvault", "/v/secvault"))
+            .unwrap();
+        for (uid, path, title, text) in [
+            (
+                "note:t:dossier",
+                "dossier.md",
+                "Orion Dossier",
+                "zephyr-ledger-secret see Orion Keys",
+            ),
+            ("note:t:keys", "keys.md", "Orion Keys", "key material"),
+            (
+                "note:t:memory",
+                "memory/entry.md",
+                "Orion Memory",
+                "remembered fact",
+            ),
+        ] {
+            store
+                .insert_note(&note(uid, "vlt:t:sec", path, title))
+                .unwrap();
+            store.insert_vault_note_edge("vlt:t:sec", uid).unwrap();
+            let section_uid = format!("sec:t:{}", &uid["note:t:".len()..]);
+            store
+                .insert_section(&section(&section_uid, uid, text))
+                .unwrap();
+            store
+                .batch_insert_note_section_edges(&[(uid, section_uid.as_str())])
+                .unwrap();
+        }
+        store
+            .insert_heading(&Heading {
+                uid: "head:t:dossier".to_string(),
+                note_uid: "note:t:dossier".to_string(),
+                level: 1,
+                text: "Orion Dossier".to_string(),
+                slug: "orion-dossier".to_string(),
+                start_line: 1,
+                end_line: 2,
+                content_hash: "h".to_string(),
+                embedding: None,
+            })
+            .unwrap();
+        store
+            .batch_insert_note_heading_edges(&[("note:t:dossier", "head:t:dossier")])
+            .unwrap();
+        for (uid, name) in [("tag:t:orion", "orion"), ("tag:t:classified", "classified")] {
+            store
+                .insert_tag(&Tag {
+                    uid: uid.to_string(),
+                    vault_uid: "vlt:t:sec".to_string(),
+                    name: name.to_string(),
+                })
+                .unwrap();
+            store
+                .batch_insert_note_tag_edges(&[("note:t:dossier", uid)])
+                .unwrap();
+        }
+        // Dossier -> Keys, Dossier -> a missing note, and a public note that
+        // links into the secret vault.
+        store
+            .batch_insert_wikilink_to_note_edges(&[
+                ("sec:t:dossier", "note:t:keys", 1.0, "link", "link"),
+                ("sec:t:index", "note:t:dossier", 1.0, "link", "link"),
+            ])
+            .unwrap();
+        store
+            .insert_unresolved_wikilink(
+                "unres:t:1",
+                "note:t:dossier",
+                "dossier.md",
+                "Orion Dossier",
+                "Missing Orion Note",
+            )
+            .unwrap();
+    }
+
+    fn vault_store(with_secvault: bool) -> GraphStore {
+        let store = GraphStore::in_memory().expect("in_memory store");
+        vault_fixture(&store, with_secvault);
+        store
+    }
+
+    /// Restores `CURRENT_DB_PATH` when the fixture goes out of scope.
+    struct VaultDbPathGuard(Option<std::path::PathBuf>);
+
+    impl Drop for VaultDbPathGuard {
+        fn drop(&mut self) {
+            CURRENT_DB_PATH.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+
+    /// The fixture on disk, with the taxonomy alias sidecar a vault index
+    /// writes, so the alias-expansion channel is reachable.
+    fn vault_store_on_disk(
+        with_secvault: bool,
+    ) -> (tempfile::TempDir, VaultDbPathGuard, GraphStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("f2.lbug");
+        let store = GraphStore::open(&db_path).expect("on-disk store");
+        vault_fixture(&store, with_secvault);
+        if with_secvault {
+            std::fs::write(
+                nestweaver_engine::sidecar_path(&db_path, ".aliases.json"),
+                r#"{"ZephyrAlias":["orion"]}"#,
+            )
+            .unwrap();
+        }
+        let guard = VaultDbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
+        set_current_db_path(db_path);
+        (dir, guard, store)
+    }
+
+    /// Every tool with generic arguments, plus a second set per tool that
+    /// names vault targets. Arguments never contain a marker the tool could
+    /// not echo, except where the row is a vault target on purpose.
+    fn vault_call_table() -> Vec<(&'static str, Value)> {
+        vec![
+            ("brain_context", json!({ "query": "alphaPublicHelper" })),
+            ("brain_context", json!({ "seeds": ["Orion Dossier"] })),
+            ("code_context", json!({ "seeds": ["alphaPublicHelper"] })),
+            ("brain_search", json!({ "query": "alphaPublicHelper" })),
+            ("brain_search", json!({ "query": "orion" })),
+            ("brain_search", json!({ "query": "ledger" })),
+            ("brain_search", json!({ "query": "ledger", "prf": true })),
+            ("note_get", json!({ "uid": "note:t:dossier" })),
+            ("note_get", json!({ "title": "Orion Dossier" })),
+            ("note_get", json!({ "path": "dossier.md" })),
+            ("backlinks", json!({ "uid": "note:t:keys" })),
+            ("backlinks", json!({ "title": "Orion Keys" })),
+            ("brain_status", json!({})),
+            ("brain_add_source", json!({ "path": "/tmp/f2-absent" })),
+            ("brain_remove_source", json!({ "uid": "vlt:t:sec" })),
+            ("prune_stale", json!({})),
+            ("compact_embeddings", json!({ "dry_run": true })),
+            (
+                "cross_repo_contracts",
+                json!({ "name": "alphaPublicHelper" }),
+            ),
+            ("brain_impact", json!({ "symbol": "alphaPublicHelper" })),
+            ("brain_guide", json!({})),
+            ("flow_trace", json!({ "symbol": "alphaPublicHelper" })),
+            (
+                "detect_changes",
+                json!({ "changed_files": ["src/alpha.py"] }),
+            ),
+            ("clusters", json!({})),
+            ("clusters", json!({ "repos": ["secvault"] })),
+            ("clusters", json!({ "repos": ["alpha"] })),
+            ("stale_check", json!({})),
+            ("stale_check", json!({ "repo": "secvault" })),
+            (
+                "set_extension",
+                json!({ "scope_uid": "vlt:t:sec", "key": "k", "value": "v" }),
+            ),
+            (
+                "unset_extension",
+                json!({ "scope_uid": "vlt:t:sec", "key": "k" }),
+            ),
+            ("query_extensions", json!({ "scope_uid": "vlt:t:sec" })),
+            ("brain_diff", json!({})),
+            ("brain_diff", json!({ "repo": "secvault" })),
+            (
+                "project_context",
+                json!({ "project": "alpha", "response_format": "detailed" }),
+            ),
+            ("dead_code", json!({})),
+            ("hub_nodes", json!({})),
+            ("bridge_nodes", json!({})),
+            ("blast_radius", json!({ "changed_files": ["src/alpha.py"] })),
+            ("get_summary", json!({ "level": "file" })),
+            (
+                "read_symbols",
+                json!({ "targets": ["alphaPublicHelper"], "include_neighbors": 5 }),
+            ),
+            ("regex_search", json!({ "pattern": "Helper" })),
+            ("regex_search", json!({ "pattern": "ledger" })),
+            ("count_patterns", json!({ "patterns": ["Helper"] })),
+            ("brain_broken_links", json!({})),
+            ("brain_orphan_documents", json!({})),
+            ("brain_topic_clusters", json!({})),
+            ("brain_tag_graph", json!({})),
+            ("brain_tag_graph", json!({ "tag": "orion" })),
+            ("brain_doc_stats", json!({})),
+            (
+                "affected_tests",
+                json!({ "changed_files": ["src/alpha.py"] }),
+            ),
+            (
+                "affected_tests",
+                json!({ "changed_files": ["src/alpha.py"], "repos": ["secvault"] }),
+            ),
+            (
+                "investigate",
+                json!({ "question": "what calls alphaPublicHelper" }),
+            ),
+            ("investigate_expand", json!({ "card_id": "absent" })),
+            ("investigate_hydrate", json!({ "card_id": "absent" })),
+            ("contract_drift", json!({})),
+            ("brain_memory_lint", json!({})),
+            ("brain_memory_consolidate", json!({})),
+            ("brain_memory_related", json!({ "uid": "note:t:memory" })),
+            ("brain_memory_related", json!({ "title": "Orion Memory" })),
+        ]
+    }
+
+    fn rendered(result: Result<Value, anyhow::Error>) -> String {
+        match result {
+            Err(error) => format!("{error:#}"),
+            Ok(value) => value.to_string(),
+        }
+    }
+
+    fn call(
+        store: &GraphStore,
+        tantivy: Option<&TantivyIndex>,
+        name: &str,
+        args: &Value,
+        visible: Option<&VisibleRepos>,
+    ) -> String {
+        rendered(dispatch_cancellable(
+            store,
+            tantivy,
+            name,
+            args.clone(),
+            None,
+            None,
+            visible,
+        ))
+    }
+
+    fn leaked(rendered: &str, args: &Value) -> Option<&'static str> {
+        let echoed = args.to_string();
+        VAULT_MARKERS
+            .iter()
+            .copied()
+            .find(|marker| rendered.contains(marker) && !echoed.contains(marker))
+    }
+
+    fn offenders_for(
+        store: &GraphStore,
+        tantivy: Option<&TantivyIndex>,
+        visible: &VisibleRepos,
+    ) -> Vec<String> {
+        let mut offenders = Vec::new();
+        for (name, args) in vault_call_table() {
+            let body = call(store, tantivy, name, &args, Some(visible));
+            if let Some(marker) = leaked(&body, &args) {
+                offenders.push(format!("{name} {args} leaked {marker:?}: {body}"));
+            }
+        }
+        offenders
+    }
+
+    // ── 1. The reproduction, generic ────────────────────────────────────
+
+    #[test]
+    fn no_tool_returns_vault_data_to_a_restricted_caller() {
+        let store = vault_store(true);
+        let mut offenders = Vec::new();
+        for visible in restricted_callers() {
+            offenders.extend(offenders_for(&store, None, &visible));
+        }
+        assert!(
+            offenders.is_empty(),
+            "tools leaked vault data to a restricted caller:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// The same sweep with a BM25 index and the alias sidecar present: the
+    /// two channels an in-memory store cannot reach.
+    #[test]
+    fn no_tool_returns_vault_data_to_a_restricted_caller_on_disk_with_bm25_and_aliases() {
+        let (dir, _guard, store) = vault_store_on_disk(true);
+        let index = TantivyIndex::open_or_create(&dir.path().join("tantivy")).unwrap();
+        index.reindex_from_store(&store).unwrap();
+        let mut offenders = Vec::new();
+        for visible in restricted_callers() {
+            offenders.extend(offenders_for(&store, Some(&index), &visible));
+        }
+        assert!(
+            offenders.is_empty(),
+            "tools leaked vault data to a restricted caller:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// COUNTERWEIGHT: with no scoping the vault tools and `brain_search` DO
+    /// emit markers, so the sweep above cannot pass vacuously.
+    #[test]
+    fn the_same_calls_do_return_vault_data_when_no_policy_is_configured() {
+        let store = vault_store(true);
+        let leaking: std::collections::BTreeSet<&str> = vault_call_table()
+            .into_iter()
+            .filter(|(name, args)| leaked(&call(&store, None, name, args, None), args).is_some())
+            .map(|(name, _)| name)
+            .collect();
+        for required in VAULT_FAIL_CLOSED_TOOLS
+            .iter()
+            .copied()
+            // The fixture has no typed memory edges, so `brain_memory_related`
+            // answers an empty list and `brain_memory_consolidate` is a dry
+            // run over nothing; their dispositions are pinned by the table
+            // tests below instead.
+            .filter(|tool| !matches!(*tool, "brain_memory_consolidate" | "brain_memory_related"))
+            .chain(["brain_search"])
+        {
+            assert!(
+                leaking.contains(required),
+                "fixture no longer reaches the secret vault through {required}, so the \
+                 restricted assertion for it would pass vacuously (leaking: {leaking:?})"
+            );
+        }
+    }
+
+    // ── 2. A hidden vault is indistinguishable from an absent one ───────
+
+    #[test]
+    fn a_hidden_vault_is_indistinguishable_from_an_absent_one() {
+        let hidden = vault_store(true);
+        let absent = vault_store(false);
+        let mut differences = Vec::new();
+        for visible in restricted_callers() {
+            for (name, args) in vault_call_table() {
+                let with = normalise(call(&hidden, None, name, &args, Some(&visible)));
+                let without = normalise(call(&absent, None, name, &args, Some(&visible)));
+                if with != without {
+                    differences.push(format!(
+                        "{name} {args}\n  hidden: {with}\n  absent: {without}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            differences.is_empty(),
+            "a restricted caller can tell the hidden vault from an absent one:\n{}",
+            differences.join("\n")
+        );
+    }
+
+    /// Timing and generation fields differ between two stores built at
+    /// different instants; they carry no vault data.
+    fn normalise(text: String) -> String {
+        // A release bumps the crate version; it is not part of the contract.
+        let text = text.replace(env!("CARGO_PKG_VERSION"), "<version>");
+        let mut value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => return text,
+        };
+        fn scrub(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    for key in [
+                        "elapsed_ms",
+                        "generation",
+                        "graph_generation",
+                        "duration_ms",
+                        "timings",
+                        "phase_millis",
+                    ] {
+                        map.remove(key);
+                    }
+                    map.values_mut().for_each(scrub);
+                }
+                Value::Array(items) => items.iter_mut().for_each(scrub),
+                _ => {}
+            }
+        }
+        scrub(&mut value);
+        value.to_string()
+    }
+
+    // ── 3. Unrestricted callers are unchanged ───────────────────────────
+
+    fn fnv64(text: &str) -> String {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in text.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{hash:016x}")
+    }
+
+    /// FNV-1a 64 of every call's rendered output on the vault fixture, for a
+    /// caller with no scoping, captured on the tree BEFORE this change.
+    const UNRESTRICTED_GOLDEN: &[(&str, &str)] = &[
+        ("00:brain_context", "45101c18f5042c82"),
+        ("01:brain_context", "220a93d72afa528d"),
+        ("02:code_context", "d7684fcaf7e17ea6"),
+        ("03:brain_search", "29cc627bb8bfc691"),
+        ("04:brain_search", "6ac1110929abbea2"),
+        ("05:brain_search", "1d1f6b0bebca0a5b"),
+        ("06:brain_search", "1d1f6b0bebca0a5b"),
+        ("07:note_get", "ceeb90baf01d7030"),
+        ("08:note_get", "ceeb90baf01d7030"),
+        ("09:note_get", "b2aa23bc70813777"),
+        ("10:backlinks", "48b42712d80be24b"),
+        ("11:backlinks", "48b42712d80be24b"),
+        ("12:brain_status", "ef16095b0d411fb4"),
+        ("13:brain_add_source", "b953b8fd076ee8ae"),
+        ("14:brain_remove_source", "b3cadc2c0b4a660a"),
+        ("15:prune_stale", "b953b8fd076ee8ae"),
+        ("16:compact_embeddings", "b953b8fd076ee8ae"),
+        ("17:cross_repo_contracts", "d134332a909aafb6"),
+        ("18:brain_impact", "eecfb21ab2fa7ca8"),
+        ("19:brain_guide", "0e3b0f8286afb919"),
+        ("20:flow_trace", "eecfb21ab2fa7ca8"),
+        ("21:detect_changes", "6a39805298eed78e"),
+        ("22:clusters", "4a4ca1f79787af3e"),
+        ("23:clusters", "a2606e9f6e90888b"),
+        ("24:clusters", "6f2a67d0dff71f68"),
+        ("25:stale_check", "1339b5e5a2f13932"),
+        ("26:stale_check", "bd727e0eab5cba9a"),
+        ("27:set_extension", "c3039a7a21c8faf7"),
+        ("28:unset_extension", "f3b20bc609b3dbd2"),
+        ("29:query_extensions", "18484bee748696c9"),
+        ("30:brain_diff", "07d2cfab48305388"),
+        ("31:brain_diff", "a2606e9f6e90888b"),
+        ("32:project_context", "9d93847b7555635b"),
+        ("33:dead_code", "eecfb21ab2fa7ca8"),
+        ("34:hub_nodes", "db2bc0b2670c5b29"),
+        ("35:bridge_nodes", "cbfaa653dbe89ca8"),
+        ("36:blast_radius", "eecfb21ab2fa7ca8"),
+        ("37:get_summary", "dd01cdde236afd8b"),
+        ("38:read_symbols", "69c6b02ce7f07b18"),
+        ("39:regex_search", "07a3890573205097"),
+        ("40:regex_search", "9a953980c8c60f8b"),
+        ("41:count_patterns", "50bdd8926afa4f28"),
+        ("42:brain_broken_links", "2a153da2bedf86b9"),
+        ("43:brain_orphan_documents", "c376cb6c6365839c"),
+        ("44:brain_topic_clusters", "a8cf21a6149960bc"),
+        ("45:brain_tag_graph", "ac92ed31d70daf7d"),
+        ("46:brain_tag_graph", "958494092acf5f85"),
+        ("47:brain_doc_stats", "c10f839c71dbf06a"),
+        ("48:affected_tests", "eecfb21ab2fa7ca8"),
+        ("49:affected_tests", "a0b121514c69b35b"),
+        ("50:investigate", "8a31682a9db88073"),
+        ("51:investigate_expand", "1a46350797d85142"),
+        ("52:investigate_hydrate", "c2fd643562e1534d"),
+        ("53:contract_drift", "7bd95a0534b1edcc"),
+        ("54:brain_memory_lint", "482cee66f890d865"),
+        ("55:brain_memory_consolidate", "0b02edba7c1fb834"),
+        ("56:brain_memory_related", "033fd310c7ad66c0"),
+        ("57:brain_memory_related", "e5d79bc03abd1a72"),
+    ];
+
+    #[test]
+    fn unrestricted_callers_get_byte_identical_output() {
+        let store = vault_store(true);
+        let all = VisibleRepos::All;
+        let mut actual = Vec::new();
+        let mut problems = Vec::new();
+        for (index, (name, args)) in vault_call_table().into_iter().enumerate() {
+            let none = call(&store, None, name, &args, None);
+            let some_all = call(&store, None, name, &args, Some(&all));
+            let key = format!("{index:02}:{name}");
+            if normalise(none.clone()) != normalise(some_all.clone()) {
+                let at = none
+                    .bytes()
+                    .zip(some_all.bytes())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0);
+                let window = |text: &str| {
+                    let start = at.saturating_sub(60);
+                    text.get(start..(at + 100).min(text.len()))
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                problems.push(format!(
+                    "{key}: None and Some(All) differ at byte {at}:\n  none: {}\n  all:  {}",
+                    window(&none),
+                    window(&some_all)
+                ));
+            }
+            for forbidden in ["vault_scope", "in_flight_note_paths_withheld"] {
+                if none.contains(forbidden) {
+                    problems.push(format!("{key}: unrestricted output carries {forbidden}"));
+                }
+            }
+            actual.push((key, fnv64(&normalise(none))));
+        }
+        let golden: std::collections::HashMap<&str, &str> =
+            UNRESTRICTED_GOLDEN.iter().copied().collect();
+        for (key, hash) in &actual {
+            if golden.get(key.as_str()) != Some(&hash.as_str()) {
+                problems.push(format!("GOLDEN {key} {hash}"));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "unrestricted output changed:\n{}",
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn unrestricted_cache_salt_is_zero_and_restricted_salt_changed() {
+        assert_eq!(visibility_cache_salt(None), 0);
+        assert_eq!(visibility_cache_salt(Some(&VisibleRepos::All)), 0);
+        // The formula this change replaced: only the sorted repository uids.
+        let before_fix = |visible: &VisibleRepos| {
+            use std::hash::{Hash, Hasher};
+            let VisibleRepos::Only(set) = visible else {
+                return 0;
+            };
+            let mut uids: Vec<&str> = set.iter().map(String::as_str).collect();
+            uids.sort_unstable();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            "visible_only".hash(&mut hasher);
+            for uid in uids {
+                uid.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        for visible in restricted_callers() {
+            assert_ne!(
+                visibility_cache_salt(Some(&visible)),
+                before_fix(&visible),
+                "a restricted cache key must differ from its pre-fix formula"
+            );
+        }
+        assert_ne!(
+            visibility_cache_salt(Some(&VisibleRepos::Only(Default::default()))),
+            visibility_cache_salt(Some(&only_alpha()))
+        );
+    }
+
+    // ── 4. Mixed tools ──────────────────────────────────────────────────
+
+    fn search_fields(value: &Value) -> Value {
+        json!({
+            "query": value["query"],
+            "engine": value["engine"],
+            "results": value["results"],
+            "total_matches": value["total_matches"],
+            "total_matches_relation": value["total_matches_relation"],
+            "returned_matches": value["returned_matches"],
+            "truncated": value["truncated"],
+            "expansion_terms": value.get("expansion_terms"),
+            "engine_warning": value.get("engine_warning"),
+        })
+    }
+
+    fn restricted_search(
+        store: &GraphStore,
+        tantivy: Option<&TantivyIndex>,
+        query: &str,
+        extra: Value,
+    ) -> Value {
+        let mut args = json!({ "query": query });
+        if let (Some(target), Some(source)) = (args.as_object_mut(), extra.as_object()) {
+            target.extend(source.clone());
+        }
+        dispatch_cancellable(
+            store,
+            tantivy,
+            "brain_search",
+            args,
+            None,
+            None,
+            Some(&only_alpha()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn restricted_brain_search_returns_code_only_and_equals_the_store_without_the_vault() {
+        let (dir, _guard, hidden) = vault_store_on_disk(true);
+        let index = TantivyIndex::open_or_create(&dir.path().join("tantivy")).unwrap();
+        index.reindex_from_store(&hidden).unwrap();
+        let absent = vault_store(false);
+        for query in ["ledger", "orion", "alphaPublicHelper"] {
+            for extra in [json!({}), json!({ "prf": true })] {
+                for tantivy in [None, Some(&index)] {
+                    let with = restricted_search(&hidden, tantivy, query, extra.clone());
+                    let without = restricted_search(&absent, None, query, extra.clone());
+                    assert_eq!(with["engine"], json!("symbols"), "{with}");
+                    assert_eq!(with["query"], json!(query), "raw query echoed: {with}");
+                    assert!(with.get("expansion_terms").is_none(), "{with}");
+                    assert!(with.get("engine_warning").is_none(), "{with}");
+                    assert_eq!(search_fields(&with), search_fields(&without), "{query}");
+                    for row in with["results"].as_array().unwrap() {
+                        assert!(
+                            row["kind"].as_str().unwrap().starts_with("Symbol/"),
+                            "only code rows: {row}"
+                        );
+                    }
+                }
+            }
+        }
+        let with_symbol = restricted_search(&hidden, Some(&index), "ledger", json!({}));
+        assert_eq!(
+            with_symbol["results"].as_array().map(Vec::len),
+            Some(1),
+            "the alpha symbol is still returned: {with_symbol}"
+        );
+    }
+
+    #[test]
+    fn restricted_code_tools_answer_the_same_with_and_without_the_vault() {
+        let hidden = vault_store(true);
+        let absent = vault_store(false);
+        for (name, args) in [
+            ("brain_impact", json!({ "symbol": "alphaPublicHelper" })),
+            ("flow_trace", json!({ "symbol": "alphaPublicHelper" })),
+            ("stale_check", json!({})),
+            (
+                "detect_changes",
+                json!({ "changed_files": ["src/alpha.py"] }),
+            ),
+            (
+                "affected_tests",
+                json!({ "changed_files": ["src/alpha.py"] }),
+            ),
+            ("brain_diff", json!({})),
+            ("clusters", json!({ "repos": ["alpha"] })),
+        ] {
+            let with = normalise(call(&hidden, None, name, &args, Some(&only_alpha())));
+            let without = normalise(call(&absent, None, name, &args, Some(&only_alpha())));
+            assert_eq!(with, without, "{name}");
+            assert!(!with.contains("vault_scope\":\"withheld\"") || with.contains("\"_meta\""));
+        }
+    }
+
+    // ── 5. Cache, in both orders ────────────────────────────────────────
+
+    #[test]
+    fn the_response_cache_never_serves_across_vault_scope() {
+        let (_dir, _guard, store) = vault_store_on_disk(true);
+        let restricted = only_alpha();
+        for (name, args) in [
+            ("brain_search", json!({ "query": "orion" })),
+            ("note_get", json!({ "title": "Orion Dossier" })),
+            ("backlinks", json!({ "title": "Orion Keys" })),
+            ("brain_doc_stats", json!({})),
+        ] {
+            for admin_first in [true, false] {
+                let (admin, restricted_body) = if admin_first {
+                    let admin = call(&store, None, name, &args, None);
+                    (admin, call(&store, None, name, &args, Some(&restricted)))
+                } else {
+                    let restricted_body = call(&store, None, name, &args, Some(&restricted));
+                    (call(&store, None, name, &args, None), restricted_body)
+                };
+                assert!(
+                    leaked(&admin, &json!({})).is_some(),
+                    "{name} (admin_first={admin_first}): the admin lost vault content: {admin}"
+                );
+                assert!(
+                    leaked(&restricted_body, &args).is_none(),
+                    "{name} (admin_first={admin_first}): restricted saw vault content: \
+                     {restricted_body}"
+                );
+            }
+        }
+    }
+
+    // ── 6. Truthful `_meta` ─────────────────────────────────────────────
+
+    #[test]
+    fn every_restricted_response_says_vault_content_was_withheld() {
+        for vaults in 0..=2 {
+            let store = GraphStore::in_memory().unwrap();
+            alpha_fixture(&store);
+            if vaults >= 1 {
+                pubvault_fixture(&store);
+            }
+            if vaults == 2 {
+                secvault_fixture(&store);
+            }
+            for (name, args) in [
+                ("brain_search", json!({ "query": "alphaPublicHelper" })),
+                ("stale_check", json!({})),
+                ("brain_impact", json!({ "symbol": "alphaPublicHelper" })),
+            ] {
+                let value =
+                    dispatch_cancellable(&store, None, name, args, None, None, Some(&only_alpha()))
+                        .unwrap();
+                assert_eq!(
+                    value["_meta"]["index_compatibility"]["vault_scope"],
+                    json!("withheld"),
+                    "{name}: {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_restricted_response_withholds_in_flight_note_paths_but_admin_sees_them() {
+        set_index_publication_wait_ms(0);
+        let (_dir, _guard, store) = vault_store_on_disk(true);
+        let db_path = current_db_path(&store).unwrap();
+        let _writer_authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
+        let note_paths = vec!["dossier.md".to_string()];
+        std::fs::write(
+            nestweaver_engine::sidecar_path(&db_path, ".index-dirty"),
+            nestweaver_store::index_publication::format_marker_payload_with_note_paths(
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                Some(nestweaver_store::index_publication::MARKER_REASON_WATCHER_BATCH),
+                &note_paths,
+            ),
+        )
+        .unwrap();
+        let args = json!({ "query": "alphaPublicHelper", "no_cache": true });
+        let admin =
+            dispatch_cancellable(&store, None, "brain_search", args.clone(), None, None, None)
+                .unwrap();
+        assert_eq!(admin["in_flight_note_paths"], json!(note_paths), "{admin}");
+        assert!(
+            admin.get("in_flight_note_paths_withheld").is_none(),
+            "{admin}"
+        );
+        let restricted = dispatch_cancellable(
+            &store,
+            None,
+            "brain_search",
+            args,
+            None,
+            None,
+            Some(&only_alpha()),
+        )
+        .unwrap();
+        assert_eq!(
+            restricted["publication_in_progress"],
+            json!(true),
+            "{restricted}"
+        );
+        assert_eq!(
+            restricted["in_flight_note_paths"],
+            json!([]),
+            "{restricted}"
+        );
+        assert_eq!(
+            restricted["in_flight_note_paths_withheld"],
+            json!(true),
+            "{restricted}"
+        );
+        assert!(
+            !restricted.to_string().contains("dossier.md"),
+            "{restricted}"
+        );
+        set_index_publication_wait_ms(env_index_publication_wait_ms());
+    }
+
+    // ── 7. Pinned tables ────────────────────────────────────────────────
+
+    #[test]
+    fn the_vault_call_table_covers_every_tool() {
+        let declared: std::collections::BTreeSet<String> = tool_list(false, false)["tools"]
+            .as_array()
+            .expect("tool list")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect();
+        let covered: std::collections::BTreeSet<String> = vault_call_table()
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        assert_eq!(declared, covered);
+    }
+
+    fn catalogue() -> Vec<String> {
+        vault_call_table()
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn every_tool_declares_a_vault_scope_disposition_and_the_default_fails_closed() {
+        let mut omitted = Vec::new();
+        let mut code_only = Vec::new();
+        for name in catalogue() {
+            match vault_scope(&name) {
+                VaultScope::FailClosed(reason) => assert_ne!(
+                    reason, UNDECLARED_TOOL_VAULT_SCOPE,
+                    "{name} has no recorded vault-visibility disposition"
+                ),
+                VaultScope::NoVaultData(reason) => {
+                    assert!(
+                        !reason.is_empty(),
+                        "{name} claims no vault data unexplained"
+                    );
+                    code_only.push(name);
+                }
+                VaultScope::OmittedInArm => omitted.push(name),
+            }
+        }
+        assert_eq!(omitted, vec!["brain_search".to_string()]);
+        assert_eq!(
+            code_only,
+            [
+                "affected_tests",
+                "brain_diff",
+                "brain_impact",
+                "clusters",
+                "detect_changes",
+                "flow_trace",
+                "stale_check",
+            ]
+            .map(String::from)
+            .to_vec()
+        );
+        match vault_scope("a_tool_that_was_added_without_thinking_about_vaults") {
+            VaultScope::FailClosed(reason) => assert_eq!(reason, UNDECLARED_TOOL_VAULT_SCOPE),
+            other => panic!("an undeclared tool must fail closed, got {other:?}"),
+        }
+    }
+
+    /// The two tables cannot drift: whatever the repository table refuses, the
+    /// vault table refuses, and the ten tools that were `NotRepoScoped` (the
+    /// hole) are vault `FailClosed`.
+    #[test]
+    fn the_vault_table_agrees_with_the_repository_table() {
+        for name in catalogue() {
+            if matches!(repo_scope(&name), RepoScope::FailClosed(_)) {
+                assert!(
+                    matches!(vault_scope(&name), VaultScope::FailClosed(_)),
+                    "{name} is repo FailClosed but not vault FailClosed"
+                );
+            }
+            if matches!(repo_scope(&name), RepoScope::NotRepoScoped(_)) {
+                assert!(
+                    matches!(vault_scope(&name), VaultScope::FailClosed(_)),
+                    "{name} is NotRepoScoped, the F2 hole, and must be vault FailClosed"
+                );
+            }
+        }
+        for name in VAULT_FAIL_CLOSED_TOOLS {
+            assert!(
+                matches!(repo_scope(name), RepoScope::NotRepoScoped(_)),
+                "{name}"
+            );
+            assert!(
+                matches!(vault_scope(name), VaultScope::FailClosed(_)),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            catalogue()
+                .iter()
+                .filter(|name| matches!(repo_scope(name), RepoScope::NotRepoScoped(_)))
+                .count(),
+            VAULT_FAIL_CLOSED_TOOLS.len()
+        );
+    }
+
+    /// A refusal is typed, constant, and names neither a vault, a note nor a tag.
+    #[test]
+    fn the_vault_refusal_is_typed_and_names_nothing() {
+        let visible = only_alpha();
+        for (name, args) in vault_call_table() {
+            if !VAULT_FAIL_CLOSED_TOOLS.contains(&name) {
+                continue;
+            }
+            let error = dispatch_cancellable(
+                &vault_store(true),
+                None,
+                name,
+                args.clone(),
+                None,
+                None,
+                Some(&visible),
+            )
+            .unwrap_err();
+            assert!(
+                error.downcast_ref::<VaultScopeRefused>().is_some(),
+                "{name}"
+            );
+            let text = format!("{error:#}");
+            assert_eq!(
+                text,
+                format!(
+                    "{name} is not available to a repository-scoped caller: vault notes are \
+                     not covered by this caller's authorization; vault content is available \
+                     to the administrator only. Refusing before reading any vault."
+                )
+            );
+        }
+        // Counterweight: the administrator is not refused.
+        assert!(
+            dispatch_cancellable(
+                &vault_store(true),
+                None,
+                "note_get",
+                json!({ "title": "Orion Dossier" }),
+                None,
+                None,
+                None,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn vault_derivation_admission_is_skipped_only_for_a_restricted_code_only_tool() {
+        let restricted = only_alpha();
+        for name in ["brain_impact", "flow_trace"] {
+            assert!(!vault_derivation_applies(name, Some(&restricted)), "{name}");
+            assert!(vault_derivation_applies(name, None), "{name}");
+            assert!(
+                vault_derivation_applies(name, Some(&VisibleRepos::All)),
+                "{name}"
+            );
+        }
+        for name in ["backlinks", "brain_context", "brain_search"] {
+            assert!(vault_derivation_applies(name, Some(&restricted)), "{name}");
+        }
+    }
+
+    #[test]
+    fn vault_visibility_is_none_for_every_restricted_caller() {
+        for visible in restricted_callers() {
+            assert_eq!(
+                VaultVisibility::for_caller(Some(&visible)),
+                VaultVisibility::None
+            );
+        }
+        assert_eq!(VaultVisibility::for_caller(None), VaultVisibility::All);
     }
 }
 

@@ -716,7 +716,7 @@ type = "vault"           # index as markdown vault, not code
 
 A repo declared with `type = "vault"` is indexed as a **markdown vault** rather than source code: the server parses every `.md` file into `Note` / `Section` / `Heading` nodes (plus a `Vault` node and `Tag` links) instead of code symbols. This is the same model `nestweaver` uses for an Obsidian-style knowledge vault, applied to a cloned repo. Use it for design-doc repos, runbooks, ADR archives, or any markdown knowledge base you want queryable alongside code.
 
-Once indexed, vault notes are queryable from any connected client just like local notes:
+Once indexed, vault notes are queryable from any connected client just like local notes (except under `[authz]`, where only the admin token reads vault notes):
 
 - `brain_search` / `note_get` find and read notes by title or keyword
 - `brain_context` seeds from a note title to pull related notes and code
@@ -1108,6 +1108,9 @@ sources when another fails and exits 1 for a partial inventory. `brain status`
 retains its `upstreams` name/mode metadata; endpoint URLs are omitted there too.
 Malformed vault rows make that source an invalid response, with an unknown
 count. Older peers may omit note counts and timestamps; those remain unknown.
+
+An upstream that enables `[authz]` reports its vault inventory as forbidden to a
+query token, because only the admin token reads vaults there.
 
 `brain status` includes the same per-source `vault_sources` inventory when
 upstreams are configured and names unmapped upstream vaults in text output.

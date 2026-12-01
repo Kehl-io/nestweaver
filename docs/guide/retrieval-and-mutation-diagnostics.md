@@ -7,6 +7,13 @@ formats refuse before computation. Filtering result rows cannot undo the
 influence of hidden repositories on ranks, traversal, counts, or truncation.
 Unrestricted callers retain these tools.
 
+The vault tools are refused the same way (`note_get`, `backlinks`,
+`brain_broken_links`, `brain_orphan_documents`, `brain_topic_clusters`,
+`brain_tag_graph`, `brain_doc_stats` and the `brain_memory_*` tools): `[authz]`
+rules grant repositories, not vaults, so a restricted caller reads no vault
+content. `brain_search` still answers a restricted caller with code symbols only,
+with no note or tag rows, alias expansion or note totals.
+
 `clusters` is the exception for a restricted caller: it runs when `repos` names
 only repositories in the caller's view, and is refused with the same typed
 permission refusal, before the response cache, when `repos` is absent.

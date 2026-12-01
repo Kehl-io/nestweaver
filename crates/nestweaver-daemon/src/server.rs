@@ -221,9 +221,10 @@ fn grpc_status_bound_layer() -> tower::util::MapResponseLayer<GrpcResponseMap> {
 }
 
 fn dispatch_err_to_status_unbounded(tool_name: &str, e: anyhow::Error) -> Status {
-    if e.chain()
-        .any(|cause| cause.is::<nestweaver_mcp::tools::RepositoryScopeRefused>())
-    {
+    if e.chain().any(|cause| {
+        cause.is::<nestweaver_mcp::tools::RepositoryScopeRefused>()
+            || cause.is::<nestweaver_mcp::tools::VaultScopeRefused>()
+    }) {
         return Status::permission_denied(format!("tool {tool_name} refused: {e}"));
     }
     // nw-660. Arguments that fail the tool's schema are the caller's mistake.
@@ -3384,6 +3385,35 @@ fn build_daemon_permission_source(
     }
 }
 
+/// F2: say once, at start, that `[authz]` rules do not grant vaults. A server
+/// with an enabled policy and at least one vault hides every vault from the
+/// query token, and an operator who wrote a rule for a vault path deserves to
+/// hear that it does not do what they meant. Never carries a token: only rule
+/// patterns, never rule keys, reach `vault_policy_notice`.
+fn log_vault_policy_notice(
+    store: &GraphStore,
+    instance_cfg: Option<&Arc<nestweaver_engine::InstanceConfig>>,
+    permission_source: &dyn nestweaver_engine::authz::PermissionSource,
+) {
+    if !permission_source.is_enabled() {
+        return;
+    }
+    let (Ok(vaults), Ok(repos)) = (store.list_vaults(None), store.list_repos(None)) else {
+        return;
+    };
+    let patterns = instance_cfg
+        .and_then(|config| config.authz.as_ref())
+        .map(|authz| authz.rules.values().flatten().map(String::as_str));
+    for line in nestweaver_engine::authz::vault_policy_notice(
+        true,
+        &vaults,
+        patterns.into_iter().flatten(),
+        &repos,
+    ) {
+        tracing::warn!("{line}");
+    }
+}
+
 /// Resolve the empty RPC sentinel to the daemon's configured graph-data
 /// identity, then validate the effective ID at the trust boundary.
 /// nw-207: THE DAEMON OWNS THE IDENTITY OF THE DATA IT STORES. An empty
@@ -5568,7 +5598,13 @@ impl DaemonService {
                 (runtime_status.state == "identity_unreadable")
                     .then(|| runtime_status.error.clone())
             });
-            vault_derivation::admit_tool(&state, &tool_name)?;
+            // F2: the visibility decision comes first, so a refusal never
+            // depends on the state of a vault the caller cannot see.
+            nestweaver_mcp::tools::admit_visibility(&tool_name, Some(&visible))
+                .map_err(|e| dispatch_err_to_status(&tool_name, e))?;
+            if nestweaver_mcp::tools::vault_derivation_applies(&tool_name, Some(&visible)) {
+                vault_derivation::admit_tool(&state, &tool_name)?;
+            }
             tracing::debug!(
                 has_model = embed_ref.is_some(),
                 "dispatch_json_tool embed_model status"
@@ -5778,7 +5814,12 @@ impl DaemonService {
                     .then(|| runtime_status.error.clone())
             });
 
-            vault_derivation::admit_tool(&state, &tool_name)?;
+            // F2: see `dispatch_json_tool_inner`.
+            nestweaver_mcp::tools::admit_visibility(&tool_name, Some(&visible))
+                .map_err(|e| dispatch_err_to_status(&tool_name, e))?;
+            if nestweaver_mcp::tools::vault_derivation_applies(&tool_name, Some(&visible)) {
+                vault_derivation::admit_tool(&state, &tool_name)?;
+            }
 
             let t_dispatch = std::time::Instant::now();
             let dispatch_tantivy = state.tantivy();
@@ -8448,8 +8489,17 @@ impl NestWeaverDaemon for DaemonService {
 
     async fn health_check(
         &self,
-        _request: Request<HealthCheckRequest>,
+        request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
+        // F2: the watcher target is the watched vault (or repository) root.
+        // Under an enabled policy only the administrator receives it.
+        let hide_watcher_target = self.state.permission_source.is_enabled()
+            && !matches!(
+                request
+                    .extensions()
+                    .get::<nestweaver_engine::authz::Identity>(),
+                Some(nestweaver_engine::authz::Identity::Admin)
+            );
         // nw-730 / nw-749. `brain watch` and the UI supervisor poll this RPC
         // every couple of seconds and hold no streaming call, so the read
         // counter never moves. Counting the poll itself resets the idle
@@ -8471,7 +8521,12 @@ impl NestWeaverDaemon for DaemonService {
             // PID against the socket-reported PID before signaling it.
             pid: std::process::id(),
             embedding_identity_repair: true,
-            watcher: watcher_status(&self.state),
+            watcher: watcher_status(&self.state).map(|mut watcher| {
+                if hide_watcher_target {
+                    watcher.target = String::new();
+                }
+                watcher
+            }),
             supervision: lifecycle::process_supervision(std::process::id() as i32).to_string(),
             backing_file_valid: Some(backing_file_error.is_none()),
             backing_file_error: backing_file_error
@@ -11999,6 +12054,7 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         r: Request<JsonRequest>,
     ) -> Result<Response<JsonResponse>, Status> {
+        refuse_vault_blind_caller(&self.state, r.extensions(), "ListVaultsJson")?;
         let _guard = ConnectionGuard::read(&self.state);
         let state = self.state.clone();
         let args: serde_json::Value = serde_json::from_str(&r.into_inner().args_json)
@@ -12132,6 +12188,7 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         r: Request<JsonRequest>,
     ) -> Result<Response<JsonResponse>, Status> {
+        refuse_vault_blind_caller(&self.state, r.extensions(), "ListProjectsJson")?;
         let _guard = ConnectionGuard::read(&self.state);
         let state = self.state.clone();
         let _args: serde_json::Value = serde_json::from_str(&r.into_inner().args_json)
@@ -13957,6 +14014,107 @@ fn rpc_repo_scope(method: &str) -> RpcRepoScope {
     declared_rpc_repo_scope(method).unwrap_or(RpcRepoScope::FailClosed)
 }
 
+/// Vault disposition of every public gRPC method (F2).
+///
+/// `[authz]` rules grant repositories, not vaults, so a non-admin identity under
+/// an enabled policy reads no vault content from any method. This is the vault
+/// twin of [`RpcRepoScope`], with the same inverted default: a method nobody
+/// classified refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcVaultScope {
+    /// The method returns no vault-derived data.
+    NoVaultData,
+    /// The method is served by this MCP tool, so the tool's own vault
+    /// disposition decides (`nestweaver_mcp::tools::vault_scope`).
+    Tool(&'static str),
+    /// The handler removes the vault-derived field for a non-admin identity.
+    Redacted,
+    /// Refuse at the guard, before any handler work.
+    FailClosed,
+}
+
+fn declared_rpc_vault_scope(method: &str) -> Option<RpcVaultScope> {
+    Some(match method {
+        // Typed RPCs that dispatch one MCP tool.
+        "GetNote" => RpcVaultScope::Tool("note_get"),
+        "GetBacklinks" => RpcVaultScope::Tool("backlinks"),
+        "BrainBrokenLinks" => RpcVaultScope::Tool("brain_broken_links"),
+        "BrainOrphanDocuments" => RpcVaultScope::Tool("brain_orphan_documents"),
+        "BrainTopicClusters" => RpcVaultScope::Tool("brain_topic_clusters"),
+        "BrainTagGraph" => RpcVaultScope::Tool("brain_tag_graph"),
+        "BrainDocStats" => RpcVaultScope::Tool("brain_doc_stats"),
+        "BrainMemoryLint" => RpcVaultScope::Tool("brain_memory_lint"),
+        "BrainMemoryRelated" => RpcVaultScope::Tool("brain_memory_related"),
+        "BrainMemoryConsolidate" => RpcVaultScope::Tool("brain_memory_consolidate"),
+        "Search" => RpcVaultScope::Tool("brain_search"),
+        "Impact" => RpcVaultScope::Tool("brain_impact"),
+        "FlowTrace" => RpcVaultScope::Tool("flow_trace"),
+        "BrainDiff" => RpcVaultScope::Tool("brain_diff"),
+        "DetectChanges" => RpcVaultScope::Tool("detect_changes"),
+        "AffectedTests" => RpcVaultScope::Tool("affected_tests"),
+        "StaleCheck" => RpcVaultScope::Tool("stale_check"),
+        "GetContext" => RpcVaultScope::Tool("brain_context"),
+        "CodeContext" => RpcVaultScope::Tool("code_context"),
+        "GetProjectContext" => RpcVaultScope::Tool("project_context"),
+        "HubNodes" => RpcVaultScope::Tool("hub_nodes"),
+        "BridgeNodes" => RpcVaultScope::Tool("bridge_nodes"),
+        "DeadCode" => RpcVaultScope::Tool("dead_code"),
+        "BlastRadius" => RpcVaultScope::Tool("blast_radius"),
+        "ReadSymbols" => RpcVaultScope::Tool("read_symbols"),
+        "RegexSearch" => RpcVaultScope::Tool("regex_search"),
+
+        // Handlers that answer from vault inventory, or whose refusal lives in
+        // the handler: refused at the guard so no handler work runs.
+        "ListVaultsJson" | "ListProjectsJson" | "PrImpactJson" => RpcVaultScope::FailClosed,
+
+        // The watcher target can be a vault root.
+        "HealthCheck" => RpcVaultScope::Redacted,
+
+        // Repository-only answers.
+        "RepoStates" | "ListContracts" | "EmbeddingDimension" => RpcVaultScope::NoVaultData,
+
+        // Everything else is refused to a non-admin identity already by its
+        // repository disposition; record the vault disposition to match.
+        other => match declared_rpc_repo_scope(other)? {
+            RpcRepoScope::AdminOnly | RpcRepoScope::FailClosed => RpcVaultScope::FailClosed,
+            RpcRepoScope::Scoped | RpcRepoScope::NotRepoScoped => return None,
+        },
+    })
+}
+
+fn rpc_vault_scope(method: &str) -> RpcVaultScope {
+    declared_rpc_vault_scope(method).unwrap_or(RpcVaultScope::FailClosed)
+}
+
+/// The refusal a non-admin identity receives for a method that would return
+/// vault content. Constant text: it names no vault, so a hidden vault, a
+/// missing note and a server with no vault refuse identically.
+fn vault_scope_refusal(method: &str) -> Status {
+    Status::permission_denied(format!(
+        "{method} is not available to a repository-scoped caller: vault notes are not covered by this caller's authorization; vault content is available to the administrator only. Refusing before reading any vault."
+    ))
+}
+
+/// Handler-level twin of the guard's vault refusal, for the two handlers that
+/// answer from vault inventory directly (`ListVaultsJson`, `ListProjectsJson`):
+/// a caller that reaches the handler without passing the guard is refused the
+/// same way.
+fn refuse_vault_blind_caller(
+    state: &DaemonState,
+    extensions: &tonic::Extensions,
+    method: &str,
+) -> Result<(), Status> {
+    if state.permission_source.is_enabled()
+        && !matches!(
+            extensions.get::<nestweaver_engine::authz::Identity>(),
+            Some(nestweaver_engine::authz::Identity::Admin)
+        )
+    {
+        return Err(vault_scope_refusal(method));
+    }
+    Ok(())
+}
+
 /// Reject a gRPC method that cannot safely answer a non-admin identity while
 /// per-repository authorization is enabled. The transport interceptors attach
 /// `Identity` to the HTTP request extensions before this inner service guard
@@ -13980,7 +14138,7 @@ fn authz_rejection(
     }
 
     let method = path.rsplit('/').next().unwrap_or(path);
-    match rpc_repo_scope(method) {
+    let repo_refusal = match rpc_repo_scope(method) {
         RpcRepoScope::Scoped | RpcRepoScope::NotRepoScoped => None,
         RpcRepoScope::FailClosed => Some(Status::permission_denied(format!(
             "{method} is unavailable to a non-admin identity while per-repository authorization is enabled"
@@ -13988,6 +14146,17 @@ fn authz_rejection(
         RpcRepoScope::AdminOnly => Some(Status::permission_denied(format!(
             "{method} requires an administrator identity"
         ))),
+    };
+    match repo_refusal {
+        Some(status) => Some(status),
+        None => match rpc_vault_scope(method) {
+            RpcVaultScope::NoVaultData | RpcVaultScope::Redacted => None,
+            RpcVaultScope::Tool(tool) => {
+                nestweaver_mcp::tools::tool_refuses_vault_blind_caller(tool)
+                    .then(|| vault_scope_refusal(method))
+            }
+            RpcVaultScope::FailClosed => Some(vault_scope_refusal(method)),
+        },
     }
 }
 
@@ -16687,6 +16856,7 @@ pub async fn run_server(
     // than assuming.
     let permission_started = std::time::Instant::now();
     let permission_source = build_daemon_permission_source(instance_cfg.as_ref());
+    log_vault_policy_notice(&store, instance_cfg.as_ref(), permission_source.as_ref());
     let permission_source_ms = permission_started.elapsed().as_millis() as u64;
     let embedding_probe_started = std::time::Instant::now();
     let embedding_cfg = instance_cfg
@@ -35320,6 +35490,26 @@ external_model = "unavailable-test-model"
                 })
                 .unwrap();
         }
+        // A project whose members include a visible AND a hidden repository:
+        // `ListProjectsJson` lists member repositories, so an empty project
+        // fixture would let a leak there pass unobserved.
+        store
+            .insert_project(&nestweaver_schema::Project {
+                uid: "proj:nw415".to_string(),
+                name: "nw415-project".to_string(),
+                summary: Some("nw415 project summary".to_string()),
+                instance_id: "test".to_string(),
+            })
+            .unwrap();
+        store
+            .replace_project_repo_edges(
+                &["proj:nw415".to_string()],
+                &[
+                    ("proj:nw415".to_string(), "repo:nw415-visible".to_string()),
+                    ("proj:nw415".to_string(), "repo:nw415-hidden".to_string()),
+                ],
+            )
+            .unwrap();
         store
             .insert_vault(&nestweaver_schema::Vault {
                 uid: "vlt:nw415".to_string(),
@@ -35633,18 +35823,25 @@ external_model = "unavailable-test-model"
             );
         }
 
-        // `note_get`: the WRITTEN `NotRepoScoped` exemption must still answer.
-        // This leg is what keeps the fix from degenerating into "scope
-        // everything" — the table's opt-out has to survive it.
+        // `note_get`: F2 inverted this leg. It was `NotRepoScoped` and had to
+        // answer; vault notes are now covered by `[authz]`, so a restricted
+        // identity is refused, and the administrator still reads the note.
+        assert_eq!(
+            service
+                .get_note(nw415_request(nw415_note_request(), scoped()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied,
+            "a repository-restricted identity must not read a vault note"
+        );
         let note = service
-            .get_note(nw415_request(nw415_note_request(), scoped()))
+            .get_note(nw415_request(nw415_note_request(), Identity::Admin))
             .await
-            .expect("note_get carries a written not-repo-scoped exemption")
+            .expect("the administrator still reads vault notes")
             .into_inner();
         if note.uid != "note:nw415" || note.title != "nw415 vault note" {
-            leaks.push(format!(
-                "note_get's not-repo-scoped exemption was over-applied: {note:?}"
-            ));
+            leaks.push(format!("note_get no longer answers the admin: {note:?}"));
         }
 
         assert!(
@@ -39357,6 +39554,243 @@ external_model = "unavailable-test-model"
                 "RPC {method} must declare a repository-authorization disposition"
             );
         }
+    }
+
+    // ── F2: vault content is covered by `[authz]` ───────────────────────
+
+    /// Methods a non-admin identity may still call under an enabled policy
+    /// because they return no vault content (or redact it in the handler).
+    const VAULT_BLIND_ALLOWED_RPCS: &[&str] = &[
+        "AffectedTests",
+        "BrainDiff",
+        "DetectChanges",
+        "EmbeddingDimension",
+        "FlowTrace",
+        "HealthCheck",
+        "Impact",
+        "ListContracts",
+        "RepoStates",
+        "Search",
+        "StaleCheck",
+    ];
+
+    fn guard_extensions(identity: Option<nestweaver_engine::authz::Identity>) -> http::Extensions {
+        let mut extensions = http::Extensions::new();
+        if let Some(identity) = identity {
+            extensions.insert(identity);
+        }
+        extensions
+    }
+
+    /// Every proto method carries a vault disposition, and every `Tool(name)`
+    /// names a real tool. A new RPC fails here until somebody classifies it.
+    #[test]
+    fn vault_scope_method_partition_is_exhaustive() {
+        let tools: std::collections::BTreeSet<String> =
+            nestweaver_mcp::tools::tool_list(false, false)["tools"]
+                .as_array()
+                .expect("tool list")
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect();
+        for method in proto_rpc_methods() {
+            let scope = declared_rpc_vault_scope(method);
+            assert!(
+                scope.is_some(),
+                "RPC {method} must declare a vault-authorization disposition"
+            );
+            if let Some(RpcVaultScope::Tool(tool)) = scope {
+                assert!(
+                    tools.contains(tool),
+                    "RPC {method} names tool {tool}, which is not in the catalogue"
+                );
+            }
+        }
+    }
+
+    /// The gRPC twin of the generic leak test: for every method in the proto,
+    /// a restricted identity is refused at the guard unless the method is one
+    /// of the pinned vault-blind answers; the administrator and a disabled
+    /// policy pass everything.
+    #[test]
+    fn a_restricted_identity_is_refused_every_vault_method_at_the_guard() {
+        use nestweaver_engine::authz::Identity;
+        let mut passed = Vec::new();
+        for method in proto_rpc_methods() {
+            let path = format!("/nestweaver.daemon.v1.NestWeaverDaemon/{method}");
+            for identity in [
+                Some(Identity::Token("query".to_string())),
+                Some(Identity::Anonymous),
+                None,
+            ] {
+                let refused = authz_rejection(true, &path, &guard_extensions(identity.clone()));
+                if refused.is_none() {
+                    passed.push(method);
+                } else {
+                    assert_eq!(
+                        refused.map(|status| status.code()),
+                        Some(tonic::Code::PermissionDenied),
+                        "{method}"
+                    );
+                }
+            }
+            assert!(
+                authz_rejection(true, &path, &guard_extensions(Some(Identity::Admin))).is_none(),
+                "{method}: the administrator passes the guard"
+            );
+            assert!(
+                authz_rejection(false, &path, &guard_extensions(None)).is_none(),
+                "{method}: a disabled policy passes the guard"
+            );
+        }
+        passed.sort_unstable();
+        passed.dedup();
+        let mut expected = VAULT_BLIND_ALLOWED_RPCS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(
+            passed, expected,
+            "the set of RPCs a restricted identity can still call changed"
+        );
+    }
+
+    /// Hidden equals absent over gRPC: the refusal for a vault RPC is the same
+    /// status and message whether the server has a vault or none.
+    #[tokio::test]
+    async fn vault_rpc_refusals_do_not_depend_on_what_the_server_holds() {
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
+        let with_vault = nw415_service();
+        let without_vault = {
+            let source = Arc::new(StaticConfigPermissionSource::new(
+                [(NW415_TOKEN.to_string(), vec!["repo:none".to_string()])]
+                    .into_iter()
+                    .collect(),
+            ));
+            DaemonService::new(test_state_with_authz(
+                Arc::new(GraphStore::in_memory().unwrap()),
+                source,
+            ))
+        };
+        let scoped = || Identity::Token(NW415_TOKEN.to_string());
+        let outcome = |status: Status| (status.code(), status.message().to_string());
+        let json = |args: &str| JsonRequest {
+            args_json: args.to_string(),
+        };
+        let vault_blind = [
+            (
+                outcome(
+                    with_vault
+                        .get_note(nw415_request(nw415_note_request(), scoped()))
+                        .await
+                        .unwrap_err(),
+                ),
+                outcome(
+                    without_vault
+                        .get_note(nw415_request(nw415_note_request(), scoped()))
+                        .await
+                        .unwrap_err(),
+                ),
+            ),
+            (
+                outcome(
+                    with_vault
+                        .list_vaults_json(nw415_request(json("{}"), scoped()))
+                        .await
+                        .unwrap_err(),
+                ),
+                outcome(
+                    without_vault
+                        .list_vaults_json(nw415_request(json("{}"), scoped()))
+                        .await
+                        .unwrap_err(),
+                ),
+            ),
+            (
+                outcome(
+                    with_vault
+                        .list_projects_json(nw415_request(json("{}"), scoped()))
+                        .await
+                        .unwrap_err(),
+                ),
+                outcome(
+                    without_vault
+                        .list_projects_json(nw415_request(json("{}"), scoped()))
+                        .await
+                        .unwrap_err(),
+                ),
+            ),
+        ];
+        for (with, without) in vault_blind {
+            assert_eq!(with.0, tonic::Code::PermissionDenied);
+            assert_eq!(with, without);
+            assert!(!with.1.contains("nw415"), "{}", with.1);
+        }
+        // COUNTERWEIGHT: the fixture really holds a project with a hidden
+        // member and a vault, so the refusals above protect something.
+        let projects = with_vault
+            .list_projects_json(nw415_request(json("{}"), Identity::Admin))
+            .await
+            .expect("the administrator lists projects")
+            .into_inner();
+        assert!(
+            projects.result_json.contains("nw415-project")
+                && projects.result_json.contains("repo:nw415-hidden"),
+            "{}",
+            projects.result_json
+        );
+        // The administrator is unchanged.
+        let vaults = with_vault
+            .list_vaults_json(nw415_request(json("{}"), Identity::Admin))
+            .await
+            .expect("the administrator lists vaults")
+            .into_inner();
+        assert!(
+            vaults.result_json.contains("nw415"),
+            "{}",
+            vaults.result_json
+        );
+    }
+
+    /// `HealthCheck` keeps answering a restricted identity but no longer
+    /// names the watched root; the administrator and a disabled policy keep it.
+    #[tokio::test]
+    async fn health_check_redacts_the_watcher_target_for_a_restricted_identity() {
+        use nestweaver_engine::authz::Identity;
+        let service = nw415_service();
+        register_watcher(
+            &service.state,
+            nestweaver_engine::ShutdownHandle::from_flag(Arc::new(AtomicBool::new(false))),
+            false,
+            None,
+        )
+        .expect("register watcher");
+        if let Some(watcher) = service.state.watcher_stop.lock().unwrap().as_mut() {
+            watcher.target = "/v/secvault".to_string();
+        }
+        let target_for = |identity: Option<Identity>| {
+            let mut request = Request::new(HealthCheckRequest {});
+            if let Some(identity) = identity {
+                request.extensions_mut().insert(identity);
+            }
+            let service = &service;
+            async move {
+                service
+                    .health_check(request)
+                    .await
+                    .expect("health check")
+                    .into_inner()
+                    .watcher
+                    .map(|watcher| watcher.target)
+            }
+        };
+        assert_eq!(
+            target_for(Some(Identity::Token(NW415_TOKEN.to_string()))).await,
+            Some(String::new())
+        );
+        assert_eq!(target_for(None).await, Some(String::new()));
+        assert_eq!(
+            target_for(Some(Identity::Admin)).await.as_deref(),
+            Some("/v/secvault")
+        );
     }
 
     /// A minimal inner service that counts how many requests reach it, so we

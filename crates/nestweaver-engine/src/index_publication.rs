@@ -241,6 +241,50 @@ pub fn stamp_watcher_batch_disclosure(db_path: &Path, value: &mut serde_json::Va
     }
 }
 
+impl WatcherBatchDisclosure {
+    /// The disclosure for a caller who may read no vault. The in-flight note
+    /// paths are vault-relative, so they are withheld and the response says
+    /// so; the one-bit "a publication is in progress" signal and its age
+    /// stay.
+    pub fn stamp_into_withheld(&self, value: &mut serde_json::Value) {
+        if let serde_json::Value::Object(map) = value {
+            map.insert(
+                "publication_in_progress".to_string(),
+                serde_json::json!(true),
+            );
+            map.insert(
+                "marker_age_s".to_string(),
+                serde_json::json!(self.marker_age_s),
+            );
+            map.insert("in_flight_note_paths".to_string(), serde_json::json!([]));
+            map.insert(
+                "in_flight_note_paths_truncated".to_string(),
+                serde_json::json!(false),
+            );
+            map.insert(
+                "in_flight_note_paths_withheld".to_string(),
+                serde_json::json!(true),
+            );
+        }
+    }
+}
+
+/// [`stamp_watcher_batch_disclosure`] for a caller whose vault visibility is
+/// known: a caller who may read no vault never receives note paths.
+pub fn stamp_watcher_batch_disclosure_for(
+    db_path: &Path,
+    value: &mut serde_json::Value,
+    vaults: crate::authz::VaultVisibility,
+) {
+    let Some(disclosure) = status(db_path).watcher_batch_disclosure() else {
+        return;
+    };
+    match vaults {
+        crate::authz::VaultVisibility::All => disclosure.stamp_into(value),
+        crate::authz::VaultVisibility::None => disclosure.stamp_into_withheld(value),
+    }
+}
+
 /// Read the marker for `db_path` and decorate it with writer liveness.
 pub fn status(db_path: &Path) -> IndexPublicationStatus {
     status_from(db_path, read_marker(db_path))
@@ -642,6 +686,34 @@ mod tests {
             value["in_flight_note_paths_truncated"],
             serde_json::json!(false)
         );
+    }
+
+    #[test]
+    fn withheld_disclosure_keeps_the_signal_and_drops_the_note_paths() {
+        let disclosure = WatcherBatchDisclosure {
+            marker_age_s: Some(12),
+            note_paths: vec!["Secret/Alpha.md".into()],
+            note_paths_truncated: true,
+        };
+        let mut value = serde_json::json!({"ok": true});
+        disclosure.stamp_into_withheld(&mut value);
+        assert_eq!(value["publication_in_progress"], serde_json::json!(true));
+        assert_eq!(value["marker_age_s"], serde_json::json!(12));
+        assert_eq!(value["in_flight_note_paths"], serde_json::json!([]));
+        assert_eq!(
+            value["in_flight_note_paths_truncated"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            value["in_flight_note_paths_withheld"],
+            serde_json::json!(true)
+        );
+        assert!(!value.to_string().contains("Alpha.md"));
+
+        // The unrestricted spelling is untouched: no `_withheld` key.
+        let mut open = serde_json::json!({});
+        disclosure.stamp_into(&mut open);
+        assert!(open.get("in_flight_note_paths_withheld").is_none());
     }
 
     #[test]

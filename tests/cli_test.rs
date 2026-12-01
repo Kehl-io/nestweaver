@@ -349,6 +349,124 @@ url = "{}"
     assert_eq!(entries, vec![std::ffi::OsString::from("instance.toml")]);
 }
 
+/// F2: `[authz]` rules grant repositories, not vaults. `config validate` says
+/// so beside a passing result, and an advisory never changes validity or the
+/// exit code.
+#[test]
+fn config_validate_advises_that_authz_rules_do_not_grant_vaults() {
+    const REQUIRED_SECTIONS: &str = r#"
+[snapshot_storage]
+backend = "local"
+path = "/tmp/advisory/snapshots"
+
+[workspace]
+backend = "local"
+path = "/tmp/advisory/workspace"
+
+[inference]
+endpoint = "http://localhost:11434"
+embedding_model = "nomic-embed-text"
+summary_model = "qwen2.5-coder:7b"
+
+[git]
+credential_method = "gh"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("instance.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+instance_id = "authz-advisory"
+
+[snapshot_storage]
+backend = "local"
+path = "/tmp/advisory/snapshots"
+
+[workspace]
+backend = "local"
+path = "/tmp/advisory/workspace"
+
+[inference]
+endpoint = "http://localhost:11434"
+embedding_model = "nomic-embed-text"
+summary_model = "qwen2.5-coder:7b"
+
+[git]
+credential_method = "gh"
+
+[[repos]]
+url = "/srv/fx/alpha"
+
+[[repos]]
+url = "/srv/fx/pubvault"
+type = "vault"
+
+[authz.rules]
+"advisory-fixture-token" = ["*/fx/alpha", "*/fx/pubvault"]
+"#,
+    )
+    .unwrap();
+
+    let json = nestweaver_cmd()
+        .args(["config", "validate"])
+        .arg(&config_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(result["valid"], true);
+    let advisories = result["advisories"].as_array().expect("advisories");
+    assert_eq!(advisories.len(), 2, "{advisories:?}");
+    assert!(
+        advisories[0]
+            .as_str()
+            .unwrap()
+            .contains("\"*/fx/pubvault\" matches no repository but matches vault"),
+        "{advisories:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&json.stdout).contains("advisory-fixture-token"),
+        "an advisory must never carry a rule key"
+    );
+
+    let text = nestweaver_cmd()
+        .args(["config", "validate"])
+        .arg(&config_path)
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        stderr.contains("served to the admin token only"),
+        "{stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&text.stdout).starts_with("Valid instance config"),
+        "{}",
+        String::from_utf8_lossy(&text.stdout)
+    );
+
+    // No `[authz]` rules, no advisories, and the JSON shape is unchanged.
+    let plain = dir.path().join("plain.toml");
+    std::fs::write(
+        &plain,
+        format!(
+            "instance_id = \"plain\"\n{}\n[[repos]]\nurl = \"/srv/fx/pubvault\"\ntype = \"vault\"\n",
+            REQUIRED_SECTIONS
+        ),
+    )
+    .unwrap();
+    let output = nestweaver_cmd()
+        .args(["config", "validate"])
+        .arg(&plain)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(result.get("advisories").is_none(), "{result}");
+}
+
 /// nw-256: `stale_check`'s commit distance must be `null` when it cannot be
 /// counted — never `0`.
 ///
