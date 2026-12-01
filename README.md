@@ -195,6 +195,12 @@ old daemon and back up with the previous binary before upgrading. To downgrade, 
 binary and restore the pre-upgrade backup; do not point it at the upgraded file.
 See the [storage upgrade guidance](docs/guide/publication-rebuild.md#ladybugdb-022-storage-format-and-rollback).
 
+When upgrading from 12.2.9 or earlier, quit editors and agents that run
+`nestweaver mcp` before the first command with the new binary, or close them if
+a command appears stuck: an MCP session from those releases keeps the old
+daemon from exiting. `daemon stop --force` also ends the wait, at the cost of
+any write still in flight. See [daemon shutdown](docs/guide/daemon-shutdown.md#after-the-drain-connected-clients).
+
 This release uses resolver generation **25** and parsed cache **19**, and Markdown
 derivation version **5**. Re-index each repository once with `--force`: TypeScript
 constructor parameter properties are now class fields, Rust format-string

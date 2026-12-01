@@ -125,6 +125,31 @@ working" as a latency guarantee.
 New write RPCs during a drain are refused outright with `UNAVAILABLE`; new
 arrivals cannot extend the wait, but existing work still has to finish.
 
+## After the drain: connected clients
+
+Once the drain has finished (every write done, listeners closed to new work),
+the daemon waits at most **ten seconds** for connected clients to disconnect.
+It then logs how many connections it stopped waiting for and finishes its exit.
+A second SIGTERM or shutdown request after the drain ends that wait at once;
+during the drain a second request changes nothing. A read still running when
+the wait ends is cut when the process exits. Writes are never cut: the bound
+starts only after they have drained.
+
+A daemon from 12.2.9 or earlier has no such bound, and an `nestweaver mcp`
+proxy from those releases can hold it up for as long as the editor or agent
+session lasts. If `daemon stop` or an upgrade has waited ten seconds or more
+after seeing the daemon stop accepting connections, it prints:
+
+> The daemon has stopped accepting connections and has not exited. An editor or
+> agent running `nestweaver mcp` is the usual cause: closing it ends the wait.
+> Otherwise it may still be finishing work, and waiting is safe. As a last
+> resort, `nestweaver daemon --db <path> stop --force` ends it now, but forcing
+> a daemon that is still writing can lose that write.
+
+The line appears only when the command itself saw the daemon accepting
+connections first, so it is never printed for a daemon that may simply be busy.
+It is not printed on the macOS launchd stop path.
+
 ## Timeouts
 
 | Knob | Default | What it is |
@@ -132,6 +157,7 @@ arrivals cannot extend the wait, but existing work still has to finish.
 | `NESTWEAVER_DRAIN_TIMEOUT_SECS` | 660 | Drain ceiling. With a write in flight — or a genuinely running index job (the drain reads the worker pool's own in-flight counter) — this is a **reporting** threshold, not a deadline. With only a stuck `indexing_active` flag (no job in flight, no write) the drain does not wait at all and exits promptly (nw-830). |
 | `NESTWEAVER_STOP_GRACE_SECS` | ceiling + 30 (690) | How long `daemon stop` waits before reporting and standing down. **Not** a kill deadline, and not a limit for a supervisor's stop policy. |
 | `daemon stop --force` | 10s, fixed | SIGTERM, brief wait for a clean exit, then SIGKILL. Ignores the two variables above — an operator using `--force` should not have to wait 11 minutes first. |
+| Connection wait after the drain | 10s, fixed | How long the daemon waits for connected clients to disconnect once its work has drained. Never shortens the drain. |
 
 ## Process supervisors — read this before assuming a guarantee
 
