@@ -1159,7 +1159,7 @@ mod tests {
         assert_eq!(result.changed_symbols[0].repo_uid, "");
     }
 
-    // ── vault visibility (F2) ──────────────────────────────────────────
+    // ── vault visibility ──────────────────────────────────────────
 
     fn vault(uid: &str, name: &str, root: &str) -> nestweaver_schema::Vault {
         nestweaver_schema::Vault {

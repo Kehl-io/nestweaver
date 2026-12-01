@@ -528,8 +528,10 @@ match a vault's path. They are refused by `note_get`, `backlinks`,
 `brain_tag_graph`, `brain_doc_stats` and the `brain_memory_*` tools, and by the
 matching gRPC RPCs, `ListVaultsJson` and `ListProjectsJson`. `brain_search`
 still answers, with code symbols only: no note or tag rows, no taxonomy alias
-expansion and no note totals. `HealthCheck` omits the watcher target. A refusal
-names no vault, so a hidden vault cannot be told from one that does not exist.
+expansion and no note totals. `HealthCheck` returns no watcher detail to these
+callers (no kind, target, start time, age or owner), only a `withheld` marker
+when a watcher is running. A refusal names no vault, so a hidden vault cannot
+be told from one that does not exist.
 Responses to these callers carry `_meta.index_compatibility.vault_scope:
 "withheld"`; `index_compatibility.scope` says which repositories the
 compatibility lists cover, and `vault_scope` says vault content was out of
@@ -537,7 +539,9 @@ scope. While a watcher batch is publishing, the response still says so but
 lists no note paths (`in_flight_note_paths_withheld: true`). The daemon logs a
 warning at start when the policy is enabled and the server holds a vault, and
 `nestweaver config validate` prints an advisory for a rule pattern that matches
-a vault but no repository. Until per-vault grants exist, serve a vault that a
+a vault but no repository. The notice is logged once, at daemon start, and
+`config validate` sees only the vaults declared in the config; a vault added
+later is withheld from restricted callers by the same rule all the same. Until per-vault grants exist, serve a vault that a
 restricted token must read from a separate server instance, and start replicas
 with the same `--config`.
 

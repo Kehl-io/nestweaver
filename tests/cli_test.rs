@@ -349,7 +349,7 @@ url = "{}"
     assert_eq!(entries, vec![std::ffi::OsString::from("instance.toml")]);
 }
 
-/// F2: `[authz]` rules grant repositories, not vaults. `config validate` says
+/// `[authz]` rules grant repositories, not vaults. `config validate` says
 /// so beside a passing result, and an advisory never changes validity or the
 /// exit code.
 #[test]

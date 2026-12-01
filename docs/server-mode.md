@@ -1112,6 +1112,15 @@ count. Older peers may omit note counts and timestamps; those remain unknown.
 An upstream that enables `[authz]` reports its vault inventory as forbidden to a
 query token, because only the admin token reads vaults there.
 
+A hybrid client whose upstream token is restricted by `[authz]` gets no error
+for vault queries, and no vault content from that upstream. Vault results come
+from the local side only, so a note that exists only on the server reads as not
+found (`note_get`) or is simply absent from merged results (`backlinks`,
+`brain_search`). The response says so in `_meta.upstream_attempts[].outcome`,
+which is `rejected` for that upstream, and each rejected call logs a warning
+that the upstream refused the request for this token. To read server vaults
+through a hybrid client, serve them from an instance without `[authz]` rules.
+
 `brain status` includes the same per-source `vault_sources` inventory when
 upstreams are configured and names unmapped upstream vaults in text output.
 Text summaries include the configured peer name and mode, the vault-inventory

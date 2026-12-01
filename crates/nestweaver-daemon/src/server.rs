@@ -2005,6 +2005,19 @@ fn watcher_status(state: &DaemonState) -> Option<nestweaver_proto::WatcherStatus
     })
 }
 
+/// The watcher status a caller who may not see watcher detail receives: one
+/// constant `withheld` kind, every other field zero or empty.
+fn withheld_watcher_status() -> nestweaver_proto::WatcherStatus {
+    nestweaver_proto::WatcherStatus {
+        id: 0,
+        kind: "withheld".to_string(),
+        target: String::new(),
+        controller_pid: None,
+        started_unix_seconds: 0,
+        age_seconds: 0,
+    }
+}
+
 fn note_watcher_exit(state: &DaemonState, kind: &str, error: Option<String>) {
     note_watcher_failure(state, kind, None, error, false);
 }
@@ -3385,7 +3398,7 @@ fn build_daemon_permission_source(
     }
 }
 
-/// F2: say once, at start, that `[authz]` rules do not grant vaults. A server
+/// Say once, at start, that `[authz]` rules do not grant vaults. A server
 /// with an enabled policy and at least one vault hides every vault from the
 /// query token, and an operator who wrote a rule for a vault path deserves to
 /// hear that it does not do what they meant. Never carries a token: only rule
@@ -5598,7 +5611,7 @@ impl DaemonService {
                 (runtime_status.state == "identity_unreadable")
                     .then(|| runtime_status.error.clone())
             });
-            // F2: the visibility decision comes first, so a refusal never
+            // The visibility decision comes first, so a refusal never
             // depends on the state of a vault the caller cannot see.
             nestweaver_mcp::tools::admit_visibility(&tool_name, Some(&visible))
                 .map_err(|e| dispatch_err_to_status(&tool_name, e))?;
@@ -5814,7 +5827,7 @@ impl DaemonService {
                     .then(|| runtime_status.error.clone())
             });
 
-            // F2: see `dispatch_json_tool_inner`.
+            // See `dispatch_json_tool_inner`.
             nestweaver_mcp::tools::admit_visibility(&tool_name, Some(&visible))
                 .map_err(|e| dispatch_err_to_status(&tool_name, e))?;
             if nestweaver_mcp::tools::vault_derivation_applies(&tool_name, Some(&visible)) {
@@ -8491,9 +8504,10 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
-        // F2: the watcher target is the watched vault (or repository) root.
-        // Under an enabled policy only the administrator receives it.
-        let hide_watcher_target = self.state.permission_source.is_enabled()
+        // The watcher's kind, target, start time and age say what is being
+        // watched and since when. Under an enabled policy only the
+        // administrator receives them; everyone else gets a constant marker.
+        let hide_watcher_detail = self.state.permission_source.is_enabled()
             && !matches!(
                 request
                     .extensions()
@@ -8521,11 +8535,12 @@ impl NestWeaverDaemon for DaemonService {
             // PID against the socket-reported PID before signaling it.
             pid: std::process::id(),
             embedding_identity_repair: true,
-            watcher: watcher_status(&self.state).map(|mut watcher| {
-                if hide_watcher_target {
-                    watcher.target = String::new();
+            watcher: watcher_status(&self.state).map(|watcher| {
+                if hide_watcher_detail {
+                    withheld_watcher_status()
+                } else {
+                    watcher
                 }
-                watcher
             }),
             supervision: lifecycle::process_supervision(std::process::id() as i32).to_string(),
             backing_file_valid: Some(backing_file_error.is_none()),
@@ -14014,7 +14029,7 @@ fn rpc_repo_scope(method: &str) -> RpcRepoScope {
     declared_rpc_repo_scope(method).unwrap_or(RpcRepoScope::FailClosed)
 }
 
-/// Vault disposition of every public gRPC method (F2).
+/// Vault disposition of every public gRPC method.
 ///
 /// `[authz]` rules grant repositories, not vaults, so a non-admin identity under
 /// an enabled policy reads no vault content from any method. This is the vault
@@ -35823,7 +35838,7 @@ external_model = "unavailable-test-model"
             );
         }
 
-        // `note_get`: F2 inverted this leg. It was `NotRepoScoped` and had to
+        // `note_get` is vault FailClosed: it used to be `NotRepoScoped` and had to
         // answer; vault notes are now covered by `[authz]`, so a restricted
         // identity is refused, and the administrator still reads the note.
         assert_eq!(
@@ -39556,7 +39571,7 @@ external_model = "unavailable-test-model"
         }
     }
 
-    // ── F2: vault content is covered by `[authz]` ───────────────────────
+    // ── vault content is covered by `[authz]` ───────────────────────
 
     /// Methods a non-admin identity may still call under an enabled policy
     /// because they return no vault content (or redact it in the handler).
@@ -39750,47 +39765,90 @@ external_model = "unavailable-test-model"
         );
     }
 
-    /// `HealthCheck` keeps answering a restricted identity but no longer
-    /// names the watched root; the administrator and a disabled policy keep it.
+    /// `HealthCheck` keeps answering a restricted identity but returns no
+    /// watcher detail (kind, target, start time, age, owner): one constant
+    /// `withheld` marker instead. The administrator, an install without
+    /// `[authz]` rules and an empty rules table all keep the full detail.
     #[tokio::test]
-    async fn health_check_redacts_the_watcher_target_for_a_restricted_identity() {
-        use nestweaver_engine::authz::Identity;
-        let service = nw415_service();
-        register_watcher(
-            &service.state,
-            nestweaver_engine::ShutdownHandle::from_flag(Arc::new(AtomicBool::new(false))),
-            false,
-            None,
-        )
-        .expect("register watcher");
-        if let Some(watcher) = service.state.watcher_stop.lock().unwrap().as_mut() {
-            watcher.target = "/v/secvault".to_string();
-        }
-        let target_for = |identity: Option<Identity>| {
+    async fn health_check_withholds_the_watcher_detail_for_a_restricted_identity() {
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
+        let arm = |service: &DaemonService| {
+            register_watcher(
+                &service.state,
+                nestweaver_engine::ShutdownHandle::from_flag(Arc::new(AtomicBool::new(false))),
+                false,
+                Some(4242),
+            )
+            .expect("register watcher");
+            if let Some(watcher) = service.state.watcher_stop.lock().unwrap().as_mut() {
+                watcher.kind = "vault".to_string();
+                watcher.target = "/v/secvault".to_string();
+            }
+        };
+        async fn watcher_for(
+            service: &DaemonService,
+            identity: Option<Identity>,
+        ) -> Option<nestweaver_proto::WatcherStatus> {
             let mut request = Request::new(HealthCheckRequest {});
             if let Some(identity) = identity {
                 request.extensions_mut().insert(identity);
             }
-            let service = &service;
-            async move {
-                service
-                    .health_check(request)
+            service
+                .health_check(request)
+                .await
+                .expect("health check")
+                .into_inner()
+                .watcher
+        }
+
+        let service = nw415_service();
+        arm(&service);
+        for identity in [Some(Identity::Token(NW415_TOKEN.to_string())), None] {
+            let watcher = watcher_for(&service, identity)
+                .await
+                .expect("a watcher marker is still present");
+            assert_eq!(watcher.kind, "withheld");
+            assert_eq!(watcher.target, "");
+            assert_eq!(watcher.id, 0);
+            assert_eq!(watcher.controller_pid, None);
+            assert_eq!(watcher.started_unix_seconds, 0);
+            assert_eq!(watcher.age_seconds, 0);
+        }
+        let admin = watcher_for(&service, Some(Identity::Admin))
+            .await
+            .expect("admin sees the watcher");
+        assert_eq!(admin.kind, "vault");
+        assert_eq!(admin.target, "/v/secvault");
+        assert_eq!(admin.controller_pid, Some(4242));
+        assert!(admin.id > 0 && admin.started_unix_seconds > 0);
+
+        // No watcher: nothing to withhold, the field stays absent.
+        let idle = nw415_service();
+        assert!(
+            watcher_for(&idle, Some(Identity::Token(NW415_TOKEN.to_string())))
+                .await
+                .is_none()
+        );
+
+        // An install without rules and an empty rules table are not
+        // restricted: the detail is exactly as before.
+        let disabled = DaemonService::new(test_state_with_writer());
+        let empty = DaemonService::new(test_state_with_authz(
+            nw415_store(),
+            Arc::new(StaticConfigPermissionSource::new(Default::default())),
+        ));
+        for service in [&disabled, &empty] {
+            arm(service);
+            for identity in [None, Some(Identity::Anonymous)] {
+                let watcher = watcher_for(service, identity)
                     .await
-                    .expect("health check")
-                    .into_inner()
-                    .watcher
-                    .map(|watcher| watcher.target)
+                    .expect("unrestricted caller sees the watcher");
+                assert_eq!(watcher.kind, "vault");
+                assert_eq!(watcher.target, "/v/secvault");
+                assert_eq!(watcher.controller_pid, Some(4242));
+                assert!(watcher.id > 0 && watcher.started_unix_seconds > 0);
             }
-        };
-        assert_eq!(
-            target_for(Some(Identity::Token(NW415_TOKEN.to_string()))).await,
-            Some(String::new())
-        );
-        assert_eq!(target_for(None).await, Some(String::new()));
-        assert_eq!(
-            target_for(Some(Identity::Admin)).await.as_deref(),
-            Some("/v/secvault")
-        );
+        }
     }
 
     /// A minimal inner service that counts how many requests reach it, so we

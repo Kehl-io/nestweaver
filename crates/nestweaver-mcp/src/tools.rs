@@ -550,7 +550,7 @@ fn repo_scope(tool: &str) -> RepoScope {
     }
 }
 
-/// What a tool may return to a caller who may read no vault (F2).
+/// What a tool may return to a caller who may read no vault.
 ///
 /// `[authz]` rules grant repositories only. A repository-restricted caller
 /// ([`nestweaver_engine::authz::VaultVisibility::None`]) therefore reads no
@@ -5067,7 +5067,7 @@ pub fn index_compatibility_json(
     let mut compatibility = json!({ "scope": "visible_repositories",
         "resolver_incompatible_repos": incompatible,
         "incomplete_repos": incomplete, "vault_refresh_required": vault_refresh_required });
-    // F2: `scope` describes which repositories the lists cover. Say separately
+    // `scope` describes which repositories the lists cover. Say separately
     // that vault content was out of scope, whether or not any vault exists.
     if nestweaver_engine::authz::VaultVisibility::for_caller(visible)
         == nestweaver_engine::authz::VaultVisibility::None
@@ -5544,7 +5544,8 @@ fn visibility_cache_salt(visible: Option<&nestweaver_engine::authz::VisibleRepos
             for uid in uids {
                 uid.hash(&mut hasher);
             }
-            // F2: the vault half of the scope. F2b hashes the granted vaults.
+            // The vault half of the scope: callers that read no vault never share
+            // an entry with callers that read all of them.
             match nestweaver_engine::authz::VaultVisibility::for_caller(visible) {
                 nestweaver_engine::authz::VaultVisibility::None => "vaults:none".hash(&mut hasher),
                 nestweaver_engine::authz::VaultVisibility::All => {}
@@ -9503,7 +9504,7 @@ fn tool_brain_search(
 
     // Expand the query with taxonomy aliases for better recall.
     let db_path = current_db_path(store).unwrap_or_default();
-    // F2: a caller who may read no vault gets no vault-derived query
+    // A caller who may read no vault gets no vault-derived query
     // expansion: the alias sidecar is built from a vault's taxonomy and the
     // expanded query is echoed back.
     let vault_visibility = nestweaver_engine::authz::VaultVisibility::for_caller(visible);
@@ -9523,7 +9524,7 @@ fn tool_brain_search(
     let (grouped_notes, engine) = if vault_visibility
         == nestweaver_engine::authz::VaultVisibility::None
     {
-        // F2: no note query, no substring scan, no PRF. There is nothing to
+        // No note query, no substring scan, no PRF. There is nothing to
         // filter, so there is no hole to leave. The engine name does not
         // depend on whether a BM25 index exists.
         (
@@ -10815,7 +10816,7 @@ mod brain_search_total_contract_tests {
         )
         .unwrap();
 
-        // F2: a repository-restricted caller reads no vault, so the two
+        // A repository-restricted caller reads no vault, so the two
         // fixture notes no longer count: the total is the two visible symbols.
         assert_eq!(result["total_matches"], json!(2));
         assert_eq!(result["total_matches_relation"], "eq");
@@ -37672,7 +37673,7 @@ mod repo_visibility_coverage_tests {
     }
 }
 
-// ── F2: vault content is covered by `[authz]` ───────────────────────────────
+// ── vault content is covered by `[authz]` ───────────────────────────────
 
 /// A repository-restricted caller reads no vault content from any tool.
 ///
@@ -37929,6 +37930,88 @@ mod vault_visibility_coverage_tests {
         store
     }
 
+    /// The same stores, with indexed file content and call edges for the
+    /// visible repository, so the five code-graph tools (`brain_impact`,
+    /// `flow_trace`, `affected_tests`, `dead_code`, `blast_radius`) answer
+    /// for real instead of refusing because the index looks incomplete.
+    /// The unrestricted golden test deliberately keeps using `vault_store`.
+    fn rich_store(with_secvault: bool) -> GraphStore {
+        use nestweaver_schema::{EdgeType, File, ResolvedEdge};
+        let store = vault_store(with_secvault);
+        for (uid, path) in [
+            ("file:alpha:src/alpha.py", "src/alpha.py"),
+            ("file:alpha:tests/test_alpha.py", "tests/test_alpha.py"),
+        ] {
+            store
+                .insert_file(&File {
+                    uid: uid.to_string(),
+                    path: path.to_string(),
+                    repo_uid: "repo:alpha".to_string(),
+                    content_hash: format!("h_{uid}"),
+                })
+                .unwrap();
+        }
+        store
+            .insert_symbol(&Symbol {
+                uid: "sym:alpha:test_public".to_string(),
+                name: "test_public_helper".to_string(),
+                kind: SymbolKind::Function,
+                repo_uid: "repo:alpha".to_string(),
+                file_path: "tests/test_alpha.py".to_string(),
+                start_line: 1,
+                end_line: 3,
+                signature: "def test_public_helper():".to_string(),
+                summary: None,
+                content_hash: "h_test_public".to_string(),
+                embedding: None,
+                pagerank_score: Some(0.1),
+                is_entry_point: false,
+                entry_point_kind: None,
+                visibility: Visibility::Inferred,
+                type_info: None,
+                framework_hint: None,
+                canonical_id: None,
+            })
+            .unwrap();
+        for (file, symbol) in [
+            ("file:alpha:src/alpha.py", "sym:alpha:public"),
+            ("file:alpha:src/alpha.py", "sym:alpha:ledger"),
+            ("file:alpha:tests/test_alpha.py", "sym:alpha:test_public"),
+        ] {
+            store.insert_file_symbol_edge(file, symbol).unwrap();
+        }
+        for (source, target) in [
+            ("sym:alpha:ledger", "sym:alpha:public"),
+            ("sym:alpha:test_public", "sym:alpha:public"),
+        ] {
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: source.to_string(),
+                    target_uid: target.to_string(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+        store
+    }
+
+    /// The five code-graph tools that refuse on an incomplete index.
+    fn code_graph_calls() -> Vec<(&'static str, Value)> {
+        vec![
+            ("brain_impact", json!({ "symbol": "alphaPublicHelper" })),
+            ("flow_trace", json!({ "symbol": "alphaPublicHelper" })),
+            (
+                "affected_tests",
+                json!({ "changed_files": ["src/alpha.py"] }),
+            ),
+            ("dead_code", json!({})),
+            ("blast_radius", json!({ "changed_files": ["src/alpha.py"] })),
+        ]
+    }
+
     /// Restores `CURRENT_DB_PATH` when the fixture goes out of scope.
     struct VaultDbPathGuard(Option<std::path::PathBuf>);
 
@@ -38166,17 +38249,36 @@ mod vault_visibility_coverage_tests {
 
     #[test]
     fn a_hidden_vault_is_indistinguishable_from_an_absent_one() {
-        let hidden = vault_store(true);
-        let absent = vault_store(false);
         let mut differences = Vec::new();
-        for visible in restricted_callers() {
-            for (name, args) in vault_call_table() {
-                let with = normalise(call(&hidden, None, name, &args, Some(&visible)));
-                let without = normalise(call(&absent, None, name, &args, Some(&visible)));
-                if with != without {
-                    differences.push(format!(
-                        "{name} {args}\n  hidden: {with}\n  absent: {without}"
-                    ));
+        for rich in [false, true] {
+            let build = |with_secvault| {
+                if rich {
+                    rich_store(with_secvault)
+                } else {
+                    vault_store(with_secvault)
+                }
+            };
+            let hidden = build(true);
+            let absent = build(false);
+            for visible in restricted_callers() {
+                for (name, args) in vault_call_table() {
+                    let with = normalise(call(&hidden, None, name, &args, Some(&visible)));
+                    let without = normalise(call(&absent, None, name, &args, Some(&visible)));
+                    if rich
+                        && code_graph_calls()
+                            .iter()
+                            .any(|(n, a)| *n == name && *a == args)
+                    {
+                        assert!(
+                            !with.contains("repo_index_incomplete"),
+                            "{name} must answer for real on the rich store: {with}"
+                        );
+                    }
+                    if with != without {
+                        differences.push(format!(
+                            "{name} {args}\n  hidden: {with}\n  absent: {without}"
+                        ));
+                    }
                 }
             }
         }
@@ -38447,28 +38549,63 @@ mod vault_visibility_coverage_tests {
 
     #[test]
     fn restricted_code_tools_answer_the_same_with_and_without_the_vault() {
-        let hidden = vault_store(true);
-        let absent = vault_store(false);
-        for (name, args) in [
-            ("brain_impact", json!({ "symbol": "alphaPublicHelper" })),
-            ("flow_trace", json!({ "symbol": "alphaPublicHelper" })),
+        let hidden = rich_store(true);
+        let absent = rich_store(false);
+        let mut calls = code_graph_calls();
+        calls.extend([
             ("stale_check", json!({})),
             (
                 "detect_changes",
                 json!({ "changed_files": ["src/alpha.py"] }),
             ),
-            (
-                "affected_tests",
-                json!({ "changed_files": ["src/alpha.py"] }),
-            ),
             ("brain_diff", json!({})),
             ("clusters", json!({ "repos": ["alpha"] })),
-        ] {
+        ]);
+        for (name, args) in calls {
             let with = normalise(call(&hidden, None, name, &args, Some(&only_alpha())));
             let without = normalise(call(&absent, None, name, &args, Some(&only_alpha())));
             assert_eq!(with, without, "{name}");
-            assert!(!with.contains("vault_scope\":\"withheld\"") || with.contains("\"_meta\""));
+            if let Ok(value) = serde_json::from_str::<Value>(&with)
+                && value["refused"] != json!(true)
+            {
+                // A tool that answers says vault content was out of scope.
+                if let Some(scope) = value["_meta"]["index_compatibility"].get("vault_scope") {
+                    assert_eq!(scope, &json!("withheld"), "{name}: {with}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn the_five_code_tools_return_distinct_real_answers_on_the_rich_store() {
+        let store = rich_store(true);
+        let all = VisibleRepos::All;
+        let mut seen = std::collections::HashMap::new();
+        for (name, args) in code_graph_calls() {
+            let unrestricted = normalise(call(&store, None, name, &args, None));
+            assert!(
+                !unrestricted.contains("repo_index_incomplete")
+                    && !unrestricted.contains("\"refused\":true"),
+                "{name} refused instead of answering: {unrestricted}"
+            );
+            // No policy and an all-repositories policy answer identically.
+            assert_eq!(
+                unrestricted,
+                normalise(call(&store, None, name, &args, Some(&all))),
+                "{name}"
+            );
+            // A restricted caller sees the same answer for the visible repository.
+            let restricted = normalise(call(&store, None, name, &args, Some(&only_alpha())));
+            assert!(
+                !restricted.contains("repo_index_incomplete")
+                    && leaked(&restricted, &args).is_none(),
+                "{name}: {restricted}"
+            );
+            if let Some(previous) = seen.insert(fnv64(&unrestricted), name) {
+                panic!("{name} and {previous} returned the same output: {unrestricted}");
+            }
+        }
+        assert_eq!(seen.len(), 5);
     }
 
     // ── 5. Cache, in both orders ────────────────────────────────────────
@@ -38479,7 +38616,10 @@ mod vault_visibility_coverage_tests {
         let restricted = only_alpha();
         for (name, args) in [
             ("brain_search", json!({ "query": "orion" })),
-            ("note_get", json!({ "title": "Orion Dossier" })),
+            (
+                "note_get",
+                json!({ "title": "Orion Dossier", "include_body": false }),
+            ),
             ("backlinks", json!({ "title": "Orion Keys" })),
             ("brain_doc_stats", json!({})),
         ] {
@@ -38677,7 +38817,7 @@ mod vault_visibility_coverage_tests {
             if matches!(repo_scope(&name), RepoScope::NotRepoScoped(_)) {
                 assert!(
                     matches!(vault_scope(&name), VaultScope::FailClosed(_)),
-                    "{name} is NotRepoScoped, the F2 hole, and must be vault FailClosed"
+                    "{name} is NotRepoScoped, and must be vault FailClosed"
                 );
             }
         }

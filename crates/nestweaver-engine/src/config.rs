@@ -4220,7 +4220,7 @@ url = "https://github.com/example/keep-me"
         assert_eq!(std::fs::read_to_string(path).unwrap(), MINIMAL_TOML);
     }
 
-    // ── F2: `[authz]` advisories ────────────────────────────────────────
+    // ── `[authz]` advisories ────────────────────────────────────────
 
     const ADVISORY_SECTIONS: &str = r#"
 [snapshot_storage]
