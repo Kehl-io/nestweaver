@@ -13494,6 +13494,25 @@ pub fn spawn_mcp_daemon_heartbeat(db_path: &std::path::Path) -> McpHeartbeat {
     McpHeartbeat { stop }
 }
 
+/// Time between heartbeat pings.
+#[cfg(feature = "daemon")]
+const MCP_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The heartbeat interval. Debug builds honour `NESTWEAVER_TEST_MCP_HEARTBEAT_MS`
+/// so lifecycle tests need not wait ten seconds; release builds ignore it.
+#[cfg(feature = "daemon")]
+fn mcp_heartbeat_interval() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NESTWEAVER_TEST_MCP_HEARTBEAT_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    MCP_HEARTBEAT_INTERVAL
+}
+
 #[cfg(feature = "daemon")]
 fn mcp_daemon_heartbeat_loop(
     db_path: std::path::PathBuf,
@@ -13505,30 +13524,51 @@ fn mcp_daemon_heartbeat_loop(
     else {
         return;
     };
+    // The whole loop runs inside ONE `block_on`, with async sleeps, so the
+    // runtime keeps polling the heartbeat's connection between ticks. With a
+    // `std::thread::sleep` between short `block_on` calls the connection was
+    // serviced only during a tick, so it never answered the daemon's HTTP/2
+    // GOAWAY and PING at shutdown, and the daemon waited for it until this
+    // process exited.
+    rt.block_on(mcp_daemon_heartbeat(db_path, stop));
+}
+
+/// One heartbeat: every interval, check the daemon's socket still accepts and
+/// ping it. A failed ping or a socket that stopped accepting drops the
+/// channel, which closes the connection (inside the runtime, so it is
+/// serviced); the next tick reconnects when the socket accepts again.
+#[cfg(feature = "daemon")]
+async fn mcp_daemon_heartbeat(
+    db_path: std::path::PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let mut client: Option<DaemonGrpcClient> = None;
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         for _ in 0..10 {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            tokio::time::sleep(mcp_heartbeat_interval() / 10).await;
         }
-        let Some(sock) = accepting_mcp_socket(&db_path) else {
+        let db = db_path.clone();
+        let sock = tokio::task::spawn_blocking(move || accepting_mcp_socket(&db))
+            .await
+            .ok()
+            .flatten();
+        let Some(sock) = sock else {
             client = None;
             continue;
         };
         if client.is_none() {
-            client = rt.block_on(connect_daemon_channel(&sock)).ok();
+            client = connect_daemon_channel(&sock).await.ok();
         }
         let health = if let Some(connected) = client.as_mut() {
-            rt.block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    connected.health_check(nestweaver_proto::HealthCheckRequest {}),
-                )
-                .await
-                .is_ok()
-            })
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                connected.health_check(nestweaver_proto::HealthCheckRequest {}),
+            )
+            .await
+            .is_ok()
         } else {
             false
         };

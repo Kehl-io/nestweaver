@@ -3156,6 +3156,11 @@ pub struct DaemonState {
     /// pool through the admin API must not thereby make every later Shutdown
     /// RPC a silent no-op.
     pub shutdown_started: Arc<AtomicBool>,
+    /// Wakes the post-drain wait for client connections to close, ending it at
+    /// once. Signalled by a second shutdown request that arrives after the
+    /// drain has finished; see [`begin_shutdown_drain`] and
+    /// [`connection_wait_bound`].
+    pub connection_wait_abort: Arc<Notify>,
     status_snapshots: status_snapshot::StatusSnapshots,
     /// Admin token for admin API authentication (separate from query token).
     pub admin_token: Option<String>,
@@ -3765,6 +3770,145 @@ fn reopen_store_at_safe_point(
     }
 }
 
+/// How long, after the write drain has finished and shutdown has been
+/// broadcast, the daemon keeps waiting for client connections to close.
+///
+/// A graceful close needs each client to answer an HTTP/2 PING. A client that
+/// never reads (a wedged proxy, or a release whose proxy never services that
+/// connection) would otherwise hold the process, its pidfile and its database
+/// lock forever, with every other client failing against a socket nobody
+/// accepts on. Nothing is left to protect at this point: the drain already
+/// waited for every write and index job, so cutting a connection loses no
+/// accepted work. The bound starts only after the drain has completed.
+const CONNECTION_CLOSE_GRACE: Duration = Duration::from_secs(10);
+
+/// [`CONNECTION_CLOSE_GRACE`], or in debug builds the value of
+/// `NESTWEAVER_TEST_CONNECTION_GRACE_MS` so lifecycle tests need not wait ten
+/// seconds. Release builds ignore the variable.
+fn connection_close_grace() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NESTWEAVER_TEST_CONNECTION_GRACE_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    CONNECTION_CLOSE_GRACE
+}
+
+/// Resolves when the bounded wait for client connections is over: `grace`
+/// after the shutdown broadcast, or at once when `abort` is signalled.
+///
+/// The broadcast is sent by the drain only when it has finished, so this does
+/// not start counting while a write or index job is still in flight; a
+/// shutdown that has not been broadcast keeps it pending indefinitely.
+async fn connection_wait_bound(
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    abort: Arc<Notify>,
+    grace: Duration,
+) {
+    if shutdown_rx.wait_for(|broadcast| *broadcast).await.is_err() {
+        return;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(grace) => {}
+        _ = abort.notified() => {}
+    }
+}
+
+/// Resolves once the watch carrying the "bound reached" flag is true. Safe to
+/// poll again after it has resolved.
+async fn connection_bound_reached(reached: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = reached.wait_for(|done| *done).await;
+}
+
+/// Counts the open connections of the Unix-socket gRPC listener, so the exit
+/// path can say how many it stopped waiting for.
+#[derive(Clone, Default)]
+struct OpenConnections(Arc<std::sync::atomic::AtomicUsize>);
+
+impl OpenConnections {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn track(&self) -> OpenConnectionGuard {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        OpenConnectionGuard(Arc::clone(&self.0))
+    }
+}
+
+struct OpenConnectionGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for OpenConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A Unix-socket connection that is counted while it is open. Everything else
+/// delegates to the wrapped stream, including the connection info tonic hands
+/// to services.
+struct CountedUnixStream {
+    inner: tokio::net::UnixStream,
+    _open: OpenConnectionGuard,
+}
+
+impl tokio::io::AsyncRead for CountedUnixStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for CountedUnixStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+impl tonic::transport::server::Connected for CountedUnixStream {
+    type ConnectInfo = <tokio::net::UnixStream as tonic::transport::server::Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
+    }
+}
+
 fn begin_shutdown_drain(state: Arc<DaemonState>, trigger: &'static str) {
     // T6.2: mark the pool drained BEFORE the drain wait loop so the worker
     // stops claiming NEW jobs immediately and only finishes in-flight work.
@@ -3796,10 +3940,23 @@ fn begin_shutdown_drain(state: Arc<DaemonState>, trigger: &'static str) {
     // `daemon stop` now gets one drain that keeps serving reads, and the CLI
     // reports honestly instead of the second signal cutting the first one short.
     if state.shutdown_started.swap(true, Ordering::SeqCst) {
-        tracing::info!(
-            trigger,
-            "shutdown already in progress — not starting a second drain"
-        );
+        // A second request DURING the drain stays a no-op: forcing anything
+        // here is what once tore down every listener mid-write. After the drain
+        // the broadcast has been sent, nothing is left to protect, and the only
+        // thing still pending is the bounded wait for client connections to
+        // close, so a repeat request ends that wait at once.
+        if *state.shutdown_tx.borrow() {
+            tracing::info!(
+                trigger,
+                "shutdown drain already complete — ending the wait for client connections"
+            );
+            state.connection_wait_abort.notify_one();
+        } else {
+            tracing::info!(
+                trigger,
+                "shutdown already in progress — not starting a second drain"
+            );
+        }
         return;
     }
 
@@ -16614,6 +16771,7 @@ pub async fn run_server(
         rate_limiters: rate_limiters.clone(),
         drained: Arc::new(AtomicBool::new(false)),
         shutdown_started: Arc::new(AtomicBool::new(false)),
+        connection_wait_abort: Arc::new(Notify::new()),
         status_snapshots: status_snapshot::StatusSnapshots::default(),
         admin_token,
         admin_state: std::sync::OnceLock::new(),
@@ -17002,7 +17160,17 @@ pub async fn run_server(
         socket = %sock_path.display(),
         "socket bound and accepting connections"
     );
-    let uds_stream = tokio_stream::wrappers::UnixListenerStream::new(uds);
+    let uds_connections = OpenConnections::default();
+    let uds_stream = {
+        use tokio_stream::StreamExt;
+        let counter = uds_connections.clone();
+        tokio_stream::wrappers::UnixListenerStream::new(uds).map(move |accepted| {
+            accepted.map(|inner| CountedUnixStream {
+                inner,
+                _open: counter.track(),
+            })
+        })
+    };
 
     // Create scheduler command channel. The sender goes into AdminState
     // so the reload endpoint can push commands; the receiver is consumed
@@ -18446,10 +18614,34 @@ pub async fn run_server(
     // metal` (CI's Cold Metal job builds this crate with `embed` off).
     #[cfg(feature = "embed")]
     let mut reload_shutdown = shutdown_tx.subscribe();
+    // The wait for client connections to close is bounded, but only once the
+    // drain has finished and shutdown has been broadcast. See
+    // `CONNECTION_CLOSE_GRACE`. One watch carries "the bound is reached" to
+    // every wait below (the Unix-socket server and each network task).
+    let connection_grace = connection_close_grace();
+    let (bound_tx, mut bound_reached) = tokio::sync::watch::channel(false);
+    let bound_task = tokio::spawn({
+        let shutdown_rx = shutdown_tx.subscribe();
+        let abort = Arc::clone(&state.connection_wait_abort);
+        async move {
+            connection_wait_bound(shutdown_rx, abort, connection_grace).await;
+            let _ = bound_tx.send(true);
+        }
+    });
     let uds_result = loop {
         tokio::select! {
             biased;
             result = &mut uds_serve => break result,
+            _ = connection_bound_reached(&mut bound_reached) => {
+                tracing::warn!(
+                    open_connections = uds_connections.count(),
+                    grace_secs = connection_grace.as_secs_f64(),
+                    "stopped waiting for client connections to close; continuing shutdown"
+                );
+                uds_serve.abort();
+                let _ = (&mut uds_serve).await;
+                break Ok(Ok(()));
+            }
             Some(first) = embedding_reload_rx.recv() => {
                 // `cfg(test)`: an in-process `run_server` under libtest never
                 // runs on the real process main thread, so servicing a
@@ -18506,12 +18698,28 @@ pub async fn run_server(
     // graceful drain. Await the retained roots before any filesystem/lease
     // cleanup: their complete task trees own the public service clones, and a
     // dropped JoinHandle would merely detach those GraphStore Arcs.
-    for (label, task) in network_tasks {
+    for (label, mut task) in network_tasks {
         tracing::info!(server = label, "draining public network server before exit");
-        if let Err(error) = task.await {
-            tracing::error!(server = label, %error, "public network server task failed");
+        tokio::select! {
+            biased;
+            result = &mut task => {
+                if let Err(error) = result {
+                    tracing::error!(server = label, %error, "public network server task failed");
+                }
+            }
+            _ = connection_bound_reached(&mut bound_reached) => {
+                tracing::warn!(
+                    server = label,
+                    grace_secs = connection_grace.as_secs_f64(),
+                    "stopped waiting for client connections to close; continuing shutdown"
+                );
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
+    // Nothing below waits on connections; release the bound's timer task.
+    bound_task.abort();
 
     // Cleanup — runs on graceful shutdown (not skipped like process::exit would).
     tracing::info!("daemon shutting down, cleaning up");
@@ -30616,6 +30824,7 @@ repos = ["alpha"]
             rate_limiters: None,
             drained: Arc::new(AtomicBool::new(false)),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            connection_wait_abort: Arc::new(Notify::new()),
             status_snapshots: status_snapshot::StatusSnapshots::default(),
             admin_token: None,
             admin_state: std::sync::OnceLock::new(),
@@ -31761,6 +31970,7 @@ credential_method = "gh"
             rate_limiters: None,
             drained: Arc::new(AtomicBool::new(false)),
             shutdown_started: Arc::new(AtomicBool::new(false)),
+            connection_wait_abort: Arc::new(Notify::new()),
             status_snapshots: status_snapshot::StatusSnapshots::default(),
             admin_token: None,
             admin_state: std::sync::OnceLock::new(),
@@ -37371,6 +37581,117 @@ external_model = "unavailable-test-model"
             "the second trigger must be refused by the once-only guard: {text}"
         );
         state.active_writes.store(0, Ordering::Relaxed);
+    }
+
+    /// Starts the bounded wait for client connections the way `run_server`
+    /// does, with a test-sized grace.
+    fn spawn_connection_wait_bound(
+        state: &Arc<DaemonState>,
+        grace: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(connection_wait_bound(
+            state.shutdown_tx.subscribe(),
+            Arc::clone(&state.connection_wait_abort),
+            grace,
+        ))
+    }
+
+    /// The control for the bound: it must never cut the write drain short. The
+    /// grace is counted from the shutdown broadcast, which the drain sends only
+    /// when it has finished, so a write still in flight keeps the bound pending
+    /// for far longer than the grace, and the grace then runs in full.
+    #[tokio::test]
+    async fn the_connection_wait_bound_starts_only_after_the_drain_has_finished() {
+        let state = test_state_with_writer();
+        let mut shutdown_rx = state.shutdown_tx.subscribe();
+        state.active_writes.store(1, Ordering::Relaxed);
+        let grace = Duration::from_millis(300);
+        let bound = spawn_connection_wait_bound(&state, grace);
+
+        begin_shutdown_drain(Arc::clone(&state), "sigterm");
+        // Several grace periods and several drain polls with the write in flight.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert!(
+            !bound.is_finished(),
+            "the bound must not run while a write is in flight"
+        );
+        assert!(!*shutdown_rx.borrow(), "the drain must still be waiting");
+
+        state.active_writes.store(0, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(10), shutdown_rx.changed())
+            .await
+            .expect("the drain completes once the write finishes")
+            .expect("shutdown channel open");
+        let broadcast_at = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), bound)
+            .await
+            .expect("the bound ends after the grace")
+            .expect("bound task");
+        assert!(
+            broadcast_at.elapsed() >= grace - Duration::from_millis(50),
+            "the grace must run in full after the broadcast, ran {:?}",
+            broadcast_at.elapsed()
+        );
+    }
+
+    /// A second shutdown request DURING the drain stays a no-op: it must neither
+    /// start another drain nor shorten the wait that follows.
+    #[tokio::test]
+    async fn a_second_request_during_the_drain_does_not_end_the_connection_wait() {
+        let state = test_state_with_writer();
+        let mut shutdown_rx = state.shutdown_tx.subscribe();
+        state.active_writes.store(1, Ordering::Relaxed);
+        let bound = spawn_connection_wait_bound(&state, Duration::from_secs(60));
+
+        begin_shutdown_drain(Arc::clone(&state), "sigterm");
+        begin_shutdown_drain(Arc::clone(&state), "sigterm");
+        state.active_writes.store(0, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(10), shutdown_rx.changed())
+            .await
+            .expect("the drain completes once the write finishes")
+            .expect("shutdown channel open");
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !bound.is_finished(),
+            "a request that arrived during the drain must not end the wait"
+        );
+        bound.abort();
+    }
+
+    /// A second request AFTER the drain has finished ends the wait at once,
+    /// however long the grace is.
+    #[tokio::test]
+    async fn a_second_request_after_the_drain_ends_the_connection_wait_at_once() {
+        let state = test_state_with_writer();
+        let mut shutdown_rx = state.shutdown_tx.subscribe();
+        let bound = spawn_connection_wait_bound(&state, Duration::from_secs(60));
+
+        begin_shutdown_drain(Arc::clone(&state), "sigterm");
+        tokio::time::timeout(Duration::from_secs(10), shutdown_rx.changed())
+            .await
+            .expect("an idle daemon broadcasts at once")
+            .expect("shutdown channel open");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!bound.is_finished(), "the grace has not elapsed");
+
+        begin_shutdown_drain(Arc::clone(&state), "sigterm");
+        tokio::time::timeout(Duration::from_secs(5), bound)
+            .await
+            .expect("the second request must end the wait")
+            .expect("bound task");
+    }
+
+    #[test]
+    fn open_connections_counts_until_the_connection_is_dropped() {
+        let open = OpenConnections::default();
+        let first = open.track();
+        let second = open.track();
+        assert_eq!(open.count(), 2);
+        drop(first);
+        assert_eq!(open.count(), 1);
+        drop(second);
+        assert_eq!(open.count(), 0);
     }
 
     /// The drain must be MONOTONE, or it is not guaranteed to terminate.

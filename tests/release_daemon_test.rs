@@ -97,6 +97,48 @@ fn daemon_count_patterns_exit_75_through_real_cli_and_daemon() {
     );
 }
 
+fn run_shutdown_connections(scenario: &str) {
+    let _fixture_guard = release_fixture_guard();
+    let result = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/shutdown_connections.py"
+        ))
+        .arg("--binary")
+        .arg(env!("CARGO_BIN_EXE_nestweaver"))
+        .args(["--scenario", scenario])
+        .output()
+        .expect("run shutdown-connections daemon fixture");
+    assert!(
+        result.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+// An MCP session older than the proxy's heartbeat tick must not stop `daemon
+// stop` from finishing. Route: a real daemon process and a real `nestweaver
+// mcp` proxy through the standard daemon route, so it runs locally and in CI.
+#[test]
+fn daemon_stop_is_not_held_up_by_an_older_mcp_session() {
+    run_shutdown_connections("mcp-heartbeat");
+}
+
+// A client that completes the HTTP/2 preface and never reads must not keep the
+// daemon alive after its work has drained. Same route as above.
+#[test]
+fn daemon_exits_within_the_grace_when_a_client_never_answers_the_close() {
+    run_shutdown_connections("silent-client");
+}
+
+// The heartbeat's purpose is unchanged: it keeps an idle daemon alive for an
+// open session, and it finds a successor daemon after a stop. Same route.
+#[test]
+fn mcp_heartbeat_keeps_the_daemon_alive_across_a_restart() {
+    run_shutdown_connections("heartbeat-purpose");
+}
+
 #[test]
 fn backing_file_admission_release_fixture() {
     let _fixture_guard = release_fixture_guard();

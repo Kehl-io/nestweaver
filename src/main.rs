@@ -2395,6 +2395,18 @@ const ENV_REGISTRY: &[EnvVar] = &[
         name: "NESTWEAVER_STOP_GRACE_SECS",
         role: EnvRole::Configures,
     },
+    // Test-only, debug builds: how long the daemon keeps waiting for client
+    // connections to close after its drain, instead of ten seconds.
+    EnvVar {
+        name: "NESTWEAVER_TEST_CONNECTION_GRACE_MS",
+        role: EnvRole::Internal,
+    },
+    // Test-only, debug builds: the MCP proxy's heartbeat interval, instead of
+    // ten seconds.
+    EnvVar {
+        name: "NESTWEAVER_TEST_MCP_HEARTBEAT_MS",
+        role: EnvRole::Internal,
+    },
     EnvVar {
         name: "NESTWEAVER_TEST_CRASH_AFTER_STAGED_AUTHORITY",
         role: EnvRole::Internal,
@@ -30473,6 +30485,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         )
                     };
                     let mut waited_ms: u64 = 0;
+                    let mut drained_notice = nestweaver_client::DrainedDaemonNotice::default();
                     // Saturating: a huge NESTWEAVER_STOP_GRACE_SECS overflowed
                     // `grace_secs * 10` (a panic in debug, a wrapped — possibly
                     // zero — wait in release).
@@ -30488,6 +30501,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 &nestweaver_daemon::effective_config_binding_path(&instance_id),
                             ));
                             return Ok((EXIT_SUCCESS, None));
+                        }
+                        // A daemon whose socket has closed but which has not
+                        // exited is waiting on a client, not draining work.
+                        if !force {
+                            drained_notice
+                                .announce(std::time::Duration::from_millis(waited_ms), &db_path);
                         }
                         // Keep the operator informed during a long drain rather
                         // than showing a silent terminal for eleven minutes.
