@@ -753,6 +753,7 @@ impl CodeWatcher {
         // race the initial snapshot are queued by the debouncer and replayed
         // below, closing the former scan-then-watch lost-event window.
         let (tx, rx) = std::sync::mpsc::channel::<RawWatchResult>();
+        let requeue = tx.clone();
         let mut watcher =
             notify::recommended_watcher(move |result: Result<Event, notify::Error>| match result {
                 Ok(event) if event_should_be_queued(&event) => {
@@ -780,6 +781,10 @@ impl CodeWatcher {
         #[cfg(not(test))]
         let tree = TreeWatch::start(watcher, &self.repo_root);
         let mut tree = tree.with_context(|| format!("watch {}", self.repo_root.display()))?;
+        // notify 9 reports directories it could not watch to the handler
+        // while `watch` runs; disclose them like the failed-watch fallback did.
+        tree.absorb_startup_errors(&rx, &requeue);
+        drop(requeue);
         #[cfg(test)]
         if let Some(ready) = &self.ready_signal {
             let _ = ready.send(());
@@ -855,13 +860,15 @@ impl CodeWatcher {
                         // input rather than a race and startup fails clearly.
                         match rx.recv_timeout(Duration::from_millis(2250)) {
                             Ok(Ok(_)) => {
-                                let _ = drain_queued_events(&rx);
+                                let (_, queued_errors) = drain_queued_events(&rx);
+                                tree.absorb_errors(&queued_errors);
                                 continue;
                             }
                             Ok(Err(error)) => {
-                                return Err(anyhow::Error::new(error).context(
-                                    "notification failed while retrying initial watcher snapshot",
-                                ));
+                                // A directory notify could not watch is not a
+                                // failed snapshot; record it and retry.
+                                tree.absorb_errors(&[error]);
+                                continue;
                             }
                             Err(_) => {
                                 return Err(reason.context(
@@ -920,7 +927,12 @@ impl CodeWatcher {
             "CodeWatcher running"
         );
 
-        let mut replay_batch = drain_queued_events(&rx);
+        let (mut replay_batch, queued_errors) = drain_queued_events(&rx);
+        tree.absorb_errors(&queued_errors);
+        if tree.unwatchable() != subscribed_unwatchable.as_slice() {
+            subscribed_unwatchable = tree.unwatchable().to_vec();
+            self.sync_unwatched_dirs(&repo_url, &subscribed_unwatchable, false);
+        }
 
         loop {
             if self.stop_flag.load(Ordering::Relaxed) {
@@ -956,10 +968,16 @@ impl CodeWatcher {
                 }
             }
 
+            let mut watch_errors = Vec::new();
             let mut batch = if !replay_batch.is_empty() {
                 std::mem::take(&mut replay_batch)
             } else {
-                match receive_debounced_paths(&rx, self.debounce, &self.stop_flag) {
+                match receive_debounced_paths(
+                    &rx,
+                    self.debounce,
+                    &self.stop_flag,
+                    &mut watch_errors,
+                ) {
                     WatchReceive::Batch(paths) => paths,
                     WatchReceive::NotifyError(err) => {
                         if !self.repo_root.exists() {
@@ -972,7 +990,11 @@ impl CodeWatcher {
                                 self.repo_root.display()
                             ));
                         }
-                        tracing::warn!("notify error: {err}");
+                        tree.absorb_errors(&[err]);
+                        if tree.unwatchable() != subscribed_unwatchable.as_slice() {
+                            subscribed_unwatchable = tree.unwatchable().to_vec();
+                            self.sync_unwatched_dirs(&repo_url, &subscribed_unwatchable, false);
+                        }
                         continue;
                     }
                     WatchReceive::Timeout => {
@@ -1001,6 +1023,7 @@ impl CodeWatcher {
 
             // nw-651 on Linux: a directory created under a non-recursively
             // watched one needs its own watch, and its files may predate it.
+            tree.absorb_errors(&watch_errors);
             let adopted = tree.adopt_new_dirs(&batch);
             batch.extend(adopted);
             if tree.unwatchable() != subscribed_unwatchable.as_slice() {
@@ -3645,14 +3668,19 @@ fn source_policy_exclusion(
     })
 }
 
-fn drain_queued_events(rx: &std::sync::mpsc::Receiver<RawWatchResult>) -> Vec<PathBuf> {
+/// The paths queued so far, and the errors notify reported meanwhile (the
+/// caller records or logs them; none of them ends startup).
+fn drain_queued_events(
+    rx: &std::sync::mpsc::Receiver<RawWatchResult>,
+) -> (Vec<PathBuf>, Vec<notify::Error>) {
     let mut events = Vec::new();
+    let mut errors = Vec::new();
     loop {
         match rx.try_recv() {
             Ok(Ok(mut queued)) => events.append(&mut queued),
-            Ok(Err(error)) => tracing::warn!("notify error queued during watcher startup: {error}"),
-            Err(std::sync::mpsc::TryRecvError::Empty) => return events,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return events,
+            Ok(Err(error)) => errors.push(error),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return (events, errors),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return (events, errors),
         }
     }
 }
@@ -5493,7 +5521,7 @@ mod tests {
         let store = Arc::new(GraphStore::open_or_create(&db).unwrap());
         let uid = nestweaver_schema::repo_uid("test", &url);
         let (stop, handle) =
-            spawn_live_code_watcher(CodeWatcher::new(&db, &wt, "test"), store.clone());
+            spawn_live_code_watcher(CodeWatcher::new(&db, &wt, "test"), store.clone(), 100);
 
         git(&wt, &["commit", "--allow-empty", "-m", "no source change"]);
         let clean = head(&wt);
@@ -5511,7 +5539,8 @@ mod tests {
         tx.send(Ok(vec![PathBuf::from("openapi.yaml")])).unwrap();
         tx.send(Ok(vec![PathBuf::from("ItemsController.java")]))
             .unwrap();
-        let replay = drain_queued_events(&rx);
+        let (replay, errors) = drain_queued_events(&rx);
+        assert!(errors.is_empty());
         assert_eq!(replay.len(), 2);
         assert_eq!(replay[0], PathBuf::from("openapi.yaml"));
         assert_eq!(replay[1], PathBuf::from("ItemsController.java"));
@@ -6448,7 +6477,7 @@ mod tests {
         crate::index::index_directory(&root, &db, "test", &url, "sha").unwrap();
         let store = Arc::new(GraphStore::open_or_create(&db).unwrap());
         let watcher = CodeWatcher::new(&db, &root, "test");
-        let (stop, handle) = spawn_live_code_watcher(watcher, Arc::clone(&store));
+        let (stop, handle) = spawn_live_code_watcher(watcher, Arc::clone(&store), 100);
         struct JoinWatcher(
             ShutdownHandle,
             Option<std::thread::JoinHandle<Result<(), anyhow::Error>>>,
@@ -11331,6 +11360,179 @@ mod tests {
         assert_eq!(store.graph_generation(), generation);
     }
 
+    /// notify 9 on Linux reports a directory it cannot watch to the handler
+    /// instead of failing `watch`. It must be disclosed at start (an ignored
+    /// one stays silent), edits elsewhere must still land, and making the
+    /// directory readable again must start watching it without a restart.
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn code_watcher_recovers_a_reported_unwatchable_directory_after_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, root, uid) = index_fixture_repo_on_disk(
+            &dir,
+            &[(
+                "locked/hidden.js",
+                "export function hidden() { return 1; }\n",
+            )],
+        );
+        let locked = root.join("locked");
+        let ignored = root.join("node_modules");
+        std::fs::create_dir_all(&ignored).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&ignored, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (stop, handle) = spawn_live_code_watcher(
+                CodeWatcher::new(&db_path, &root, "test"),
+                store.clone(),
+                100,
+            );
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let locked_key = locked.to_string_lossy().into_owned();
+                let ignored_key = ignored.to_string_lossy().into_owned();
+                let disclosed = |key: &str| {
+                    code_debt(&db_path)
+                        .iter()
+                        .any(|(path, reason)| path == key && reason.contains("cannot watch"))
+                };
+                wait_until("the unwatchable directory to be disclosed", || {
+                    disclosed(&locked_key)
+                });
+                assert!(
+                    !code_debt(&db_path)
+                        .iter()
+                        .any(|(path, _)| *path == ignored_key),
+                    "an ignored unreadable directory is not a debt row: {:?}",
+                    code_debt(&db_path)
+                );
+                std::fs::write(
+                    root.join("src/a.js"),
+                    "export function helperLive() { return 9; }\n",
+                )
+                .unwrap();
+                wait_until("an edit in a watched directory to land", || {
+                    repo_symbol_names(&store, &uid).contains("helperLive")
+                });
+
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(
+                    locked.join("revived.js"),
+                    "export function revivedLive() { return 2; }\n",
+                )
+                .unwrap();
+                wait_until("a source written once the directory is readable", || {
+                    repo_symbol_names(&store, &uid).contains("revivedLive")
+                });
+                // Its own watch, not the adoption pass, carries later edits.
+                std::fs::write(
+                    locked.join("revived.js"),
+                    "export function revivedEdited() { return 3; }\n",
+                )
+                .unwrap();
+                wait_until("a later edit in the recovered directory to land", || {
+                    repo_symbol_names(&store, &uid).contains("revivedEdited")
+                });
+                wait_until("the disclosure to clear", || !disclosed(&locked_key));
+                assert!(
+                    !code_debt(&db_path)
+                        .iter()
+                        .any(|(path, _)| *path == ignored_key),
+                    "the ignored directory is still undisclosed"
+                );
+            }));
+            stop.stop();
+            let joined = handle.join().unwrap();
+            if let Err(panic) = checked {
+                std::panic::resume_unwind(panic);
+            }
+            joined.unwrap();
+        }));
+        for dir in [&locked, &ignored] {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// notify 9 sends the error for a directory it cannot watch right after
+    /// the event for the directory's creation. An error inside a debounce
+    /// window must neither end the window nor discard the paths already
+    /// collected: an edit made just before it must still land.
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn code_watcher_keeps_the_batch_when_notify_reports_an_error_mid_window() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, root, uid) = index_fixture_repo_on_disk(&dir, &[]);
+        let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
+        let made_locked = root.join("made/locked");
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir(staging.path().join("loopy")).unwrap();
+        std::os::unix::fs::symlink("..", staging.path().join("loopy/back")).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A window far longer than the writes below, so they share it.
+            let (stop, handle) = spawn_live_code_watcher(
+                CodeWatcher::new(&db_path, &root, "test"),
+                store.clone(),
+                1500,
+            );
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::fs::write(
+                    root.join("src/a.js"),
+                    "export function beforeError() { return 1; }\n",
+                )
+                .unwrap();
+                std::fs::create_dir(root.join("made")).unwrap();
+                std::fs::DirBuilder::new()
+                    .mode(0o000)
+                    .create(&made_locked)
+                    .unwrap();
+                wait_until("an edit made before the error in its window", || {
+                    repo_symbol_names(&store, &uid).contains("beforeError")
+                });
+                let made_key = made_locked.to_string_lossy().into_owned();
+                wait_until("the directory found unreadable to be disclosed", || {
+                    code_debt(&db_path)
+                        .iter()
+                        .any(|(path, reason)| *path == made_key && reason.contains("cannot watch"))
+                });
+                // Same shape with a symlink loop. The directory is built
+                // OUTSIDE the repo with its link in place and renamed in, so
+                // notify's walk of the moved-in directory meets the loop (a
+                // link created after the directory is not walked).
+                std::fs::write(
+                    root.join("src/b.js"),
+                    "export function beforeLoop() { return 2; }\n",
+                )
+                .unwrap();
+                std::fs::rename(staging.path().join("loopy"), root.join("loopy")).unwrap();
+                wait_until("an edit made before a loop error in its window", || {
+                    repo_symbol_names(&store, &uid).contains("beforeLoop")
+                });
+            }));
+            stop.stop();
+            let joined = handle.join().unwrap();
+            if let Err(panic) = checked {
+                std::panic::resume_unwind(panic);
+            }
+            joined.unwrap();
+        }));
+        let _ = std::fs::set_permissions(&made_locked, std::fs::Permissions::from_mode(0o755));
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     /// nw-651 on Linux (PR #431 CI): notify's inotify backend fails the
     /// WHOLE recursive watch on the first subdirectory it cannot watch, so a
     /// repo holding one unreadable directory had no code watcher at all —
@@ -11375,7 +11577,7 @@ mod tests {
             let watcher = CodeWatcher::new(&db_path, &root, "test");
             #[cfg(not(target_os = "linux"))]
             let watcher = watcher.emulating_inotify_watch();
-            let (stop, handle) = spawn_live_code_watcher(watcher, store.clone());
+            let (stop, handle) = spawn_live_code_watcher(watcher, store.clone(), 100);
             let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let locked_key = locked.to_string_lossy().into_owned();
                 let disclosed = || {
@@ -11991,14 +12193,17 @@ mod tests {
     fn spawn_live_code_watcher(
         watcher: CodeWatcher,
         store: Arc<GraphStore>,
+        debounce_ms: u64,
     ) -> (
         ShutdownHandle,
         std::thread::JoinHandle<Result<(), anyhow::Error>>,
     ) {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let watcher = watcher.with_debounce_ms(100).with_ready_callback(move || {
-            let _ = ready_tx.send(());
-        });
+        let watcher = watcher
+            .with_debounce_ms(debounce_ms)
+            .with_ready_callback(move || {
+                let _ = ready_tx.send(());
+            });
         let stop = watcher.shutdown_handle();
         let handle = std::thread::spawn(move || watcher.run_with_store(store, None));
         ready_rx
@@ -12036,8 +12241,11 @@ mod tests {
         std::fs::write(&util, "def util_gap():\n    return 2\n").unwrap();
         std::fs::set_permissions(&util, std::fs::Permissions::from_mode(0o000)).unwrap();
         let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
-        let (stop, handle) =
-            spawn_live_code_watcher(CodeWatcher::new(&db_path, &root, "test"), store.clone());
+        let (stop, handle) = spawn_live_code_watcher(
+            CodeWatcher::new(&db_path, &root, "test"),
+            store.clone(),
+            100,
+        );
         let disclosed = code_debt(&db_path);
         std::fs::set_permissions(&util, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
@@ -12080,7 +12288,7 @@ mod tests {
         let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
         let watcher = CodeWatcher::new(&db_path, &root, "test")
             .with_reconcile_retry_base(Duration::from_millis(300));
-        let (stop, handle) = spawn_live_code_watcher(watcher, store.clone());
+        let (stop, handle) = spawn_live_code_watcher(watcher, store.clone(), 100);
 
         let edited = root.join("src/b.js");
         std::fs::write(
@@ -12147,7 +12355,7 @@ mod tests {
         watcher.contract_plan_observer = Some(Arc::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
         }));
-        let (stop, handle) = spawn_live_code_watcher(watcher, store);
+        let (stop, handle) = spawn_live_code_watcher(watcher, store, 100);
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let first = root.join("src/b.js");

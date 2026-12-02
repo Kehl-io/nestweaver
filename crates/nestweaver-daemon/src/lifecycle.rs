@@ -8149,6 +8149,8 @@ mod runtime_inspection_tests {
     #[test]
     fn daemon_meta_write_changes_the_state_directory_mode_only_when_it_differs_and_logs_it() {
         use std::os::unix::fs::PermissionsExt;
+        // Installed before the callsite is first reached, on any thread.
+        let captured = capture_this_threads_logs();
         let (_temp, _roots, database, entry) = fixture();
         let mode_of = || std::fs::metadata(&entry).unwrap().permissions().mode() & 0o7777;
         for already_right in [0o755, 0o750, 0o700] {
@@ -8158,44 +8160,71 @@ mod runtime_inspection_tests {
             assert_eq!(mode_of(), already_right);
         }
         std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o775)).unwrap();
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let sink = std::sync::Arc::clone(&captured);
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_ansi(false)
-            .with_writer(move || Sink(std::sync::Arc::clone(&sink)))
-            .finish();
-        let result = tracing::subscriber::with_default(subscriber, || {
-            write_daemon_meta(&entry, &database, None, None)
-        });
-        result.unwrap();
+        let _ = captured.take();
+        write_daemon_meta(&entry, &database, None, None).unwrap();
         assert_eq!(mode_of(), 0o755);
-        let log = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        let log = captured.take();
         assert_eq!(log.lines().count(), 1, "{log}");
         assert!(log.contains("775") && log.contains("755"), "{log}");
         // Already correct: a second write logs nothing and changes nothing.
-        captured.lock().unwrap().clear();
-        let sink = std::sync::Arc::clone(&captured);
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_ansi(false)
-            .with_writer(move || Sink(std::sync::Arc::clone(&sink)))
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            write_daemon_meta(&entry, &database, None, None).unwrap()
-        });
+        write_daemon_meta(&entry, &database, None, None).unwrap();
         assert_eq!(mode_of(), 0o755);
-        assert!(captured.lock().unwrap().is_empty());
+        assert!(captured.take().is_empty());
+    }
+
+    thread_local! {
+        static THREAD_LOG: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Writes a thread's log lines into its own capture buffer, if it has one.
+    struct ThreadLogSink;
+
+    impl std::io::Write for ThreadLogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            THREAD_LOG.with(|slot| {
+                if let Some(buffer) = slot.borrow().as_ref() {
+                    buffer.lock().unwrap().extend_from_slice(buf);
+                }
+            });
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ThreadLogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl ThreadLogCapture {
+        /// What this thread logged since the last call.
+        fn take(&self) -> String {
+            let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
+
+    /// Capture this thread's INFO-and-above log lines. A scoped subscriber is
+    /// not enough here: tracing caches each callsite's interest process-wide,
+    /// and when a parallel test reaches the same callsite first without a
+    /// subscriber it is cached as disabled, so this test's own line is lost.
+    /// A process-wide subscriber, installed once, keeps every callsite enabled
+    /// and routes each thread's lines to that thread's own buffer.
+    fn capture_this_threads_logs() -> ThreadLogCapture {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(|| ThreadLogSink)
+                .finish();
+            // Another global default (none is expected in tests) would make
+            // the capture empty, which the assertions then report.
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        THREAD_LOG.with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&buffer)));
+        ThreadLogCapture(buffer)
     }
 
     /// A state directory that is a symlink is refused and the link's target is
