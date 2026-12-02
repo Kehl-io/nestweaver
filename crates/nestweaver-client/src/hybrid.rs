@@ -1279,6 +1279,9 @@ fn find_upstream_for_repo<'a>(
 enum UpstreamRejection {
     /// Missing/expired/insufficient credentials.
     Auth,
+    /// The credentials are valid but the upstream refused this request for
+    /// them, e.g. vault content under an upstream `[authz]` policy.
+    PermissionDenied,
     /// The server is fine and simply has no such target (e.g. a note that
     /// only exists in the local vault). Expected under federation.
     TargetNotFound,
@@ -1292,11 +1295,11 @@ fn classify_upstream_rejection(err: &anyhow::Error) -> UpstreamRejection {
     let Some(status) = err.chain().find_map(|e| e.downcast_ref::<tonic::Status>()) else {
         return UpstreamRejection::Other;
     };
-    if matches!(
-        status.code(),
-        tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
-    ) {
+    if matches!(status.code(), tonic::Code::Unauthenticated) {
         return UpstreamRejection::Auth;
+    }
+    if status.code() == tonic::Code::PermissionDenied {
+        return UpstreamRejection::PermissionDenied;
     }
     let stamped = status
         .metadata()
@@ -1363,6 +1366,9 @@ fn log_upstream_rejection(upstream: &str, err: &anyhow::Error) {
         }
         UpstreamRejection::Auth => {
             warn!(upstream, error = %format!("{err:#}"), "upstream rejected credentials (server healthy — not ejecting); check the auth token");
+        }
+        UpstreamRejection::PermissionDenied => {
+            warn!(upstream, error = %format!("{err:#}"), "upstream refused this request for this token (server healthy — not ejecting); vault content is not available to a restricted token");
         }
         UpstreamRejection::Other => {
             warn!(upstream, error = %format!("{err:#}"), "upstream rejected query (server healthy — not ejecting)");
@@ -2821,6 +2827,12 @@ mod tests {
         let auth = anyhow::Error::new(tonic::Status::unauthenticated("bad token"))
             .context("note_get RPC failed");
         assert_eq!(classify_upstream_rejection(&auth), UpstreamRejection::Auth);
+        let denied = anyhow::Error::new(tonic::Status::permission_denied("not permitted"))
+            .context("note_get RPC failed");
+        assert_eq!(
+            classify_upstream_rejection(&denied),
+            UpstreamRejection::PermissionDenied
+        );
         let other = anyhow::Error::new(tonic::Status::invalid_argument("bad arg"));
         assert_eq!(
             classify_upstream_rejection(&other),

@@ -272,90 +272,81 @@ test("a single small vault lists all its notes with no truncation disclosure", a
   await expect(small.getByRole("button", { name: "Load more" })).toHaveCount(0);
 });
 
-// nw-968: a tag selected from Notes > Tags has no symbol record. It used to
-// fall through useNodePreview into /api/v1/symbol/<tag-uid>, whose 404 made
-// the breadcrumb read "Not found". The /brain/context mock mirrors the real
-// server: `connected` is a ranked neighbourhood (including an untagged
-// neighbour, a heading and sections); tag membership is only in the edges.
+// nw-968 / nw-988: a tag selected from Notes > Tags has no symbol record. It
+// used to fall through useNodePreview into /api/v1/symbol/<tag-uid>, whose 404
+// made the breadcrumb read "Not found". The tag's notes are listed by the
+// server (`/brain/notes?tag=<uid>`, cursor paged, true total in
+// `x-total-count`), never derived from the bounded context graph.
+const TAG_PAGE = 500;
+const TAG_UID = "tag:vlt:fixture:small:5f2a9c1e";
+
+function tagNote(i: number) {
+  const id = String(i).padStart(4, "0");
+  return {
+    ...note({ uid: "vlt:fixture:small", name: "small" }, i),
+    uid: `note:vlt:fixture:small:t${id}`,
+    title: `Tagged note ${id}`,
+  };
+}
+
 async function mockTagFixture(
   page: import("@playwright/test").Page,
-  symbolRequests: string[],
-  options: { truncated?: boolean } = {},
+  options: { tagged?: number; failFirstLists?: number; failEveryList?: boolean } = {},
 ) {
   const SMALL = { uid: "vlt:fixture:small", name: "small", total: 2 };
-  const tagUid = "tag:vlt:fixture:small:5f2a9c1e";
-  const fm = "note:vlt:fixture:small:aa01";
-  const inline = "note:vlt:fixture:small:aa02";
-  const neighbour = "note:vlt:fixture:small:aa03";
-  const secInline = `sec:${inline}:4:c0ffee`;
-  const secFm = `sec:${fm}:3:beef01`;
-  const headFm = `head:${fm}:overview:2`;
-  const contextBodies: unknown[] = [];
+  const tagged = options.tagged ?? 2;
+  const symbolRequests: string[] = [];
+  const listRequests: string[] = [];
+  const contextRequests: string[] = [];
+  const tagCatalogRequests: string[] = [];
+  let failuresLeft = options.failFirstLists ?? 0;
   page.on("request", (request) => {
     if (request.url().includes("/api/v1/symbol/")) symbolRequests.push(request.url());
+    if (request.url().includes("/api/v1/brain/context")) contextRequests.push(request.url());
   });
   await page.route("**/api/v1/symbol/**", (route) =>
     route.fulfill({ status: 404, json: { error: "not_found", message: "Symbol not found" } }),
   );
   await page.route("**/api/v1/brain/vaults", (route) => fulfillVaults(route, [SMALL]));
-  await page.route("**/api/v1/brain/tags", (route) =>
-    route.fulfill({ json: [{ uid: tagUid, vault_uid: SMALL.uid, name: "alpha" }] }),
-  );
-  await page.route("**/api/v1/brain/notes?**", (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      headers: { "x-total-count": String(SMALL.total) },
-      body: JSON.stringify(Array.from({ length: SMALL.total }, (_, i) => note(SMALL, i))),
-    }),
-  );
-  await page.route("**/api/v1/brain/context", (route) => {
-    const body = route.request().postDataJSON();
-    contextBodies.push(body);
-    const seeds: string[] = body?.seeds ?? [];
-    const tagged = seeds.includes(tagUid);
-    const edge = (source: string, target: string, edge_type: string, confidence: number | null = null) => ({
-      source, target, edge_type, confidence, evidence: null,
-    });
-    return route.fulfill({
-      json: {
-        seeds: tagged
-          ? [{ uid: tagUid, kind: "Tag", title: "alpha", location: "", relevance: 1 }]
-          : [],
-        connected: tagged
-          ? [
-              { uid: fm, kind: "Note/note", title: "Frontmatter tagged note", location: "fm.md", relevance: 0.9 },
-              { uid: inline, kind: "Note/note", title: "Inline tagged note", location: "inline.md", relevance: 0.8 },
-              { uid: neighbour, kind: "Note/note", title: "Untagged neighbour note", location: "neighbour.md", relevance: 0.7 },
-              { uid: headFm, kind: "Heading", title: "Overview", location: "fm.md:2", relevance: 0.6 },
-              { uid: secFm, kind: "Section", title: "Overview", location: "fm.md:3", relevance: 0.5 },
-              { uid: secInline, kind: "Section", title: "Inline tagged note \u2014 body #alpha", location: "inline.md:4", relevance: 0.4 },
-            ]
-          : [],
-        edges: tagged
-          ? [
-              edge(fm, tagUid, "NOTE_TAGGED_WITH"),
-              edge(fm, headFm, "NOTE_HAS_HEADING"),
-              edge(fm, secFm, "NOTE_HAS_SECTION"),
-              edge(inline, secInline, "NOTE_HAS_SECTION"),
-              edge(secInline, tagUid, "SECTION_TAGGED_WITH"),
-              edge(secFm, neighbour, "WIKILINK_TO_NOTE", 1),
-            ]
-          : [],
-        graph_meta: {
-          generation: 1,
-          node_limit: 500,
-          edge_limit: 2000,
-          omitted_nodes: options.truncated ? 120 : 0,
-          omitted_edges: 0,
-          edge_count_relation: "eq",
-          truncated: options.truncated === true,
-          edge_scope: "returned_nodes",
-        },
-      },
-    });
+  await page.route("**/api/v1/brain/tags", (route) => {
+    tagCatalogRequests.push(route.request().url());
+    return route.fulfill({ json: [{ uid: TAG_UID, vault_uid: SMALL.uid, name: "alpha" }] });
   });
-  return { tagUid, contextBodies };
+  await page.route("**/api/v1/brain/notes?**", (route) => {
+    const url = new URL(route.request().url());
+    const tag = url.searchParams.get("tag");
+    if (tag === null) {
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: { "x-total-count": String(SMALL.total) },
+        body: JSON.stringify(Array.from({ length: SMALL.total }, (_, i) => note(SMALL, i))),
+      });
+    }
+    listRequests.push(route.request().url());
+    if (tag !== TAG_UID) {
+      return route.fulfill({ status: 404, json: { error: "not_found", message: "tag not found" } });
+    }
+    if (options.failEveryList || failuresLeft > 0) {
+      failuresLeft -= 1;
+      return route.fulfill({
+        status: 504,
+        json: { error: "context_timeout", message: "Context read exceeded its deadline; retry shortly." },
+      });
+    }
+    const after = url.searchParams.get("after");
+    const limit = Number(url.searchParams.get("limit") ?? "20");
+    const all = Array.from({ length: tagged }, (_, i) => tagNote(i));
+    const start = after === null ? 0 : all.findIndex((n) => n.uid > after);
+    const rows = start < 0 ? [] : all.slice(start, start + limit);
+    const headers: Record<string, string> = { "x-total-count": String(tagged) };
+    const last = rows.at(-1);
+    if (last && rows.length === limit && last.uid !== all.at(-1)?.uid) {
+      headers["x-next-after"] = encodeURIComponent(last.uid);
+    }
+    return route.fulfill({ status: 200, contentType: "application/json", headers, body: JSON.stringify(rows), });
+  });
+  return { tagUid: TAG_UID, symbolRequests, listRequests, contextRequests, tagCatalogRequests };
 }
 
 async function openAlphaTag(page: import("@playwright/test").Page) {
@@ -366,9 +357,8 @@ async function openAlphaTag(page: import("@playwright/test").Page) {
   await explorer.getByRole("button", { name: "# alpha", exact: true }).click();
 }
 
-test("selecting a tag outside the visible graph resolves its label and tagged notes without a symbol request", async ({ page }) => {
-  const symbolRequests: string[] = [];
-  const { tagUid, contextBodies } = await mockTagFixture(page, symbolRequests);
+test("selecting a tag lists its notes from the server without a context read or symbol request", async ({ page }) => {
+  const { tagUid, symbolRequests, listRequests, contextRequests } = await mockTagFixture(page);
   await openAlphaTag(page);
 
   const crumbs = page.getByRole("navigation", { name: "Scene breadcrumbs" });
@@ -377,37 +367,105 @@ test("selecting a tag outside the visible graph resolves its label and tagged no
   const detail = page.getByTestId("detail-panel");
   await expect(detail).toContainText("alpha");
   const list = detail.getByRole("list", { name: "Tagged notes" });
-  await expect(list.getByRole("button", { name: "Frontmatter tagged note" })).toBeVisible();
-  await expect(list.getByRole("button", { name: "Inline tagged note" })).toBeVisible();
-  await expect(list.getByRole("button", { name: "Untagged neighbour note" })).toHaveCount(0);
-  await expect(list.getByRole("button", { name: "Overview" })).toHaveCount(0);
+  await expect(list.getByRole("button", { name: "Tagged note 0000" })).toBeVisible();
+  await expect(list.getByRole("button", { name: "Tagged note 0001" })).toBeVisible();
   await expect(list.getByRole("listitem")).toHaveCount(2);
   await expect(detail.getByTestId("tag-notes-incomplete")).toHaveCount(0);
-  expect(symbolRequests.filter((url) => url.includes(encodeURIComponent(tagUid)) || url.includes(tagUid))).toEqual([]);
-  const tagBody = contextBodies.find((body) => ((body as { seeds?: string[] })?.seeds ?? []).includes(tagUid)) as
-    | { workspace?: unknown }
-    | undefined;
-  expect(tagBody).toBeDefined();
-  expect(tagBody?.workspace).toBeUndefined();
+  expect(symbolRequests).toEqual([]);
+  expect(contextRequests).toEqual([]);
+  expect(listRequests).toHaveLength(1);
+  const params = new URL(listRequests[0]).searchParams;
+  expect(params.get("tag")).toBe(tagUid);
+  expect(params.get("limit")).toBe(String(TAG_PAGE));
 });
 
 test("a tag uid missing from the tag catalog still reports Not found", async ({ page }) => {
-  const symbolRequests: string[] = [];
-  await mockTagFixture(page, symbolRequests);
+  const { symbolRequests } = await mockTagFixture(page);
   await page.goto(`/?node=${encodeURIComponent("tag:vlt:deleted")}&kind=tag`);
   const crumbs = page.getByRole("navigation", { name: "Scene breadcrumbs" });
   await expect(crumbs).toContainText("Not found");
   expect(symbolRequests).toEqual([]);
 });
 
-test("a tag whose context hit the graph limit says the list may be incomplete", async ({ page }) => {
-  await mockTagFixture(page, [], { truncated: true });
+test("a tag on more than 500 notes pages in by cursor and shows the true total", async ({ page }) => {
+  const TOTAL = 1200;
+  const { listRequests } = await mockTagFixture(page, { tagged: TOTAL });
   await openAlphaTag(page);
   const detail = page.getByTestId("detail-panel");
-  const notice = detail.getByTestId("tag-notes-incomplete");
-  await expect(notice).toBeVisible();
-  await expect(notice).toHaveText("Tagged notes beyond the context limit are not shown.");
-  await expect(detail.getByRole("button", { name: "Frontmatter tagged note" })).toBeVisible();
+  const list = detail.getByRole("list", { name: "Tagged notes" });
+  const status = detail.getByTestId("tag-notes-status");
+  await expect(list.getByRole("listitem")).toHaveCount(TAG_PAGE);
+  await expect(status).toContainText(`Showing ${TAG_PAGE} of ${TOTAL} notes.`);
+  await detail.getByRole("button", { name: "Load more" }).click();
+  await expect(list.getByRole("listitem")).toHaveCount(2 * TAG_PAGE);
+  await expect(status).toContainText(`Showing ${2 * TAG_PAGE} of ${TOTAL} notes.`);
+  await detail.getByRole("button", { name: "Load more" }).click();
+  await expect(list.getByRole("listitem")).toHaveCount(TOTAL);
+  await expect(detail.getByRole("button", { name: "Load more" })).toHaveCount(0);
+  await expect(detail.getByTestId("tag-notes-incomplete")).toHaveCount(0);
+  await expect(list.getByRole("button", { name: "Tagged note 1199" })).toBeAttached();
+  // One request per page, each carrying the cursor of the one before it.
+  expect(listRequests).toHaveLength(3);
+  expect(new URL(listRequests[0]).searchParams.get("after")).toBeNull();
+  expect(new URL(listRequests[1]).searchParams.get("after")).toBe(tagNote(TAG_PAGE - 1).uid);
+});
+
+test("a failed tag list keeps the tag name, says so, and retries successfully", async ({ page }) => {
+  const { listRequests } = await mockTagFixture(page, { failFirstLists: 1 });
+  await openAlphaTag(page);
+  const crumbs = page.getByRole("navigation", { name: "Scene breadcrumbs" });
+  const detail = page.getByTestId("detail-panel");
+  await expect(detail.getByRole("alert")).toContainText("could not be loaded");
+  await expect(detail.getByRole("heading", { name: "alpha" })).toBeVisible();
+  await expect(crumbs).toContainText("alpha");
+  await expect(page.getByText("No selection")).toHaveCount(0);
+  await expect(detail.getByRole("list", { name: "Tagged notes" })).toHaveCount(0);
+
+  await detail.getByRole("button", { name: "Retry" }).click();
+  await expect(detail.getByRole("list", { name: "Tagged notes" }).getByRole("listitem")).toHaveCount(2);
+  await expect(detail.getByRole("alert")).toHaveCount(0);
+  await expect(detail.getByRole("heading", { name: "alpha" })).toBeVisible();
+  expect(listRequests).toHaveLength(2);
+});
+
+test("a deep link to a tag whose list fails still shows the tag name after a reload", async ({ page }) => {
+  const { tagUid, tagCatalogRequests } = await mockTagFixture(page, { failEveryList: true });
+  await page.goto(`/?node=${encodeURIComponent(tagUid)}&kind=tag`);
+  const detail = page.getByTestId("detail-panel");
+  await expect(detail.getByRole("alert")).toContainText("could not be loaded");
+  await expect(detail.getByRole("heading", { name: "alpha" })).toBeVisible();
+  await page.reload();
+  await expect(detail.getByRole("alert")).toContainText("could not be loaded");
+  await expect(detail.getByRole("heading", { name: "alpha" })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Scene breadcrumbs" })).toContainText("alpha");
+  // The name is a lookup in the tag catalog, never in the failed list response.
+  expect(tagCatalogRequests.length).toBeGreaterThan(0);
+});
+
+test("opening a tag issues the list request exactly once", async ({ page }) => {
+  const { listRequests, contextRequests, tagCatalogRequests } = await mockTagFixture(page);
+  await openAlphaTag(page);
+  const detail = page.getByTestId("detail-panel");
+  await expect(detail.getByRole("list", { name: "Tagged notes" }).getByRole("listitem")).toHaveCount(2);
+  // Let any duplicate (a second consumer, an effect re-run) arrive.
+  await page.waitForTimeout(1500);
+  expect(listRequests).toHaveLength(1);
+  expect(contextRequests).toHaveLength(0);
+  // The Notes tab already loaded the catalog: the name needs no second read.
+  expect(tagCatalogRequests).toHaveLength(1);
+});
+
+test("the tag view never reads the context graph's truncation flag", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  for (const file of [
+    "src/hooks/useNodePreview.ts",
+    "src/hooks/useTagNotes.ts",
+    "src/components/detail/TagDetail.tsx",
+  ]) {
+    const text = readFileSync(resolve(process.cwd(), file), "utf8");
+    expect(text, file).not.toMatch(/graph_meta|truncated|brainContext/);
+  }
 });
 
 // nw-751: only markdown text wikilinks become navigation controls. Resolution

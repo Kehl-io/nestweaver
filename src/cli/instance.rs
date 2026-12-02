@@ -17,15 +17,22 @@ pub(crate) fn run_config(command: ConfigCommands) -> anyhow::Result<(i32, Option
             });
             match loaded {
                 Ok(config) => {
+                    let advisories = config.authz_advisories();
                     if json {
-                        let result = serde_json::json!({
+                        let mut result = serde_json::json!({
                             "valid": true,
                             "path": path.display().to_string(),
                             "instance_id": config.instance_id,
                             "repo_count": config.repos.len(),
                         });
+                        if !advisories.is_empty() {
+                            result["advisories"] = serde_json::json!(advisories);
+                        }
                         println!("{}", serde_json::to_string(&result)?);
                     } else {
+                        for advisory in &advisories {
+                            eprintln!("{advisory}");
+                        }
                         println!(
                             "Valid instance config: {} (instance_id: {}, repos: {})",
                             path.display(),

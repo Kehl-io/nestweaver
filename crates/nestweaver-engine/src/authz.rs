@@ -377,6 +377,83 @@ pub fn classify_repo_listing(
     }
 }
 
+/// Which vaults a caller may read.
+///
+/// `[authz]` rules grant repositories only, so a repository-restricted caller
+/// ([`VisibleRepos::Only`]) reads no vault at all; every other caller reads
+/// every vault. It is an enum, not a bool, so that a future per-vault grant
+/// adds a variant and the compiler then forces every `match` to be revisited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultVisibility {
+    /// No vault scoping: the caller reads every vault.
+    All,
+    /// The caller reads no vault.
+    None,
+}
+
+impl VaultVisibility {
+    /// Derive vault visibility from the caller's repository visibility.
+    pub fn for_caller(visible: Option<&VisibleRepos>) -> Self {
+        match visible {
+            Some(VisibleRepos::Only(_)) => VaultVisibility::None,
+            None | Some(VisibleRepos::All) => VaultVisibility::All,
+        }
+    }
+}
+
+/// Startup advisories for an enabled `[authz]` policy on a server that serves
+/// vaults. Pure: it never takes a token, so no line can carry one. `enabled`
+/// is whether the policy has any rule; `rule_patterns` are the glob patterns
+/// of every rule. Returns nothing when the policy is disabled or no vault is
+/// served.
+pub fn vault_policy_notice<'a>(
+    enabled: bool,
+    vaults: &[nestweaver_schema::Vault],
+    rule_patterns: impl Iterator<Item = &'a str>,
+    repos: &[Repo],
+) -> Vec<String> {
+    if !enabled || vaults.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "[authz] is enabled and this server serves {} vault(s): vault notes, tags, links and \
+         document statistics are now available to the admin token only. The query token and \
+         unauthenticated callers are refused by note_get, backlinks, brain_broken_links, \
+         brain_orphan_documents, brain_topic_clusters, brain_tag_graph, brain_doc_stats and the \
+         brain_memory_* tools (and the matching gRPC RPCs, ListVaultsJson and ListProjectsJson), \
+         and brain_search returns code symbols only. [authz] rules grant repositories, not \
+         vaults; per-vault grants are not available in this release. See \
+         docs/guide/instance-config.md, \"[authz]\".",
+        vaults.len()
+    )];
+    let mut seen = HashSet::new();
+    for pattern in rule_patterns {
+        if !seen.insert(pattern.to_string()) {
+            continue;
+        }
+        let matches_repo = repos
+            .iter()
+            .any(|repo| pattern_matches(pattern, &repo.url) || pattern_matches(pattern, &repo.uid));
+        if matches_repo {
+            continue;
+        }
+        for vault in vaults {
+            if pattern_matches(pattern, &vault.uid)
+                || pattern_matches(pattern, &vault.name)
+                || pattern_matches(pattern, &vault.root_path)
+            {
+                lines.push(format!(
+                    "[authz] rule pattern \"{pattern}\" matches no repository but matches vault \
+                     \"{}\"; [authz] rules do not grant vault access, so this vault stays hidden \
+                     from the query token.",
+                    vault.name
+                ));
+            }
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,5 +1157,55 @@ mod tests {
         assert_eq!(result.changed_symbols.len(), 1);
         assert_eq!(result.changed_symbols[0].name, "LocalChanged");
         assert_eq!(result.changed_symbols[0].repo_uid, "");
+    }
+
+    // ── vault visibility ──────────────────────────────────────────
+
+    fn vault(uid: &str, name: &str, root: &str) -> nestweaver_schema::Vault {
+        nestweaver_schema::Vault {
+            uid: uid.to_string(),
+            name: name.to_string(),
+            root_path: root.to_string(),
+            instance_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn vault_visibility_follows_repository_restriction() {
+        assert_eq!(VaultVisibility::for_caller(None), VaultVisibility::All);
+        assert_eq!(
+            VaultVisibility::for_caller(Some(&VisibleRepos::All)),
+            VaultVisibility::All
+        );
+        assert_eq!(
+            VaultVisibility::for_caller(Some(&only(&[]))),
+            VaultVisibility::None
+        );
+        assert_eq!(
+            VaultVisibility::for_caller(Some(&only(&["repo:a"]))),
+            VaultVisibility::None
+        );
+    }
+
+    #[test]
+    fn vault_policy_notice_is_silent_unless_enabled_with_a_vault() {
+        let vaults = vec![vault("vlt:t:1", "secvault", "/v/secvault")];
+        assert!(vault_policy_notice(false, &vaults, std::iter::empty(), &[]).is_empty());
+        assert!(vault_policy_notice(true, &[], std::iter::empty(), &[]).is_empty());
+        let lines = vault_policy_notice(true, &vaults, std::iter::empty(), &[]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("serves 1 vault(s)"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn vault_policy_notice_names_a_pattern_that_only_matches_a_vault() {
+        let vaults = vec![vault("vlt:t:1", "pubvault", "/srv/fx/pubvault")];
+        let repos = vec![repo("repo:a", "/srv/fx/alpha")];
+        let patterns = ["*/fx/alpha", "*/fx/pubvault", "*/fx/pubvault"];
+        let lines = vault_policy_notice(true, &vaults, patterns.into_iter(), &repos);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("\"*/fx/pubvault\""), "{}", lines[1]);
+        assert!(lines[1].contains("\"pubvault\""), "{}", lines[1]);
+        assert!(!lines.iter().any(|line| line.contains("*/fx/alpha")));
     }
 }

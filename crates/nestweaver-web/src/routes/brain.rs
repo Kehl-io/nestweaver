@@ -140,6 +140,11 @@ pub struct ListNotesParams {
     /// Pages of any vault size reach the end, where `offset` stops at
     /// [`LIST_NOTES_LIMIT_MAX`]. Cannot be combined with `offset`.
     pub after: Option<String>,
+    /// nw-988: restrict to the notes carrying this tag (its uid), directly or
+    /// through a section. Pages by `after` like a vault listing, and
+    /// `X-Total-Count` is the tag's true note count. An unknown tag is 404.
+    /// Cannot be combined with `offset`.
+    pub tag: Option<String>,
 }
 
 /// `after` must be a note uid (`note:<vault uid>:<hash>`) of the listed
@@ -216,31 +221,61 @@ pub async fn list_notes(
     if let Some(after) = params.after.as_deref() {
         validate_notes_cursor(after, vault)?;
     }
-    let total = match vault {
-        Some(uid) => {
-            // An unknown vault is a 404, not an empty page that reads as
-            // "this vault has no notes". Any OTHER store failure propagates:
-            // a broken database is not a missing vault.
-            match state.store.lookup_vault(uid) {
-                Ok(_) => {}
-                Err(nestweaver_store::StoreError::NotFound) => {
-                    return Err(ApiError::not_found(format!("vault '{uid}' not found")));
-                }
-                Err(error) => return Err(error.into()),
-            }
-            state.store.count_notes_in_vault(uid)?
+    let tag = params.tag.as_deref().filter(|uid| !uid.is_empty());
+    let (total, notes, next_after) = if let Some(tag_uid) = tag {
+        // nw-988: a direct read by tag (see `list_notes_for_tag_after`), never
+        // a context expansion, so the cost follows the tag's notes only.
+        if params.offset.is_some() {
+            return Err(ApiError::bad_request(
+                "a tag listing pages with `after`, not `offset`",
+            ));
         }
-        None => state.store.count_notes()?,
-    };
-    // Without `offset` this is a cursor listing (the first page is simply
-    // `after` = none), which is what lets it hand out the next cursor.
-    let (notes, next_after) = if params.offset.is_some() {
-        (state.store.list_notes_page(vault, limit, offset)?, None)
-    } else {
+        let found = match state.store.lookup_tag(tag_uid) {
+            Ok(found) => found,
+            Err(nestweaver_store::StoreError::NotFound) => {
+                return Err(ApiError::not_found(format!("tag '{tag_uid}' not found")));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if vault.is_some_and(|uid| uid != found.vault_uid) {
+            return Err(ApiError::not_found(format!(
+                "tag '{tag_uid}' is not in vault '{}'",
+                vault.unwrap_or_default()
+            )));
+        }
+        let total = state.store.count_notes_for_tag(tag_uid)?;
         let page = state
             .store
-            .list_notes_after(vault, params.after.as_deref(), limit)?;
-        (page.notes, page.next_after)
+            .list_notes_for_tag_after(tag_uid, params.after.as_deref(), limit)?;
+        (total, page.notes, page.next_after)
+    } else {
+        let total = match vault {
+            Some(uid) => {
+                // An unknown vault is a 404, not an empty page that reads as
+                // "this vault has no notes". Any OTHER store failure propagates:
+                // a broken database is not a missing vault.
+                match state.store.lookup_vault(uid) {
+                    Ok(_) => {}
+                    Err(nestweaver_store::StoreError::NotFound) => {
+                        return Err(ApiError::not_found(format!("vault '{uid}' not found")));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                state.store.count_notes_in_vault(uid)?
+            }
+            None => state.store.count_notes()?,
+        };
+        // Without `offset` this is a cursor listing (the first page is simply
+        // `after` = none), which is what lets it hand out the next cursor.
+        let (notes, next_after) = if params.offset.is_some() {
+            (state.store.list_notes_page(vault, limit, offset)?, None)
+        } else {
+            let page = state
+                .store
+                .list_notes_after(vault, params.after.as_deref(), limit)?;
+            (page.notes, page.next_after)
+        };
+        (total, notes, next_after)
     };
     let json = serde_json::to_value(&notes)?;
     let mut response = Json(json).into_response();

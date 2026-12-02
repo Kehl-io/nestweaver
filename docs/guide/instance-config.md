@@ -512,13 +512,42 @@ A degraded/incomplete run is never blocked on risk regardless of these settings
 switches `false`, `--strict` is advisory (exit 0). `pr-impact` discovers this
 config at `<repo>/.nestweaver/instance.toml`.
 
-#### `[authz]` — Per-repo authorization (Blast Radius)
+#### `[authz]` — Per-repository and vault authorization
 
-Optional per-repo scoping for blast-radius results on the MCP-HTTP and daemon
+Optional scoping for every MCP tool and daemon RPC on the MCP-HTTP and daemon
 gRPC surfaces (host-agnostic — matched against each repo's `url`/`uid`). **Absent
 or empty ⇒ disabled ⇒ every caller sees all repos (`VisibleRepos::All`) — zero
 behavior change.** Add any rule and the policy is enabled and **fail-closed**: an
 unknown/unlisted token sees nothing.
+
+Rules grant repositories, not vaults. Under an enabled policy every vault is
+visible to the admin token only: the query token and unauthenticated callers
+read no vault note, tag, link or statistic, even when a rule pattern happens to
+match a vault's path. They are refused by `note_get`, `backlinks`,
+`brain_broken_links`, `brain_orphan_documents`, `brain_topic_clusters`,
+`brain_tag_graph`, `brain_doc_stats` and the `brain_memory_*` tools, and by the
+matching gRPC RPCs, `ListVaultsJson` and `ListProjectsJson`. `brain_search`
+still answers, with code symbols only: no note or tag rows, no taxonomy alias
+expansion and no note totals. `HealthCheck` returns no watcher detail to these
+callers (no kind, target, start time, age or owner), only a `withheld` marker
+when a watcher is running. A refusal names no vault, so a hidden vault cannot
+be told from one that does not exist.
+Responses to these callers carry `_meta.index_compatibility.vault_scope:
+"withheld"`; `index_compatibility.scope` says which repositories the
+compatibility lists cover, and `vault_scope` says vault content was out of
+scope. While a watcher batch is publishing, the response still says so but
+lists no note paths (`in_flight_note_paths_withheld: true`). The daemon logs a
+warning at start when the policy is enabled and the server holds a vault, and
+`nestweaver config validate` prints an advisory for a rule pattern that matches
+a vault but no repository. The notice is logged once, at daemon start, and
+`config validate` sees only the vaults declared in the config; a vault added
+later is withheld from restricted callers by the same rule all the same. Until per-vault grants exist, serve a vault that a
+restricted token must read from a separate server instance, and start replicas
+with the same `--config`.
+
+The loopback web UI (`nestweaver ui`) is outside this boundary: it binds
+`127.0.0.1`, is started by the administrator and carries no principal identity,
+for repositories as much as for vaults.
 
 ```toml
 [authz.rules]
@@ -532,8 +561,12 @@ before computing a graph-wide answer. Enabling a rule does not make global
 aggregates safe through row filtering alone. Repository-scoped callers are
 refused for `brain_context`, `code_context`, `project_context`, `dead_code`,
 `hub_nodes`, `bridge_nodes` and `regex_search` before traversal: their global
-rankings, topology or totals cannot be made safe by removing hidden rows.
-Unrestricted/admin callers retain these tools.
+rankings, topology or totals cannot be made safe by removing hidden rows. The
+ten vault tools (`note_get`, `backlinks`, `brain_broken_links`,
+`brain_orphan_documents`, `brain_topic_clusters`, `brain_tag_graph`,
+`brain_doc_stats`, `brain_memory_lint`, `brain_memory_consolidate` and
+`brain_memory_related`) are refused the same way. Unrestricted/admin callers
+retain these tools.
 
 With repository authorization enabled, `brain_status` (including both typed
 and JSON status RPCs) requires an administrator: host paths, runtime activity

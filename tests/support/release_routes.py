@@ -443,7 +443,7 @@ def context_cases(fixture):
 
 
 def notes_cases(fixture):
-    for identity in ("admin", "query"):
+    for identity in ("admin",):
         def ambiguous(who=identity):
             payload = fixture.call(who, "note_get", {"title": "Same"})
             assert payload["status"] == "ambiguous", payload
@@ -469,6 +469,23 @@ def notes_cases(fixture):
                 payload = fixture.call_not_found(who, "note_get", args, key=key, message="note")
                 assert payload[key] == value, payload
             fixture.case("notes", identity + "-missing-" + str(arguments), missing)
+    # Authorization rules grant repositories, not vaults: the restricted query
+    # token reads no vault. A note that exists, an ambiguous title and a note
+    # that does not exist all get the same refusal, so the answer cannot be
+    # used to tell which notes exist.
+    refusals = []
+    for arguments in ({"title": "Same"}, {"title": "one/Same.md"}, {"title": "two/Same.md"},
+                      {"title": "Unique"}, {"title": "Absent route note"}, {"uid": "note:missing-route"}):
+        def refused(args=arguments):
+            result = fixture.call("query", "note_get", args, error="repository-scoped caller")
+            text = "\n".join(item.get("text", "") for item in result.get("content", []))
+            for witness in ("First route note", "Second route note", "Same.md", "Unique.md"):
+                assert witness not in text, result
+            refusals.append(text)
+        fixture.case("notes", "query-refused-" + str(arguments), refused)
+    def uniform():
+        assert len(refusals) == 6 and len(set(refusals)) == 1, refusals
+    fixture.case("notes", "query-refusal-is-the-same-for-present-and-absent-notes", uniform)
 
 
 def main():

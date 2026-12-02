@@ -216,6 +216,112 @@ impl RestartConfig {
     }
 }
 
+/// How long a wait for a daemon to exit lasts before it is worth explaining.
+pub const DRAINED_DAEMON_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often the daemon's socket is probed for the notice. A probe is a real
+/// connection to the daemon, so it is not made on every poll of a wait.
+const DRAINED_DAEMON_PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The text of the notice for the daemon serving `db_path`.
+///
+/// It states only what was observed: the socket accepted earlier in this wait
+/// and no longer does, and the daemon has not exited. It does NOT say the work
+/// is finished: exit work after the socket closes can take a while, and a
+/// daemon that is still writing must not be force-stopped. `--force` is named
+/// last, with this database's path, and with its cost: it ends the daemon after
+/// a short wait, abandoning any write still in flight.
+pub fn drained_daemon_notice_text(db_path: &Path) -> String {
+    format!(
+        "The daemon has stopped accepting connections and has not exited. \
+An editor or agent running `nestweaver mcp` is the usual cause: closing it ends the wait. \
+Otherwise it may still be finishing work, and waiting is safe. \
+As a last resort, `nestweaver daemon --db {} stop --force` ends it now, \
+but forcing a daemon that is still writing can lose that write.",
+        db_path.display()
+    )
+}
+
+/// Decides when to print the notice during a wait for a daemon to exit.
+///
+/// The notice is printed at most once, and only when ALL of these hold:
+///
+/// 1. this wait has itself seen the daemon's socket accepting connections (by a
+///    probe, or because the caller recorded that with [`Self::note_accepting`]),
+///    so "stopped accepting" is an observed change and not a socket that was
+///    never reachable from here (a daemon found through the database write
+///    lock, a swept socket, another runtime directory);
+/// 2. the socket has since stopped accepting;
+/// 3. the wait has lasted at least [`DRAINED_DAEMON_NOTICE_AFTER`];
+/// 4. nothing was printed before.
+#[derive(Debug)]
+pub struct DrainedDaemonNotice {
+    db_path: PathBuf,
+    saw_accepting: bool,
+    printed: bool,
+    last_probe: Option<std::time::Duration>,
+}
+
+impl DrainedDaemonNotice {
+    pub fn new(db_path: &Path) -> Self {
+        Self {
+            db_path: db_path.to_path_buf(),
+            saw_accepting: false,
+            printed: false,
+            last_probe: None,
+        }
+    }
+
+    /// Record that the daemon's socket was seen accepting during this wait.
+    pub fn note_accepting(&mut self) {
+        self.saw_accepting = true;
+    }
+
+    /// Whether the notice has been returned.
+    pub fn printed(&self) -> bool {
+        self.printed
+    }
+
+    /// The notice to print now, if any. `waited` is the time since the wait
+    /// began. `socket_accepting` probes the daemon's socket; it is called at
+    /// most once per [`DRAINED_DAEMON_PROBE_EVERY`] of `waited`.
+    pub fn check(
+        &mut self,
+        waited: std::time::Duration,
+        socket_accepting: impl FnOnce() -> bool,
+    ) -> Option<String> {
+        if self.printed {
+            return None;
+        }
+        if let Some(last) = self.last_probe
+            && waited < last + DRAINED_DAEMON_PROBE_EVERY
+        {
+            return None;
+        }
+        self.last_probe = Some(waited);
+        if socket_accepting() {
+            self.saw_accepting = true;
+            return None;
+        }
+        if !self.saw_accepting || waited < DRAINED_DAEMON_NOTICE_AFTER {
+            return None;
+        }
+        self.printed = true;
+        Some(drained_daemon_notice_text(&self.db_path))
+    }
+
+    /// [`DrainedDaemonNotice::check`] against the real socket for this
+    /// database, printing the notice to stderr.
+    pub fn announce(&mut self, waited: std::time::Duration) {
+        let instance_id = nestweaver_daemon::instance_id_from_db_path(&self.db_path);
+        if let Some(text) = self.check(waited, || {
+            nestweaver_daemon::lifecycle::accepting_daemon_socket(&instance_id).is_some()
+        }) {
+            eprintln!("{text}");
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PreparedRestart {
     config: RestartConfig,
@@ -279,12 +385,15 @@ impl PreparedRestart {
     async fn wait_for_owner_release_for(&mut self, timeout: std::time::Duration) -> Result<()> {
         // Phase 1: the pidfile flock, released deterministically at the end of
         // the old owner's serve().
-        let deadline = std::time::Instant::now() + timeout;
+        let phase_start = std::time::Instant::now();
+        let deadline = phase_start + timeout;
+        let mut notice = DrainedDaemonNotice::new(&self.db_path);
         while std::time::Instant::now() < deadline {
             if try_acquire_pidfile_lock(&self.pidfile)? {
                 self.owns_pidfile_lock = true;
                 break;
             }
+            notice.announce(phase_start.elapsed());
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         if !self.owns_pidfile_lock {
@@ -2843,6 +2952,105 @@ credential_method = "gh"
         .unwrap_err();
         assert!(format!("{shutdown_error:#}").contains("refusing to spawn"));
         assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    }
+
+    const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn notice_for(db: &str) -> DrainedDaemonNotice {
+        DrainedDaemonNotice::new(Path::new(db))
+    }
+
+    /// A long wait on a daemon whose socket was seen accepting and then
+    /// stopped is explained once, without claiming the work is finished.
+    #[test]
+    fn drained_daemon_notice_is_printed_once_after_accepting_then_not() {
+        let mut notice = notice_for("/data/graph.db");
+        assert_eq!(notice.check(SECOND, || true), None);
+        assert!(!notice.printed());
+        let text = notice
+            .check(DRAINED_DAEMON_NOTICE_AFTER, || false)
+            .expect("accepting, then closed, after a long wait is explained");
+        assert!(notice.printed());
+        assert_eq!(
+            text,
+            format!(
+                "The daemon has stopped accepting connections and has not exited. \
+An editor or agent running `nestweaver mcp` is the usual cause: closing it ends the wait. \
+Otherwise it may still be finishing work, and waiting is safe. \
+As a last resort, `nestweaver daemon --db {} stop --force` ends it now, \
+but forcing a daemon that is still writing can lose that write.",
+                "/data/graph.db"
+            )
+        );
+        assert!(!text.contains("finished its work"));
+        assert_eq!(
+            notice.check(DRAINED_DAEMON_NOTICE_AFTER + 5 * SECOND, || false),
+            None,
+            "the notice is printed once, not on every poll"
+        );
+    }
+
+    /// A socket this wait never saw accepting (a daemon found through the
+    /// database write lock, a swept socket) proves nothing about the drain.
+    #[test]
+    fn drained_daemon_notice_is_silent_when_the_socket_was_never_seen_accepting() {
+        let mut notice = notice_for("/data/graph.db");
+        for step in 0..60 {
+            assert_eq!(
+                notice.check(step * SECOND, || false),
+                None,
+                "poll {step}: never saw it accepting, so no notice"
+            );
+        }
+    }
+
+    /// A caller that observed the socket accepting itself can say so.
+    #[test]
+    fn drained_daemon_notice_honours_an_accepting_socket_the_caller_saw() {
+        let mut notice = notice_for("/data/graph.db");
+        notice.note_accepting();
+        assert!(
+            notice
+                .check(DRAINED_DAEMON_NOTICE_AFTER, || false)
+                .is_some()
+        );
+    }
+
+    /// No notice while the wait is short, and none while the socket still
+    /// accepts (the daemon is still draining work).
+    #[test]
+    fn drained_daemon_notice_is_silent_for_a_short_wait_or_an_accepting_socket() {
+        let mut notice = notice_for("/data/graph.db");
+        notice.note_accepting();
+        assert_eq!(
+            notice.check(DRAINED_DAEMON_NOTICE_AFTER - SECOND, || false),
+            None
+        );
+        assert_eq!(
+            notice.check(DRAINED_DAEMON_NOTICE_AFTER + SECOND, || true),
+            None
+        );
+        // Silence while accepting does not use up the one notice.
+        assert!(
+            notice
+                .check(DRAINED_DAEMON_NOTICE_AFTER + 2 * SECOND, || false)
+                .is_some()
+        );
+    }
+
+    /// The probe connects to the daemon, so it runs about once a second.
+    #[test]
+    fn drained_daemon_notice_probes_at_most_once_a_second() {
+        let mut notice = notice_for("/data/graph.db");
+        let mut probes = 0;
+        for tick in 0..100u32 {
+            let waited = std::time::Duration::from_millis(u64::from(tick) * 100);
+            notice.check(waited, || {
+                probes += 1;
+                true
+            });
+        }
+        assert_eq!(probes, 10, "ten seconds of 100 ms polls probe ten times");
     }
 
     #[tokio::test]

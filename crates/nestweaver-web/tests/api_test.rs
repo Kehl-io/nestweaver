@@ -1249,6 +1249,210 @@ async fn brain_notes_cursor_pages_a_vault_past_the_offset_ceiling() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// nw-988: `GET /api/v1/brain/notes?tag=<uid>` lists the notes carrying a tag
+/// (directly or through a section), once each, with the tag's true total and
+/// the same cursor paging as the vault listing. An unknown tag is a 404.
+#[tokio::test]
+async fn brain_notes_by_tag_lists_every_carrier_once_with_the_true_total() {
+    const TOTAL: usize = 1300;
+    const TAGGED: usize = 1200;
+    let store = GraphStore::in_memory().unwrap();
+    insert_named_vault_notes(&store, "vlt:tagged", "tagged", TOTAL);
+    let tag_uid = "tag:vlt:tagged:alpha";
+    store
+        .insert_tag(&nestweaver_schema::Tag {
+            uid: tag_uid.to_string(),
+            vault_uid: "vlt:tagged".to_string(),
+            name: "alpha".to_string(),
+        })
+        .unwrap();
+    let uids: Vec<String> = (0..TOTAL)
+        .map(|i| format!("note:vlt:tagged:{i:04}"))
+        .collect();
+    // Notes 0..700 are tagged directly; 500..1200 only through a section, so
+    // 500..700 carry the tag both ways and must appear once.
+    let direct: Vec<(&str, &str)> = uids[..700].iter().map(|n| (n.as_str(), tag_uid)).collect();
+    store.batch_insert_note_tag_edges(&direct).unwrap();
+    let sections: Vec<Section> = (500..TAGGED)
+        .map(|i| Section {
+            uid: format!("sec:vlt:tagged:{i:04}"),
+            note_uid: uids[i].clone(),
+            heading_uid: None,
+            start_line: 1,
+            end_line: 2,
+            text_hash: format!("t{i}"),
+            text_content: "body #alpha".to_string(),
+            word_count: 2,
+            pagerank_score: None,
+        })
+        .collect();
+    store.batch_insert_sections(&sections).unwrap();
+    let note_sections: Vec<(&str, &str)> = sections
+        .iter()
+        .map(|s| (s.note_uid.as_str(), s.uid.as_str()))
+        .collect();
+    store
+        .batch_insert_note_section_edges(&note_sections)
+        .unwrap();
+    let section_tags: Vec<(&str, &str)> =
+        sections.iter().map(|s| (s.uid.as_str(), tag_uid)).collect();
+    store.batch_insert_section_tag_edges(&section_tags).unwrap();
+    let app = create_router(AppState::new(
+        store,
+        None,
+        std::path::PathBuf::from("/tmp/test.lbug"),
+    ));
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut first_page_next = None;
+    for page in 0..10 {
+        let mut uri = format!("/api/v1/brain/notes?tag={tag_uid}&limit=500");
+        if let Some(after) = &cursor {
+            uri.push_str(&format!("&after={after}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let total = response
+            .headers()
+            .get("x-total-count")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok());
+        assert_eq!(total, Some(TAGGED), "the header is the tag's true total");
+        let next = response
+            .headers()
+            .get(nestweaver_web::routes::brain::LIST_NOTES_NEXT_AFTER_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                url::form_urlencoded::parse(format!("a={v}").as_bytes())
+                    .map(|(_, decoded)| decoded.into_owned())
+                    .collect::<String>()
+            });
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: Value = serde_json::from_slice(&body).unwrap();
+        seen.extend(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["uid"].as_str().unwrap().to_string()),
+        );
+        if page == 0 {
+            first_page_next = next.clone();
+        }
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(
+        first_page_next.is_some(),
+        "a full first page sends a cursor"
+    );
+    assert_eq!(
+        seen,
+        uids[..TAGGED].to_vec(),
+        "every carrier once, in uid order"
+    );
+
+    // The cursor and an offset are contradictory, as for the vault listing.
+    let (status, _, _) = get_json_with_total(
+        &app,
+        &format!("/api/v1/brain/notes?tag={tag_uid}&after=note:vlt:tagged:0001&offset=5"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // A tag listing pages by cursor only.
+    let (status, _, _) =
+        get_json_with_total(&app, &format!("/api/v1/brain/notes?tag={tag_uid}&offset=5")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // An unknown tag is a 404, not an empty page that reads as "no notes".
+    let (status, json, _) =
+        get_json_with_total(&app, "/api/v1/brain/notes?tag=tag:vlt:tagged:nope").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+}
+
+/// nw-988: the `vault` filter combined with `tag`, the page-size clamp, and an
+/// empty `tag=` (treated as absent, like an empty `vault=`).
+#[tokio::test]
+async fn brain_notes_by_tag_honours_vault_the_limit_clamp_and_an_empty_tag() {
+    let cap = nestweaver_web::routes::brain::LIST_NOTES_LIMIT_MAX;
+    let carriers = cap + 50;
+    let store = GraphStore::in_memory().unwrap();
+    insert_named_vault_notes(&store, "vlt:tagged", "tagged", carriers);
+    insert_named_vault_notes(&store, "vlt:other", "other", 3);
+    let tag_uid = "tag:vlt:tagged:alpha";
+    store
+        .insert_tag(&nestweaver_schema::Tag {
+            uid: tag_uid.to_string(),
+            vault_uid: "vlt:tagged".to_string(),
+            name: "alpha".to_string(),
+        })
+        .unwrap();
+    let uids: Vec<String> = (0..carriers)
+        .map(|i| format!("note:vlt:tagged:{i:04}"))
+        .collect();
+    let direct: Vec<(&str, &str)> = uids.iter().map(|n| (n.as_str(), tag_uid)).collect();
+    store.batch_insert_note_tag_edges(&direct).unwrap();
+    let app = create_router(AppState::new(
+        store,
+        None,
+        std::path::PathBuf::from("/tmp/test.lbug"),
+    ));
+
+    // The tag's own vault is accepted (`vault` and its alias).
+    for param in ["vault", "vault_uid"] {
+        let (status, json, total) = get_json_with_total(
+            &app,
+            &format!("/api/v1/brain/notes?tag={tag_uid}&{param}=vlt:tagged&limit=10"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{param}");
+        assert_eq!(json.as_array().map(Vec::len), Some(10), "{param}");
+        assert_eq!(total, Some(carriers), "{param}");
+    }
+
+    // Another vault, existing or not, is a 404 rather than an empty page.
+    for other in ["vlt:other", "vlt:missing"] {
+        let (status, json, _) = get_json_with_total(
+            &app,
+            &format!("/api/v1/brain/notes?tag={tag_uid}&vault={other}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{other}: {json}");
+    }
+
+    // A page larger than the cap is clamped to it; the total stays the tag's.
+    let (status, json, total) = get_json_with_total(
+        &app,
+        &format!("/api/v1/brain/notes?tag={tag_uid}&limit=5000"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json.as_array().map(Vec::len), Some(cap));
+    assert_eq!(total, Some(carriers));
+
+    // An empty `tag=` is absent: the whole listing (every vault), not a 400
+    // or a 404, and the total is every note.
+    let (status, json, total) =
+        get_json_with_total(&app, "/api/v1/brain/notes?tag=&limit=1000").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(total, Some(carriers + 3));
+    let rows = json.as_array().expect("still a raw array");
+    assert!(rows.iter().any(|row| row["vault_uid"] == "vlt:other"));
+    // ... and with `vault=` it is that vault's plain listing.
+    let (status, json, total) =
+        get_json_with_total(&app, "/api/v1/brain/notes?tag=&vault=vlt:other").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json.as_array().map(Vec::len), Some(3));
+    assert_eq!(total, Some(3));
+}
+
 /// GET returning status, JSON body and the decoded `X-Next-After` cursor.
 async fn get_json_with_next(app: &axum::Router, uri: &str) -> (StatusCode, Value, Option<String>) {
     let response = app

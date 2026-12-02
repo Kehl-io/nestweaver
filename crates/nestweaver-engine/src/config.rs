@@ -648,6 +648,66 @@ impl AuthzConfig {
     }
 }
 
+impl InstanceConfig {
+    /// Advisories about `[authz]` and the vaults this config declares. They
+    /// never change whether the config is valid: `config validate` prints them
+    /// beside a passing result.
+    ///
+    /// `[authz]` rules grant repositories, not vaults, so a rule pattern that
+    /// was meant to grant a `type = "vault"` entry does nothing, and every
+    /// declared vault is served to the admin token only. Returns nothing when
+    /// the policy has no rule. Never contains a token: only patterns, never
+    /// rule keys, are read.
+    pub fn authz_advisories(&self) -> Vec<String> {
+        let Some(authz) = self.authz.as_ref().filter(|authz| !authz.rules.is_empty()) else {
+            return Vec::new();
+        };
+        let vaults: Vec<&RepoConfig> = self
+            .repos
+            .iter()
+            .filter(|repo| matches!(repo.repo_type, Some(RepoType::Vault)))
+            .collect();
+        if vaults.is_empty() {
+            return Vec::new();
+        }
+        let matches = |pattern: &str, candidate: &str| {
+            globset::Glob::new(pattern)
+                .map(|glob| glob.compile_matcher().is_match(candidate))
+                .unwrap_or(false)
+        };
+        let mut patterns: Vec<&str> = authz.rules.values().flatten().map(String::as_str).collect();
+        patterns.sort_unstable();
+        patterns.dedup();
+        let mut lines = Vec::new();
+        for pattern in patterns {
+            let matches_repository = self
+                .repos
+                .iter()
+                .filter(|repo| !matches!(repo.repo_type, Some(RepoType::Vault)))
+                .any(|repo| matches(pattern, &repo.url));
+            if matches_repository {
+                continue;
+            }
+            for vault in &vaults {
+                if matches(pattern, &vault.url) {
+                    let name = vault.name.as_deref().unwrap_or(vault.url.as_str());
+                    lines.push(format!(
+                        "[authz] rule pattern \"{pattern}\" matches no repository but matches \
+                         vault \"{name}\"; [authz] rules do not grant vault access, so this \
+                         vault stays hidden from the query token."
+                    ));
+                }
+            }
+        }
+        lines.push(
+            "note: [authz] is enabled and this config declares vault repositories; their notes \
+             are served to the admin token only (vaults added at runtime are covered too)."
+                .to_string(),
+        );
+        lines
+    }
+}
+
 /// `[watch]` — vault file-watching configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4158,5 +4218,55 @@ url = "https://github.com/example/keep-me"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(std::fs::read_to_string(path).unwrap(), MINIMAL_TOML);
+    }
+
+    // ── `[authz]` advisories ────────────────────────────────────────
+
+    const ADVISORY_SECTIONS: &str = r#"
+[snapshot_storage]
+backend = "local"
+path = "/tmp/advisory/snapshots"
+
+[workspace]
+backend = "local"
+path = "/tmp/advisory/workspace"
+
+[inference]
+endpoint = "http://localhost:11434"
+embedding_model = "nomic-embed-text"
+summary_model = "qwen2.5-coder:7b"
+
+[git]
+credential_method = "gh"
+"#;
+
+    fn advisory_config(authz: &str) -> InstanceConfig {
+        InstanceConfig::from_toml_str(&format!(
+            "instance_id = \"advisory\"\n{ADVISORY_SECTIONS}\n[[repos]]\nurl = \"/srv/fx/alpha\"\n\n\
+             [[repos]]\nurl = \"/srv/fx/pubvault\"\ntype = \"vault\"\n\n{authz}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn authz_advisories_are_empty_without_rules() {
+        assert!(advisory_config("").authz_advisories().is_empty());
+        assert!(
+            advisory_config("[authz.rules]\n")
+                .authz_advisories()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn authz_advisories_name_a_pattern_that_only_matches_a_vault_and_carry_no_token() {
+        let config = advisory_config(
+            "[authz.rules]\n\"advisory-fixture-token\" = [\"*/fx/alpha\", \"*/fx/pubvault\"]\n",
+        );
+        let lines = config.authz_advisories();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("\"*/fx/pubvault\" matches no repository"));
+        assert!(lines[1].starts_with("note: [authz] is enabled"));
+        assert!(!lines.join("\n").contains("advisory-fixture-token"));
     }
 }

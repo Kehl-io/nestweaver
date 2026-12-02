@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { Note, Tag, Vault } from "../../api/types";
 import { useStore } from "../../stores";
+import { rememberTags } from "../../hooks/tagCatalog";
 import { Collapsible } from "../shared/Collapsible";
 
 const KIND_BADGE: Record<
@@ -112,6 +113,8 @@ export function NotesTab() {
     setError(null);
     Promise.all([api.brainVaults(), api.brainTags()])
       .then(async ([v, t]) => {
+        // A tag opened from this list needs no second catalog read for its name.
+        rememberTags(t);
         const pages = await Promise.allSettled(
           v.map(async (vault) => {
             const target = Math.max(1, previous[vault.uid]?.pagesLoaded ?? 1);

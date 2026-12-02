@@ -31,6 +31,26 @@ import { apiErrorFromBody } from "./errors";
 
 /** Page size the notes route allows (`LIST_NOTES_LIMIT_MAX`). */
 export const NOTES_PAGE_SIZE = 1000;
+/** Rows per request when listing one tag's notes. */
+export const TAG_NOTES_PAGE_SIZE = 500;
+const TAG_NOTES_TIMEOUT_MS = 30_000;
+
+async function readNotesPage(res: Response): Promise<NotesPage> {
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ error: res.statusText }));
+    throw apiErrorFromBody(res.status, body, res.statusText);
+  }
+  const header = res.headers.get("x-total-count");
+  const total = header === null ? null : Number.parseInt(header, 10);
+  // The next cursor comes from the server, not from the last row we got:
+  // the server drops corrupt rows, so a short page is not the end.
+  const next = res.headers.get("x-next-after");
+  return {
+    notes: (await res.json()) as Note[],
+    total: total === null || Number.isNaN(total) ? null : total,
+    nextAfter: next === null ? null : decodeURIComponent(next.replace(/\+/g, "%20")),
+  };
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const graphRead = !init?.method || init.method.toUpperCase() === "GET" || ["/api/v1/context", "/api/v1/brain/context", "/api/v1/brain/wikilink", "/api/v1/llm/query"].includes(url);
@@ -152,21 +172,19 @@ export const api = {
   async brainNotesPage(vaultUid: string, after?: string, limit = NOTES_PAGE_SIZE): Promise<NotesPage> {
     const params = new URLSearchParams({ vault: vaultUid, limit: String(limit) });
     if (after !== undefined) params.set("after", after);
-    const res = await fetchAfterInitialGraphBaseline(`/api/v1/brain/notes?${params}`);
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({ error: res.statusText }));
-      throw apiErrorFromBody(res.status, body, res.statusText);
-    }
-    const header = res.headers.get("x-total-count");
-    const total = header === null ? null : Number.parseInt(header, 10);
-    // The next cursor comes from the server, not from the last row we got:
-    // the server drops corrupt rows, so a short page is not the end.
-    const next = res.headers.get("x-next-after");
-    return {
-      notes: (await res.json()) as Note[],
-      total: total === null || Number.isNaN(total) ? null : total,
-      nextAfter: next === null ? null : decodeURIComponent(next.replace(/\+/g, "%20")),
-    };
+    return readNotesPage(await fetchAfterInitialGraphBaseline(`/api/v1/brain/notes?${params}`));
+  },
+
+  // nw-988: the notes carrying one tag (directly or through a section), by
+  // the same uid cursor. `total` is the tag's true count; an unknown tag is a
+  // 404. A direct read by tag, not a slice of the bounded context graph.
+  async brainNotesForTagPage(tagUid: string, after?: string, limit = TAG_NOTES_PAGE_SIZE): Promise<NotesPage> {
+    const params = new URLSearchParams({ tag: tagUid, limit: String(limit) });
+    if (after !== undefined) params.set("after", after);
+    // A page that never answers must end in the retryable error state, not
+    // leave the list loading for as long as the connection stays open.
+    const signal = AbortSignal.timeout(TAG_NOTES_TIMEOUT_MS);
+    return readNotesPage(await fetchAfterInitialGraphBaseline(`/api/v1/brain/notes?${params}`, { signal }));
   },
 
   resolveWikilink(sourceUid: string, target: string) {
