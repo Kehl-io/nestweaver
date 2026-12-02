@@ -10,7 +10,7 @@
 //! can spawn a dedicated thread once we've verified lbug's
 //! multi-writer semantics).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -391,6 +391,48 @@ impl BrainWatcher {
         Ok(extra)
     }
 
+    /// inotify watches a directory only after it has seen it created, so a
+    /// note written into a directory first produces no event. For every
+    /// directory named in `batch`, return the markdown files already inside it
+    /// that the batch does not name. The walk is the vault's own
+    /// (`collect_markdown_files`): `.brainignore` and the skipped directories
+    /// are honoured and a symlink is never followed. Like the directory-event
+    /// walk above it, it runs on the watcher thread without a stop check and is
+    /// bounded by the size of the named directories (a directory under another
+    /// named one is walked once).
+    fn notes_in_batch_dirs(&self, batch: &[PathBuf]) -> Vec<PathBuf> {
+        let named: HashSet<&PathBuf> = batch.iter().collect();
+        let mut dirs: Vec<&PathBuf> = named
+            .iter()
+            .copied()
+            .filter(|path| {
+                *path != &self.vault_root
+                    && path.starts_with(&self.vault_root)
+                    && !path_in_skip_dir(path)
+                    && !crate::brainignore::is_ignored(
+                        &path
+                            .strip_prefix(&self.vault_root)
+                            .unwrap_or(path)
+                            .to_string_lossy(),
+                        &self.ignore_set,
+                    )
+                    && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+            })
+            .collect();
+        dirs.sort();
+        let mut found = Vec::new();
+        let mut covered: Option<&PathBuf> = None;
+        for dir in dirs {
+            if covered.is_some_and(|parent| dir.starts_with(parent)) {
+                continue;
+            }
+            covered = Some(dir);
+            collect_markdown_files(dir, &self.vault_root, &self.ignore_set, &mut found);
+        }
+        found.retain(|file| !named.contains(file));
+        found
+    }
+
     fn event_targets_graph(&self, path: &Path) -> bool {
         if !is_markdown(path) || path_in_skip_dir(path) {
             return false;
@@ -521,13 +563,13 @@ impl BrainWatcher {
     /// (never walked) — `.brainignore` is applied by the writer. A directory
     /// that became watchable again needs no call: the batch that follows
     /// walks the vault and re-derives every walk row.
-    fn disclose_unwatchable_dirs(&self, store: &GraphStore, dirs: &[(PathBuf, String)]) {
+    fn disclose_unwatchable_dirs(&self, store: &GraphStore, dirs: &[(PathBuf, String)], log: bool) {
         let dirs: Vec<(PathBuf, String)> = dirs
             .iter()
             .filter(|(dir, _)| !path_in_skip_dir(dir))
             .cloned()
             .collect();
-        for (dir, error) in &dirs {
+        for (dir, error) in dirs.iter().filter(|_| log) {
             tracing::warn!(
                 dir = %dir.display(),
                 %error,
@@ -840,6 +882,7 @@ impl BrainWatcher {
         // mutation while initial publication and callbacks are running.
         // Channel from the debouncer into our loop.
         let (tx, rx) = std::sync::mpsc::channel::<RawWatchResult>();
+        let requeue = tx.clone();
         let watcher =
             notify::recommended_watcher(move |result: Result<Event, notify::Error>| match result {
                 Ok(event) if event_should_be_queued(&event) => {
@@ -862,7 +905,11 @@ impl BrainWatcher {
         #[cfg(not(test))]
         let tree = crate::watch_tree::TreeWatch::start(watcher, &self.vault_root);
         let mut tree = tree.with_context(|| format!("watch {}", self.vault_root.display()))?;
-        self.disclose_unwatchable_dirs(&store, tree.unwatchable());
+        // notify 9 reports directories it could not watch to the handler
+        // while `watch` runs; disclose them like the failed-watch fallback did.
+        tree.absorb_startup_errors(&rx, &requeue);
+        drop(requeue);
+        self.disclose_unwatchable_dirs(&store, tree.unwatchable(), true);
         let mut subscribed_unwatchable = tree.unwatchable().to_vec();
         // Use external Tantivy if provided (daemon mode), otherwise open from path.
         let tantivy: Option<Arc<TantivyIndex>> = if let Some(ext) = self.external_tantivy.take() {
@@ -1047,10 +1094,12 @@ impl BrainWatcher {
                     Err(_) => return Ok(()),
                 }
             }
+            let mut watch_errors = Vec::new();
             let mut batch = match receive_debounced_paths(
                 &rx,
                 Duration::from_millis(self.debounce_ms),
                 &self.stop_flag,
+                &mut watch_errors,
             ) {
                 WatchReceive::Batch(paths) => paths,
                 WatchReceive::NotifyError(err) => {
@@ -1064,7 +1113,11 @@ impl BrainWatcher {
                             self.vault_root.display()
                         ));
                     }
-                    tracing::warn!("notify error: {err}");
+                    tree.absorb_errors(&[err]);
+                    if tree.unwatchable() != subscribed_unwatchable.as_slice() {
+                        subscribed_unwatchable = tree.unwatchable().to_vec();
+                        self.disclose_unwatchable_dirs(&store, &subscribed_unwatchable, true);
+                    }
                     continue;
                 }
                 WatchReceive::Timeout => {
@@ -1097,14 +1150,26 @@ impl BrainWatcher {
 
             // nw-651 on Linux: a directory created under a non-recursively
             // watched one needs its own watch, and its notes may predate it.
-            let adopted = tree.adopt_new_dirs(&batch);
+            tree.absorb_errors(&watch_errors);
+            let mut adopted = tree.adopt_new_dirs(&batch);
+            if tree.is_inotify() {
+                adopted.extend(self.notes_in_batch_dirs(&batch));
+            }
             batch.extend(adopted);
             if tree.unwatchable() != subscribed_unwatchable.as_slice() {
                 subscribed_unwatchable = tree.unwatchable().to_vec();
-                self.disclose_unwatchable_dirs(&store, &subscribed_unwatchable);
+                self.disclose_unwatchable_dirs(&store, &subscribed_unwatchable, true);
             }
             let replay_paths = batch.clone();
-            match self.process_batch(&store, tantivy.as_deref(), &v_uid, batch, &on_change) {
+            let processed =
+                self.process_batch(&store, tantivy.as_deref(), &v_uid, batch, &on_change);
+            // A batch re-derives the sidecar's walk rows without walking, which
+            // drops a row for a directory that is STILL unwatchable; write the
+            // current set again (quietly: it was logged when it changed).
+            if !subscribed_unwatchable.is_empty() {
+                self.disclose_unwatchable_dirs(&store, &subscribed_unwatchable, false);
+            }
+            match processed {
                 Ok(None) => {}
                 // nw-668: committed text, missing code links — owed, disclosed
                 // and retried on the reconciliation backoff, not just logged.
@@ -2230,10 +2295,17 @@ pub(crate) fn event_kind_can_mutate(kind: &EventKind) -> bool {
 /// few-second tick during a long, continuously-active editing session.
 const WATCH_BATCH_MAX_AGE: Duration = Duration::from_secs(5);
 
+/// Collect one debounced batch of paths. An error that arrives INSIDE the
+/// window is pushed onto `errors` and collection continues: notify 9 reports a
+/// directory it could not watch right after the event for the directory's
+/// creation, so ending the window on it would discard that event and every
+/// other path collected so far. Only an error that opens a window (nothing
+/// collected yet) is returned as [`WatchReceive::NotifyError`].
 pub(crate) fn receive_debounced_paths(
     rx: &std::sync::mpsc::Receiver<RawWatchResult>,
     quiet_period: Duration,
     stop_flag: &AtomicBool,
+    errors: &mut Vec<notify::Error>,
 ) -> WatchReceive {
     let mut paths = match rx.recv_timeout(Duration::from_millis(250)) {
         Ok(Ok(paths)) => paths,
@@ -2262,7 +2334,7 @@ pub(crate) fn receive_debounced_paths(
                 paths.append(&mut more_paths);
                 quiet_deadline = Instant::now() + quiet_period;
             }
-            Ok(Err(error)) => return WatchReceive::NotifyError(error),
+            Ok(Err(error)) => errors.push(error),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return WatchReceive::Disconnected;
@@ -3002,6 +3074,206 @@ mod tests {
             .unwrap();
         assert!(next.is_none(), "nothing is left to reconcile");
         assert_eq!(pending(), serde_json::json!(0), "the debt must clear");
+    }
+
+    /// Poll `done` until it holds (30 s deadline); never a fixed sleep.
+    #[cfg(all(unix, target_os = "linux"))]
+    fn poll_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Run a REAL-inotify brain watcher around `body`, once it is ready.
+    #[cfg(all(unix, target_os = "linux"))]
+    fn with_live_brain_watcher(
+        db_path: &Path,
+        root: &Path,
+        store: &Arc<GraphStore>,
+        debounce_ms: u64,
+        body: impl FnOnce(),
+    ) {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let watcher = BrainWatcher::new(db_path, root, "default", "test")
+            .with_debounce_ms(debounce_ms)
+            .with_ready_callback(move || {
+                let _ = ready_tx.send(());
+            });
+        let stop = watcher.shutdown_handle();
+        let running = store.clone();
+        let handle = thread::spawn(move || watcher.run_with_store(running, None));
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            poll_until("the watcher to become ready", || {
+                assert!(!handle.is_finished(), "the watcher must not stop starting");
+                ready_rx.try_recv().is_ok()
+            });
+            body();
+        }));
+        stop.stop();
+        let joined = handle.join().unwrap();
+        if let Err(panic) = checked {
+            std::panic::resume_unwind(panic);
+        }
+        joined.unwrap();
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    fn vault_has_note(store: &GraphStore, v_uid: &str, path: &str) -> bool {
+        store
+            .list_notes(Some(v_uid))
+            .unwrap()
+            .iter()
+            .any(|note| note.file_path == path)
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    fn vault_disclosed(db_path: &Path, dir: &str) -> bool {
+        crate::index_md::load_skipped_notes_sidecar(db_path)
+            .merged_skipped()
+            .iter()
+            .any(|row| {
+                row.path == dir && row.reason_code == nestweaver_parser::SkipReasonCode::ReadError
+            })
+    }
+
+    /// notify 9 on Linux reports a directory it cannot watch to the handler
+    /// instead of failing `watch`. It must be disclosed at start (an ignored
+    /// one stays silent), edits elsewhere must still land, and making the
+    /// directory readable again must start watching it without a restart.
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn brain_watcher_recovers_a_reported_unwatchable_directory_after_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let (_dir, root) = make_vault(&[
+            ("Alpha.md", "# Alpha\n"),
+            ("docs/Guide.md", "# Guide\n"),
+            ("locked/Hidden.md", "# Hidden\n"),
+        ]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let locked = root.join("locked");
+        let ignored = root.join("node_modules");
+        fs::create_dir_all(&ignored).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&ignored, fs::Permissions::from_mode(0o000)).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_live_brain_watcher(&db_path, &root, &store, 100, || {
+                poll_until("the unwatchable directory to be disclosed", || {
+                    vault_disclosed(&db_path, "locked")
+                });
+                assert!(
+                    !vault_disclosed(&db_path, "node_modules"),
+                    "an ignored unreadable directory is not disclosed"
+                );
+                fs::write(root.join("docs/Fresh.md"), "# Fresh\n").unwrap();
+                poll_until("a note in a watched directory", || {
+                    vault_has_note(&store, &v_uid, "docs/Fresh.md")
+                });
+
+                // A batch re-derives the walk rows without walking; the
+                // directory is still unwatchable, so its row must be back.
+                // The loop handles one batch at a time, so once a LATER note
+                // has landed, the batch that carried `Fresh.md` (including
+                // its disclosure rewrite) has finished.
+                fs::write(root.join("docs/Fresh2.md"), "# Fresh two\n").unwrap();
+                poll_until("a second note, in a later batch", || {
+                    vault_has_note(&store, &v_uid, "docs/Fresh2.md")
+                });
+                poll_until("the disclosure to survive an ordinary note batch", || {
+                    vault_disclosed(&db_path, "locked")
+                });
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::write(locked.join("Revived.md"), "# Revived\n").unwrap();
+                poll_until("a note written once the directory is readable", || {
+                    vault_has_note(&store, &v_uid, "locked/Revived.md")
+                });
+                // Its own watch, not the adoption pass, carries later edits.
+                fs::write(locked.join("Later.md"), "# Later\n").unwrap();
+                poll_until("a later note in the recovered directory", || {
+                    vault_has_note(&store, &v_uid, "locked/Later.md")
+                });
+                poll_until("the disclosure to clear", || {
+                    !vault_disclosed(&db_path, "locked")
+                });
+                assert!(
+                    !vault_disclosed(&db_path, "node_modules"),
+                    "the ignored directory is still undisclosed"
+                );
+            });
+        }));
+        for dir in [&locked, &ignored] {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// notify 9 sends the error for a directory it cannot watch right after
+    /// the event for the directory's creation. An error inside a debounce
+    /// window must neither end the window nor discard the paths already
+    /// collected: a note written just before it must still be indexed, and
+    /// the new unwatchable directory disclosed.
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn brain_watcher_keeps_the_batch_when_notify_reports_an_error_mid_window() {
+        use std::os::unix::fs::DirBuilderExt;
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let (_dir, root) = make_vault(&[("Alpha.md", "# Alpha\n")]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let staging = tempfile::tempdir().unwrap();
+        fs::create_dir(staging.path().join("loopy")).unwrap();
+        std::os::unix::fs::symlink("..", staging.path().join("loopy/back")).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A window far longer than the writes below, so they share it.
+            with_live_brain_watcher(&db_path, &root, &store, 1500, || {
+                fs::write(root.join("Top.md"), "# Top\n").unwrap();
+                fs::DirBuilder::new()
+                    .mode(0o000)
+                    .create(root.join("sealed"))
+                    .unwrap();
+                poll_until("a note written before the error in its window", || {
+                    vault_has_note(&store, &v_uid, "Top.md")
+                });
+                poll_until("the directory found unreadable to be disclosed", || {
+                    vault_disclosed(&db_path, "sealed")
+                });
+                // Same shape with a symlink loop. The directory is built
+                // OUTSIDE the vault with its link in place and renamed in,
+                // so notify's walk of the moved-in directory meets the loop
+                // (a link created after the directory is not walked).
+                fs::write(root.join("Second.md"), "# Second\n").unwrap();
+                fs::rename(staging.path().join("loopy"), root.join("loopy")).unwrap();
+                poll_until("a note written before a loop error in its window", || {
+                    vault_has_note(&store, &v_uid, "Second.md")
+                });
+            });
+        }));
+        let _ = fs::set_permissions(
+            root.join("sealed"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        );
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     /// nw-651 on Linux (PR #431 CI): notify's inotify backend fails the
@@ -4528,7 +4800,8 @@ mod tests {
         });
 
         let started = Instant::now();
-        let result = receive_debounced_paths(&rx, Duration::from_secs(10), &stop_flag);
+        let result =
+            receive_debounced_paths(&rx, Duration::from_secs(10), &stop_flag, &mut Vec::new());
         let elapsed = started.elapsed();
         // Drop the receiver now so the sender's remaining sends fail fast
         // instead of running its full ~7s before the thread can be joined.
@@ -4553,6 +4826,82 @@ mod tests {
              before the age ceiling, not discard them"
         );
         let _ = sender.join();
+    }
+
+    #[test]
+    fn an_error_inside_an_open_window_keeps_the_paths_and_is_returned_out_of_band() {
+        let (tx, rx) = std::sync::mpsc::channel::<RawWatchResult>();
+        let stop_flag = AtomicBool::new(false);
+        let first = PathBuf::from("/vault/first.md");
+        let second = PathBuf::from("/vault/second.md");
+        let unreadable =
+            notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .add_path(PathBuf::from("/vault/locked"));
+        tx.send(Ok(vec![first.clone()])).unwrap();
+        tx.send(Err(unreadable)).unwrap();
+        tx.send(Ok(vec![second.clone()])).unwrap();
+        let mut errors = Vec::new();
+        let result =
+            receive_debounced_paths(&rx, Duration::from_millis(100), &stop_flag, &mut errors);
+        let WatchReceive::Batch(paths) = result else {
+            panic!("an error inside a window must not end it");
+        };
+        assert_eq!(paths, vec![first, second], "every path collected is kept");
+        assert_eq!(errors.len(), 1, "the error is handed back, not dropped");
+        assert_eq!(errors[0].paths, vec![PathBuf::from("/vault/locked")]);
+    }
+
+    #[test]
+    fn an_error_that_opens_a_window_is_still_returned_as_a_notify_error() {
+        let (tx, rx) = std::sync::mpsc::channel::<RawWatchResult>();
+        let stop_flag = AtomicBool::new(false);
+        let unreadable =
+            notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .add_path(PathBuf::from("/vault/locked"));
+        tx.send(Err(unreadable)).unwrap();
+        tx.send(Ok(vec![PathBuf::from("/vault/later.md")])).unwrap();
+        let mut errors = Vec::new();
+        let result =
+            receive_debounced_paths(&rx, Duration::from_millis(100), &stop_flag, &mut errors);
+        let WatchReceive::NotifyError(error) = result else {
+            panic!("an error with nothing collected is returned as before");
+        };
+        assert_eq!(error.paths, vec![PathBuf::from("/vault/locked")]);
+        assert!(errors.is_empty(), "nothing goes to the out-parameter");
+        // The path that followed is still queued for the next window.
+        let next =
+            receive_debounced_paths(&rx, Duration::from_millis(100), &stop_flag, &mut errors);
+        assert!(matches!(next, WatchReceive::Batch(paths) if paths.len() == 1));
+    }
+
+    /// The loop decides "root gone is fatal" from a `NotifyError` (checking the
+    /// root on disk). A root-gone error must therefore reach it: it opens the
+    /// window as `NotifyError`, and inside a window it is kept in `errors`
+    /// beside the paths (the batch is processed, then the next idle tick runs
+    /// the same root check) rather than being swallowed.
+    #[test]
+    fn a_root_gone_error_is_never_swallowed_by_the_window() {
+        let stop_flag = AtomicBool::new(false);
+        let gone = || notify::Error::path_not_found().add_path(PathBuf::from("/vault"));
+
+        let (tx, rx) = std::sync::mpsc::channel::<RawWatchResult>();
+        tx.send(Err(gone())).unwrap();
+        let mut errors = Vec::new();
+        let result =
+            receive_debounced_paths(&rx, Duration::from_millis(50), &stop_flag, &mut errors);
+        assert!(
+            matches!(result, WatchReceive::NotifyError(ref e) if e.paths == vec![PathBuf::from("/vault")]),
+            "a root-gone error that opens a window reaches the root check"
+        );
+
+        tx.send(Ok(vec![PathBuf::from("/vault/a.md")])).unwrap();
+        tx.send(Err(gone())).unwrap();
+        let result =
+            receive_debounced_paths(&rx, Duration::from_millis(50), &stop_flag, &mut errors);
+        assert!(matches!(result, WatchReceive::Batch(_)));
+        assert_eq!(errors.len(), 1, "a root-gone error mid-window is kept");
+        assert!(matches!(errors[0].kind, notify::ErrorKind::PathNotFound));
+        assert_eq!(errors[0].paths, vec![PathBuf::from("/vault")]);
     }
 
     #[test]
@@ -5883,6 +6232,8 @@ mod tests {
         let paths = v1_edit(&fx);
         let watcher = BrainWatcher::new(&fx.db_path, &fx.root, "default", "test");
         let (held_tx, held_rx) = std::sync::mpsc::channel();
+        // The holder keeps its transaction until the batch has returned.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         crate::index_md::WATCHED_COMMIT_ATTEMPTS_OVERRIDE.with(|n| n.set(Some(1)));
         let result = std::thread::scope(|scope| {
             let store = &fx.store;
@@ -5891,11 +6242,13 @@ mod tests {
                 conn.query("MERGE (v:Vault {uid: 'v1-collision-holder'})")
                     .unwrap();
                 held_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(400));
+                let _ = release_rx.recv();
                 conn.query("ROLLBACK").unwrap();
             });
             held_rx.recv().unwrap();
-            watcher.process_batch(&fx.store, None, &fx.v_uid, paths, &None)
+            let result = watcher.process_batch(&fx.store, None, &fx.v_uid, paths, &None);
+            let _ = release_tx.send(());
+            result
         });
         crate::index_md::WATCHED_COMMIT_ATTEMPTS_OVERRIDE.with(|n| n.set(None));
         let debt = result

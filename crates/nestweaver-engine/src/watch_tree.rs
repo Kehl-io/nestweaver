@@ -3,41 +3,63 @@
 //!
 //! Both watchers subscribe with `watch(root, RecursiveMode::Recursive)`. On
 //! macOS that is ONE FSEvents stream on the root, so an unreadable
-//! subdirectory costs nothing. On Linux, notify 8's inotify backend walks the
-//! tree and adds one watch per directory, and the first directory it cannot
-//! watch (EACCES) fails the WHOLE call — the watcher then never started, so a
-//! repo or vault holding a single `chmod 000` directory silently lost every
-//! live update. That is the exact case nw-651 / nw-664 promise to handle:
-//! the unreadable directory disclosed, everything else kept.
+//! subdirectory costs nothing. On Linux, notify's inotify backend walks the
+//! tree and adds one watch per directory, and what it does with a directory
+//! it cannot watch (EACCES) depends on the notify version:
 //!
-//! What notify 8.2's inotify `add_watch` does on that error (checked in its
-//! source): watches added before the failing directory are NOT rolled back
-//! (they stay registered as recursive), directories later in the walk are
-//! never watched, and the error names the failing directory. A directory
-//! created later under a recursively watched one is watched automatically;
-//! failures there are dropped silently.
+//! - notify 8 failed the WHOLE `watch` call on the first such directory, so a
+//!   repo or vault holding a single `chmod 000` directory silently lost every
+//!   live update unless the caller worked around it.
+//! - notify 9 (this crate's version) completes the call and reports each
+//!   directory it could not watch to the event handler as an `Err` carrying
+//!   the directory in `Error::paths` (`ErrorKind::Io`; a symlink loop is a
+//!   `Generic` error, a directory that vanished mid-walk is skipped silently).
+//!   Only the watch limit, or a failure of the root itself, still fails the
+//!   call. The same reports follow when a directory is created later and its
+//!   walk meets an unreadable subdirectory. inotify adds watches only when a
+//!   directory is created or moved in, never when its permissions change, so
+//!   a directory that becomes readable again stays unwatched until someone
+//!   watches it again.
 //!
-//! [`TreeWatch::start`] therefore tries the recursive watch first — the only
-//! path on macOS and on any healthy tree, so neither changes. Only when it
-//! fails about a directory BELOW the root does it drop that partial
+//! The watchers therefore work in three steps:
+//!
+//! 1. [`TreeWatch::start`] subscribes recursively. On macOS and on every
+//!    healthy tree that is all there is.
+//! 2. Directories notify reports to the handler are recorded as unwatchable
+//!    ([`TreeWatch::absorb_errors`], and [`TreeWatch::absorb_startup_errors`]
+//!    for what was reported while `watch` ran). The watcher discloses them
+//!    from [`TreeWatch::unwatchable`]. An error that names no directory below
+//!    the root is only logged. A watcher must never drop the paths it has
+//!    already collected because an error arrived (see
+//!    `receive_debounced_paths`).
+//! 3. Recovery: the parent's watch reports a chmod or chown of an unwatchable
+//!    directory as a metadata event (`Modify(Metadata(Any))` on inotify) on
+//!    that directory, which the watchers queue.
+//!    [`TreeWatch::adopt_new_dirs`] sees the path in a batch, watches it
+//!    again (the retry notify documents for a repeated `watch`), clears the
+//!    record and returns the files already inside it, which may have been
+//!    written before the watch existed.
+//!
+//! The piecewise strategy below remains for a `watch` that still fails about
+//! a directory below the root (notify 8 behaviour, and the macOS test seam
+//! that emulates it). Only then does [`TreeWatch::start`] drop the partial
 //! registration and watch the tree piecewise: every directory whose subtree
 //! can be watched recursively gets one recursive watch; a directory with an
 //! unwatchable directory somewhere beneath it gets a NON-recursive watch and
 //! its children are handled the same way; the unwatchable directories are
-//! skipped and returned for the watcher to disclose. A failure about the root
-//! itself (or of any other kind, e.g. the inotify watch limit) still fails
-//! startup, as before.
+//! skipped and recorded. A failure about the root itself (or of any other
+//! kind, e.g. the inotify watch limit) still fails startup.
 //!
 //! A non-recursive watch does not pick up directories created beneath it, so
 //! the watcher hands every batch to [`TreeWatch::adopt_new_dirs`], which
-//! watches such a directory and returns the files already inside it — they
-//! may have been written before its watch existed, and would otherwise be
-//! lost.
+//! watches such a directory and returns the files already inside it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use notify::{RecursiveMode, Watcher};
+
+use crate::watcher::RawWatchResult;
 
 /// A notify watcher subscribed to one tree, plus what the piecewise fallback
 /// could not watch.
@@ -212,6 +234,105 @@ impl<W: Watcher> TreeWatch<W> {
         &self.unwatchable
     }
 
+    /// Record a directory notify reported to the event handler as one it
+    /// could not watch. Only an I/O failure that names directories strictly
+    /// below the root counts; anything else (a loop, the root itself, a
+    /// vanished path) is left to the caller. Returns whether it was recorded.
+    pub(crate) fn record_watch_error(&mut self, error: &notify::Error) -> bool {
+        if !matches!(error.kind, notify::ErrorKind::Io(_))
+            || is_not_found(error)
+            || error.paths.is_empty()
+            || !error
+                .paths
+                .iter()
+                .all(|path| path != &self.root && path.starts_with(&self.root))
+        {
+            return false;
+        }
+        let detail = error_detail(error);
+        for path in &error.paths {
+            if !self.unwatchable.iter().any(|(dir, _)| dir == path) {
+                self.unwatchable.push((path.clone(), detail.clone()));
+            }
+        }
+        self.unwatchable.sort();
+        true
+    }
+
+    /// [`Self::record_watch_error`] for every error a watcher received; the
+    /// ones it does not record are logged. The caller re-reads
+    /// [`Self::unwatchable`] afterwards.
+    pub(crate) fn absorb_errors(&mut self, errors: &[notify::Error]) {
+        for error in errors {
+            if self.record_watch_error(error) {
+                tracing::debug!(%error, "recorded a directory notify could not watch");
+            } else {
+                tracing::warn!("notify error: {error}");
+            }
+        }
+    }
+
+    /// Absorb the errors notify reported WHILE `watch` ran (they are already
+    /// queued when it returns), so the watcher can disclose them at startup.
+    /// The paths queued so far are put back on `requeue`, a sender of the
+    /// same channel, for the watcher to replay as it always did.
+    pub(crate) fn absorb_startup_errors(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<RawWatchResult>,
+        requeue: &std::sync::mpsc::Sender<RawWatchResult>,
+    ) {
+        let mut errors = Vec::new();
+        let mut queued = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                Ok(paths) => queued.push(paths),
+                Err(error) => errors.push(error),
+            }
+        }
+        for paths in queued {
+            let _ = requeue.send(Ok(paths));
+        }
+        self.absorb_errors(&errors);
+    }
+
+    /// Watch again every recorded-unwatchable directory named in `batch`
+    /// whose permissions may have changed, and forget one that is gone. A
+    /// directory under a non-recursively watched one is left to the
+    /// piecewise branch of [`Self::adopt_new_dirs`]. Returns the files
+    /// already inside every directory that is watchable again.
+    fn retry_unwatchable(&mut self, batch: &[PathBuf]) -> Vec<PathBuf> {
+        let mut candidates: Vec<PathBuf> = batch
+            .iter()
+            .filter(|path| self.unwatchable.iter().any(|(dir, _)| dir == *path))
+            .filter(|path| {
+                !path
+                    .parent()
+                    .is_some_and(|parent| self.shallow.contains(parent))
+            })
+            .cloned()
+            .collect();
+        candidates.sort();
+        candidates.dedup();
+        let mut found = Vec::new();
+        for path in candidates {
+            match std::fs::symlink_metadata(&path) {
+                Err(_) => {
+                    self.forget(&path);
+                    continue;
+                }
+                Ok(meta) if !meta.is_dir() => continue,
+                Ok(_) => {}
+            }
+            if self.watch(&path, RecursiveMode::Recursive).is_ok() {
+                self.unwatchable.retain(|(dir, _)| dir != &path);
+                self.recursive.insert(path.clone());
+                tracing::info!(dir = %path.display(), "directory is watchable again");
+                found.extend(files_under(&path));
+            }
+        }
+        found
+    }
+
     fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<(), notify::Error> {
         #[cfg(test)]
         if self.emulate_inotify
@@ -306,15 +427,18 @@ impl<W: Watcher> TreeWatch<W> {
     /// watch that exists is harmless), and the files already inside are
     /// returned for the caller to process with the batch (they may predate
     /// the watch). A directory that is gone is forgotten.
-    /// A no-op when the recursive watch succeeded at startup.
+    /// Unwatchable directories reported by notify (not the fallback) are
+    /// retried the same way: see [`Self::retry_unwatchable`].
     pub(crate) fn adopt_new_dirs(&mut self, batch: &[PathBuf]) -> Vec<PathBuf> {
+        let mut found = self.retry_unwatchable(batch);
         if self.shallow.is_empty() {
-            return Vec::new();
+            found.sort();
+            found.dedup();
+            return found;
         }
         let mut paths: Vec<&PathBuf> = batch.iter().collect();
         paths.sort();
         paths.dedup();
-        let mut found = Vec::new();
         for path in paths {
             if !path
                 .parent()
@@ -351,7 +475,16 @@ impl<W: Watcher> TreeWatch<W> {
             }
             found.extend(files_under(path));
         }
+        found.sort();
+        found.dedup();
         found
+    }
+
+    /// Whether the backend is inotify, which watches a directory only after
+    /// it has seen the directory created (so a file written into it first
+    /// produces no event).
+    pub(crate) fn is_inotify(&self) -> bool {
+        W::kind() == notify::WatcherKind::Inotify
     }
 
     /// Drop the bookkeeping for a removed directory and everything under it.
@@ -460,6 +593,73 @@ mod tests {
         let started = TreeWatch::start_emulating_inotify(Recorder::default(), &root);
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(started.is_err(), "an unreadable root must fail as before");
+    }
+
+    /// notify 9 reports a directory it could not watch to the handler. Only
+    /// an I/O error naming directories strictly below the root is recorded.
+    #[test]
+    fn handler_reported_errors_below_the_root_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut tree = TreeWatch::start(Recorder::default(), &root).unwrap();
+        let denied =
+            || notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(tree.record_watch_error(&denied().add_path(root.join("b/locked"))));
+        assert!(tree.record_watch_error(&denied().add_path(root.join("a"))));
+        // Again: no duplicate row.
+        assert!(tree.record_watch_error(&denied().add_path(root.join("a"))));
+        let recorded: Vec<&PathBuf> = tree.unwatchable().iter().map(|(dir, _)| dir).collect();
+        assert_eq!(recorded, vec![&root.join("a"), &root.join("b/locked")]);
+        assert_eq!(tree.unwatchable()[0].1, "permission denied");
+        // Not recorded: the root itself, a path outside it, no path at all,
+        // a vanished path, and a non-I/O error (a symlink loop).
+        assert!(!tree.record_watch_error(&denied().add_path(root.clone())));
+        assert!(!tree.record_watch_error(&denied().add_path(PathBuf::from("/elsewhere/x"))));
+        assert!(!tree.record_watch_error(&denied()));
+        assert!(
+            !tree.record_watch_error(&notify::Error::path_not_found().add_path(root.join("c")))
+        );
+        assert!(!tree.record_watch_error(
+            &notify::Error::generic("symbolic link loop").add_path(root.join("d/loop"))
+        ));
+        assert_eq!(tree.unwatchable().len(), 2);
+    }
+
+    /// A recorded directory named in a batch (its permissions changed) is
+    /// watched again, its record cleared and its files returned; one that
+    /// is gone is forgotten.
+    #[test]
+    fn a_recorded_directory_is_watched_again_when_named_in_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for sub in ["locked", "gone"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        std::fs::write(root.join("locked/note.md"), "x").unwrap();
+        let mut tree = TreeWatch::start(Recorder::default(), &root).unwrap();
+        for sub in ["locked", "gone"] {
+            tree.record_watch_error(
+                &notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                    .add_path(root.join(sub)),
+            );
+        }
+        std::fs::remove_dir(root.join("gone")).unwrap();
+        let found = tree.adopt_new_dirs(&[root.join("locked"), root.join("gone")]);
+        assert_eq!(found, vec![root.join("locked/note.md")]);
+        assert!(tree.unwatchable().is_empty());
+        assert_eq!(
+            tree.inner.calls.last(),
+            Some(&(root.join("locked"), RecursiveMode::Recursive))
+        );
+        // A batch that does not name a recorded directory does nothing.
+        tree.record_watch_error(
+            &notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .add_path(root.join("other")),
+        );
+        let calls = tree.inner.calls.len();
+        assert!(tree.adopt_new_dirs(&[root.join("elsewhere.md")]).is_empty());
+        assert_eq!(tree.inner.calls.len(), calls);
+        assert_eq!(tree.unwatchable().len(), 1);
     }
 
     /// A directory created under a shallow one is adopted with its files.
