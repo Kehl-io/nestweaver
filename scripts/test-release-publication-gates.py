@@ -219,6 +219,22 @@ def step_script(name):
 
 
 class Workflow(unittest.TestCase):
+    def test_direct_npm_publish_uses_only_github_oidc(self):
+        workflow = (ROOT / '.github/workflows/release-please.yml').read_text()
+        start = workflow.index('\n  publish-npm:\n')
+        end = next((offset for offset in range(start + 1, len(workflow))
+                    if workflow.startswith('\n  ', offset)
+                    and not workflow.startswith('\n   ', offset)
+                    and workflow[offset + 3:offset + 4].isalpha()), len(workflow))
+        job = workflow[start:end]
+        self.assertIn('environment: release', job)
+        self.assertIn('id-token: write', job)
+        self.assertIn('runs-on: ubuntu-latest', job)
+        self.assertIn('registry.npmjs.org', job)
+        self.assertNotIn('NODE_AUTH_TOKEN', job)
+        self.assertNotIn('secrets.NPM_TOKEN', job)
+        self.assertIn('npm publish "$package_tarball"', job)
+
     def test_source_contracts_and_shell_syntax(self):
         ci_script = step_script('Require successful main CI on the exact release SHA')
         publish = step_script('Publish to npm')

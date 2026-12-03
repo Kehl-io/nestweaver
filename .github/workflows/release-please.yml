@@ -2009,8 +2009,8 @@ jobs:
       actions: read
       attestations: read
       contents: read
-      # nw-423: minting the OIDC token npm provenance signs with. Documented
-      # prerequisite; without it `--provenance` cannot produce an attestation.
+      # npm trusted publishing exchanges this GitHub identity for a short-lived
+      # credential scoped to the package and the protected release environment.
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2102,20 +2102,11 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-please.yml" \
               --source-digest "$RELEASE_SHA"
           done
-      # The wrapper's postinstall downloads the matching release binary, so it
-      # must publish only after the complete draft has become public and its
-      # exact-SHA tag and eight-asset inventory have been verified.
-      #
-      # This step FAILS rather than skips when the token is absent. It used to
-      # exit 0 with a "skipping" message so releases stayed green before the
-      # secret existed -- and the result was that every release since the
-      # wrapper was added reported success while publishing nothing, which is
-      # how the package reached 8.0.0 having never been published at all
-      # (nw-115). A release job that cannot publish must say so.
+      # Publish only after the immutable GitHub release is verified. Use npm's
+      # trusted publisher for every package; do not fall back to a stored token.
       - name: Publish to npm
         env:
           GH_TOKEN: ${{ github.token }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           PACKAGES_JSON: ${{ needs.preflight-package.outputs.packages }}
           RELEASE_MODE: ${{ needs.release-context.outputs.mode }}
           RELEASE_ID: ${{ needs.release-context.outputs.release_id }}
