@@ -93,8 +93,9 @@ Keep the same `--db` and `--config` bindings for each command, then, in this ord
 1. Validate your instance config with the new binary:
    `nestweaver config validate <instance.toml>`. The old binary's check can pass
    a config the 12.3.0 daemon refuses.
-2. **Force-index every repository once. This is required for 12.3.0**: it uses
-   resolver generation **25** and parsed cache **19** (12.2.9 used 24 and 18).
+2. **Force-index every repository once when moving to resolver generation 25**
+   (introduced in 12.3.0 with parsed cache **19**; 12.2.9 used 24 and 18).
+   If you already force-indexed for this generation, do not repeat this step.
    An incremental index can skip a repository already at Git HEAD.
 
    ```sh
@@ -113,7 +114,8 @@ Keep the same `--db` and `--config` bindings for each command, then, in this ord
    registration that names a different database, so pass yours), and
    `nestweaver clusters` once to renumber cluster ids.
 5. Restart editors and agents, then check that
-   `nestweaver daemon --db <db> status` prints `Version: 12.3.0 (client 12.3.0)`.
+   `nestweaver daemon --db <db> status` shows the same version for the daemon
+   and client, and that both match `nestweaver --version`.
    If the daemon version differs, quit or update whatever launched it and run a
    daemon-backed command (for example `nestweaver stale-check`) with the new
    binary.
