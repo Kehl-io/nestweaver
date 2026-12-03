@@ -1,12 +1,12 @@
 # Connect and verify an AI agent
 
-Install `nestweaver@12.2.6`, index the repositories you need, then configure the
+Install `nestweaver@12.3.0`, index the repositories you need, then configure the
 client with the same absolute database path. No model or API key is required for
 structural queries; embeddings are optional. If you already have a database,
-[back it up with the old binary before installing 12.2.6](publication-rebuild.md#ladybugdb-022-storage-format-and-rollback).
+[back it up with the old binary before installing 12.3.0](publication-rebuild.md#ladybugdb-022-storage-format-and-rollback).
 
 ```sh
-npm install --global nestweaver@12.2.6
+npm install --global nestweaver@12.3.0
 nestweaver index --repo /path/to/repo --db /absolute/path/to/nestweaver.lbug
 nestweaver setup --db /absolute/path/to/nestweaver.lbug
 nestweaver brain status --db /absolute/path/to/nestweaver.lbug --json

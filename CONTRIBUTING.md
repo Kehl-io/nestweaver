@@ -436,7 +436,11 @@ explicitly; never merge around the absent check.
 Also protect `v*` tags from update and deletion, and restrict creation to the
 release automation identity. Require full-SHA action pins in repository Actions
 settings. Create a protected `release` environment, allow only `main`, require a
-maintainer reviewer, and expose `NPM_TOKEN` only there. These repository rules,
+maintainer reviewer. In npm, configure a GitHub Actions trusted publisher on
+the launcher and each of the four platform packages. Use owner `Kehl-io`,
+repository `nestweaver`, workflow `release-please.yml`, and environment
+`release`. Enable direct `npm publish`; separate dist-tag management is not
+needed. The workflow uses OIDC, not a stored npm token. These repository rules,
 environment protections, and Actions approval settings live in GitHub; the
 workflow file cannot install them by itself. The dry-run canary refuses to pass
 unless the applied branch rules include PR review, CODEOWNER review, strict
