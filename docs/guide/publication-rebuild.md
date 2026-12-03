@@ -13,7 +13,8 @@ pre-0.21 databases still follow the rebuild procedure below. The new engine
 reports storage version 49, and a writable open/checkpoint can upgrade an older
 file. The previous engine cannot read that newer storage version.
 
-Before upgrading, stop the old daemon and save a backup with the old binary.
+Before upgrading, quit editors and agents that run `nestweaver mcp`, stop the
+old daemon and save a backup with the old binary.
 For a downgrade, reinstall the previous binary and restore that pre-upgrade
 backup. A publication predecessor that the new engine has already opened
 writable is not a substitute for this backup. Keep the backup outside the
@@ -35,13 +36,13 @@ Scala grammar 0.26.9 changes declarations and references for unchanged source.
 After upgrading, force re-index each repository once so stored facts match
 fresh parses; rejecting old parse caches alone does not repair stored graphs.
 
-12.2.8 uses resolver generation 24 and parsed-cache version 18 with the same
+12.2.8 and 12.2.9 use resolver generation 24 and parsed-cache version 18 with the same
 LadybugDB engine and storage format. Force re-index each repository once after
 upgrading. Markdown derivation version 4 updates eligible vaults on daemon
 startup. For any vault still reporting stale derivation, run
 `nestweaver brain refresh <vault>` with its usual configuration and database.
 
-This release uses resolver generation 25 and parsed-cache version 19, again
+12.3.0 uses resolver generation 25 and parsed-cache version 19, again
 with the same LadybugDB engine and storage format. Force re-index each
 repository once; the parser and resolver changes alter persisted symbols and
 edges, so rejecting the old parse cache does not repair a stored graph. The

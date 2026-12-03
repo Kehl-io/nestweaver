@@ -106,8 +106,8 @@ Opt-in usage tracking that learns from what agents actually use. It re-ranks onl
 
 ### 1. Install the CLI
 
-Upgrading an existing database? [Stop the old daemon and back up with the
-previous binary first](#upgrading--re-index-before-you-trust-a-ranking).
+Upgrading an existing database? [Quit editors, stop the old daemon and back up
+with the previous binary first](#upgrading--re-index-before-you-trust-a-ranking).
 
 With **Node.js 18+** on macOS 13.3+ or Linux with glibc 2.35+ (x86_64 or
 arm64):
@@ -190,30 +190,79 @@ notes below before using an older database with a new binary.
 **Upgrading an existing database?** Check compatibility before querying it:
 
 Builds with LadybugDB **0.22.3** read the 0.21.2 database format, but a
-writable open/checkpoint can upgrade its storage format from 47 to 49. Stop the
-old daemon and back up with the previous binary before upgrading. To downgrade, reinstall that
-binary and restore the pre-upgrade backup; do not point it at the upgraded file.
+writable open/checkpoint can upgrade its storage format from 47 to 49.
+12.3.0 itself changes no storage format: it carries LadybugDB 0.22.3 (format 49)
+forward from 12.2.9.
 See the [storage upgrade guidance](docs/guide/publication-rebuild.md#ladybugdb-022-storage-format-and-rollback).
 
-When upgrading from 12.2.9 or earlier, quit editors and agents that run
-`nestweaver mcp` before the first command with the new binary, or close them if
-a command appears stuck: an MCP session from those releases keeps the old
-daemon from exiting. `daemon stop --force` also ends the wait, at the cost of
+**Before installing 12.3.0**, quit editors and agents that run `nestweaver mcp`
+(an MCP session from 12.2.9 or earlier keeps the old daemon from exiting), stop
+the old daemon with the previous binary (`nestweaver daemon --db <db> stop`; if
+a service manager runs it, stop the service instead), and back up with that
+binary: `nestweaver backup save <file>`. The backup is what a downgrade
+restores: to downgrade, stop the 12.3.0 daemon, reinstall the previous binary
+and run `nestweaver backup restore <file> --data-dir <dir> --force` with it
+(`--force` because the data directory already holds the upgraded database);
+never point the previous binary at a database 12.3.0 has opened. Make sure
+nothing still launches an older binary (an old editor MCP path, a second npm
+install or a source build): an older client restarts the shared daemon on its
+own, older version.
+
+Then install 12.3.0. If a command with the new binary is stuck after
+`version mismatch — requesting graceful daemon restart`, the old daemon was not
+stopped or an editor is still open: close it.
+`nestweaver daemon --db <db> stop --force` also ends the wait, at the cost of
 any write still in flight. See [daemon shutdown](docs/guide/daemon-shutdown.md#after-the-drain-connected-clients).
 
-This release uses resolver generation **25** and parsed cache **19**, and Markdown
-derivation version **5**. Re-index each repository once with `--force`: TypeScript
-constructor parameter properties are now class fields, Rust format-string
-captures count as constant reads, symbol end lines stop at the last
-non-blank line, Scala method-local `val`/`var` are no longer symbols,
-object-like C/C++ `#define` macros are Constants (a macro that only aliases a
-function is no longer a call target), Go typed-slice element and
-parenthesized-composite receivers resolve, and same-directory `CALLS` edges bind
-only within a language family (JS/TS/Vue/Svelte/Astro, C/C++/Objective-C/Swift,
-or JVM). Vaults re-derive on daemon startup for heading-path wikilink anchors,
-unique duplicate-heading slugs, no tags from wikilink text and block ids inside
-code; run `nestweaver brain refresh <vault>` for one that still reports stale
-derivation. Cluster ids are renumbered once, so rerun `nestweaver clusters`.
+After installing, in this order (the [12.3.0 upgrade notes](CHANGELOG.md) give
+the detail and the remaining items):
+
+1. **Validate the config with the new binary:**
+   `nestweaver config validate <instance.toml>`. The old binary's check can
+   pass a config the 12.3.0 daemon refuses, such as two `[[repos]]` entries that
+   name the same directory under different spellings. See [instance config](docs/guide/instance-config.md).
+2. **Force re-index each repository once.** 12.3.0 uses resolver generation
+   **25** and parsed cache **19**, so `stale-check` exits 2
+   (`outdated_resolver`) and `dead-code` refuses until
+   `nestweaver index --repo <path> --force` has run for each repository: TypeScript
+   constructor parameter properties are now class fields, Rust format-string
+   captures count as constant reads, symbol end lines stop at the last
+   non-blank line, Scala method-local `val`/`var` are no longer symbols,
+   object-like C/C++ `#define` macros are Constants (a macro that only aliases a
+   function is no longer a call target), Go typed-slice element and
+   parenthesized-composite receivers resolve, and same-directory `CALLS` edges
+   bind only within a language family (JS/TS/Vue/Svelte/Astro,
+   C/C++/Objective-C/Swift, or JVM).
+3. **Vaults re-derive** (Markdown derivation **5**, was 4) on daemon startup, for
+   heading-path wikilink anchors, unique duplicate-heading slugs, no tags from
+   wikilink text and block ids inside code; run `nestweaver brain refresh <vault>`
+   for one that still reports stale derivation. After that a 12.2.9 binary cannot
+   refresh the vault, so a downgrade means restoring the backup.
+4. **`[authz]` now withholds vault content** from restricted callers once any
+   rule exists (a security fix: before 12.3.0 a restricted token could read
+   every vault; the admin token, local use and installs without rules are
+   unchanged, and a hybrid client with a restricted upstream token sees local
+   vaults only); a restricted token that needs vault content needs a separate
+   server instance (see [instance config](docs/guide/instance-config.md#authz--per-repository-and-vault-authorization)).
+5. **Refresh generated files.** Run `nestweaver setup --force --db <db>` in each
+   project, with the database your editors use, to rewrite the generated skill
+   and rules (plain `setup` leaves existing files alone;
+   `.github/copilot-instructions.md` is never overwritten); `--force` also
+   rebinds an existing MCP registration that names a different database, so pass
+   yours. Also run
+   `nestweaver setup devin --all` to write `.devin/mcp_config.json` (plain
+   `setup devin` refuses without a `.devin/` directory or `devin` on `PATH`).
+6. **Run `nestweaver clusters` once.** Cluster ids are renumbered, and a result
+   computed by 12.2.9 can keep serving the old ids without a notice.
+7. **Restart editors and agents**, then check that
+   `nestweaver daemon --db <db> status` prints `Version: 12.3.0 (client 12.3.0)`.
+   If the daemon version differs, quit or update whatever launched it and run a
+   daemon-backed command (for example `nestweaver stale-check`) with the new
+   binary.
+
+Known gap: until a repository is re-indexed, `hubs`, `bridges`, `repo-map`,
+`ranking rank` and `summary --level hub` disclose stale rankings, but `context`,
+`symbol`, `clusters`, `cluster <id>` and the text of `flow-trace` do not.
 
 Previous release 12.2.6 uses resolver generation **22** and parsed cache **16**.
 LadybugDB 0.22.1 is unchanged from 12.2.5.
@@ -229,7 +278,7 @@ generation **23** and parsed cache **17**. Scala grammar 0.26.9 repairs Scala 2
 `given`/`enum` identifiers and other grammar boundaries. Force-index each
 repository once after upgrading from generation 22 as well.
 
-12.2.8 uses resolver generation **24** and parsed cache **18**. Re-index each
+12.2.8 and 12.2.9 use resolver generation **24** and parsed cache **18**. Re-index each
 repository to pick up corrected declaration spans, Rust module call edges, and
 partial SQLite parse diagnostics. Markdown derivation version **4** refreshes
 eligible vaults on daemon startup.
@@ -247,8 +296,8 @@ the same product version disclose skew without automatically replacing a writer.
 - A database from before LadybugDB 0.21 needs a **publication rebuild**, not
   just a forced index. Back it up and follow the error's recovery command and
   [storage-engine upgrade guide](docs/guide/publication-rebuild.md#storage-engine-upgrade-ladybugdb-021-rebuild-required).
-- For a compatible database, run `nestweaver stale-check --db <db>`. This release
-  requires resolver generation **25** (12.2.8 used **24**). If your binary reports a generation-stale graph, run
+- For a compatible database, run `nestweaver stale-check --db <db>`. 12.3.0
+  requires resolver generation **25** (12.2.8 and 12.2.9 used **24**). If your binary reports a generation-stale graph, run
   `nestweaver index --repo <path> --db <db> --force` for each repository.
   A plain incremental index does not repair generation-stale graphs.
 - Generation 16 preserves declaring-package origin through Go factory-call
@@ -283,7 +332,7 @@ the same product version disclose skew without automatically replacing a writer.
   generation15 additionally handles inferred `var` slices, parenthesized range
   sources and single named factory results. Parsed cache10 reparses unchanged
   declarations for normalized return types and complete var/const/parameter shadow guards.
-- **Upgrading to this release needs a forced re-index of every repository.** Run
+- **Upgrading to 12.3.0 needs a forced re-index of every repository.** Run
   `nestweaver index --repo <path> --force` once per repository, using your usual
   `--db` and `--config` bindings. Plain incremental indexing can leave an
   unchanged graph on its old generation. `stale-check` exits 2 until repaired.
@@ -297,7 +346,7 @@ the same product version disclose skew without automatically replacing a writer.
 <details>
 <summary>Detailed migration notes and changes for scripts and server clients</summary>
 
-**`RESOLVER_GENERATION` is 25; 12.2.8 used 24. Every
+**`RESOLVER_GENERATION` is 25; 12.2.8 and 12.2.9 used 24. Every
 graph indexed by a generation different from the running binary must be re-indexed.** Compatibility is an EXACT MATCH, not a floor, so a graph written
 by any other generation — older or newer — is treated as untrustworthy.
 
@@ -410,9 +459,11 @@ code.
 
 `hubs`, `bridges`, `repo-map`, `ranking rank` and `summary --level hub` also
 disclose it (`rankings_stale` / `stale_repos` on `--json`, a warning on stderr
-otherwise). Other ranking-derived surfaces still do not — `clusters`,
-`blast-radius`, `generate-guide`, PPR-backed `context`, and the whole web UI —
-so on those, absence of a warning is not evidence of freshness.
+otherwise), and `dead-code` and `affected-tests` refuse while `blast-radius`
+degrades on such a graph. Other ranking-derived surfaces still do not —
+`clusters`, `cluster <id>`, `context`, `symbol`, `summary --level file` and
+`--level cluster`, the text of `flow-trace`, `generate-guide` and the whole web
+UI — so on those, absence of a warning is not evidence of freshness.
 
 ### `_meta` moved to the payload and lost its `nestweaver.io/` prefix
 
@@ -466,7 +517,7 @@ Also changing behaviour in this release, in ways a script may notice:
 
 | Change | What to do |
 | --- | --- |
-| **Security: `[authz]` now covers vaults.** With any `[authz.rules]` entry, the query token and unauthenticated callers no longer receive vault content. `note_get`, `backlinks`, `brain_broken_links`, `brain_orphan_documents`, `brain_topic_clusters`, `brain_tag_graph`, `brain_doc_stats` and `brain_memory_*` (and their gRPC RPCs, plus `ListVaultsJson` and `ListProjectsJson`) refuse with a permission error; `brain_search` returns code symbols only (no notes, tags, alias expansion or note totals); `HealthCheck` withholds the watcher detail. Responses to these callers carry `_meta.index_compatibility.vault_scope: "withheld"`. Before this release a restricted token, even one whose rules matched no repository, could read every vault on the server (12.2.9 and earlier). The admin token, local use and installs without `[authz]` rules are unchanged. | If a restricted token needs vault content, use a separate server instance for it until per-vault grants ship. Start replicas with the same `--config`. Check the daemon log for the `[authz] ... vault(s)` warning, and run `nestweaver config validate` for advisories about rule patterns that were meant to grant a vault |
+| **Security: `[authz]` now covers vaults.** With any `[authz.rules]` entry, the query token and unauthenticated callers no longer receive vault content. `note_get`, `backlinks`, `brain_broken_links`, `brain_orphan_documents`, `brain_topic_clusters`, `brain_tag_graph`, `brain_doc_stats` and `brain_memory_*` (and their gRPC RPCs, plus `ListVaultsJson` and `ListProjectsJson`) refuse with a permission error; `brain_search` returns code symbols only (no notes, tags, alias expansion or note totals); `HealthCheck` withholds the watcher detail. Responses to these callers carry `_meta.index_compatibility.vault_scope: "withheld"`. Before 12.3.0 a restricted token, even one whose rules matched no repository, could read every vault on the server (12.2.9 and earlier). The admin token, local use and installs without `[authz]` rules are unchanged. | If a restricted token needs vault content, use a separate server instance for it until per-vault grants ship. Start replicas with the same `--config`. Check the daemon log for the `[authz] ... vault(s)` warning, and run `nestweaver config validate` for advisories about rule patterns that were meant to grant a vault |
 | **Re-index and refresh required (12.2.2).** `RESOLVER_GENERATION` moves from 11 to 12 and the parsed cache from 7 to 8 (Go, Python, Kotlin/Java import resolution; method calls on call or `new` receivers; `new Foo()` edges; see the generation 12 table above). The filemeta and resolution-deps sidecars move from 4 to 5, so the first index after upgrading rebuilds in full. Vault link fixes (frontmatter `[[wikilink]]` relationships, `[[Note#^id]]` block references) apply only when a vault is re-derived, and the Markdown derivation version did not change, so that does not happen by itself | Run `nestweaver index --repo <path> --force` once per repo and `nestweaver brain refresh <vault>` once per vault; until the re-index `stale-check` exits 2, `dead-code` refuses and `blast-radius` misses the new edges |
 | `affected-tests` diffs one repository. With `--base-ref` it is the indexed repo checked out at the working directory's git root; with `--files` it is the only indexed repo, and when several are indexed the new `--repo <name or UID>` is required (exit **64** otherwise). Repo-relative paths resolve only in that repo, and `--json` names it. MCP `affected_tests` takes `repo` the same way and refuses `files`/`changed_files` together with `base_ref` (it used to ignore `base_ref`) | Pass `--repo` (MCP `repo`) when more than one repo is indexed; send either changed files or a base ref, not both |
 | `daemon status` exits **69** when the daemon is unhealthy (running but unreachable, or an owner it cannot verify). `setup` attempts every tool and exits non-zero if any failed. `remove-repo` with an ambiguous name exits **3**. An empty query argument exits **64**, and so do `pre-push-impact` with a bad `--format` or `--min-severity`, `list-features` without `--config` and `interactions show` with no arguments. `memory consolidate --apply` with nothing to apply exits 0. A database error under `--json` prints a JSON envelope | Treat 69 as "restart the daemon" (`nestweaver daemon --db <db> restart`), 64 as a usage error |
@@ -536,7 +587,7 @@ Also changing behaviour in this release, in ways a script may notice:
 | `POST /api/v1/context` and `/api/v1/brain/context` refuse a blank seed (`""` or whitespace) with **400**, as the CLI and MCP already did; `seeds: [""]` used to answer 200 with arbitrary results. `/api/v1/context` now shares the 100-seed cap, and both routes cap the request body at 64 KiB (**413** past it) | Drop blank seeds before sending |
 | `GET /api/v1/brain/notes?after=` must be a note uid of the listed vault (`note:<vault uid>:<hash>`, or any `note:vlt:…:<hash>` without `vault=`). Anything else, including an empty or double-encoded cursor, is **400**. It used to restart silently at page 1 or return an empty "end" page | Send back the `X-Next-After` value decoded once |
 | A context seed that names a vault with no notes (or a `repo:` with no indexed symbols), and nothing else, is no longer the `No seeds resolved` miss a bogus uid gets. The engine error starts `Seed container is empty:`; `brain context` exits **1** (was 2) and `--json` prints `{"status": "empty", "error": "seed container is empty", "message", "empty_seeds"}`; MCP `brain_context` is `isError: true` with that text rather than the `not_found` envelope; `POST /api/v1/brain/context` is **409** (was 404). A bogus `vlt:` uid is unchanged | Branch on `status: "empty"` (or 409) to tell an empty vault from a wrong uid |
-| Symlinks in a vault are still not followed (a link can point outside the vault or duplicate a note under a second path), but they are no longer silent: a symlinked directory, or a symlinked file with a Markdown name, is listed in `skipped_files` / `skipped_notes` with reason code `unsupported` and a reason starting `symlink to a …`. It is a policy skip: coverage stays `complete` and link derivation is not blocked. A `.brainignore`d link is not listed. The watcher treats a symlink event the same way; a link pointing outside the vault used to fail the whole watcher batch, and one pointing inside was indexed through the link | Move or copy the target into the vault to index it |
+| Symlinks in a vault are still not followed (a link can point outside the vault or duplicate a note under a second path), but they are no longer silent: a symlinked directory, or a symlinked file with a Markdown name, is listed in `skipped_files` / `skipped_notes` with reason code `unsupported` and a reason starting `symlink to a …`. It is a policy skip: coverage stays `complete` and link derivation is not blocked. A `.brainignore`d link is not listed. The watcher treats a symlink event the same way; a link pointing outside the vault used to fail the whole watcher batch, and one pointing inside was indexed through the link, except that a change to a file under a symlinked directory that points outside the vault still stops the watcher (see the 12.3.0 known issues) | Move or copy the target into the vault to index it |
 | An indexed note that grows past `max_note_bytes` now leaves the graph and search on the watcher and `brain refresh --since` routes too, as a full refresh already did, and is disclosed once as an `oversized` skip row. It used to keep its old text (still searchable, with its old links) and, when it grew while no watcher ran, was replayed as a full batch on every watcher start | Shrink the note or raise `[indexing].max_note_bytes`, then refresh the vault |
 | `brain status` answers while the daemon re-derives a vault and says so: `--json` gains `vault_derivation.in_progress` (`vault_uid`, `root_path`, `phase`, `started_at_unix_seconds`, `elapsed_seconds`, `indexed_notes`; `null` when none runs) and the text prints `Vault derivation in progress: <root> (phase: …)`. A config file that cannot be reloaded for the repository-eligibility refresh is now a `repo_eligibility_unrefreshed` warning instead of failing the whole status | Read `in_progress` to see why link-graph tools refuse a vault for now |
 | MCP: a lookup tool whose target does not exist now returns `isError: true` with a JSON envelope in both the text and `structuredContent`: `{"status": "not_found", "error": "not found", <target key>, "message", "did_you_mean"?}`. **`brain_impact` flips from `isError: false` to `true`**; `flow_trace`, `note_get`, `backlinks`, `cross_repo_contracts`, `project_context`, `brain_context`/`code_context` (no seed resolved), `investigate_expand`/`investigate_hydrate` (unknown bundle), `brain_diff` (unknown `repo`), `clusters` (a `cluster_id` no community has; it used to return an empty list) and `brain_remove_source` return the envelope instead of prose; `brain_memory_related` and `read_symbols` with no target resolving now set `isError: true`, and `brain_impact`, `brain_memory_related` and `read_symbols` misses gain `message`. Through a daemon with an upstream, a `brain_impact` miss on both tiers (or the upstream unavailable) carries the envelope at the top of the two-tier result, and a `read_symbols` miss on both tiers keeps it after the merge. `backlinks` with a `uid` naming no note is now this miss (CLI exit 2), not an empty success. Searches that match nothing stay `isError: false` (nw-557) | Branch on `isError` and read `structuredContent.status`; retry with a `did_you_mean` entry |
@@ -557,7 +608,7 @@ Also changing behaviour in this release, in ways a script may notice:
 | `project_context` reports `truncated_by: "output_cap"`, with `tokens_used` recomputed from the delivered payload and `more_available` counting every undelivered row, when the transport's byte cap removes rows after the token budget on a non-federated response (a federated merge still reports `token_budget`). The index warning for a tracked source that is gone from the working tree now says to commit the deletion; a dangling symlink keeps the restore text. In server mode a `read_symbols` call on a bare repository keeps `budget_exceeded_by_first_symbol` when results from several repositories are merged. A leading UTF-8 BOM is stripped before Markdown frontmatter and before `read-symbols` reads a body | Narrow `repos`, `path_prefix` or `kinds` when `truncated_by` is `output_cap` |
 | Cluster ids are reproducible for the same store (numbered by size descending, then lowest member uid, whatever order rows were written), for both `clusters` and `brain topic-clusters`; every cluster id changes once on upgrade. `hubs`, `bridges`, `blast-radius`, `detect-changes` and `cluster <id>` now say when the clusters sidecar was computed at another graph generation (`clusters_stale` and `clusters_sidecar_generation`; a `clusters-stale` informational note; `stale: true`) and keep its stored ids. `cluster <id>` reads the generation from `<db>.generation` and does not open the store when a sidecar exists. MCP `clusters` is available to repository-restricted callers when `repos` names only repositories they can see | Rerun `nestweaver clusters` (and `--resolution N` for a pinned resolution) before using `cluster <id>`, `hub_nodes`, `bridge_nodes` or `detect_changes` cluster ids |
 | `brain add` and a full `brain refresh` (the daemon's IndexVault) stop before writing anything when the client disconnects (for example Ctrl-C) while they are still scanning or waiting for the write gate; a run that already holds the gate completes and says so. They have no overall timeout unless `NESTWEAVER_INDEX_TIMEOUT_SECS` is set in the daemon's environment; when it is, the clock starts at the request and includes time queued behind another writer | None needed; set `NESTWEAVER_INDEX_TIMEOUT_SECS` in the daemon's environment to bound vault indexing |
-| The daemon refuses to start, `daemon restart` (and the automatic restart after an upgrade) refuses before it stops the running daemon, and the admin reload leaves the running config in place, when the config has a negative or non-finite `[embedding]` weight or two `[[repos]]` entries naming the same url or local directory. Weights that do not sum to 1.0 and a duplicate repository `name` only warn at daemon start; `config validate` still rejects them. A FIFO, socket, device or directory given as `--config`, or a FIFO, socket or device given as `--db`, is refused at once (process substitution and `/dev/stdin` no longer work) | Run `nestweaver config validate <instance.toml>` before upgrading; write the config to a regular file |
+| The daemon refuses to start, `daemon restart` (and the automatic restart after an upgrade) refuses before it stops the running daemon, and the admin reload leaves the running config in place, when the config has a negative or non-finite `[embedding]` weight or two `[[repos]]` entries naming the same url or local directory. Weights that do not sum to 1.0 and a duplicate repository `name` only warn at daemon start; `config validate` still rejects them. A FIFO, socket, device or directory given as `--config`, or a FIFO, socket or device given as `--db`, is refused at once (process substitution and `/dev/stdin` no longer work) | Run `nestweaver config validate <instance.toml>` with the new binary after installing (12.2.9's check does not catch a repeated directory); write the config to a regular file |
 | `PUT /api/v1/canvases/{id}` and `PUT /api/v1/presentations/{id}` answer **400** (`body id does not match URL id`) when the body's `id` differs from the URL's, instead of storing a mismatched file. A read-only snapshot replica refuses every UI write with **403** (`error: "read_only_replica"`). The webhook endpoint reindexes only on a push to the repo's configured branch and answers `200 ignored` otherwise; with daemon-terminated TLS the auth and unauthenticated-MCP rate limits key on the TCP peer address. Details in [server mode](docs/server-mode.md) | Send matching ids; expect `ignored` for pings, tags and other branches |
 | `daemon inspect-runtime` reports `database_source` (`meta`, `log` or `null`) beside `database`: each daemon now records an instance-bound `daemon.meta.json` at startup, so `inspect-runtime` and `daemon gc` can identify the database of a temporary daemon whose log is empty, and the first `daemon gc` after upgrading may reclaim previously unidentifiable directories of daemons started after the upgrade. A daemon whose database volume is unmounted has its state directory (logs only) removed, as before for log-identified daemons | Nothing to change |
 | `summary --token-budget N` whose first matching summary alone exceeds `N` now returns that summary and flags it with `budget_exceeded_by_first_item` (`requested_tokens`, `returned_tokens`, `note`), instead of `returned: 0` and an empty list. MCP `get_summary` does the same. Later summaries are still cut by the budget (nw-644) | Check `budget_exceeded_by_first_item` if a response must stay under the budget |

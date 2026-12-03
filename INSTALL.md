@@ -4,8 +4,8 @@ Install the CLI from npm or a verified pre-built archive from
 [GitHub Releases](https://github.com/Kehl-io/nestweaver/releases/latest), or
 build from source. There is currently no published crates.io package.
 
-For an existing database, [stop the old daemon and back up with the previous
-binary before upgrading](#upgrading-an-existing-database).
+For an existing database, [quit editors, stop the old daemon and back up with
+the previous binary before upgrading](#upgrading-an-existing-database).
 
 ## npm
 
@@ -192,60 +192,100 @@ is refused with `nestweaver::db_rebuild_required`. Back it up and follow the
 [publication rebuild guide](docs/guide/publication-rebuild.md#storage-engine-upgrade-ladybugdb-021-rebuild-required)
 and the error's recovery command. A forced re-index alone is not the remedy
 for an incompatible storage format. A compatible format 47 database can still
-migrate to format 49 on a writable open or checkpoint in 12.2.5 or later. Stop the old
-daemon and back up with the previous binary before upgrading. Downgrading after
+migrate to format 49 on a writable open or checkpoint in 12.2.5 or later. Quit
+editors and agents that run `nestweaver mcp`, stop the old daemon and back up
+with the previous binary before upgrading. Downgrading after
 migration requires restoring that backup with the previous binary. See the
 [LadybugDB 0.22 storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-022-storage-format-and-rollback).
 
-For a compatible database, the current **`RESOLVER_GENERATION` is 25**.
-Compatibility requires an exact match: a graph written by an older or newer
-resolver must be fully re-indexed before you trust its edges and rankings.
+**Before installing 12.3.0**, quit editors and agents that run `nestweaver mcp`
+(an MCP session from 12.2.9 or earlier keeps the old daemon from exiting), stop
+the old daemon with the previous binary (`nestweaver daemon --db <db> stop`; if
+a service manager runs it, stop the service instead), and back up with that
+binary: `nestweaver backup save <file>`. 12.3.0 itself changes no storage
+format (LadybugDB 0.22.3, storage format 49, carried forward from 12.2.9); the
+backup is what a downgrade restores. To downgrade, stop the 12.3.0 daemon,
+reinstall the previous binary and run
+`nestweaver backup restore <file> --data-dir <dir> --force` with it (`--force`
+because the data directory already holds the upgraded database); never point
+the previous binary at a database 12.3.0 has opened. Make sure nothing still
+launches an older binary (an editor MCP configuration pinned to an old path, a
+second npm install or a source build): an older client restarts the shared
+daemon on its own, older version.
 
-```sh
-nestweaver stale-check --db /path/to/nestweaver.lbug
-nestweaver index --repo /path/to/repo --db /path/to/nestweaver.lbug --force
-```
+Then install 12.3.0. If a command with the new binary is stuck after
+`version mismatch — requesting graceful daemon restart`, the old daemon was not
+stopped or an editor is still open: close it.
+`nestweaver daemon --db <db> stop --force` also ends the wait, at the cost of
+any write still in flight. See
+[daemon shutdown](docs/guide/daemon-shutdown.md#after-the-drain-connected-clients).
 
-`stale-check` reports `outdated_resolver` and exits 2 for a resolver mismatch.
-12.2.6 uses generation 22 and parsed cache 16, covering anonymous JS/TS default
-callable ownership and Svelte/Vue/Astro destructured/default parameter spans.
-LadybugDB 0.22.1 is unchanged from 12.2.5. Every repository needs
-this forced re-index once. **`--force` is required**: incremental indexing
-at git HEAD can report no changes and retain the old generation.
+After installing, in this order. Keep your usual `--db` and `--config` bindings
+on every command, and see the 12.3.0 section of the
+[changelog](CHANGELOG.md) for the full upgrade notes.
 
-12.2.7 uses generation 23/cache 17 with Scala grammar 0.26.9, which
-repairs Scala 2 `given`/`enum` identifiers and other grammar boundaries.
-LadybugDB 0.22.3 retains storage format 49 and adds a torn-WAL read-bounds fix.
-Force-index once after upgrading from generation 22 as well.
+1. Validate the instance config with the new binary, not the old one:
+   `nestweaver config validate <instance.toml>`. 12.3.0 refuses a config with
+   two `[[repos]]` entries that name the same directory under different
+   spellings, which 12.2.9's check accepts. See [instance config](docs/guide/instance-config.md).
+2. Force re-index each repository once. The current **`RESOLVER_GENERATION` is
+   25** (12.3.0 uses generation 25/cache 19). Compatibility requires an exact
+   match: a graph written by an older or newer resolver must be fully
+   re-indexed before you trust its edges and rankings.
 
-12.2.8 uses generation 24/cache 18. Force re-index each repository once to
-refresh declaration spans, recovered symbols, and Rust module call edges.
+   ```sh
+   nestweaver stale-check --db /path/to/nestweaver.lbug
+   nestweaver index --repo /path/to/repo --db /path/to/nestweaver.lbug --force
+   ```
 
-This release uses generation 25/cache 19. Force re-index each repository once
-to replace persisted symbols and edges: TypeScript constructor parameter
-properties become class fields, Rust format-string captures count as constant
-reads, symbol end lines no longer include trailing blank lines, Scala
+   `stale-check` reports `outdated_resolver` and exits 2 for a resolver
+   mismatch. **`--force` is required**: incremental indexing at git HEAD can
+   report no changes and retain the old generation.
+3. Refresh vaults. Markdown derivation version 5 updates eligible vaults on
+   daemon startup. If a vault still reports that it needs refreshing, run
+   `nestweaver brain refresh /path/to/vault`. After that a 12.2.9 binary cannot
+   refresh the vault, so a downgrade means restoring the backup.
+4. If you use `[authz]` rules, note that they now withhold vault content from
+   restricted callers once any rule exists (a security fix: before 12.3.0 a
+   restricted token could read every vault; the admin token, local use and
+   installs without rules are unchanged, and a hybrid client with a restricted
+   upstream token sees local vaults only); a restricted token that needs a
+   vault needs a separate server instance (see [instance config](docs/guide/instance-config.md#authz--per-repository-and-vault-authorization)).
+5. Re-run `nestweaver setup --force --db <db>` in each project, with the
+   database your editors use, to refresh the generated skill and rules (plain
+   `setup` leaves existing files alone, and `.github/copilot-instructions.md`
+   is never overwritten; `--force` also rebinds an existing MCP registration
+   that names a different database, so pass yours), and
+   `nestweaver setup devin --all` to write `.devin/mcp_config.json`.
+6. Run `nestweaver clusters` once: cluster ids are renumbered (by size, then
+   lowest member uid), and a result computed by 12.2.9 can keep serving the old
+   ids without a notice. A manifest sidecar written by an older release is
+   rebuilt by the daemon or a staged publication, not by a plain local `index`;
+   until then `dead-code` omits manifest-declared entry points and says so.
+7. Restart editors and agents, then check that
+   `nestweaver daemon --db <db> status` prints `Version: 12.3.0 (client 12.3.0)`.
+   If the daemon version differs, quit or update whatever launched it and run a
+   daemon-backed command (for example `nestweaver stale-check`) with the new
+   binary.
+
+What changed in generation 25 and parsed cache 19: TypeScript constructor
+parameter properties become class fields, Rust format-string captures count as
+constant reads, symbol end lines no longer include trailing blank lines, Scala
 method-local `val`/`var` are no longer symbols, object-like C/C++ `#define`
 macros are Constants, Go typed-slice and parenthesized-composite receivers
 resolve, and same-directory `CALLS` edges now bind only within a language
 family (JS/TS/Vue/Svelte/Astro, C/C++/Objective-C/Swift, or JVM), never across
-languages such as Rust to C. A repository still at
-generation 24 reports `outdated_resolver` until then; rejecting the old parse
-cache alone does not repair the stored graph.
+languages such as Rust to C. Rejecting the old parse cache alone does not
+repair the stored graph. Markdown derivation 5 also incorporates the earlier
+encoded path, frontmatter wikilink and block reference fixes, and adds
+heading-path wikilink anchors, collision-free duplicate heading slugs, no tags from wikilink text, and
+block ids inside code no longer counting as block references.
 
-Markdown derivation version 5 updates eligible vaults on daemon startup.
-If a vault still reports that it needs refreshing, run
-`nestweaver brain refresh /path/to/vault`. This also incorporates the earlier
-encoded path, frontmatter wikilink, and block reference fixes, and adds
-heading-path wikilink anchors, collision-free duplicate heading slugs, no tags
-from wikilink text, and block ids inside code no longer counting as block
-references. Preserve the usual `--db` and `--config` bindings for every command.
-
-Cluster ids are renumbered once (by size, then lowest member uid); rerun
-`nestweaver clusters` before using `cluster <id>`. A manifest sidecar written
-by an older release is rebuilt by the daemon or a staged publication, not by a
-plain local `index`; until then `dead-code` omits manifest-declared entry
-points and says so.
+Earlier releases for reference: 12.2.8 and 12.2.9 use generation 24/cache 18.
+12.2.7 uses generation 23/cache 17 with Scala grammar 0.26.9 and LadybugDB
+0.22.3 (storage format 49), and 12.2.6 uses generation 22 and parsed cache 16
+(anonymous JS/TS default callable ownership and Svelte/Vue/Astro
+destructured/default parameter spans). Force-index once after each crossing.
 
 See the [README upgrade notes](README.md#upgrading--re-index-before-you-trust-a-ranking)
 for the resolver history, Markdown derivation changes, and script/HTTP-client

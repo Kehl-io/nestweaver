@@ -135,10 +135,10 @@ during the drain a second request changes nothing. A read still running when
 the wait ends is cut when the process exits. Writes are never cut: the bound
 starts only after they have drained.
 
-A daemon from 12.2.9 or earlier has no such bound, and an `nestweaver mcp`
+A daemon from 12.2.9 or earlier has no such bound, and a `nestweaver mcp`
 proxy from those releases can hold it up for as long as the editor or agent
-session lasts. If `daemon stop` or an upgrade has waited ten seconds or more
-after seeing the daemon stop accepting connections, it prints:
+session lasts. Once `daemon stop` or an upgrade has waited ten seconds and has
+seen the daemon stop accepting connections, it prints:
 
 > The daemon has stopped accepting connections and has not exited. An editor or
 > agent running `nestweaver mcp` is the usual cause: closing it ends the wait.
