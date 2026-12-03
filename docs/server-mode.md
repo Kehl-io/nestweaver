@@ -1340,7 +1340,7 @@ immediately in normal operation.
 > **This section is about *latency*, not *correctness*.** Everything below
 > describes how fast ranks are served, and assumes the underlying edges are the
 > ones the current resolver would write. **`RESOLVER_GENERATION` is 25**
-> (the previous release used 24)
+> (12.2.8 and 12.2.9 used 24)
 > (`crates/nestweaver-engine/src/resolver_generation.rs`), and compatibility is
 > an exact match rather than a floor, so a graph indexed by any other release
 > serves ranks *quickly* and *wrongly*. Through generation 4 that meant edges
@@ -1381,7 +1381,7 @@ immediately in normal operation.
 > 12.2.7 uses generation 23/cache 17 for Scala grammar 0.26.9;
 > force-reindex once after upgrading from generation 22 as well. LadybugDB
 > 0.22.3 retains the same storage format 49.
-> 12.2.8 uses generation 24/cache 18. Generation 25 and parsed cache 19 (this release) change
+> 12.2.8 and 12.2.9 use generation 24/cache 18. Generation 25 and parsed cache 19 (12.3.0) change
 > persisted symbols and edges (TypeScript constructor parameter properties,
 > Rust format-string constant reads, trimmed symbol end lines, Go typed-slice
 > and parenthesized-composite receivers, and no cross-language same-directory
@@ -1580,7 +1580,8 @@ on the same listener. Route these four if NestWeaver is behind a reverse proxy:
 the direct TCP peer address, for both the plaintext listener and daemon-terminated
 TLS (`--tls-cert`/ACME). `X-Forwarded-For` and `X-Real-IP` are ignored, so a client
 cannot pick its own rate-limit bucket. Behind a reverse proxy, all of the proxy's
-clients share the proxy's IP bucket (60 requests/minute). Authenticated MCP
+clients share the proxy's IP bucket (60 requests a minute for `/auth`, 120 for
+unauthenticated MCP). Authenticated MCP
 requests are still limited per bearer token, not per IP.
 
 ```bash

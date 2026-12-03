@@ -1,5 +1,262 @@
 # Changelog
 
+## [12.3.0](https://github.com/Kehl-io/nestweaver/compare/v12.2.9...v12.3.0) (2026-12-02)
+
+
+### Upgrade notes
+
+Read these before installing 12.3.0, and follow them in this order. Keep your
+usual `--db` and `--config` bindings on every command.
+
+1. **Quit editors and agents first, and stop the old daemon.** Quit every
+   editor and agent that runs `nestweaver mcp` (or stop their `nestweaver mcp`
+   processes), and stop anything else that could launch the old binary (see
+   step 3). An MCP session from 12.2.9 or earlier keeps a 12.2.9 daemon from
+   exiting, so `daemon stop` and the upgrade's automatic daemon replacement
+   would wait for it. Then stop the old daemon with the previous binary:
+   `nestweaver daemon --db <db> stop`. A daemon run by a service manager is
+   not replaced automatically: stop the service instead, and start it again
+   with the new binary after installing.
+2. **Back up with the previous binary.** Run `nestweaver backup save <file>`
+   with the binary you are upgrading from, writing outside the database's own
+   files. 12.3.0 changes no storage format: it keeps LadybugDB 0.22.3 (storage
+   format 49), as 12.2.7 through 12.2.9 did. To roll back: quit editors and
+   agents, stop the 12.3.0 daemon with the 12.3.0 binary
+   (`nestweaver daemon --db <db> stop`), reinstall the previous binary, and
+   restore with it: `nestweaver backup restore <file> --data-dir <dir> --force`
+   (`--force` because the data directory already holds the upgraded database).
+   That returns the database to its pre-upgrade state and discards anything
+   written since, including a vault 12.3.0 re-derived (see step 7). Never
+   point the previous binary at a database 12.3.0 has opened.
+3. **Make sure nothing will launch an older binary.** An editor MCP
+   configuration pinned to an old path, a second installation (for example a
+   second npm install or a source build) or an MCP server started before the
+   upgrade restarts the shared daemon on its own, older version, even when the
+   running daemon is newer.
+4. **Install 12.3.0.** The first command after installing replaces a 12.2.9
+   (or earlier) daemon that is still running. If a command is stuck right
+   after the line `version mismatch — requesting graceful daemon restart`, the
+   old daemon was not stopped or an older `nestweaver mcp` session is still
+   open: close that editor or agent, or stop its `nestweaver mcp` process, and
+   the waiting command finishes. Once the wait has lasted ten seconds and the
+   command has seen the old daemon stop accepting connections, it prints (not
+   on the macOS launchd stop path): "The daemon has stopped accepting
+   connections and has not exited. An editor or agent running `nestweaver mcp`
+   is the usual cause: closing it ends the wait. Otherwise it may still be
+   finishing work, and waiting is safe. As a last resort,
+   `nestweaver daemon --db <path> stop --force` ends it now, but forcing a
+   daemon that is still writing can lose that write." 12.3.0 itself bounds
+   this wait at ten seconds, but the daemon being replaced is the old one, so
+   the bound does not help on this upgrade.
+5. **Validate the instance config with the new binary:**
+   `nestweaver config validate <instance.toml>`. Do not rely on the old
+   binary's check: 12.2.9 catches only a byte-identical duplicate `url`,
+   negative or non-finite weights, weights that do not sum to 1.0 and duplicate
+   names. 12.3.0 also refuses two `[[repos]]` entries whose absolute local
+   `url`s name the same existing directory (through `..`, `.`, a trailing slash
+   or a symlink). The daemon now refuses to start, and `daemon restart` and the
+   automatic restart after an upgrade refuse before stopping the running
+   daemon, on a negative or non-finite `[embedding]` weight or a duplicate
+   url or directory; weights that do not sum to 1.0 and a duplicate repository
+   `name` only warn at daemon start, but `config validate` still rejects them.
+   If you skip this, daemon-backed commands fail with the daemon's refusal
+   until you fix the config. A config given as a FIFO, socket or device
+   (`--config <(...)`, `--config /dev/stdin`) or a directory is no longer
+   read: write it to a regular file.
+6. **Force re-index every repository once.** Resolver generation 25 (was 24)
+   and parsed cache 19 (was 18) change persisted symbols and edges, and
+   compatibility is an exact match. Until a repository is re-indexed,
+   `stale-check` exits 2 with `outdated_resolver`, `dead-code` refuses, and
+   rankings are disclosed as stale. Run
+   `nestweaver index --repo <path> --force` for each repository. A plain
+   incremental index can skip a repository that is already at its Git HEAD.
+7. **Vaults are re-derived (Markdown derivation 5, was 4).** The daemon
+   re-derives eligible vaults at startup; run `nestweaver brain refresh
+   <vault>` for any vault that still reports stale derivation. After that, a
+   12.2.9 binary cannot refresh the vault: its `brain refresh` and `brain add`
+   fail with `Markdown derivation version 5 is newer than this reader`. Going
+   back means restoring the step 2 backup.
+8. **Security: `[authz]` now covers vaults.** Once any `[authz.rules]` entry
+   exists, the query token and unauthenticated callers no longer receive vault
+   content: the vault tools (`note_get`, `backlinks`, `brain_broken_links`,
+   `brain_orphan_documents`, `brain_topic_clusters`, `brain_tag_graph`,
+   `brain_doc_stats`, `brain_memory_*`), their gRPC RPCs and the vault and
+   project listings are refused, `brain_search` returns code symbols only, and
+   the health check withholds watcher detail. Before 12.3.0 a restricted token,
+   even one whose rules matched no repository, could read every vault on the
+   server. The admin token, the local socket and stdio use, and installs
+   without `[authz]` rules are unchanged. A hybrid client whose upstream token
+   is restricted gets no error and no vault content from that upstream: vault
+   results come from the local side only, and
+   `_meta.upstream_attempts[].outcome` is `rejected`. Rules grant
+   repositories, not vaults; until per-vault grants exist, serve a vault that
+   a restricted token must read from a separate server instance without
+   `[authz]` rules.
+9. **Re-run `nestweaver setup devin --all`** to write `.devin/mcp_config.json`.
+   The old project-root `devin.json` was never read by Devin and can be
+   deleted. Plain `nestweaver setup devin` refuses and writes nothing unless
+   it detects a `.devin/` directory or `devin` on `PATH`, so a project whose
+   only Devin file was `devin.json` needs `--all`.
+10. **Re-run `nestweaver setup --force --db <db>` in each project**, with the
+    database your editors use, to refresh the generated skill and rules files
+    (for example `.claude/skills/nestweaver/SKILL.md` and
+    `.cursor/rules/nestweaver.mdc`). `--force` also rewrites the `--db` (and
+    `--config`) of an existing NestWeaver MCP registration that names a
+    different database, so pass the one you use.
+    Without `--force`, setup leaves existing files as they are, and agents keep
+    reading the old text, including the changed `unset_extension` parameters
+    (`key` plus exactly one of `uid` and `uid_digest`). `.github/copilot-instructions.md` is
+    never overwritten.
+11. **Run `nestweaver clusters` once after upgrading.** Cluster ids are now
+    numbered by size, then lowest member uid, so every code-graph and topic
+    cluster id changes once. A clusters result computed by 12.2.9 keeps its old
+    ids until you rerun it, and the stale-clusters notice depends on the graph
+    generation, so a database nothing has written to since may serve the old
+    ids without saying so. Rerun it (with `--resolution N` for a pinned
+    resolution) before using `cluster <id>`, `hub_nodes`, `bridge_nodes` or
+    `detect_changes` cluster ids.
+12. **Stale-resolver disclosure has a gap.** Until a repository is re-indexed,
+    `hubs`, `bridges`, `repo-map`, `ranking rank` and `summary --level hub` say
+    their rankings are stale and `dead-code`, `affected-tests` and
+    `blast-radius` refuse or degrade, but `context`, `symbol`, `clusters`,
+    `cluster <id>`, `summary --level file` and `cluster`, and the text output
+    of `flow-trace` do not, so a missing warning there does not mean the
+    graph is current.
+13. **Older manifest sidecars are rebuilt by the daemon or a staged
+    publication.** The manifest fingerprint is unchanged, so nothing is
+    blocked and there is no manual step. Until the rebuild, `dead-code` can
+    omit entry points declared by manifests (including the new npm `exports`
+    patterns) and says so in `manifest_load_error`.
+14. **MCP over stdio must send a valid `initialize` first.** `tools/list` and
+    `tools/call` answer JSON-RPC -32600 ("server not initialized") until an
+    `initialize` request has returned a result, so a client that ignores a
+    failed `initialize` is locked out. `initialize` must carry
+    `protocolVersion`, `capabilities` and a `clientInfo` with string `name` and
+    `version`. HTTP is unchanged.
+15. **`daemon gc` can reclaim more temporary daemons.** Daemons started by
+    12.3.0 record a `daemon.meta.json`, so `gc` can identify the database of
+    such a daemon even when its log is empty; a daemon whose database
+    volume is unmounted has its state directory (logs only) removed.
+16. **Implicit project detection no longer follows symlinks.** A project
+    folder, entry note or container reached through a symlink is skipped;
+    `detect-implicit-projects --dry-run` lists these as symlink skips.
+17. **With daemon-terminated TLS (`--tls-cert` or ACME), the unauthenticated
+    `/auth/device`, `/auth/token` and MCP requests are now rate limited per
+    direct TCP peer address**, as the plaintext listener already was: 60
+    requests a minute for `/auth`, 120 for unauthenticated MCP.
+    `X-Forwarded-For` and `X-Real-IP` no longer choose the bucket, so every
+    client behind one TCP proxy or load balancer shares that proxy's bucket.
+    Authenticated MCP requests are still limited per bearer token.
+18. **Restart editors and agents**, then check that
+    `nestweaver daemon --db <db> status` prints `Version: 12.3.0 (client
+    12.3.0)`. If the daemon version differs, quit or update whatever launched
+    it and run a daemon-backed command (for example `nestweaver stale-check`)
+    with the new binary.
+
+### Known issues
+
+1. An older client still replaces a newer running daemon with its own version,
+   so make sure nothing launches an older binary after upgrading (upgrade
+   note 3).
+2. A change to a file under a symlinked directory that points outside a vault
+   stops the vault watcher (`watched note escapes vault`); `brain status`
+   reports it. Restart `brain watch` after moving the target into the vault or
+   removing the link. 12.2.9 behaves the same.
+3. On Linux, reaching the inotify watch limit while a watcher is running
+   leaves newly created directories unwatched, with only a `notify error`
+   warning in the log. Raise `fs.inotify.max_user_watches` and restart the
+   watcher.
+
+### Features
+
+* **cli:** add --json to brain add, brain remove, brain reindex-search and detect-implicit-projects ([af0582b](https://github.com/Kehl-io/nestweaver/commit/af0582b333e09437638b5cce08970ba27695f159))
+* count npm exports patterns and directory targets as entry points and read every root manifest ([390803e](https://github.com/Kehl-io/nestweaver/commit/390803ed924b1ea4c47f8491aca8d38545156893))
+* **mcp:** let repository-restricted callers run clusters over repositories they can see ([76da071](https://github.com/Kehl-io/nestweaver/commit/76da0714c45acab1918a3047d42ad9892e97b60b))
+
+
+### Bug Fixes
+
+* bound the index watchdog's announcement, refuse pr-impact only for a non-repository, and keep brain remove --json's not-found document on stdout ([f0f8ea9](https://github.com/Kehl-io/nestweaver/commit/f0f8ea9de4660f1b7afb6f2e58ff86dcc554c20a))
+* keep a refused macOS stop's launch agent, tighten the daemon state directory only when it is too open, and make wikilink blanking and heading-path lookup linear ([2636d3a](https://github.com/Kehl-io/nestweaver/commit/2636d3aeab0a7b77c501406a1c489b368b530f8c))
+* **authz:** withhold the watcher detail from restricted callers and say why a hybrid upstream refused ([a9c92f2](https://github.com/Kehl-io/nestweaver/commit/a9c92f2d2628b46e29efd45960a36380bad930c3))
+* **authz:** withhold vault content from repository-restricted callers ([cfcab57](https://github.com/Kehl-io/nestweaver/commit/cfcab57719b21e159aff4baeff303e3cd94834f8))
+* **brain:** resolve heading-path anchors and stop binding empty or colliding slugs ([4b509e2](https://github.com/Kehl-io/nestweaver/commit/4b509e257cf36d2148a6ce694e6f036e35a5206c))
+* **brain:** resolve headings containing a hash and order stored headings ([0e948b8](https://github.com/Kehl-io/nestweaver/commit/0e948b82ba18af350cde9f837527fc274325552b))
+* **brain:** stop reporting vault coverage degraded for policy skips ([14e180f](https://github.com/Kehl-io/nestweaver/commit/14e180f4dcc138ccaeb92d447e3346a16c315311))
+* check clusters sidecar staleness in cluster &lt;id&gt; without opening the store ([d81d357](https://github.com/Kehl-io/nestweaver/commit/d81d3574d0ab23b3e0273c2abd64125bda883d34))
+* **ci:** collect macOS crash reports from every test binary ([bd08bdb](https://github.com/Kehl-io/nestweaver/commit/bd08bdbe9b2254eac2e1edfe76a63473d597253e))
+* **cli:** name a missing git repository in pr-impact and type two more refusals ([2ba18c0](https://github.com/Kehl-io/nestweaver/commit/2ba18c01f986d7cae5338ca1f2de3b32e49f870c))
+* **cli:** report an unresolved brain context seed as not found ([46a2fa9](https://github.com/Kehl-io/nestweaver/commit/46a2fa91d6565326b80e584edd7825d47d3da626))
+* **cli:** stop suggesting the hidden --no-daemon flag in unknown-argument errors ([21948e4](https://github.com/Kehl-io/nestweaver/commit/21948e4091986a8a3016dfae63b1483bd8609852))
+* **cli:** take brain refresh coverage from the shared predicate ([1ee3c35](https://github.com/Kehl-io/nestweaver/commit/1ee3c35004173468223108bafac19afaa71d1501))
+* close the remaining replica write paths and pin the read-only route allowlist ([872535b](https://github.com/Kehl-io/nestweaver/commit/872535b30e0c68add80f3d38293f49933226cbab))
+* **daemon:** announce an index timeout before cancelling and say when a vault index committed anyway ([0466d2c](https://github.com/Kehl-io/nestweaver/commit/0466d2c5295ec98cae53810e670d62083d8a3b16))
+* **daemon:** apply no timeout to a vault index unless one is configured ([aeab712](https://github.com/Kehl-io/nestweaver/commit/aeab712a39868ebfd3d0138d05fb6f1e18284419))
+* **daemon:** bound the identity-repair reload and make a repeated repair a no-op ([a790d00](https://github.com/Kehl-io/nestweaver/commit/a790d00ca1a5f5ddce89371af449a4ec6d8c32d5))
+* **daemon:** bound the manifest-recovery reassurance and default to showing the remedy ([31bc877](https://github.com/Kehl-io/nestweaver/commit/31bc877518dbc42af0c57f3aff075e86f8dc3802))
+* **daemon:** build the drain probe's timer inside its runtime (fixes an unreleased panic in the new macOS stop wait) ([7f16899](https://github.com/Kehl-io/nestweaver/commit/7f1689942667b9831410f61e83133b3c651c7598))
+* **daemon:** check the instance directory before trusting daemon metadata ([e70df42](https://github.com/Kehl-io/nestweaver/commit/e70df425f7648066895cc232d3da87d6d09798dd))
+* **daemon:** keep a real push with a null checkout sha and ignore non-branch refs in webhooks ([73f206b](https://github.com/Kehl-io/nestweaver/commit/73f206b97508914541406ca64d4075b18e4d02e5))
+* **daemon:** load the embedding model after an identity repair instead of asking for a restart ([846e720](https://github.com/Kehl-io/nestweaver/commit/846e7201917462954ffeae08abb7b1b2c192028d))
+* **daemon:** make daemon gc --dry-run preview every sweep from the real plan ([7d1188a](https://github.com/Kehl-io/nestweaver/commit/7d1188aa6b260c1bc71deff7771a86f06e1a210a))
+* **daemon:** make the gc dry run take no locks and re-judge at apply ([d74738a](https://github.com/Kehl-io/nestweaver/commit/d74738a893a64e754eafd63c32ef272c3b3e300a))
+* **daemon:** only tell an operator the daemon is stuck when that is known, and offer a forced stop only as a last resort ([abb84d3](https://github.com/Kehl-io/nestweaver/commit/abb84d3db086ebcdd13e2bc41f7f7488f5b7b5db))
+* **daemon:** rate limit auth endpoints by TCP peer when the daemon terminates TLS ([05cb90e](https://github.com/Kehl-io/nestweaver/commit/05cb90e7c428be8328df2b9ca73404c2a703ed7b))
+* **daemon:** record instance metadata so inspect-runtime can name the database ([7b8908d](https://github.com/Kehl-io/nestweaver/commit/7b8908d4b3069884f39e8d1c4dd21d3919d52ca4))
+* **daemon:** refuse only harmful config at start and check it before a restart ([cf9d7d2](https://github.com/Kehl-io/nestweaver/commit/cf9d7d2a86a4182ab58e6e7e1384b78070fa2a27))
+* **daemon:** reindex from a webhook only on a push to the tracked branch ([9cdebb5](https://github.com/Kehl-io/nestweaver/commit/9cdebb524cfc04dd48c71c3f4d4dc71c3b29af81))
+* **daemon:** report a refused macOS stop request and print the busy line only for a loaded job ([ef6d99a](https://github.com/Kehl-io/nestweaver/commit/ef6d99aee310f845feb546e49f8ba418ee41a4e5))
+* **daemon:** say manifest recovery is retrying instead of advising a forced reindex ([0605cd6](https://github.com/Kehl-io/nestweaver/commit/0605cd6e2367b63379a5b3d6a1dd5c17320e2be4))
+* **daemon:** stop a cancelled or timed-out vault index before it takes the write gate ([1db3603](https://github.com/Kehl-io/nestweaver/commit/1db3603d42b8694daa66dad07c11ba33298a0b12))
+* **daemon:** stop daemon stop, restart and upgrade replacement hanging while an MCP session is connected ([78f9f80](https://github.com/Kehl-io/nestweaver/commit/78f9f80cbd00b2c7cad9cb87831dd0dc60b47e20))
+* **daemon:** validate config the same way at validate, start and reload ([336c065](https://github.com/Kehl-io/nestweaver/commit/336c06542d165e960ce2fa4231c4d6dcc65484c0))
+* **daemon:** wait for a draining daemon on macOS stop instead of calling it wedged ([2759f4f](https://github.com/Kehl-io/nestweaver/commit/2759f4f9deb324f8b6095691fade6dd08d29ac53))
+* disclose a clusters sidecar computed at a different graph generation ([ad84486](https://github.com/Kehl-io/nestweaver/commit/ad844866de7e3254d3744d2eb459a18e4f8520e1))
+* **engine:** bump resolver generation to 25, parsed cache to 19 and Markdown derivation to 5 ([fa2fbd8](https://github.com/Kehl-io/nestweaver/commit/fa2fbd814d30d06857a02b7f5de49f13aa293627))
+* **engine:** keep topic cluster labels stable across last-bit rank differences ([0ae7166](https://github.com/Kehl-io/nestweaver/commit/0ae7166394362d4bda63f0363c668fe4749d3cf4))
+* **engine:** list the queried key first on oversized extension entries ([6d23646](https://github.com/Kehl-io/nestweaver/commit/6d23646a7e8a6e07967adefe6b41723fc37b1ff3))
+* **engine:** make topic and code clusters reproducible across index orders ([0f20748](https://github.com/Kehl-io/nestweaver/commit/0f207487f023606e4942ecd43a6e63a2581ccc7a))
+* expand npm entry patterns at dead-code analysis and keep the manifest fingerprint ([4f259b7](https://github.com/Kehl-io/nestweaver/commit/4f259b74e67267ec1b294a0ef6e5847430c639cc))
+* **federation:** apply the per-kind search cap across differently cased kinds ([3dba797](https://github.com/Kehl-io/nestweaver/commit/3dba7975165c7ad8570de040c566cbd08d32a207))
+* **impact:** keep the detect-changes gate when only the traversal budget ran out ([54b4ea0](https://github.com/Kehl-io/nestweaver/commit/54b4ea068e8f2119a73b6b34cc44a10c3b88dfc2))
+* **impact:** mark the dependent count as absent or a lower bound when it is ([3af2903](https://github.com/Kehl-io/nestweaver/commit/3af290388a4563caf5531ddb00cc68b771cc6d03))
+* implicit project detection no longer follows symlinks ([a2e8489](https://github.com/Kehl-io/nestweaver/commit/a2e8489bb5df19d342d4e8240cf9c42b35d68ed1))
+* keep writing derived caches for a read-only handle on a normal database ([fd4ac6c](https://github.com/Kehl-io/nestweaver/commit/fd4ac6cc25ecb03e9abc2e5f6a2b60592dc696c7))
+* make a read-only snapshot replica refuse UI writes and stop listing mutating tools ([1d28fd3](https://github.com/Kehl-io/nestweaver/commit/1d28fd30753dc5650d30d3336997be0a624c908d))
+* **mcp:** count CRLF and LF stdio frames the same against the frame limit ([f243578](https://github.com/Kehl-io/nestweaver/commit/f243578e6190afe9be75e6816906d84e99856ec4))
+* **mcp:** declare the uid or uid_digest rule in the unset_extension schema and record the catalogue size ([c33cca7](https://github.com/Kehl-io/nestweaver/commit/c33cca7c09523e29b0a537673936eccd66001aa2))
+* **mcp:** disclose a first-symbol budget overrun for bare repositories ([c6fd382](https://github.com/Kehl-io/nestweaver/commit/c6fd382ce589c239aac8ff5fbaa818c32cdde759))
+* **mcp:** refuse an unscoped clusters call from a restricted caller before the response cache ([c302a0c](https://github.com/Kehl-io/nestweaver/commit/c302a0c3e00c39f177135e8b6ad01a25c0fb906a))
+* **mcp:** refuse tools/list and tools/call on stdio until initialize has succeeded ([44db0ab](https://github.com/Kehl-io/nestweaver/commit/44db0ab924c0460a3fc59f650062c937e3e66164))
+* **mcp:** report a committed unset_extension and reach oversized legacy entries ([1f37e8c](https://github.com/Kehl-io/nestweaver/commit/1f37e8c0bf8727294a68f04008002ea18924aac0))
+* **mcp:** report schema errors before the unset_extension either-or rule ([91e9f4e](https://github.com/Kehl-io/nestweaver/commit/91e9f4e57c74d73a4103b8562e5d670d1770d145))
+* **mcp:** report the output cap honestly in project_context and name deleted sources ([d398363](https://github.com/Kehl-io/nestweaver/commit/d398363c3b879ec33ea8b748dae6c1876b291609))
+* **mcp:** scope the output-cap reconciliation to project_context and settle its counts ([fc1d1bb](https://github.com/Kehl-io/nestweaver/commit/fc1d1bb272cbca5938eed8eeb574d2cae8c2626c))
+* **parser:** count Rust format-string inline captures as constant reads ([36677bd](https://github.com/Kehl-io/nestweaver/commit/36677bd5da70d9223dd86fac4d3bb32c55434452))
+* **parser:** drop Scala bindings in braceless blocks and avoid a read-symbols copy ([29e3c44](https://github.com/Kehl-io/nestweaver/commit/29e3c44168ca164ace195cd0cbebee436f21a18e))
+* **parser:** give abstract-class members a parent and match explicit-field typing ([1e996af](https://github.com/Kehl-io/nestweaver/commit/1e996af3f7caafa189352c5a84f70301fbac0df0))
+* **parser:** ignore block ids inside code when extracting block references ([d042667](https://github.com/Kehl-io/nestweaver/commit/d04266749213dbaa7c2224d78ee9e411869a0d11))
+* **parser:** select the format string by macro argument position ([73259ec](https://github.com/Kehl-io/nestweaver/commit/73259ec6e1893398160cd9824599f6bb72f40a44))
+* **parser:** treat TypeScript constructor parameter properties as class fields ([a32b5f2](https://github.com/Kehl-io/nestweaver/commit/a32b5f2c49b142e19cab1b6fd440ab75d27b8ac1))
+* **parser:** trim symbol end lines, drop Scala method-local bindings, type C macros ([05a5d4b](https://github.com/Kehl-io/nestweaver/commit/05a5d4bcad4a5337f4ffab2e2edcf81205eff1a0))
+* **resolver:** infer Go receivers from parenthesized value composites ([5a16e7c](https://github.com/Kehl-io/nestweaver/commit/5a16e7c00d21a856049873fb26d6ae85233d9bd6))
+* **resolver:** let Swift bind within the C family and prefer same-language candidates ([c102f17](https://github.com/Kehl-io/nestweaver/commit/c102f17ecc051d61e7a6832ab3ac494129b4f78c))
+* **resolver:** resolve methods on indexed elements of typed Go slices ([dd7b6d2](https://github.com/Kehl-io/nestweaver/commit/dd7b6d228916d20db5bcfad943882b12fe666add))
+* **resolver:** stop cross-language and one-line-function false CALLS edges ([b659c1f](https://github.com/Kehl-io/nestweaver/commit/b659c1f920636ae35a134c7a38ac70ec291fa99b))
+* root only Node-loadable files from npm entry patterns and list manifest files once ([d309b2f](https://github.com/Kehl-io/nestweaver/commit/d309b2f5456e4bb7ec9ae2f8637690f1b4699ec2))
+* **server:** retry a settings-only config change whose queueing failed ([c08c83d](https://github.com/Kehl-io/nestweaver/commit/c08c83dd68580d658a4736dd4bc2a1555ce05b9d))
+* **setup:** write the Devin MCP registration to .devin/mcp_config.json ([236dd8e](https://github.com/Kehl-io/nestweaver/commit/236dd8e8c04b3d58aedcfdd31edd95c3dc4f4b87))
+* **watcher:** keep disclosing and recovering unwatchable directories under notify 9 ([056c3b3](https://github.com/Kehl-io/nestweaver/commit/056c3b3374a453e23d6385d1adfa78c87a5c0207))
+* **web:** count a tag's notes exactly as they are listed and document the tag filter ([9e64ced](https://github.com/Kehl-io/nestweaver/commit/9e64ced2444aa9c289b367b64bf0cd4d0220a518))
+* **web:** keep header search and footer usable at phone width ([e0bcbed](https://github.com/Kehl-io/nestweaver/commit/e0bcbed99bc5f57ae1ff0a2b008b507029db45bd))
+* **web:** list a tag's notes with a direct query so the tag view works on large vaults ([44dd0ec](https://github.com/Kehl-io/nestweaver/commit/44dd0ec22182cbad5df75e00bbf153552b63d458))
+* **web:** reject a canvas or presentation PUT whose body id differs from the URL id ([941bbcb](https://github.com/Kehl-io/nestweaver/commit/941bbcbca273b18bfcdd8eeeea070064b1bd7608))
+* **web:** show a selected tag and its notes instead of Not found ([36cf6f4](https://github.com/Kehl-io/nestweaver/commit/36cf6f491ed961b7cfcd63757391876564a906f9))
+
+### Dependency updates
+
+* Update Rust dependencies (clap, owo-colors, jsonschema 0.63, anyhow, tree-sitter-c-sharp 0.24, tree-sitter-php, tree-sitter-scala, comrak 1.2, lru, cc, ignore, notify 9, globset, tokio-rustls-acme 0.11) and the pinned GitHub Actions tool installer; the database engine stays at LadybugDB 0.22.3 ([18e8ce2](https://github.com/Kehl-io/nestweaver/commit/18e8ce29a52a41fbb060e075883c944850b9545c))
+
 ## [12.2.9](https://github.com/Kehl-io/nestweaver/compare/v12.2.8...v12.2.9) (2026-11-25)
 
 
