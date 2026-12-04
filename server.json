@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://docs.nestweaver.kehl.io",
-  "version": "12.3.0",
+  "version": "12.3.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "nestweaver",
-      "version": "12.3.0",
+      "version": "12.3.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

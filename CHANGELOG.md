@@ -1,5 +1,13 @@
 # Changelog
 
+## [12.3.1](https://github.com/Kehl-io/nestweaver/compare/v12.3.0...v12.3.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **daemon:** keep stop probes from recreating socket directories ([#571](https://github.com/Kehl-io/nestweaver/issues/571)) ([250071b](https://github.com/Kehl-io/nestweaver/commit/250071b41d1e8686f049076ed907e7aee387e776))
+* **release:** publish npm packages using trusted publishing ([#569](https://github.com/Kehl-io/nestweaver/issues/569)) ([2c3e6f4](https://github.com/Kehl-io/nestweaver/commit/2c3e6f4e44d2b41ef2777937c4b3670181caa485))
+
 ## [12.3.0](https://github.com/Kehl-io/nestweaver/compare/v12.2.9...v12.3.0) (2026-12-02)
 
 
