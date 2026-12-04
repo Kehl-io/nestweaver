@@ -30473,6 +30473,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         return Ok((EXIT_ERROR, None));
                     }
 
+                    // Resolve the candidates while the daemon still owns its
+                    // runtime. Path discovery can create fallback directories;
+                    // the shutdown wait must only probe these saved paths.
+                    let stop_probe_sockets = if force {
+                        Vec::new()
+                    } else {
+                        nestweaver_daemon::lifecycle::daemon_socket_candidates(&instance_id)
+                    };
+
                     eprintln!("Stopping daemon (PID {pid})...");
                     unsafe {
                         libc::kill(pid, libc::SIGTERM);
@@ -30529,8 +30538,17 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // A daemon whose socket this wait saw accepting and that
                         // has since stopped accepting without exiting: say so
                         // once, with the usual cause.
-                        if !force {
-                            drained_notice.announce(std::time::Duration::from_millis(waited_ms));
+                        if !force
+                            && let Some(text) = drained_notice.check(
+                                std::time::Duration::from_millis(waited_ms),
+                                || {
+                                    stop_probe_sockets.iter().any(|path| {
+                                        std::os::unix::net::UnixStream::connect(path).is_ok()
+                                    })
+                                },
+                            )
+                        {
+                            eprintln!("{text}");
                         }
                         // Keep the operator informed during a long drain rather
                         // than showing a silent terminal for eleven minutes.
