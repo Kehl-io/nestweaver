@@ -30974,6 +30974,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 "{}",
                                 serde_json::json!({
                                     "state": "unhealthy", "evidence": "database_path_shape",
+                                    "pid": null, "instance_id": instance_id,
                                     "db_path": std::path::absolute(&db_path)?, "socket": socket,
                                     "next_action": problem,
                                 })

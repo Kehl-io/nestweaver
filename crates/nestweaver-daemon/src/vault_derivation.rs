@@ -1,8 +1,7 @@
 //! Daemon-owned Markdown link derivation records and admission.
 use super::{
-    ConnectionGuard, DaemonState, IndexedSearchMutationScope, establish_search_reconciliation_debt,
-    finish_search_reconciliation_with_proof, indexed_search_mutation, indexed_search_rows_before,
-    run_full_vault_refresh_with_bridge_debt,
+    ConnectionGuard, DaemonState, IndexedSearchMutation, establish_search_reconciliation_debt,
+    finish_search_reconciliation_with_proof, run_full_vault_refresh_with_bridge_debt,
 };
 use nestweaver_engine::index_limits::NoteLimits;
 use nestweaver_engine::index_md::MarkdownRefreshResult;
@@ -479,7 +478,6 @@ fn migrate_vault(
 
     progress.phase("refreshing notes");
     let admission = establish_search_reconciliation_debt(state, "vault_derivation")?;
-    let indexed_before = indexed_search_rows_before(state);
     let reader = nestweaver_engine::index_md::filesystem_vault_reader(
         Path::new(&source.canonical_root),
         note_limits(state),
@@ -512,11 +510,7 @@ fn migrate_vault(
         }
     };
     progress.phase("reconciling search");
-    let mutation = indexed_search_mutation(
-        indexed_before,
-        &state.store,
-        IndexedSearchMutationScope::MayIncludeVaultFiles,
-    );
+    let mutation = IndexedSearchMutation::Unknown;
     finish_search_reconciliation_with_proof(
         state,
         mutation,
@@ -565,7 +559,7 @@ fn policy_reconciliation_needed(
 }
 
 fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Result<()> {
-    let (vault, coverage, admission, indexed_before) = {
+    let (vault, coverage, admission) = {
         let _gate = state.write_gate.blocking_lock("vault_policy_prepare");
         anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
         let vault = state.store.lookup_vault(vault_uid)?;
@@ -613,12 +607,7 @@ fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Resul
         records.vaults.insert(vault.uid.clone(), record);
         persist(state, &identity, &records)?;
         let admission = establish_search_reconciliation_debt(state, "vault_policy")?;
-        (
-            vault,
-            coverage,
-            admission,
-            indexed_search_rows_before(state),
-        )
+        (vault, coverage, admission)
     };
     let progress = InProgressGuard::begin(state, &vault);
     progress.phase("reconciling ignore policy");
@@ -661,11 +650,7 @@ fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Resul
                 )?,
             "vault ignore policy changed before derivation stamping"
         );
-        let mutation = indexed_search_mutation(
-            indexed_before,
-            &state.store,
-            IndexedSearchMutationScope::MayIncludeVaultFiles,
-        );
+        let mutation = IndexedSearchMutation::Unknown;
         anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
         // This postflight owns the write gate for the complete rebuild. The
         // proof helper also requires a clean, unchanged graph generation and

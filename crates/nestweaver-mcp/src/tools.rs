@@ -5240,10 +5240,13 @@ pub fn wait_out_index_publication(
     // call — including tools that never consult PageRank and would otherwise
     // have answered in milliseconds. Fail straight through to the classified
     // WEDGED error, which names the repair.
-    if let Some(db_path) = store.db_path()
-        && nestweaver_engine::index_publication::status(db_path).is_wedged()
-    {
-        return;
+    if let Some(db_path) = store.db_path() {
+        let status = nestweaver_engine::index_publication::status(db_path);
+        if status.is_wedged()
+            || inactive_local_publication_marker(store, db_path, &status).is_some()
+        {
+            return;
+        }
     }
     let started = std::time::Instant::now();
     let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
@@ -5318,6 +5321,21 @@ pub fn classify_index_publication_error(store: &GraphStore, error: anyhow::Error
                 "  (that publication was left dirty by a run that committed after \
                  cancellation, so the graph may also be incomplete — follow up with \
                  `nestweaver index --repo <path> --force`)"
+            } else {
+                ""
+            }
+        )
+    } else if let Some(marker) = inactive_local_publication_marker(store, &db_path, &status) {
+        anyhow!(
+            "index publication OWNER INACTIVE: ranked queries are failing closed because {} \
+             remains dirty but this daemon holds no in-process publisher lease (marker age {age}). \
+             {preamble} The daemon can attempt recovery after its grace period. If it remains \
+             dirty, stop the daemon with `nestweaver daemon --db {} stop`, then retry.{}",
+            status.marker_path,
+            nestweaver_engine::shell_quote(&db_path.to_string_lossy()),
+            if marker.is_deliberately_dirty() {
+                " The publication was left dirty after cancellation and the graph may be incomplete; \
+                 follow up with `nestweaver index --repo <path> --force`."
             } else {
                 ""
             }
@@ -13214,20 +13232,21 @@ fn brain_status_warnings_for(
     // its own publication lease. A read-only MCP process must not mistake its
     // independent, empty lease state for an idle daemon's state.
     if let (Some(path), Some(status)) = (db_path, publication)
-        && status.dirty
-        && status.determinable
-        && !status.is_wedged()
-        && store.is_read_write()
-        && nestweaver_store::current_process_claims_write_lease(path)
-        && let Ok(Some(_lease)) = store.try_acquire_index_publication_lease()
-        && let nestweaver_store::index_publication::MarkerState::Present(marker) =
-            nestweaver_store::index_publication::read_marker(path)
-        && marker.writer_pid == Some(std::process::id() as i32)
+        && let Some(marker) = inactive_local_publication_marker(store, path, status)
     {
+        let mut action = format!(
+            "If it remains dirty, stop the daemon with `nestweaver daemon --db {} stop`, then retry.",
+            nestweaver_engine::shell_quote(&path.to_string_lossy())
+        );
+        if marker.is_deliberately_dirty() {
+            action.push_str(
+                " The cancelled publication may have left the graph incomplete.                  Follow up with `nestweaver index --repo <path> --force`.",
+            );
+        }
         warnings.push(json!({
             "kind": "index_publication_owner_inactive",
-            "warning": "The publication marker was present while no in-process publisher held the lease. Ranked queries may fail closed; the daemon can attempt recovery after its grace period.",
-            "action": format!("If it remains dirty, stop the daemon with `nestweaver daemon --db {} stop`, then retry.", path.display()),
+            "warning": "The publication marker was present while no in-process publisher held the lease. Ranked queries may fail closed. The daemon can attempt recovery after its grace period.",
+            "action": action,
         }));
     }
 
@@ -13314,6 +13333,36 @@ fn brain_status_warnings_for(
     }
 
     warnings
+}
+
+/// Confirm that this read-write local owner has no in-process publisher for
+/// its own marker. The exact database write claim is checked before probing
+/// the in-process publication lease; a read-only client must never infer an
+/// idle daemon from its own unrelated empty lease state.
+fn inactive_local_publication_marker(
+    store: &GraphStore,
+    path: &std::path::Path,
+    status: &nestweaver_engine::index_publication::IndexPublicationStatus,
+) -> Option<nestweaver_store::index_publication::MarkerRecord> {
+    if !status.dirty
+        || !status.determinable
+        || status.is_wedged()
+        || !store.is_read_write()
+        || !nestweaver_store::current_process_claims_write_lease(path)
+    {
+        return None;
+    }
+    let Ok(Some(_lease)) = store.try_acquire_index_publication_lease() else {
+        return None;
+    };
+    match nestweaver_store::index_publication::read_marker(path) {
+        nestweaver_store::index_publication::MarkerState::Present(marker)
+            if marker.writer_pid == Some(std::process::id() as i32) =>
+        {
+            Some(marker)
+        }
+        _ => None,
+    }
 }
 
 // ── 6. brain_add_source ─────────────────────────────────────────────────────
@@ -30658,6 +30707,42 @@ mod cache_dispatch_tests {
         let text = warning.to_string();
         assert!(!text.contains("Retry shortly") && !text.contains("in flight"));
         assert!(text.contains("daemon --db"));
+
+        assert!(inactive_local_publication_marker(&store, &db_path, &status).is_some());
+
+        let message = format!(
+            "{:#}",
+            classify_index_publication_error(
+                &store,
+                anyhow!("PageRank unavailable during dirty index publication"),
+            )
+        );
+        assert!(message.contains("OWNER INACTIVE"), "{message}");
+        assert!(message.contains("daemon --db"), "{message}");
+        assert!(!message.contains("Retry shortly") && !message.contains("in flight"));
+
+        write_marker(
+            &db_path,
+            std::process::id(),
+            Some(nestweaver_store::index_publication::MARKER_REASON_CANCELLED),
+        );
+        let message = format!(
+            "{:#}",
+            classify_index_publication_error(
+                &store,
+                anyhow!("PageRank unavailable during dirty index publication"),
+            )
+        );
+        assert!(message.contains("OWNER INACTIVE"), "{message}");
+        assert!(message.contains("--force"), "{message}");
+        let status = nestweaver_engine::index_publication::status(&db_path);
+        let warnings = brain_status_warnings_for(&store, Some(&db_path), Some(&status));
+        assert!(warnings.iter().any(|warning| {
+            warning["kind"] == "index_publication_owner_inactive"
+                && warning["action"]
+                    .as_str()
+                    .is_some_and(|action| action.contains("--force"))
+        }));
     }
 
     #[test]

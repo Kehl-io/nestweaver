@@ -5190,7 +5190,6 @@ impl DaemonService {
                 return;
             }
 
-            let indexed_before = indexed_search_rows_before(&state);
             let mut search_admission = match establish_search_reconciliation_debt(
                 &state,
                 "index_vault",
@@ -5298,11 +5297,7 @@ impl DaemonService {
                         tracing::info!("a later full search rebuild already covers IndexVault");
                         Ok(())
                     } else {
-                        let mutation = indexed_search_mutation(
-                            indexed_before,
-                            &state.store,
-                            IndexedSearchMutationScope::MayIncludeVaultFiles,
-                        );
+                        let mutation = IndexedSearchMutation::Unknown;
                         finish_search_reconciliation(
                             &state,
                             mutation,
@@ -6994,21 +6989,11 @@ fn indexed_search_rows_before(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IndexedSearchMutationScope {
-    /// The operation mutates only graph rows. Equal projections therefore
-    /// prove that the indexed corpus did not change.
-    GraphOnly,
-    /// The operation may have changed vault files before the graph preflight.
-    /// Equal graph projections cannot prove that Tantivy already has the new
-    /// on-disk body.
-    MayIncludeVaultFiles,
-}
-
+// Only graph-only cleanup calls this comparison. Vault mutations always
+// reconcile: matching graph rows cannot prove the indexed file bodies match.
 fn indexed_search_mutation(
     before: Option<Result<std::collections::HashSet<IndexedSearchDocument>, anyhow::Error>>,
     store: &GraphStore,
-    scope: IndexedSearchMutationScope,
 ) -> IndexedSearchMutation {
     match before {
         None => IndexedSearchMutation::Unchanged,
@@ -7020,16 +7005,7 @@ fn indexed_search_mutation(
             IndexedSearchMutation::Unknown
         }
         Some(Ok(before)) => match indexed_search_rows(store) {
-            // The preflight graph can already observe a newly-written vault
-            // file, so equality is not proof that the existing Tantivy index
-            // contains that body (notably legacy empty-section rows). Preserve
-            // that conservative verdict for vault indexing while allowing
-            // graph-only cleanup operations to prove that the corpus stayed
-            // unchanged.
-            Ok(after) if before == after => match scope {
-                IndexedSearchMutationScope::GraphOnly => IndexedSearchMutation::Unchanged,
-                IndexedSearchMutationScope::MayIncludeVaultFiles => IndexedSearchMutation::Unknown,
-            },
+            Ok(after) if before == after => IndexedSearchMutation::Unchanged,
             Ok(_) => IndexedSearchMutation::Changed,
             Err(error) => {
                 tracing::warn!(
@@ -7765,11 +7741,7 @@ where
     };
     reconcile_deleted_extension_uids(state, &removed_vault_uids, &mut failures);
     let search_mutation = if changed {
-        indexed_search_mutation(
-            search_rows_before,
-            &state.store,
-            IndexedSearchMutationScope::GraphOnly,
-        )
+        indexed_search_mutation(search_rows_before, &state.store)
     } else {
         IndexedSearchMutation::Unchanged
     };
@@ -7880,11 +7852,7 @@ where
             reconcile_deleted_extension_uids(state, &vault_uids, &mut failures);
             reconcile_deleted_project_extensions(state, &project_uids, &mut failures);
             let search_mutation = if changed {
-                indexed_search_mutation(
-                    search_rows_before,
-                    &state.store,
-                    IndexedSearchMutationScope::GraphOnly,
-                )
+                indexed_search_mutation(search_rows_before, &state.store)
             } else {
                 IndexedSearchMutation::Unchanged
             };
@@ -7908,11 +7876,7 @@ where
             };
             reconcile_deleted_extension_uids(state, &vault_uids, &mut failures);
             reconcile_deleted_project_extensions(state, &project_uids, &mut failures);
-            let search_mutation = indexed_search_mutation(
-                search_rows_before,
-                &state.store,
-                IndexedSearchMutationScope::GraphOnly,
-            );
+            let search_mutation = indexed_search_mutation(search_rows_before, &state.store);
             if search_mutation != IndexedSearchMutation::Unchanged {
                 append_search_reconciliation(
                     &mut failures,
@@ -8281,11 +8245,7 @@ where
                 Vec::new()
             });
             let search_mutation = if changed {
-                indexed_search_mutation(
-                    search_rows_before,
-                    &state.store,
-                    IndexedSearchMutationScope::GraphOnly,
-                )
+                indexed_search_mutation(search_rows_before, &state.store)
             } else {
                 IndexedSearchMutation::Unchanged
             };
@@ -8307,11 +8267,7 @@ where
             } else {
                 finalize_code_graph_deletion(state, &repo_uids)
             };
-            let search_mutation = indexed_search_mutation(
-                search_rows_before,
-                &state.store,
-                IndexedSearchMutationScope::GraphOnly,
-            );
+            let search_mutation = indexed_search_mutation(search_rows_before, &state.store);
             if search_mutation != IndexedSearchMutation::Unchanged {
                 append_search_reconciliation(
                     &mut failures,
@@ -8415,11 +8371,7 @@ fn run_remove_vault_with_projection(
     if !confirmed_noop {
         failures = finalize_node_graph_deletion(state, "remove_vault");
         reconcile_deleted_extension_uids(state, &[vault_uid.to_string()], &mut failures);
-        let search_mutation = indexed_search_mutation(
-            search_rows_before,
-            &state.store,
-            IndexedSearchMutationScope::GraphOnly,
-        );
+        let search_mutation = indexed_search_mutation(search_rows_before, &state.store);
         if search_mutation != IndexedSearchMutation::Unchanged {
             append_search_reconciliation(
                 &mut failures,
@@ -10511,7 +10463,6 @@ impl NestWeaverDaemon for DaemonService {
                 return;
             }
 
-            let indexed_before = indexed_search_rows_before(&state);
             let mut search_admission = match establish_search_reconciliation_debt(
                 &state,
                 "refresh_vault_since",
@@ -10548,11 +10499,7 @@ impl NestWeaverDaemon for DaemonService {
             );
             match refreshed {
                 Ok(result) => {
-                    let mutation = indexed_search_mutation(
-                        indexed_before,
-                        &state.store,
-                        IndexedSearchMutationScope::MayIncludeVaultFiles,
-                    );
+                    let mutation = IndexedSearchMutation::Unknown;
                     if let Err(error) = finish_search_reconciliation(
                         &state,
                         mutation,
@@ -26961,7 +26908,6 @@ repos = ["alpha"]
                 "deterministic preflight projection failure"
             ))),
             &store,
-            IndexedSearchMutationScope::GraphOnly,
         );
 
         assert_eq!(comparison, IndexedSearchMutation::Unknown);
@@ -26982,28 +26928,13 @@ repos = ["alpha"]
     }
 
     #[test]
-    fn equal_search_projections_are_proven_only_for_graph_only_mutations() {
+    fn equal_graph_only_search_projections_are_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let store = GraphStore::open_or_create(&dir.path().join("test.lbug")).unwrap();
         let before = indexed_search_rows(&store).unwrap();
-
         assert_eq!(
-            indexed_search_mutation(
-                Some(Ok(before.clone())),
-                &store,
-                IndexedSearchMutationScope::GraphOnly,
-            ),
+            indexed_search_mutation(Some(Ok(before)), &store),
             IndexedSearchMutation::Unchanged,
-            "equal graph projections prove a graph-only cleanup did not change Tantivy rows"
-        );
-        assert_eq!(
-            indexed_search_mutation(
-                Some(Ok(before)),
-                &store,
-                IndexedSearchMutationScope::MayIncludeVaultFiles,
-            ),
-            IndexedSearchMutation::Unknown,
-            "vault files may already differ from Tantivy even when graph projections are equal"
         );
     }
 
