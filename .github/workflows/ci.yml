@@ -20,6 +20,10 @@ on:
   # enforced approval rule. Dispatch additionally requires repository write access.
   workflow_dispatch:
     inputs:
+      macos_vault_policy:
+        description: Run the isolated macOS launchd and MCP vault policy witness
+        type: boolean
+        default: false
       macos_witness_probe:
         description: Probe the hosted macOS witness runner and GUI domain
         type: boolean
@@ -83,6 +87,34 @@ jobs:
         with:
           name: macos-witness-probe-${{ github.sha }}
           path: ${{ runner.temp }}/witness/probe/
+          if-no-files-found: warn
+
+  macos-vault-policy:
+    name: macOS launchd and MCP vault policy witness
+    needs: metal-smoke
+    if: github.event_name == 'workflow_dispatch' && inputs.macos_vault_policy
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-witness-binary-${{ github.sha }}
+          path: witness-bin
+      - name: Exercise launchd and MCP policy reconciliation
+        run: |
+          chmod u+x witness-bin/nestweaver
+          codesign --verify witness-bin/nestweaver
+          python3 scripts/macos-witness/vault-policy.py "$PWD/witness-bin/nestweaver"
+      - name: Preserve witness evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-vault-policy-${{ github.sha }}
+          path: ${{ runner.temp }}/witness/vault-policy/
           if-no-files-found: warn
 
   backlog-performance:
@@ -312,6 +344,13 @@ jobs:
           cp target/release/nestweaver staged/standard/nestweaver
           codesign --force --sign - staged/standard/nestweaver
           chmod a-w staged/standard/nestweaver
+      - name: Share the exact standard binary with the hosted macOS witness
+        if: github.event_name == 'workflow_dispatch' && inputs.macos_vault_policy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-witness-binary-${{ github.sha }}
+          path: staged/standard/nestweaver
+          if-no-files-found: error
       - name: Standard Metal artifact daemon acceptance
         run: |
           unset NESTWEAVER_NO_DAEMON NESTWEAVER_ALLOW_NO_DAEMON
