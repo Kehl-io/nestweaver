@@ -45,12 +45,17 @@ def pid(label):
     m = re.search(r'\bpid = (\d+)', p.stdout)
     return int(m.group(1)) if p.returncode == 0 and m else None
 
-def call(name, args):
+def call(name, args, deadline=None):
+    timeout = 30
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise RuntimeError('phase deadline expired')
     frames = [
       {'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'nw1028','version':'1'}}},
       {'jsonrpc':'2.0','method':'notifications/initialized'},
       {'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':name,'arguments':args}}]
-    p = subprocess.run([str(binpath),'mcp','--db',str(db),'--config',str(config)], input=''.join(json.dumps(x)+'\n' for x in frames), capture_output=True, text=True, timeout=30)
+    p = subprocess.run([str(binpath),'mcp','--db',str(db),'--config',str(config)], input=''.join(json.dumps(x)+'\n' for x in frames), capture_output=True, text=True, timeout=timeout)
     record(tool=name, arguments=args, code=p.returncode, stdout=p.stdout, stderr=p.stderr)
     if p.returncode: raise RuntimeError('MCP exited nonzero')
     reply = next(json.loads(line) for line in p.stdout.splitlines() if json.loads(line).get('id') == 2)
@@ -58,18 +63,16 @@ def call(name, args):
     if 'error' in reply or result.get('isError'): raise RuntimeError(json.dumps(reply))
     return result.get('structuredContent', {})
 
-def sample():
-    return call('brain_context', {'seeds':['Keep000']})
-
 def poll(phase, expected, daemon_pid, watcher_pid, keep_uid=None, drop_uid=None):
     deadline = time.monotonic()+120
     while time.monotonic() < deadline:
+        sampled_at = time.monotonic()
         try:
-            context = sample()
-            status = call('brain_status', {})
-            search = call('brain_search', {'query':'Drop000', 'no_cache':True})
-            regex = call('regex_search', {'pattern':'dropmarkerxyz', 'no_cache':True})
-            backlinks = call('backlinks', {'uid': keep_uid, 'limit':1000}) if keep_uid else None
+            context = call('brain_context', {'seeds':['Keep000']}, deadline)
+            status = call('brain_status', {}, deadline)
+            search = call('brain_search', {'query':'Drop000', 'no_cache':True}, deadline)
+            regex = call('regex_search', {'pattern':'dropmarkerxyz', 'no_cache':True}, deadline)
+            backlinks = call('backlinks', {'uid': keep_uid, 'limit':1000}, deadline) if keep_uid else None
             count = status.get('notes')
             current = status.get('index_compatibility',{}).get('vault_refresh_required') == []
             search_rows = search.get('results')
@@ -82,9 +85,9 @@ def poll(phase, expected, daemon_pid, watcher_pid, keep_uid=None, drop_uid=None)
                 assert pid(daemon_label) == daemon_pid and pid(watch_label) == watcher_pid
                 record(phase=phase, converged=True, count=count, context=context)
                 return
-        except (RuntimeError, StopIteration, ValueError) as e:
+        except (RuntimeError, StopIteration, ValueError, subprocess.TimeoutExpired) as e:
             record(phase=phase, sample_error=str(e))
-        time.sleep(5)
+        time.sleep(max(0, min(sampled_at + 5, deadline) - time.monotonic()))
     raise RuntimeError(phase + ' did not converge within 120 seconds')
 
 try:

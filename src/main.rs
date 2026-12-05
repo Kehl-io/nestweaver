@@ -1039,7 +1039,6 @@ fn drop_engine_retry_advice(message: &str) -> String {
         message
             .split_once(name)?
             .1
-            .trim_start()
             .split_whitespace()
             .next()?
             .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '-')
@@ -1313,7 +1312,7 @@ mod query_database_diagnostic_tests {
                 tonic::Status::internal(
                     "database at /server/private/frozen.lbug: the frozen WAL of an earlier checkpoint is still pending",
                 ),
-                "committed write with a deferred checkpoint",
+                "pending frozen WAL",
             ),
             (
                 tonic::Status::internal(
@@ -3785,24 +3784,21 @@ impl ResolverStaleness {
     /// older than `attach_ranking_staleness` — an under-approximation, but
     /// never a false alarm, and strictly better than claiming nothing.
     fn from_daemon_response(value: &serde_json::Value, db_path: &std::path::Path) -> Self {
-        match (
+        if let (Some(rankings_stale), Some(repos)) = (
             value.get("rankings_stale").and_then(|v| v.as_bool()),
             value.get("stale_repos").and_then(|v| v.as_array()),
         ) {
-            (Some(rankings_stale), Some(repos)) => {
-                return Self {
-                    rankings_stale,
-                    stale_repos: repos
-                        .iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect(),
-                    verification_error: value
-                        .get("resolver_generation_error")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
-                };
-            }
-            _ => {}
+            return Self {
+                rankings_stale,
+                stale_repos: repos
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect(),
+                verification_error: value
+                    .get("resolver_generation_error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            };
         }
         if let Some(compatibility) = value.pointer("/_meta/index_compatibility")
             && let Some(repos) = compatibility
@@ -6902,17 +6898,20 @@ fn format_brain_status_warnings(warnings: &[serde_json::Value]) -> String {
 
 /// The one-line index-publication state for the `brain status` text body.
 ///
-/// The "(see warning)" pointer is printed ONLY when a warning actually
-/// follows: `brain_status_warnings` pushes the `index_publication_wedged`
-/// entry only for a wedged publication, so a dirty-but-not-wedged state —
-/// routine during active indexing, when the writer is still alive — gets an
-/// informational line with no pointer and no overstatement.
-fn format_index_publication_line(dirty: bool, wedged: bool) -> Option<&'static str> {
+/// An inactive owner is reported only when the writer process confirmed that
+/// its own publication lease was available when it observed the dirty marker.
+fn format_index_publication_line(
+    dirty: bool,
+    wedged: bool,
+    owner_inactive: bool,
+) -> Option<&'static str> {
     if !dirty {
         return None;
     }
     if wedged {
         Some("  Index publication: wedged — ranked queries fail closed (see warning)")
+    } else if owner_inactive {
+        Some("  Index publication: awaiting recovery — ranked queries fail closed (see warning)")
     } else {
         Some("  Index publication: in flight — ranked queries fail closed until the writer commits")
     }
@@ -6989,7 +6988,14 @@ mod brain_status_warning_tests {
 
     #[test]
     fn clean_publication_prints_no_status_line() {
-        assert_eq!(format_index_publication_line(false, false), None);
+        assert_eq!(format_index_publication_line(false, false, false), None);
+    }
+
+    #[test]
+    fn inactive_publication_line_says_awaiting_recovery() {
+        let line = format_index_publication_line(true, false, true).unwrap();
+        assert!(line.contains("awaiting recovery"), "{line}");
+        assert!(!line.contains("in flight"), "{line}");
     }
 
     #[test]
@@ -6997,7 +7003,7 @@ mod brain_status_warning_tests {
         // Dirty-but-not-wedged is the ROUTINE state during active indexing
         // (live writer). The warnings builder pushes nothing for it, so the
         // line must not promise a "(see warning)" that never follows.
-        let line = format_index_publication_line(true, false)
+        let line = format_index_publication_line(true, false, false)
             .expect("a dirty publication gets a status line");
         assert!(
             !line.contains("(see warning)"),
@@ -7014,7 +7020,7 @@ mod brain_status_warning_tests {
         // The wedged one-liner promises a warning — pin that the warning
         // renderer really does emit the matching entry with its repair
         // command, so the pointer can never dangle.
-        let line = format_index_publication_line(true, true)
+        let line = format_index_publication_line(true, true, false)
             .expect("a wedged publication gets a status line");
         assert!(line.contains("wedged"), "{line:?}");
         assert!(line.contains("(see warning)"), "{line:?}");
@@ -23642,13 +23648,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 if let Some(value) = collect_cluster_tool_pages(
                     args,
                     |args| {
-                        Ok(try_hybrid_json_rpc_checked(
+                        try_hybrid_json_rpc_checked(
                             true,
                             &db_path,
                             config_opt.as_deref(),
                             "clusters",
                             args,
-                        )?)
+                        )
                     },
                     false,
                 )? {
@@ -34611,17 +34617,17 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
     /// before failing — the exact cost nw-309 was written to eliminate — and
     /// registered a launchd instance directory for `/dev/null` on the way.
     ///
-    /// It is refused by shape now, before any dial. `/dev/null` is not a
-    /// regular file, so it earns the "point --db somewhere else" sentence
-    /// rather than an `index` invocation that could never help it.
+    /// The database selector refuses the device before any header read or
+    /// daemon dial, with the typed error used by the JSON database envelope.
     #[cfg(unix)]
     #[test]
     fn a_character_device_db_is_refused_by_shape_rather_than_by_daemon_timeout() {
-        let error = require_openable_db(std::path::Path::new("/dev/null"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("not a NestWeaver database"), "{error}");
-        assert!(error.contains("not a regular file"), "{error}");
+        let error = require_openable_db(std::path::Path::new("/dev/null")).unwrap_err();
+        assert!(
+            error.is::<nestweaver_engine::publication::SpecialDatabaseAnchor>(),
+            "{error:#}"
+        );
+        assert!(error.to_string().contains("not a regular file"), "{error}");
     }
 
     /// nw-980: the character-device refusal is the typed admission refusal, so

@@ -10895,8 +10895,7 @@ mod wal_recovery_arm_tests {
         assert!(frozen.exists());
         let error = conn
             .query("CHECKPOINT")
-            .err()
-            .expect("explicit checkpoint must fail");
+            .expect_err("explicit checkpoint must fail");
         assert_eq!(
             classify_checkpoint_failure(&error.to_string()),
             Some(CheckpointFailure::FrozenWalPending),

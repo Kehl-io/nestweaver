@@ -11235,6 +11235,13 @@ fn append_note_fixed_window(
     *offset = 0;
 }
 
+struct NoteBodyWindow {
+    text: String,
+    has_more: bool,
+    version: String,
+    lossy: Option<bool>,
+}
+
 fn note_body_window(
     store: &GraphStore,
     note: &nestweaver_schema::Note,
@@ -11242,7 +11249,7 @@ fn note_body_window(
     include_body: bool,
     offset: u64,
     expected: Option<&str>,
-) -> Result<Option<(String, bool, String, Option<bool>)>, anyhow::Error> {
+) -> Result<Option<NoteBodyWindow>, anyhow::Error> {
     const WINDOW: usize = 12_001;
     if offset > 0 && expected.is_none() {
         return Err(anyhow!(
@@ -11394,12 +11401,17 @@ fn note_body_window(
         version_data.hash(&mut stamp);
         let version = format!("sections-v1:{:016x}", stamp.finish());
         check_version(&version)?;
-        return Ok(Some((text, offset + (chars as u64) < total, version, None)));
+        return Ok(Some(NoteBodyWindow {
+            text,
+            has_more: offset + (chars as u64) < total,
+            version,
+            lossy: None,
+        }));
     }
     if !include_body {
         return Ok(None);
     }
-    let unavailable = || -> Result<Option<(String, bool, String, Option<bool>)>, anyhow::Error> {
+    let unavailable = || -> Result<Option<NoteBodyWindow>, anyhow::Error> {
         if offset > 0 || expected.is_some() {
             Err(anyhow!(
                 "note body changed or became unavailable; restart pagination"
@@ -11501,7 +11513,12 @@ fn note_body_window(
                         "note body changed while reading; restart pagination"
                     ));
                 }
-                return Ok(Some((text, true, version, Some(lossy))));
+                return Ok(Some(NoteBodyWindow {
+                    text,
+                    has_more: true,
+                    version,
+                    lossy: Some(lossy),
+                }));
             }
             text.push(character);
             chars += 1;
@@ -11518,7 +11535,12 @@ fn note_body_window(
             "note body changed while reading; restart pagination"
         ));
     }
-    Ok(Some((text, false, version, Some(lossy))))
+    Ok(Some(NoteBodyWindow {
+        text,
+        has_more: false,
+        version,
+        lossy: Some(lossy),
+    }))
 }
 
 fn tool_note_get(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error> {
@@ -11672,16 +11694,16 @@ fn tool_note_get(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
             body_offset,
             args.get("body_version").and_then(Value::as_str),
         )?;
-        body_truncated = window.as_ref().is_some_and(|(_, more, _, _)| *more);
-        window.map(|(text, _, version, observed_lossy)| {
-            body_version = Some(version);
-            body_lossy = match observed_lossy {
+        body_truncated = window.as_ref().is_some_and(|window| window.has_more);
+        window.map(|window| {
+            body_version = Some(window.version);
+            body_lossy = match window.lossy {
                 Some(true) => Some(true),
                 Some(false) if !body_truncated => Some(false),
                 Some(false) => None,
                 None => body_lossy,
             };
-            text
+            window.text
         })
     } else {
         // Resolve body: either filtered sections or full file contents.

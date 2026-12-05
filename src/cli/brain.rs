@@ -818,14 +818,17 @@ pub(crate) fn run_brain(
                             names.join(", ")
                         );
                     }
-                    // One-line publication state when dirty — the "(see
-                    // warning)" pointer is only printed when a warning
-                    // actually follows (wedged), not for a routine in-flight
-                    // publication.
                     if let Some(publication) = value.get("index_publication") {
                         let dirty = publication["dirty"].as_bool().unwrap_or(false);
                         let wedged = publication["wedged"].as_bool().unwrap_or(false);
-                        if let Some(line) = format_index_publication_line(dirty, wedged) {
+                        let owner_inactive = value["warnings"].as_array().is_some_and(|warnings| {
+                            warnings.iter().any(|warning| {
+                                warning["kind"].as_str() == Some("index_publication_owner_inactive")
+                            })
+                        });
+                        if let Some(line) =
+                            format_index_publication_line(dirty, wedged, owner_inactive)
+                        {
                             println!("{line}");
                         }
                     }
@@ -1010,7 +1013,7 @@ pub(crate) fn run_brain(
                 // a warning actually follows (wedged).
                 let publication = nestweaver_engine::index_publication::status(db_path);
                 if let Some(line) =
-                    format_index_publication_line(publication.dirty, publication.is_wedged())
+                    format_index_publication_line(publication.dirty, publication.is_wedged(), false)
                 {
                     println!("{line}");
                 }

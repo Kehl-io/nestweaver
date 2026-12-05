@@ -20,12 +20,15 @@ publication slot holds the graph. NestWeaver retains it until you remove it.
 Set `NESTWEAVER_UPGRADE_SNAPSHOT=0` to skip the copy. The upgrade also
 continues when copying fails, with the reason recorded in the daemon log.
 
-To downgrade, stop the daemon and restore your pre-upgrade backup with
-the previous NestWeaver release. Keep the upgraded database and all of its
-sidecars together until the restored database has been verified. Copying a
-rollback file can change the inode that its engine-format marker identifies,
-so restore the preserved graph and its matching log as a set. The rollback
-procedure must rebind the marker if copying changed the graph inode.
+To downgrade, stop the daemon and restore the archive made before the
+upgrade using the previous NestWeaver release. Restore to a fresh database
+path and verify it before changing your clients' database path. Keep the
+upgraded database and its sidecars together until verification is complete.
+
+The automatic directory is an engine recovery copy. Keep its graph, WAL and
+marker together for manual recovery. Copying the graph changes its inode,
+and NestWeaver checks that the engine-format marker binds to the graph's
+identity. Use an archive made by the prior release for `backup restore`.
 
 ## LadybugDB 0.22: storage format and rollback
 

@@ -861,6 +861,18 @@ fn resolve_single_reference(
         return Some(unresolved_edge(source_uid, &reference.name, edge_type));
     }
 
+    let file_env = type_envs.and_then(|envs| envs.get(file_path));
+    let receiver_inference = ReceiverInference {
+        file_path,
+        reference,
+        scope_index,
+        symbol_map,
+        extends_map,
+        graph,
+        language,
+        env: file_env,
+    };
+
     // A declared class field with an unknown value cannot borrow a type from
     // an imported file sharing its spelling (`this.store` vs `store.ts`).
     if edge_type == EdgeType::Calls
@@ -870,17 +882,7 @@ fn resolve_single_reference(
             .as_deref()
             .and_then(|receiver| receiver.strip_prefix("this."))
         && let Some(owner) = source_sym.parent_name.as_deref()
-        && js_field_properties(
-            file_path,
-            owner,
-            field,
-            reference,
-            symbol_map,
-            extends_map,
-            graph,
-            language,
-        )
-        .is_some_and(|properties| {
+        && js_field_properties(&receiver_inference, owner, field).is_some_and(|properties| {
             !properties.is_empty()
                 && properties
                     .iter()
@@ -899,17 +901,6 @@ fn resolve_single_reference(
     }
 
     // ── Type-aware resolution for member calls with known receiver type ──
-    let file_env = type_envs.and_then(|envs| envs.get(file_path));
-    let receiver_inference = ReceiverInference {
-        file_path,
-        reference,
-        scope_index,
-        symbol_map,
-        extends_map,
-        graph,
-        language,
-        env: file_env,
-    };
     // A receiver that is itself a call or `new` expression (`new K().m2()`,
     // `K.make().m2()`, `k.m1().m2()`, `New(1).Add()`) has no binding of its
     // own. Its type comes from the constructed type or the callee's declared
@@ -946,16 +937,7 @@ fn resolve_single_reference(
                 })
                 .and_then(|field| {
                     let owner = source_sym.parent_name.as_deref()?;
-                    let properties = js_field_properties(
-                        file_path,
-                        owner,
-                        field,
-                        reference,
-                        symbol_map,
-                        extends_map,
-                        graph,
-                        language,
-                    )?;
+                    let properties = js_field_properties(&receiver_inference, owner, field)?;
                     let typed: Vec<_> = properties
                         .iter()
                         .filter(|(_, symbol)| {
@@ -2581,16 +2563,11 @@ fn typed_receiver_origin(
 /// inheritance chain. A declaration stops lookup even when it has no usable
 /// type annotation, so the file-stem fallback cannot borrow a decoy field.
 fn js_field_properties<'a>(
-    source_file: &str,
+    receiver: &ReceiverInference<'_, 'a, '_>,
     owner: &str,
     field: &str,
-    reference: &RawReference,
-    symbol_map: &std::collections::HashMap<String, Vec<(&'a str, &'a RawSymbol)>>,
-    extends_map: &std::collections::HashMap<String, Vec<String>>,
-    graph: &ImportGraph,
-    language: Language,
 ) -> Option<Vec<(&'a str, &'a RawSymbol)>> {
-    let mut level = vec![(source_file.to_string(), owner.to_string())];
+    let mut level = vec![(receiver.file_path.to_string(), owner.to_string())];
     let mut seen = std::collections::HashSet::new();
     for depth in 0..=5 {
         let mut declared = Vec::new();
@@ -2599,7 +2576,8 @@ fn js_field_properties<'a>(
                 continue;
             }
             declared.extend(
-                symbol_map
+                receiver
+                    .symbol_map
                     .get(field)
                     .into_iter()
                     .flatten()
@@ -2619,10 +2597,11 @@ fn js_field_properties<'a>(
         }
         let mut next = Vec::new();
         for (class_file, class_name) in &level {
-            for parent_name in extends_map.get(class_name).into_iter().flatten() {
-                let mut declaration_reference = reference.clone();
+            for parent_name in receiver.extends_map.get(class_name).into_iter().flatten() {
+                let mut declaration_reference = receiver.reference.clone();
                 if let Some(scope) = declaration_reference.scope.as_mut()
-                    && let Some(position) = symbol_map
+                    && let Some(position) = receiver
+                        .symbol_map
                         .get(class_name)
                         .into_iter()
                         .flatten()
@@ -2637,9 +2616,9 @@ fn js_field_properties<'a>(
                     class_file,
                     parent_name,
                     &declaration_reference,
-                    symbol_map,
-                    graph,
-                    language,
+                    receiver.symbol_map,
+                    receiver.graph,
+                    receiver.language,
                     None,
                     true,
                 ) {

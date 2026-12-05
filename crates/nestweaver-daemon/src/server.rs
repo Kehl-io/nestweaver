@@ -3529,6 +3529,82 @@ impl DaemonState {
     }
 }
 
+/// Reconcile one declared repository against its durable index policy at boot.
+fn enqueue_startup_repo(
+    store: &GraphStore,
+    data_instance_id: &str,
+    cfg: &nestweaver_engine::InstanceConfig,
+    repo_cfg: &nestweaver_engine::config::RepoConfig,
+    queue: &nestweaver_engine::jobs::JobQueue,
+) {
+    // nw-019: look up under the same logical instance the worker
+    // stamps on the repo, or the "already indexed?" check never
+    // matches and we re-enqueue on every boot.
+    // The caller passes the effective data instance rather than a frozen field.
+    let repo_uid = nestweaver_schema::repo_uid(data_instance_id, &repo_cfg.url);
+    let needs_initial_index = store
+        .lookup_repo(&repo_uid)
+        .ok()
+        .flatten()
+        .map(|repo| repo.indexed_sha.is_empty())
+        .unwrap_or(true);
+    let policy_mismatch = if needs_initial_index {
+        false
+    } else {
+        match store.get_repo_index_policy(&repo_uid).and_then(|recorded| {
+            startup_repo_policy_needs_index(cfg, &repo_cfg.url, recorded.as_deref())
+                .map_err(|e| nestweaver_store::StoreError::Query(e.to_string()))
+        }) {
+            Ok(mismatch) => mismatch,
+            Err(error) => {
+                tracing::warn!(repo = %repo_cfg.url, %error,
+                    "startup: could not verify index policy; queuing a repair");
+                true
+            }
+        }
+    };
+    if needs_initial_index || policy_mismatch {
+        if policy_mismatch {
+            tracing::info!(repo = %repo_cfg.url, "startup: index policy changed; queuing a repair");
+        }
+        // SSRF guard: repos declared in instance.toml bypass the
+        // add_repo API and its validation, so a hostile config could
+        // otherwise smuggle an internal/private target that gets
+        // cloned at startup (the clone/worker path has no SSRF guard
+        // of its own). Run the same synchronous checks add_repo and
+        // reload_config use and refuse to enqueue rejected URLs.
+        // DNS resolution is intentionally skipped here (matching
+        // reload_config) to keep startup non-blocking; only
+        // scheme/literal-IP/localhost checks apply at this stage.
+        if !nestweaver_web::routes::admin::config_repo_url_allowed(&repo_cfg.url) {
+            tracing::warn!(
+                repo = %repo_cfg.url,
+                "startup: skipping config repo — URL rejected by SSRF guard"
+            );
+            return;
+        }
+        let canonical_id = nestweaver_engine::jobs::canonical_repo_id(&repo_cfg.url);
+        // nw-913: the same declared-repo enqueue config reload uses —
+        // a dead-lettered repo stays quarantined across a restart.
+        if let Err(e) = queue.enqueue_declared_repo(
+            &canonical_id,
+            &repo_cfg.url,
+            if needs_initial_index {
+                nestweaver_engine::jobs::JobTrigger::Unindexed
+            } else {
+                nestweaver_engine::jobs::JobTrigger::Webhook
+            },
+            repo_cfg.branch.as_deref(),
+        ) {
+            tracing::warn!(
+                repo = %repo_cfg.url,
+                error = %e,
+                "failed to enqueue config repo for initial indexing"
+            );
+        }
+    }
+}
+
 /// Build the daemon's permission source once at startup (mirrors the MCP-HTTP
 /// boundary). No `[authz]` config ⇒ an empty, disabled source ⇒ every identity
 /// resolves to [`nestweaver_engine::authz::VisibleRepos::All`] (zero behavior
@@ -17913,80 +17989,13 @@ pub async fn run_server(
             && let Ok(queue) = shared_job_queue.lock()
         {
             for repo_cfg in &cfg.repos {
-                // nw-019: look up under the same logical instance the worker
-                // stamps on the repo, or the "already indexed?" check never
-                // matches and we re-enqueue on every boot.
-                // nw-286: through the one accessor. This branch only runs
-                // under `state.instance_cfg`, so the accessor returns the
-                // stated instance and costs nothing — but it must not be the
-                // one site that still reads the frozen field.
-                let repo_uid =
-                    nestweaver_schema::repo_uid(&state.effective_data_instance_id(), &repo_cfg.url);
-                let needs_initial_index = state
-                    .store
-                    .lookup_repo(&repo_uid)
-                    .ok()
-                    .flatten()
-                    .map(|repo| repo.indexed_sha.is_empty())
-                    .unwrap_or(true);
-                let policy_mismatch = if needs_initial_index {
-                    false
-                } else {
-                    match state
-                        .store
-                        .get_repo_index_policy(&repo_uid)
-                        .and_then(|recorded| {
-                            startup_repo_policy_needs_index(cfg, &repo_cfg.url, recorded.as_deref())
-                                .map_err(|e| nestweaver_store::StoreError::Query(e.to_string()))
-                        }) {
-                        Ok(mismatch) => mismatch,
-                        Err(error) => {
-                            tracing::warn!(repo = %repo_cfg.url, %error,
-                                "startup: could not verify index policy; queuing a repair");
-                            true
-                        }
-                    }
-                };
-                if needs_initial_index || policy_mismatch {
-                    if policy_mismatch {
-                        tracing::info!(repo = %repo_cfg.url, "startup: index policy changed; queuing a repair");
-                    }
-                    // SSRF guard: repos declared in instance.toml bypass the
-                    // add_repo API and its validation, so a hostile config could
-                    // otherwise smuggle an internal/private target that gets
-                    // cloned at startup (the clone/worker path has no SSRF guard
-                    // of its own). Run the same synchronous checks add_repo and
-                    // reload_config use and refuse to enqueue rejected URLs.
-                    // DNS resolution is intentionally skipped here (matching
-                    // reload_config) to keep startup non-blocking; only
-                    // scheme/literal-IP/localhost checks apply at this stage.
-                    if !nestweaver_web::routes::admin::config_repo_url_allowed(&repo_cfg.url) {
-                        tracing::warn!(
-                            repo = %repo_cfg.url,
-                            "startup: skipping config repo — URL rejected by SSRF guard"
-                        );
-                        continue;
-                    }
-                    let canonical_id = nestweaver_engine::jobs::canonical_repo_id(&repo_cfg.url);
-                    // nw-913: the same declared-repo enqueue config reload uses —
-                    // a dead-lettered repo stays quarantined across a restart.
-                    if let Err(e) = queue.enqueue_declared_repo(
-                        &canonical_id,
-                        &repo_cfg.url,
-                        if needs_initial_index {
-                            nestweaver_engine::jobs::JobTrigger::Unindexed
-                        } else {
-                            nestweaver_engine::jobs::JobTrigger::Webhook
-                        },
-                        repo_cfg.branch.as_deref(),
-                    ) {
-                        tracing::warn!(
-                            repo = %repo_cfg.url,
-                            error = %e,
-                            "failed to enqueue config repo for initial indexing"
-                        );
-                    }
-                }
+                enqueue_startup_repo(
+                    &state.store,
+                    &state.effective_data_instance_id(),
+                    cfg,
+                    repo_cfg,
+                    &queue,
+                );
             }
             // nw-912: jobs (including dead letters) for repos that are no
             // longer declared must not survive a restart either.
@@ -31729,6 +31738,153 @@ url = "https://example.com/repo"
         assert!(startup_repo_policy_needs_index(&config, url, None).unwrap());
     }
 
+    #[tokio::test]
+    async fn symbol_lookup_rpc_includes_visible_resolver_compatibility() {
+        let state = test_state_with_writer();
+        let repo_uid = "repo:symbol-lookup-stale";
+        state
+            .store
+            .insert_repo(&test_repo(
+                repo_uid,
+                "https://example.test/symbol-lookup-stale",
+                None,
+            ))
+            .unwrap();
+        state
+            .store
+            .insert_symbol(&nestweaver_schema::Symbol {
+                uid: "sym:symbol-lookup-stale:alpha".to_string(),
+                name: "alpha".to_string(),
+                kind: nestweaver_schema::SymbolKind::Function,
+                repo_uid: repo_uid.to_string(),
+                file_path: "src/lib.rs".to_string(),
+                start_line: 1,
+                end_line: 1,
+                signature: "fn alpha()".to_string(),
+                summary: None,
+                content_hash: "alpha-hash".to_string(),
+                embedding: None,
+                pagerank_score: None,
+                is_entry_point: false,
+                entry_point_kind: None,
+                visibility: nestweaver_schema::Visibility::Public,
+                type_info: None,
+                framework_hint: None,
+                canonical_id: None,
+            })
+            .unwrap();
+        assert!(
+            !nestweaver_engine::sidecar_path(
+                &state.db_path,
+                nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+            )
+            .exists(),
+            "the fixture exercises an old graph with no resolver sidecar"
+        );
+
+        let service = DaemonService::new(state);
+        let response = service
+            .symbol_lookup(Request::new(JsonRequest {
+                args_json: r#"{"name_or_uid":"alpha"}"#.to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let value: serde_json::Value = serde_json::from_str(&response.result_json).unwrap();
+
+        assert_eq!(value["status"], "found");
+        assert_eq!(value["detail"]["symbol"]["name"], "alpha");
+        assert_eq!(
+            value["_meta"]["index_compatibility"]["resolver_incompatible_repos"],
+            serde_json::json!([repo_uid])
+        );
+    }
+
+    #[test]
+    fn startup_reconciles_persisted_repo_policy_and_preserves_dead_letters() {
+        use nestweaver_engine::content_reader::{ContentReader, GitBareReader};
+        use nestweaver_engine::jobs::{JobQueue, JobStatus, JobTrigger, canonical_repo_id};
+
+        let base = r#"instance_id = "test"
+[snapshot_storage]
+backend = "local"
+path = "/tmp/snapshots"
+[workspace]
+backend = "local"
+path = "/tmp/workspace"
+[inference]
+endpoint = "http://localhost:8080"
+embedding_model = "embed"
+summary_model = "summary"
+[git]
+credential_method = "ssh"
+[[repos]]
+url = "https://example.com/repo"
+"#;
+        let original = nestweaver_engine::InstanceConfig::from_toml_str(base).unwrap();
+        let changed = nestweaver_engine::InstanceConfig::from_toml_str(&format!(
+            "{base}exclude = [\"private/**\"]\n"
+        ))
+        .unwrap();
+        let url = &original.repos[0].url;
+        let uid = nestweaver_schema::repo_uid("test", url);
+        let reader = GitBareReader::with_limits(Path::new("."), "", original.indexing.limits());
+        let current = reader.eligibility_fingerprint();
+        let superseded = reader.superseded_eligibility_fingerprints().remove(0);
+        for (name, recorded, config, dead_letter, expected) in [
+            ("current", &current, &original, false, None),
+            (
+                "changed",
+                &current,
+                &changed,
+                false,
+                Some(JobStatus::Pending),
+            ),
+            ("superseded", &superseded, &original, false, None),
+            (
+                "superseded_with_policy",
+                &superseded,
+                &changed,
+                false,
+                Some(JobStatus::Pending),
+            ),
+            (
+                "quarantined",
+                &current,
+                &changed,
+                true,
+                Some(JobStatus::DeadLetter),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let graph = dir.path().join("graph.lbug");
+            let jobs = dir.path().join("jobs.sqlite");
+            let repo_id = canonical_repo_id(url);
+            {
+                let store = GraphStore::open_or_create(&graph).unwrap();
+                store.insert_repo(&test_repo(&uid, url, None)).unwrap();
+                store.set_repo_index_policy(&uid, recorded).unwrap();
+                let queue = JobQueue::open(&jobs).unwrap();
+                if dead_letter {
+                    queue.upsert(&repo_id, url, JobTrigger::Poll, None).unwrap();
+                    let job = queue.claim_next(0).unwrap().unwrap();
+                    queue
+                        .fail(job.id, job.claimed_by.as_deref(), "fixture", true)
+                        .unwrap();
+                }
+            }
+            // New store and queue handles model restart, using only local fixtures.
+            let store = GraphStore::open(&graph).unwrap();
+            let queue = JobQueue::open(&jobs).unwrap();
+            enqueue_startup_repo(&store, "test", config, &config.repos[0], &queue);
+            assert_eq!(
+                queue.job_for_repo(&repo_id).unwrap().map(|job| job.status),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
     /// nw-680: outstanding manifest debt is paid even when a repo's recorded
     /// eligibility is from the SUPERSEDED fingerprint version (a repo indexed
     /// before nw-652's v2 bump and not re-indexed since). Demanding the
@@ -42258,72 +42414,5 @@ mod deferred_checkpoint_reopen_tests {
         assert_eq!(outcome, nestweaver_store::ReopenOutcome::Reopened);
         assert!(!store.reopen_required());
         store.checkpoint().expect("checkpoint after the reopen");
-    }
-}
-
-#[cfg(test)]
-mod symbol_lookup_compatibility_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn symbol_lookup_rpc_includes_visible_resolver_compatibility() {
-        let state = test_state_with_writer();
-        let repo_uid = "repo:symbol-lookup-stale";
-        state
-            .store
-            .insert_repo(&test_repo(
-                repo_uid,
-                "https://example.test/symbol-lookup-stale",
-                None,
-            ))
-            .unwrap();
-        state
-            .store
-            .insert_symbol(&nestweaver_schema::Symbol {
-                uid: "sym:symbol-lookup-stale:alpha".to_string(),
-                name: "alpha".to_string(),
-                kind: nestweaver_schema::SymbolKind::Function,
-                repo_uid: repo_uid.to_string(),
-                file_path: "src/lib.rs".to_string(),
-                start_line: 1,
-                end_line: 1,
-                signature: "fn alpha()".to_string(),
-                summary: None,
-                content_hash: "alpha-hash".to_string(),
-                embedding: None,
-                pagerank_score: None,
-                is_entry_point: false,
-                entry_point_kind: None,
-                visibility: nestweaver_schema::Visibility::Public,
-                type_info: None,
-                framework_hint: None,
-                canonical_id: None,
-            })
-            .unwrap();
-        assert!(
-            !nestweaver_engine::sidecar_path(
-                &state.db_path,
-                nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
-            )
-            .exists(),
-            "the fixture exercises an old graph with no resolver sidecar"
-        );
-
-        let service = DaemonService::new(state);
-        let response = service
-            .symbol_lookup(Request::new(JsonRequest {
-                args_json: r#"{"name_or_uid":"alpha"}"#.to_string(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        let value: serde_json::Value = serde_json::from_str(&response.result_json).unwrap();
-
-        assert_eq!(value["status"], "found");
-        assert_eq!(value["detail"]["symbol"]["name"], "alpha");
-        assert_eq!(
-            value["_meta"]["index_compatibility"]["resolver_incompatible_repos"],
-            serde_json::json!([repo_uid])
-        );
     }
 }

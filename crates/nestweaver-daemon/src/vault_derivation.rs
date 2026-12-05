@@ -1,8 +1,8 @@
 //! Daemon-owned Markdown link derivation records and admission.
 use super::{
     ConnectionGuard, DaemonState, IndexedSearchMutationScope, establish_search_reconciliation_debt,
-    finish_search_reconciliation, finish_search_reconciliation_with_proof, indexed_search_mutation,
-    indexed_search_rows_before, run_full_vault_refresh_with_bridge_debt,
+    finish_search_reconciliation_with_proof, indexed_search_mutation, indexed_search_rows_before,
+    run_full_vault_refresh_with_bridge_debt,
 };
 use nestweaver_engine::index_limits::NoteLimits;
 use nestweaver_engine::index_md::MarkdownRefreshResult;
@@ -666,7 +666,11 @@ fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Resul
             &state.store,
             IndexedSearchMutationScope::MayIncludeVaultFiles,
         );
-        finish_search_reconciliation(state, mutation, "vault_policy", admission)?;
+        anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
+        // This postflight owns the write gate for the complete rebuild. The
+        // proof helper also requires a clean, unchanged graph generation and
+        // a successfully cleared debt before another vault postflight can reuse it.
+        finish_search_reconciliation_with_proof(state, mutation, "vault_policy", admission, true)?;
         stamp_from_refresh(
             state,
             &vault,

@@ -3266,8 +3266,9 @@ mod integration_fix_tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("repo");
         std::fs::create_dir_all(&base).unwrap();
-        // A hand-written AGENTS.md makes Codex refuse AFTER .codex/config.toml.
-        std::fs::write(base.join("AGENTS.md"), "# Hand written\n").unwrap();
+        // A malformed marker pair makes Codex refuse after writing its MCP config.
+        let hand_written = "# Hand written\n<!-- nestweaver:begin -->\n";
+        std::fs::write(base.join("AGENTS.md"), hand_written).unwrap();
         let db = tmp.path().join("t.lbug");
         let ctx = test_ctx(&db, &base);
         let tools = vec![
@@ -3291,7 +3292,7 @@ mod integration_fix_tests {
         );
         assert_eq!(
             std::fs::read_to_string(base.join("AGENTS.md")).unwrap(),
-            "# Hand written\n"
+            hand_written
         );
     }
 
