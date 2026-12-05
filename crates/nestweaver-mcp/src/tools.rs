@@ -30227,8 +30227,9 @@ mod cache_dispatch_tests {
         let (_dir, db_path) = index_on_disk();
         set_current_db_path(db_path.clone());
         let _writer_authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
-        write_marker(&db_path, std::process::id(), None);
         let store = GraphStore::open(&db_path).unwrap();
+        let _publication_lease = store.acquire_index_publication_lease().unwrap();
+        write_marker(&db_path, std::process::id(), None);
 
         let message = format!(
             "{:#}",
@@ -30259,6 +30260,8 @@ mod cache_dispatch_tests {
         let (_dir, db_path) = index_on_disk();
         set_current_db_path(db_path.clone());
         let _writer_authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
+        let store = GraphStore::open(&db_path).unwrap();
+        let _publication_lease = store.acquire_index_publication_lease().unwrap();
         write_marker_aged(
             &db_path,
             std::process::id(),
@@ -30266,8 +30269,6 @@ mod cache_dispatch_tests {
             nestweaver_engine::index_publication::WEDGED_MARKER_AGE
                 + std::time::Duration::from_secs(30),
         );
-        let store = GraphStore::open(&db_path).unwrap();
-
         let message = format!(
             "{:#}",
             classify_index_publication_error(
@@ -30315,6 +30316,8 @@ mod cache_dispatch_tests {
         let (_dir, db_path) = index_on_disk();
         set_current_db_path(db_path.clone());
         let _writer_authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
+        let store = GraphStore::open(&db_path).unwrap();
+        let _publication_lease = store.acquire_index_publication_lease().unwrap();
         write_marker_aged(
             &db_path,
             std::process::id(),
@@ -30322,8 +30325,6 @@ mod cache_dispatch_tests {
             nestweaver_engine::index_publication::WEDGED_MARKER_AGE
                 + std::time::Duration::from_secs(30),
         );
-        let store = GraphStore::open(&db_path).unwrap();
-
         let message = format!(
             "{:#}",
             classify_index_publication_error(
@@ -30407,8 +30408,9 @@ mod cache_dispatch_tests {
         let (_dir, db_path) = index_on_disk();
         set_current_db_path(db_path.clone());
         let _writer_authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
-        write_marker(&db_path, std::process::id(), None);
         let store = GraphStore::open(&db_path).unwrap();
+        let _publication_lease = store.acquire_index_publication_lease().unwrap();
+        write_marker(&db_path, std::process::id(), None);
 
         let started = std::time::Instant::now();
         wait_out_index_publication(&store, None);
@@ -30649,8 +30651,9 @@ mod cache_dispatch_tests {
         set_current_db_path(db_path.clone());
         let marker = nestweaver_engine::sidecar_path(&db_path, ".index-dirty");
         let writer_authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
-        write_marker(&db_path, std::process::id(), None);
         let store = GraphStore::open(&db_path).unwrap();
+        let _publication_lease = store.acquire_index_publication_lease().unwrap();
+        write_marker(&db_path, std::process::id(), None);
 
         // The clearer owns canonical writer authority but never acquires or
         // releases the in-process publication lease, so the condvar is never
