@@ -92,7 +92,11 @@ jobs:
   macos-vault-policy:
     name: macOS launchd and MCP vault policy witness
     needs: metal-smoke
-    if: github.event_name == 'workflow_dispatch' && inputs.macos_vault_policy
+    # The signed artifact is uploaded before the rest of Metal smoke. Check
+    # its own observer even if another test in the producer job fails.
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.macos_vault_policy &&
+      (needs.metal-smoke.result == 'success' || needs.metal-smoke.result == 'failure')
     runs-on: xcode-27
     timeout-minutes: 120
     steps:

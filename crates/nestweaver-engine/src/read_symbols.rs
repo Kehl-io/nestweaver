@@ -1684,7 +1684,7 @@ mod tests {
         fs::write(repo_b.join("main.js"), "function b1() { return 3; }\n").unwrap();
         let (_r, store) =
             index_directory_in_memory(&repo_a, "test", "https://example.com/a", "aaa").unwrap();
-        crate::index::index_with_reader(
+        let indexed_b = crate::index::index_with_reader(
             &FilesystemReader::new(&repo_b),
             &store,
             "test",
@@ -1693,6 +1693,11 @@ mod tests {
             Some("b"),
         )
         .unwrap();
+        // The arbitrary-reader indexing path does not record a local checkout.
+        // Register the fixture's second root so both windows have real bodies.
+        store
+            .update_repo_root_path(&indexed_b.repo_uid, repo_b.to_str().unwrap())
+            .unwrap();
 
         let uid = |name: &str| {
             store
