@@ -1,11 +1,11 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 8871
 expression: "parsed_references(\"simple.py\", &source)"
 ---
 - name: ".utils"
   kind: Import
   start_line: 1
+  start_byte: 0
   context: from .utils import helper
   receiver: ~
 - name: helper
@@ -16,70 +16,84 @@ expression: "parsed_references(\"simple.py\", &source)"
 - name: os
   kind: Import
   start_line: 2
+  start_byte: 26
   context: import os
   receiver: ~
 - name: func
   kind: Call
   start_line: 10
+  start_byte: 220
   context: "prefix + func(*args, **kwargs)"
   receiver: ~
 - name: decorator_factory
   kind: Call
   start_line: 14
+  start_byte: 288
   context: "@decorator_factory(\">>> \")"
   receiver: ~
 - name: name
   kind: ReadAccess
   start_line: 20
+  start_byte: 423
   context: self.name = name
   receiver: self
 - name: name
   kind: ReadAccess
   start_line: 23
+  start_byte: 480
   context: "{self.name}"
   receiver: self
 - name: Animal
   kind: Extends
   start_line: 25
+  start_byte: 508
   context: "class Dog(Animal):"
   receiver: ~
 - name: name
   kind: ReadAccess
   start_line: 27
+  start_byte: 566
   context: "{self.name}"
   receiver: self
 - name: Dog
   kind: Call
   start_line: 30
+  start_byte: 608
   context: "dog = Dog(\"Rex\")"
   receiver: ~
 - name: speak
   kind: Call
   start_line: 31
+  start_byte: 632
   context: result = dog.speak()
   receiver: dog
 - name: speak
   kind: ReadAccess
   start_line: 31
+  start_byte: 632
   context: dog.speak()
   receiver: dog
 - name: standalone_function
   kind: Call
   start_line: 32
+  start_byte: 648
   context: "standalone_function(\"world\")"
   receiver: ~
 - name: getcwd
   kind: Call
   start_line: 33
+  start_byte: 681
   context: os.getcwd()
   receiver: os
 - name: getcwd
   kind: ReadAccess
   start_line: 33
+  start_byte: 681
   context: os.getcwd()
   receiver: os
 - name: main
   kind: Call
   start_line: 37
+  start_byte: 743
   context: main()
   receiver: ~

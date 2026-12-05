@@ -18,6 +18,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Constant
   start_line: 1
   end_line: 1
+  start_byte: 0
+  end_byte: 25
   signature: "const fs = require('fs');"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +32,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Function
   start_line: 5
   end_line: 7
+  start_byte: 67
+  end_byte: 120
   signature: "function greet(name) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -42,6 +46,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Function
   start_line: 9
   end_line: 9
+  start_byte: 122
+  end_byte: 150
   signature: "const add = (a, b) => a + b;"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -54,6 +60,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Class
   start_line: 11
   end_line: 19
+  start_byte: 152
+  end_byte: 291
   signature: "class Animal {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -66,6 +74,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Method
   start_line: 12
   end_line: 14
+  start_byte: 171
+  end_byte: 222
   signature: "constructor(name) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -78,6 +88,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Property
   start_line: 13
   end_line: 13
+  start_byte: 199
+  end_byte: 215
   signature: this.name = name
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -90,6 +102,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Method
   start_line: 16
   end_line: 18
+  start_byte: 228
+  end_byte: 289
   signature: "speak() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -102,6 +116,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Class
   start_line: 21
   end_line: 25
+  start_byte: 293
+  end_byte: 379
   signature: "class Dog extends Animal {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -114,6 +130,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Method
   start_line: 22
   end_line: 24
+  start_byte: 324
+  end_byte: 377
   signature: "speak() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -126,6 +144,8 @@ expression: "parsed_symbols(\"simple.js\", &source)"
   kind: Constant
   start_line: 27
   end_line: 27
+  start_byte: 381
+  end_byte: 408
   signature: "const dog = new Dog('Rex');"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

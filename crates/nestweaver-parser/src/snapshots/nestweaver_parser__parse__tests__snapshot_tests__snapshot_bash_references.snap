@@ -1,45 +1,52 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6479
 expression: "parsed_references(\"simple.sh\", &source)"
 ---
 - name: source
   kind: Call
   start_line: 3
+  start_byte: 13
   context: source ./utils.sh
   receiver: ~
 - name: source
   kind: Import
   start_line: 3
+  start_byte: 20
   context: source ./utils.sh
   receiver: ~
 - name: echo
   kind: Call
   start_line: 8
+  start_byte: 88
   context: "echo \"Hello, ${name}!\""
   receiver: ~
 - name: echo
   kind: Call
   start_line: 13
+  start_byte: 158
   context: "echo \"$1\" | tr '[:lower:]' '[:upper:]'"
   receiver: ~
 - name: tr
   kind: Call
   start_line: 13
+  start_byte: 170
   context: "echo \"$1\" | tr '[:lower:]' '[:upper:]'"
   receiver: ~
 - name: format_name
   kind: Call
   start_line: 19
+  start_byte: 258
   context: "$(format_name \"world\")"
   receiver: ~
 - name: greet
   kind: Call
   start_line: 20
+  start_byte: 283
   context: "greet \"$formatted\""
   receiver: ~
 - name: main
   kind: Call
   start_line: 23
+  start_byte: 305
   context: "main \"$@\""
   receiver: ~

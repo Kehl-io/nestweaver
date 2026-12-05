@@ -1,40 +1,46 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6423
 expression: "parsed_references(\"simple.rb\", &source)"
 ---
 - name: require
   kind: Call
   start_line: 1
+  start_byte: 0
   context: "require 'json'"
   receiver: ~
 - name: require_relative
   kind: Call
   start_line: 2
+  start_byte: 15
   context: "require_relative './helper'"
   receiver: ~
 - name: capitalize
   kind: Call
   start_line: 13
+  start_byte: 175
   context: name.capitalize
   receiver: name
 - name: Greeter
   kind: Extends
   start_line: 17
+  start_byte: 208
   context: class FormalGreeter < Greeter
   receiver: ~
 - name: format_name
   kind: Call
   start_line: 19
+  start_byte: 277
   context: "#{format_name(name)}"
   receiver: ~
 - name: new
   kind: Call
   start_line: 25
+  start_byte: 360
   context: "greeter = Greetings::FormalGreeter.new"
   receiver: "Greetings::FormalGreeter"
 - name: greet
   kind: Call
   start_line: 26
+  start_byte: 391
   context: greeter.greet(input)
   receiver: greeter

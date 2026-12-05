@@ -1,6 +1,5 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 11838
 expression: "parsed_references(\"simple.go\", &source)"
 ---
 - scope:
@@ -12,6 +11,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: main
   kind: PackageBinding
   start_line: 1
+  start_byte: 0
   context: package main
   receiver: ~
 - scope:
@@ -23,6 +23,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: fmt
   kind: Import
   start_line: 4
+  start_byte: 24
   context: "\"fmt\""
   receiver: ~
 - scope:
@@ -34,6 +35,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: strings
   kind: Import
   start_line: 5
+  start_byte: 31
   context: "\"strings\""
   receiver: ~
 - scope:
@@ -45,6 +47,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: string
   kind: TypeRef
   start_line: 9
+  start_byte: 76
   context: (name string)
   receiver: ~
 - scope:
@@ -56,6 +59,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: string
   kind: TypeRef
   start_line: 10
+  start_byte: 106
   context: (name string)
   receiver: ~
 - scope:
@@ -67,6 +71,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: string
   kind: TypeRef
   start_line: 14
+  start_byte: 159
   context: Prefix string
   receiver: ~
 - scope:
@@ -78,6 +83,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: ConsoleGreeter
   kind: TypeRef
   start_line: 17
+  start_byte: 184
   context: g *ConsoleGreeter
   receiver: ~
 - scope:
@@ -89,6 +95,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: string
   kind: TypeRef
   start_line: 17
+  start_byte: 207
   context: (name string)
   receiver: ~
 - scope:
@@ -100,6 +107,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: string
   kind: TypeRef
   start_line: 17
+  start_byte: 176
   context: "func (g *ConsoleGreeter) Greet(name string) string {"
   receiver: ~
 - scope:
@@ -111,6 +119,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Prefix
   kind: ReadAccess
   start_line: 18
+  start_byte: 266
   context: "(\"%s Hello, %s!\", g.Prefix, name)"
   receiver: g
 - scope:
@@ -122,6 +131,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Sprintf
   kind: Call
   start_line: 18
+  start_byte: 237
   context: "fmt.Sprintf(\"%s Hello, %s!\", g.Prefix, name)"
   receiver: fmt
 - scope:
@@ -133,6 +143,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Sprintf
   kind: ReadAccess
   start_line: 18
+  start_byte: 237
   context: "fmt.Sprintf(\"%s Hello, %s!\", g.Prefix, name)"
   receiver: fmt
 - scope:
@@ -144,6 +155,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: ConsoleGreeter
   kind: TypeRef
   start_line: 21
+  start_byte: 293
   context: g *ConsoleGreeter
   receiver: ~
 - scope:
@@ -155,6 +167,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: string
   kind: TypeRef
   start_line: 21
+  start_byte: 319
   context: (name string)
   receiver: ~
 - scope:
@@ -166,6 +179,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: string
   kind: TypeRef
   start_line: 21
+  start_byte: 285
   context: "func (g *ConsoleGreeter) Farewell(name string) string {"
   receiver: ~
 - scope:
@@ -177,6 +191,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Prefix
   kind: ReadAccess
   start_line: 22
+  start_byte: 380
   context: "(\"%s Goodbye, %s!\", g.Prefix, name)"
   receiver: g
 - scope:
@@ -188,6 +203,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Sprintf
   kind: Call
   start_line: 22
+  start_byte: 349
   context: "fmt.Sprintf(\"%s Goodbye, %s!\", g.Prefix, name)"
   receiver: fmt
 - scope:
@@ -199,6 +215,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Sprintf
   kind: ReadAccess
   start_line: 22
+  start_byte: 349
   context: "fmt.Sprintf(\"%s Goodbye, %s!\", g.Prefix, name)"
   receiver: fmt
 - scope:
@@ -210,6 +227,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Greeter
   kind: TypeRef
   start_line: 25
+  start_byte: 399
   context: "func NewGreeter(prefix string) Greeter {"
   receiver: ~
 - scope:
@@ -221,6 +239,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: string
   kind: TypeRef
   start_line: 25
+  start_byte: 415
   context: (prefix string)
   receiver: ~
 - scope:
@@ -232,6 +251,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: TrimSpace
   kind: Call
   start_line: 26
+  start_byte: 472
   context: strings.TrimSpace(prefix)
   receiver: strings
 - scope:
@@ -243,6 +263,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: TrimSpace
   kind: ReadAccess
   start_line: 26
+  start_byte: 472
   context: strings.TrimSpace(prefix)
   receiver: strings
 - scope:
@@ -254,6 +275,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: NewGreeter
   kind: Call
   start_line: 30
+  start_byte: 528
   context: "NewGreeter(\">>>\")"
   receiver: ~
 - scope:
@@ -265,6 +287,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Greet
   kind: Call
   start_line: 31
+  start_byte: 557
   context: "greeter.Greet(\"world\")"
   receiver: greeter
 - scope:
@@ -276,6 +299,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Greet
   kind: ReadAccess
   start_line: 31
+  start_byte: 557
   context: "greeter.Greet(\"world\")"
   receiver: greeter
 - scope:
@@ -287,6 +311,7 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Println
   kind: Call
   start_line: 32
+  start_byte: 581
   context: fmt.Println(result)
   receiver: fmt
 - scope:
@@ -298,5 +323,6 @@ expression: "parsed_references(\"simple.go\", &source)"
   name: Println
   kind: ReadAccess
   start_line: 32
+  start_byte: 581
   context: fmt.Println(result)
   receiver: fmt

@@ -1,55 +1,64 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6442
 expression: "parsed_references(\"simple.cpp\", &source)"
 ---
 - name: iostream
   kind: Includes
   start_line: 1
+  start_byte: 0
   context: "#include <iostream>"
   receiver: ~
 - name: sensor.h
   kind: Includes
   start_line: 2
+  start_byte: 20
   context: "#include \"sensor.h\""
   receiver: ~
 - name: calibrate
   kind: Call
   start_line: 13
+  start_byte: 194
   context: calibrate();
   receiver: ~
 - name: getReading
   kind: Call
   start_line: 17
+  start_byte: 263
   context: return getReading(sensorId);
   receiver: ~
 - name: initialize
   kind: Call
   start_line: 33
+  start_byte: 457
   context: mgr.initialize();
   receiver: ~
 - name: readTemperature
   kind: Call
   start_line: 34
+  start_byte: 493
   context: temp = mgr.readTemperature()
   receiver: ~
 - name: logValue
   kind: Call
   start_line: 35
+  start_byte: 520
   context: logValue(temp);
   receiver: ~
 - name: logGeneric
   kind: Call
   start_line: 42
+  start_byte: 975
   context: logGeneric<double>(temp);
   receiver: ~
 - name: logGeneric
   kind: Call
   start_line: 43
+  start_byte: 1032
   context: "sensors::logGeneric<double>(temp);"
   receiver: sensors
 - name: logReading
   kind: Call
   start_line: 44
+  start_byte: 1114
   context: mgr.logReading<int>(temp);
   receiver: ~

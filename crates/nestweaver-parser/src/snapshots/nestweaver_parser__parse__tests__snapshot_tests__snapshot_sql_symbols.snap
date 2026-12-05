@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"simple.sql\", &source)"
   kind: Class
   start_line: 1
   end_line: 6
+  start_byte: 0
+  end_byte: 164
   signature: CREATE TABLE users (
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"simple.sql\", &source)"
   kind: Class
   start_line: 8
   end_line: 13
+  start_byte: 167
+  end_byte: 327
   signature: CREATE TABLE orders (
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +34,8 @@ expression: "parsed_symbols(\"simple.sql\", &source)"
   kind: Class
   start_line: 15
   end_line: 18
+  start_byte: 330
+  end_byte: 460
   signature: CREATE VIEW active_users AS
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -42,6 +48,8 @@ expression: "parsed_symbols(\"simple.sql\", &source)"
   kind: Function
   start_line: 20
   end_line: 25
+  start_byte: 463
+  end_byte: 629
   signature: CREATE FUNCTION calculate_total(order_id INTEGER)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

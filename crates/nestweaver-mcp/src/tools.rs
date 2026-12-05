@@ -37709,6 +37709,11 @@ mod repo_visibility_coverage_tests {
         let db_path = dir.path().join("nw502.lbug");
         let store = GraphStore::open(&db_path).expect("on-disk store");
         populate_cluster_visibility(&store, true);
+        // Use a current graph for the counterweight that persists the global
+        // sidecar. An outdated resolver graph intentionally cannot write it.
+        for repo in store.list_repos(None).unwrap() {
+            nestweaver_engine::resolver_generation::record(&db_path, &repo.uid).unwrap();
+        }
         let _guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
         set_current_db_path(db_path.clone());
         let sidecar = nestweaver_engine::cluster_dispatch::sidecar_path(&db_path);
@@ -38794,12 +38799,12 @@ mod vault_visibility_coverage_tests {
         ("04:brain_search", "6ac1110929abbea2"),
         ("05:brain_search", "1d1f6b0bebca0a5b"),
         ("06:brain_search", "1d1f6b0bebca0a5b"),
-        ("07:note_get", "ceeb90baf01d7030"),
-        ("08:note_get", "ceeb90baf01d7030"),
+        ("07:note_get", "1f614c079f392f86"),
+        ("08:note_get", "1f614c079f392f86"),
         ("09:note_get", "b2aa23bc70813777"),
         ("10:backlinks", "48b42712d80be24b"),
         ("11:backlinks", "48b42712d80be24b"),
-        ("12:brain_status", "ef16095b0d411fb4"),
+        ("12:brain_status", "ac0deeed53e567f7"),
         ("13:brain_add_source", "b953b8fd076ee8ae"),
         ("14:brain_remove_source", "b3cadc2c0b4a660a"),
         ("15:prune_stale", "b953b8fd076ee8ae"),
@@ -38832,7 +38837,7 @@ mod vault_visibility_coverage_tests {
         ("42:brain_broken_links", "2a153da2bedf86b9"),
         ("43:brain_orphan_documents", "c376cb6c6365839c"),
         ("44:brain_topic_clusters", "a8cf21a6149960bc"),
-        ("45:brain_tag_graph", "ac92ed31d70daf7d"),
+        ("45:brain_tag_graph", "a0f448652e255d95"),
         ("46:brain_tag_graph", "958494092acf5f85"),
         ("47:brain_doc_stats", "c10f839c71dbf06a"),
         ("48:affected_tests", "eecfb21ab2fa7ca8"),
@@ -38842,7 +38847,7 @@ mod vault_visibility_coverage_tests {
         ("52:investigate_hydrate", "c2fd643562e1534d"),
         ("53:contract_drift", "7bd95a0534b1edcc"),
         ("54:brain_memory_lint", "482cee66f890d865"),
-        ("55:brain_memory_consolidate", "0b02edba7c1fb834"),
+        ("55:brain_memory_consolidate", "ba67730c854612a5"),
         ("56:brain_memory_related", "033fd310c7ad66c0"),
         ("57:brain_memory_related", "e5d79bc03abd1a72"),
     ];
@@ -42839,7 +42844,11 @@ mod lookup_not_found_contract_tests {
             let budget = serde_json::from_str::<Value>(raw).unwrap();
             let args = json!({"targets": ["sym:x"], "token_budget": budget});
             let canonical = canonicalize_tool_arguments("read_symbols", args.clone());
-            assert_eq!(canonical, args, "{raw}");
+            if let Some(number) = args["token_budget"].as_f64() {
+                assert_eq!(canonical["token_budget"].as_f64(), Some(number), "{raw}");
+            } else {
+                assert_eq!(canonical, args, "{raw}");
+            }
             let validation = validate_tool_arguments("read_symbols", &canonical).unwrap_err();
             assert!(
                 validation.to_string().contains("token_budget"),

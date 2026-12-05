@@ -755,7 +755,13 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(path, root.path().join("brain.lbug.pre-format-53"));
+        assert_eq!(
+            path,
+            root.path()
+                .canonicalize()
+                .unwrap()
+                .join("brain.lbug.pre-format-53")
+        );
         assert!(path.join("graph.lbug").exists());
     }
 

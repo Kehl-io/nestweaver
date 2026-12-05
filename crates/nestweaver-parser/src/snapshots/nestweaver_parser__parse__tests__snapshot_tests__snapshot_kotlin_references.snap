@@ -1,45 +1,52 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 11755
 expression: "parsed_references(\"Simple.kt\", &source)"
 ---
 - name: com.example
   kind: PackageBinding
   start_line: 1
+  start_byte: 0
   context: package com.example
   receiver: ~
 - name: com.example.utils.Helper
   kind: Import
   start_line: 3
+  start_byte: 21
   context: import com.example.utils.Helper
   receiver: ~
 - name: Greeter
   kind: Extends
   start_line: 9
+  start_byte: 135
   context: "class SimpleGreeter : Greeter {"
   receiver: ~
 - name: println
   kind: Call
   start_line: 15
+  start_byte: 285
   context: println(message)
   receiver: ~
 - name: SimpleGreeter
   kind: Call
   start_line: 24
+  start_byte: 394
   context: val greeter = SimpleGreeter()
   receiver: ~
 - name: greet
   kind: Call
   start_line: 25
+  start_byte: 427
   context: val result = greeter.greet(AppConfig.defaultName)
   receiver: ~
 - name: println
   kind: Call
   start_line: 26
+  start_byte: 468
   context: println(result)
   receiver: ~
 - name: assist
   kind: Call
   start_line: 27
+  start_byte: 488
   context: Helper.assist()
   receiver: ~

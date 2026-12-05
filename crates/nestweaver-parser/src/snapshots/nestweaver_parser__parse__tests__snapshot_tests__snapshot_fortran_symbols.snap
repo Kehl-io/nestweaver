@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"simple.f90\", &source)"
   kind: Module
   start_line: 1
   end_line: 29
+  start_byte: 0
+  end_byte: 568
   signature: module math_utils
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"simple.f90\", &source)"
   kind: Class
   start_line: 4
   end_line: 6
+  start_byte: 37
+  end_byte: 94
   signature: "type :: Vector3D"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +34,8 @@ expression: "parsed_symbols(\"simple.f90\", &source)"
   kind: Function
   start_line: 10
   end_line: 16
+  start_byte: 107
+  end_byte: 294
   signature: "function add_vectors(a, b) result(c)"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -42,6 +48,8 @@ expression: "parsed_symbols(\"simple.f90\", &source)"
   kind: Function
   start_line: 18
   end_line: 27
+  start_byte: 297
+  end_byte: 545
   signature: subroutine normalize(v)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -54,6 +62,8 @@ expression: "parsed_symbols(\"simple.f90\", &source)"
   kind: Module
   start_line: 31
   end_line: 44
+  start_byte: 569
+  end_byte: 804
   signature: program main
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: true

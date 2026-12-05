@@ -1,12 +1,13 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6206
 expression: "parsed_symbols(\"simple.c\", &source)"
 ---
 - name: SensorConfig
   kind: TypeAlias
   start_line: 4
   end_line: 7
+  start_byte: 40
+  end_byte: 103
   signature: "typedef struct {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -19,6 +20,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Property
   start_line: 5
   end_line: 5
+  start_byte: 61
+  end_byte: 68
   signature: int id;
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -31,6 +34,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Enum
   start_line: 9
   end_line: 13
+  start_byte: 105
+  end_byte: 168
   signature: "enum SensorType {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -43,6 +48,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Constant
   start_line: 10
   end_line: 10
+  start_byte: 127
+  end_byte: 138
   signature: TEMPERATURE
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -55,6 +62,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Constant
   start_line: 11
   end_line: 11
+  start_byte: 144
+  end_byte: 152
   signature: HUMIDITY
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -67,6 +76,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Constant
   start_line: 12
   end_line: 12
+  start_byte: 158
+  end_byte: 166
   signature: PRESSURE
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -79,6 +90,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Class
   start_line: 15
   end_line: 18
+  start_byte: 171
+  end_byte: 240
   signature: "struct SensorManager {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -91,6 +104,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Property
   start_line: 16
   end_line: 16
+  start_byte: 198
+  end_byte: 208
   signature: int count;
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -103,6 +118,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Class
   start_line: 20
   end_line: 20
+  start_byte: 259
+  end_byte: 279
   signature: struct SensorManager
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -115,6 +132,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Function
   start_line: 20
   end_line: 22
+  start_byte: 243
+  end_byte: 309
   signature: "void initialize(struct SensorManager* mgr) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -127,6 +146,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Function
   start_line: 24
   end_line: 26
+  start_byte: 311
+  end_byte: 376
   signature: "static int calibrate(int sensor_id) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -139,6 +160,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Function
   start_line: 28
   end_line: 34
+  start_byte: 378
+  end_byte: 544
   signature: "int main(int argc, char** argv) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: true
@@ -151,6 +174,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Class
   start_line: 29
   end_line: 29
+  start_byte: 416
+  end_byte: 436
   signature: struct SensorManager
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -163,6 +188,8 @@ expression: "parsed_symbols(\"simple.c\", &source)"
   kind: Variable
   start_line: 31
   end_line: 31
+  start_byte: 468
+  end_byte: 491
   signature: int val = calibrate(1);
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

@@ -1,60 +1,70 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6507
 expression: "parsed_references(\"simple.ex\", &source)"
 ---
 - name: moduledoc
   kind: Call
   start_line: 2
+  start_byte: 24
   context: "@moduledoc \"A simple greeter module\""
   receiver: ~
 - name: GenServer
   kind: Uses
   start_line: 4
+  start_byte: 63
   context: use GenServer
   receiver: ~
 - name: Enum
   kind: Import
   start_line: 5
+  start_byte: 79
   context: import Enum
   receiver: ~
 - name: Greeter.Formatter
   kind: Import
   start_line: 6
+  start_byte: 93
   context: alias Greeter.Formatter
   receiver: ~
 - name: greet
   kind: Call
   start_line: 8
+  start_byte: 124
   context: greet(name)
   receiver: ~
 - name: format_name
   kind: Call
   start_line: 9
+  start_byte: 153
   context: "#{format_name(name)}"
   receiver: ~
 - name: format_name
   kind: Call
   start_line: 12
+  start_byte: 188
   context: format_name(name)
   receiver: ~
 - name: capitalize
   kind: Call
   start_line: 13
+  start_byte: 213
   context: String.capitalize(name)
   receiver: ~
 - name: greeting_macro
   kind: Call
   start_line: 16
+  start_byte: 255
   context: greeting_macro(name)
   receiver: ~
 - name: format
   kind: Call
   start_line: 24
+  start_byte: 378
   context: format(text)
   receiver: ~
 - name: trim
   kind: Call
   start_line: 25
+  start_byte: 398
   context: String.trim(text)
   receiver: ~

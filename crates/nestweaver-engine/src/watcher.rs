@@ -6192,8 +6192,8 @@ mod tests {
         let marker = crate::sidecar_path(&fx.db_path, ".index-dirty");
         let _ = fs::remove_file(&marker);
 
-        let store = Arc::new(GraphStore::open_or_create(&fx.db_path).unwrap());
         drop(fx.store);
+        let store = Arc::new(GraphStore::open_or_create(&fx.db_path).unwrap());
         let watcher = BrainWatcher::new(&fx.db_path, &fx.root, "default", "test");
         let stop = watcher.shutdown_handle();
         watcher
@@ -6433,8 +6433,8 @@ mod tests {
         drop(first);
 
         // The daemon restarts: a fresh watcher's startup reconciliation.
-        let store = Arc::new(GraphStore::open_or_create(&fx.db_path).unwrap());
         drop(fx.store);
+        let store = Arc::new(GraphStore::open_or_create(&fx.db_path).unwrap());
         let watcher = BrainWatcher::new(&fx.db_path, &fx.root, "default", "test");
         let stop = watcher.shutdown_handle();
         watcher

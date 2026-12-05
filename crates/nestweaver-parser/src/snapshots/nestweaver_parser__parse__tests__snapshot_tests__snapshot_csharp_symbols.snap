@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Module
   start_line: 4
   end_line: 40
+  start_byte: 49
+  end_byte: 743
   signature: namespace MyApp.Models
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Interface
   start_line: 6
   end_line: 9
+  start_byte: 78
+  end_byte: 150
   signature: public interface IGreeter
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +34,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Method
   start_line: 8
   end_line: 8
+  start_byte: 118
+  end_byte: 144
   signature: string Greet(string name);
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -45,6 +51,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Enum
   start_line: 11
   end_line: 16
+  start_byte: 156
+  end_byte: 230
   signature: public enum Priority
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -57,6 +65,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Constant
   start_line: 13
   end_line: 13
+  start_byte: 191
+  end_byte: 194
   signature: Low
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -69,6 +79,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Constant
   start_line: 14
   end_line: 14
+  start_byte: 204
+  end_byte: 210
   signature: Medium
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -81,6 +93,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Constant
   start_line: 15
   end_line: 15
+  start_byte: 220
+  end_byte: 224
   signature: High
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -93,6 +107,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Class
   start_line: 18
   end_line: 29
+  start_byte: 236
+  end_byte: 494
   signature: "public class SimpleGreeter : IGreeter"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -105,6 +121,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Method
   start_line: 20
   end_line: 23
+  start_byte: 288
+  end_byte: 378
   signature: public string Greet(string name)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -120,6 +138,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Method
   start_line: 25
   end_line: 28
+  start_byte: 388
+  end_byte: 488
   signature: private void LogGreeting(string message)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -135,6 +155,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Class
   start_line: 31
   end_line: 39
+  start_byte: 500
+  end_byte: 741
   signature: public static class Program
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -147,6 +169,8 @@ expression: "parsed_symbols(\"Simple.cs\", &source)"
   kind: Method
   start_line: 33
   end_line: 38
+  start_byte: 542
+  end_byte: 735
   signature: "public static void Main(string[] args)"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: true

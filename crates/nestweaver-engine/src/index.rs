@@ -20618,6 +20618,7 @@ module.exports = { check, plain };\n";
         assert!(!store.has_embedding(&removed_symbol_uid));
         assert!(store.has_embedding(&survivor_symbol_uid));
 
+        drop(store);
         let reopened = GraphStore::open_or_create(&db_path).unwrap();
         let persisted_results = reopened.try_vector_search(&[1.0, 0.0], 1).unwrap();
         assert_eq!(persisted_results[0].0, survivor_symbol_uid);
@@ -21771,6 +21772,7 @@ module.exports = { check, plain };\n";
             !persisted.contains_key(&removed_uid),
             "a daemon restart must not reload the deleted symbol from the PageRank sidecar"
         );
+        drop(store);
         let reopened = GraphStore::open_or_create(&db_path).unwrap();
         reopened.load_pagerank_cache(&pagerank_path).unwrap();
         assert!(

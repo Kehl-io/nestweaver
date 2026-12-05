@@ -33,6 +33,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: HashMap
   kind: TypeRef
   start_line: 5
+  start_byte: 101
   context: "sensors: HashMap<String, Sensor>"
   receiver: ~
 - scope:
@@ -44,6 +45,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: Readable
   kind: Extends
   start_line: 18
+  start_byte: 265
   context: "impl Readable for SensorManager {"
   receiver: ~
 - scope:
@@ -55,6 +57,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: get_primary
   kind: Call
   start_line: 20
+  start_byte: 335
   context: self.get_primary().value
   receiver: self
 - scope:
@@ -66,6 +69,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: get_primary
   kind: ReadAccess
   start_line: 20
+  start_byte: 335
   context: self.get_primary()
   receiver: self
 - scope:
@@ -77,6 +81,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: value
   kind: Call
   start_line: 20
+  start_byte: 335
   context: self.get_primary().value()
   receiver: self.get_primary()
 - scope:
@@ -88,6 +93,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: value
   kind: ReadAccess
   start_line: 20
+  start_byte: 335
   context: self.get_primary().value()
   receiver: self.get_primary()
 - scope:
@@ -99,6 +105,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: for_each
   kind: Call
   start_line: 24
+  start_byte: 407
   context: self.sensors.values_mut().for_each(|s| s.reset());
   receiver: self.sensors.values_mut()
 - scope:
@@ -110,6 +117,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: for_each
   kind: ReadAccess
   start_line: 24
+  start_byte: 407
   context: self.sensors.values_mut().for_each(|s| s.reset())
   receiver: self.sensors.values_mut()
 - scope:
@@ -121,6 +129,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: reset
   kind: Call
   start_line: 24
+  start_byte: 446
   context: "|s| s.reset()"
   receiver: s
 - scope:
@@ -132,6 +141,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: reset
   kind: ReadAccess
   start_line: 24
+  start_byte: 446
   context: s.reset()
   receiver: s
 - scope:
@@ -143,6 +153,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: sensors
   kind: ReadAccess
   start_line: 24
+  start_byte: 407
   context: self.sensors.values_mut
   receiver: self
 - scope:
@@ -154,6 +165,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: values_mut
   kind: Call
   start_line: 24
+  start_byte: 407
   context: self.sensors.values_mut().for_each
   receiver: self.sensors
 - scope:
@@ -165,6 +177,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: values_mut
   kind: ReadAccess
   start_line: 24
+  start_byte: 407
   context: self.sensors.values_mut()
   receiver: self.sensors
 - scope:
@@ -176,6 +189,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: Self
   kind: TypeRef
   start_line: 29
+  start_byte: 492
   context: "pub fn new() -> Self {"
   receiver: ~
 - scope:
@@ -187,6 +201,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: SensorManager
   kind: TypeRef
   start_line: 30
+  start_byte: 523
   context: "SensorManager {"
   receiver: ~
 - scope:
@@ -198,6 +213,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: HashMap
   kind: TypeRef
   start_line: 31
+  start_byte: 560
   context: "HashMap::new()"
   receiver: ~
 - scope:
@@ -209,6 +225,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: new
   kind: Call
   start_line: 31
+  start_byte: 560
   context: "sensors: HashMap::new()"
   receiver: HashMap
 - scope:
@@ -220,6 +237,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: Sensor
   kind: TypeRef
   start_line: 35
+  start_byte: 622
   context: "fn get_primary(&self) -> &Sensor {"
   receiver: ~
 - scope:
@@ -231,6 +249,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: get
   kind: Call
   start_line: 36
+  start_byte: 640
   context: "self.sensors.get(\"primary\").unwrap"
   receiver: self.sensors
 - scope:
@@ -242,6 +261,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: get
   kind: ReadAccess
   start_line: 36
+  start_byte: 640
   context: "self.sensors.get(\"primary\")"
   receiver: self.sensors
 - scope:
@@ -253,6 +273,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: sensors
   kind: ReadAccess
   start_line: 36
+  start_byte: 640
   context: self.sensors.get
   receiver: self
 - scope:
@@ -264,6 +285,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: unwrap
   kind: Call
   start_line: 36
+  start_byte: 640
   context: "self.sensors.get(\"primary\").unwrap()"
   receiver: "self.sensors.get(\"primary\")"
 - scope:
@@ -275,6 +297,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: unwrap
   kind: ReadAccess
   start_line: 36
+  start_byte: 640
   context: "self.sensors.get(\"primary\").unwrap()"
   receiver: "self.sensors.get(\"primary\")"
 - scope:
@@ -286,6 +309,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: SensorManager
   kind: TypeRef
   start_line: 40
+  start_byte: 686
   context: "pub fn initialize(config: &Settings) -> SensorManager {"
   receiver: ~
 - scope:
@@ -297,6 +321,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: Settings
   kind: TypeRef
   start_line: 40
+  start_byte: 712
   context: "config: &Settings"
   receiver: ~
 - scope:
@@ -308,6 +333,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: SensorManager
   kind: TypeRef
   start_line: 41
+  start_byte: 756
   context: "SensorManager::new()"
   receiver: ~
 - scope:
@@ -319,6 +345,7 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: new
   kind: Call
   start_line: 41
+  start_byte: 756
   context: "let mgr = SensorManager::new();"
   receiver: SensorManager
 - scope:
@@ -330,5 +357,6 @@ expression: "parsed_references(\"simple.rs\", &source)"
   name: println
   kind: Macro
   start_line: 42
+  start_byte: 782
   context: "println!(\"Initialized with {:?}\", config);"
   receiver: ~

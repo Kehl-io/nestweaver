@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"simple.rb\", &source)"
   kind: Module
   start_line: 4
   end_line: 22
+  start_byte: 44
+  end_byte: 315
   signature: module Greetings
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"simple.rb\", &source)"
   kind: Class
   start_line: 5
   end_line: 15
+  start_byte: 63
+  end_byte: 204
   signature: class Greeter
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +34,8 @@ expression: "parsed_symbols(\"simple.rb\", &source)"
   kind: Method
   start_line: 6
   end_line: 8
+  start_byte: 81
+  end_byte: 128
   signature: def greet(name)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -42,6 +48,8 @@ expression: "parsed_symbols(\"simple.rb\", &source)"
   kind: Method
   start_line: 12
   end_line: 14
+  start_byte: 147
+  end_byte: 198
   signature: def format_name(name)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -54,6 +62,8 @@ expression: "parsed_symbols(\"simple.rb\", &source)"
   kind: Class
   start_line: 17
   end_line: 21
+  start_byte: 208
+  end_byte: 311
   signature: class FormalGreeter < Greeter
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -66,6 +76,8 @@ expression: "parsed_symbols(\"simple.rb\", &source)"
   kind: Method
   start_line: 18
   end_line: 20
+  start_byte: 242
+  end_byte: 305
   signature: def greet(name)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -78,6 +90,8 @@ expression: "parsed_symbols(\"simple.rb\", &source)"
   kind: Method
   start_line: 24
   end_line: 27
+  start_byte: 317
+  end_byte: 415
   signature: def standalone_function(input)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

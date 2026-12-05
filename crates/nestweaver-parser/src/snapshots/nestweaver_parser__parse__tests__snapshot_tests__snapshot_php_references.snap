@@ -1,6 +1,5 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 12325
 expression: "parsed_references(\"simple.php\", &source)"
 ---
 - scope:
@@ -17,6 +16,7 @@ expression: "parsed_references(\"simple.php\", &source)"
 - name: "App\\Contracts\\Greeter"
   kind: Uses
   start_line: 5
+  start_byte: 30
   context: "use App\\Contracts\\Greeter;"
   receiver: ~
 - scope:
@@ -33,6 +33,7 @@ expression: "parsed_references(\"simple.php\", &source)"
 - name: "App\\Services\\Logger"
   kind: Uses
   start_line: 6
+  start_byte: 57
   context: "use App\\Services\\Logger;"
   receiver: ~
 - scope:
@@ -60,11 +61,13 @@ expression: "parsed_references(\"simple.php\", &source)"
 - name: GreeterInterface
   kind: Implements
   start_line: 21
+  start_byte: 286
   context: class SimpleGreeter implements GreeterInterface
   receiver: ~
 - name: log
   kind: Call
   start_line: 27
+  start_byte: 397
   context: "$this->log(\"Greeting $name\");"
   receiver: $this
 - scope:
@@ -76,6 +79,7 @@ expression: "parsed_references(\"simple.php\", &source)"
   name: ucfirst
   kind: Call
   start_line: 33
+  start_byte: 541
   context: return ucfirst($name);
   receiver: ~
 - scope:
@@ -87,6 +91,7 @@ expression: "parsed_references(\"simple.php\", &source)"
   name: ucfirst
   kind: PhpFunctionCall
   start_line: 33
+  start_byte: 541
   context: return ucfirst($name);
   receiver: ~
 - scope:
@@ -103,10 +108,12 @@ expression: "parsed_references(\"simple.php\", &source)"
 - name: SimpleGreeter
   kind: Call
   start_line: 46
+  start_byte: 691
   context: $greeter = new SimpleGreeter()
   receiver: ~
 - name: greet
   kind: Call
   start_line: 47
+  start_byte: 723
   context: return $greeter->greet($input);
   receiver: $greeter

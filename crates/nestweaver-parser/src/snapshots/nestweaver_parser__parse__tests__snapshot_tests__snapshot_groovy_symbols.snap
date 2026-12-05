@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Interface
   start_line: 4
   end_line: 6
+  start_byte: 71
+  end_byte: 122
   signature: "interface Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Method
   start_line: 5
   end_line: 5
+  start_byte: 95
+  end_byte: 121
   signature: String greet(String name)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +34,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Class
   start_line: 14
   end_line: 29
+  start_byte: 206
+  end_byte: 546
   signature: "class SimpleGreeter implements Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -42,6 +48,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Method
   start_line: 15
   end_line: 19
+  start_byte: 251
+  end_byte: 335
   signature: String prefix
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -54,6 +62,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Method
   start_line: 21
   end_line: 24
+  start_byte: 341
+  end_byte: 459
   signature: "String greet(String name) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -66,6 +76,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Method
   start_line: 26
   end_line: 28
+  start_byte: 465
+  end_byte: 544
   signature: "private String formatName(String name) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -78,6 +90,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Class
   start_line: 31
   end_line: 35
+  start_byte: 548
+  end_byte: 643
   signature: "class FormalGreeter extends SimpleGreeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -90,6 +104,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Method
   start_line: 32
   end_line: 34
+  start_byte: 596
+  end_byte: 641
   signature: "FormalGreeter() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -102,6 +118,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Enum
   start_line: 37
   end_line: 39
+  start_byte: 645
+  end_byte: 684
   signature: "enum Priority {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -114,6 +132,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Constant
   start_line: 38
   end_line: 38
+  start_byte: 678
+  end_byte: 682
   signature: HIGH
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -126,6 +146,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Constant
   start_line: 38
   end_line: 38
+  start_byte: 665
+  end_byte: 668
   signature: LOW
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -138,6 +160,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Constant
   start_line: 38
   end_line: 38
+  start_byte: 670
+  end_byte: 676
   signature: MEDIUM
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -150,6 +174,8 @@ expression: "parsed_symbols(\"simple.groovy\", &source)"
   kind: Function
   start_line: 41
   end_line: 44
+  start_byte: 686
+  end_byte: 794
   signature: "def main(String[] args) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: true

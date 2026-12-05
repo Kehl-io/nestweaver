@@ -1,12 +1,13 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 5758
 expression: "parsed_symbols(\"simple.rs\", &source)"
 ---
 - name: SensorManager
   kind: Class
   start_line: 4
   end_line: 6
+  start_byte: 61
+  end_byte: 127
   signature: "pub struct SensorManager {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -19,6 +20,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Property
   start_line: 5
   end_line: 5
+  start_byte: 92
+  end_byte: 124
   signature: "sensors: HashMap<String, Sensor>"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -31,6 +34,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Enum
   start_line: 8
   end_line: 11
+  start_byte: 129
+  end_byte: 183
   signature: "pub enum SensorKind {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -43,6 +48,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Interface
   start_line: 13
   end_line: 16
+  start_byte: 185
+  end_byte: 263
   signature: "pub trait Readable {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -55,6 +62,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Extension
   start_line: 18
   end_line: 26
+  start_byte: 265
+  end_byte: 465
   signature: "impl Readable for SensorManager {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -67,6 +76,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Method
   start_line: 19
   end_line: 21
+  start_byte: 303
+  end_byte: 367
   signature: "fn read(&self) -> f64 {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -82,6 +93,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Method
   start_line: 23
   end_line: 25
+  start_byte: 373
+  end_byte: 463
   signature: "fn calibrate(&mut self) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -94,6 +107,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Extension
   start_line: 28
   end_line: 38
+  start_byte: 467
+  end_byte: 684
   signature: "impl SensorManager {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -106,6 +121,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Method
   start_line: 29
   end_line: 33
+  start_byte: 492
+  end_byte: 591
   signature: "pub fn new() -> Self {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -121,6 +138,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Method
   start_line: 35
   end_line: 37
+  start_byte: 597
+  end_byte: 682
   signature: "fn get_primary(&self) -> &Sensor {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -136,6 +155,8 @@ expression: "parsed_symbols(\"simple.rs\", &source)"
   kind: Function
   start_line: 40
   end_line: 44
+  start_byte: 686
+  end_byte: 834
   signature: "pub fn initialize(config: &Settings) -> SensorManager {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

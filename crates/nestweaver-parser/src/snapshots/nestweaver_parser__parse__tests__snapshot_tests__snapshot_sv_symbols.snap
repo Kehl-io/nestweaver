@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"simple.sv\", &source)"
   kind: Module
   start_line: 6
   end_line: 30
+  start_byte: 80
+  end_byte: 488
   signature: "module top_module #("
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"simple.sv\", &source)"
   kind: Interface
   start_line: 32
   end_line: 43
+  start_byte: 490
+  end_byte: 788
   signature: "interface axi_if #("
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +34,8 @@ expression: "parsed_symbols(\"simple.sv\", &source)"
   kind: Class
   start_line: 45
   end_line: 60
+  start_byte: 790
+  end_byte: 1084
   signature: class packet extends base_packet;
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -42,6 +48,8 @@ expression: "parsed_symbols(\"simple.sv\", &source)"
   kind: Method
   start_line: 49
   end_line: 51
+  start_byte: 869
+  end_byte: 941
   signature: "function new(string name = \"packet\");"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -54,6 +62,8 @@ expression: "parsed_symbols(\"simple.sv\", &source)"
   kind: Method
   start_line: 53
   end_line: 55
+  start_byte: 945
+  end_byte: 1008
   signature: function void build();
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -66,6 +76,8 @@ expression: "parsed_symbols(\"simple.sv\", &source)"
   kind: Method
   start_line: 57
   end_line: 59
+  start_byte: 1012
+  end_byte: 1075
   signature: task send(input int port);
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -78,6 +90,8 @@ expression: "parsed_symbols(\"simple.sv\", &source)"
   kind: Function
   start_line: 62
   end_line: 68
+  start_byte: 1086
+  end_byte: 1270
   signature: "function automatic int compute_checksum(input bit [7:0] data[], input int len);"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -90,6 +104,8 @@ expression: "parsed_symbols(\"simple.sv\", &source)"
   kind: Module
   start_line: 70
   end_line: 77
+  start_byte: 1272
+  end_byte: 1413
   signature: "module sub_module #("
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

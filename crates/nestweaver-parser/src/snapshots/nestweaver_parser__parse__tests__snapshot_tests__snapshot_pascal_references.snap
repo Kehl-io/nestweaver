@@ -1,30 +1,34 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6633
 expression: "parsed_references(\"simple.pas\", &source)"
 ---
 - name: Classes
   kind: Import
   start_line: 5
+  start_byte: 26
   context: "uses SysUtils, Classes;"
   receiver: ~
 - name: SysUtils
   kind: Import
   start_line: 5
+  start_byte: 26
   context: "uses SysUtils, Classes;"
   receiver: ~
 - name: TAnimal
   kind: Extends
   start_line: 18
+  start_byte: 262
   context: TDog = class(TAnimal)
   receiver: ~
 - name: Create
   kind: Call
   start_line: 41
+  start_byte: 683
   context: "inherited Create(AName, 'Woof');"
   receiver: ~
 - name: WriteLn
   kind: Call
   start_line: 46
+  start_byte: 775
   context: "WriteLn('Hello, ', Name, '!');"
   receiver: ~
