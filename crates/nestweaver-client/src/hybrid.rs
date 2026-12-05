@@ -902,16 +902,23 @@ impl HybridClient {
     /// RPC failure, which preserves the prior (foreign-repo == boundary)
     /// behavior so detection degrades safely rather than dropping boundaries.
     async fn local_repo_uids(&mut self) -> std::collections::HashSet<String> {
-        let req = tonic::Request::new(nestweaver_proto::RepoStatesRequest {});
-        match self.local.inner_mut().repo_states(req).await {
-            Ok(resp) => resp
+        let mut req = tonic::Request::new(nestweaver_proto::RepoStatesRequest {});
+        req.metadata_mut()
+            .insert("x-nestweaver-repo-states-light", "1".parse().unwrap());
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            self.local.inner_mut().repo_states(req),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp
                 .into_inner()
                 .repos
                 .into_iter()
                 .map(|r| r.repo_uid)
                 .filter(|uid| !uid.is_empty())
                 .collect(),
-            Err(_) => std::collections::HashSet::new(),
+            _ => std::collections::HashSet::new(),
         }
     }
 
@@ -1102,13 +1109,29 @@ async fn compute_stale_repos(
     local: &mut NestWeaverDaemonClient<Channel>,
     probes: &[MaintenanceProbe],
 ) -> Vec<String> {
+    // A configured upstream starts as healthy until a user query ejects it.
+    // Probe it before touching the local graph so an unreachable upstream does
+    // not cause every idle MCP process to poll local RepoStates indefinitely.
+    let mut upstream_responded = false;
+    for probe in probes.iter().filter(|probe| probe.health.is_healthy()) {
+        if probe_upstream_health(&probe.client, probe.token.as_deref()).await {
+            upstream_responded = true;
+            break;
+        }
+    }
+    if !upstream_responded {
+        return Vec::new();
+    }
     let (local_states, local_checkout_paths): (
         std::collections::HashMap<String, String>,
         std::collections::HashMap<String, String>,
     ) = {
-        let req = tonic::Request::new(nestweaver_proto::RepoStatesRequest {});
-        match local.repo_states(req).await {
-            Ok(resp) => resp
+        let mut req = tonic::Request::new(nestweaver_proto::RepoStatesRequest {});
+        // This maintenance path uses only repository identity and indexed SHA.
+        req.metadata_mut()
+            .insert("x-nestweaver-repo-states-light", "1".parse().unwrap());
+        match tokio::time::timeout(Duration::from_secs(5), local.repo_states(req)).await {
+            Ok(Ok(resp)) => resp
                 .into_inner()
                 .repos
                 .into_iter()
@@ -1119,7 +1142,7 @@ async fn compute_stale_repos(
                     )
                 })
                 .unzip(),
-            Err(_) => return Vec::new(),
+            _ => return Vec::new(),
         }
     };
     nestweaver_federation::health::compute_stale_repos_with_checkout_paths(
@@ -1851,6 +1874,42 @@ fn degraded_local_impact_for_unresolved_repo_filter(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn unreachable_upstream_does_not_poll_local_repo_states() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let channel = |address: std::net::SocketAddr| {
+            tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+                .unwrap()
+                .connect_lazy()
+        };
+        let mut local =
+            super::NestWeaverDaemonClient::new(channel(local_listener.local_addr().unwrap()));
+        let probes = vec![super::MaintenanceProbe {
+            name: "unreachable-fixture".into(),
+            client: super::NestWeaverDaemonClient::new(channel(
+                upstream_listener.local_addr().unwrap(),
+            )),
+            token: None,
+            health: Arc::new(nestweaver_federation::upstream::HealthState::new()),
+        }];
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            super::compute_stale_repos(&mut local, &probes),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), local_listener.accept())
+                .await
+                .is_err(),
+            "local daemon must not be contacted when the upstream probe is unavailable"
+        );
+    }
+
     #[test]
     fn found_lookups_are_sufficient_and_partial_symbol_sets_are_not() {
         assert!(local_lookup_succeeded(

@@ -899,7 +899,14 @@ const NONEMPTY_STRING_PARAMS: &[&str] = &[
 ];
 
 /// Identifier and query lists that need at least one non-empty entry (nw-577).
-const NONEMPTY_ARRAY_PARAMS: &[&str] = &["seeds", "targets", "uids_or_fqns", "patterns"];
+const NONEMPTY_ARRAY_PARAMS: &[&str] = &[
+    "seeds",
+    "targets",
+    "uids_or_fqns",
+    "patterns",
+    "repos",
+    "vaults",
+];
 
 /// Returns the `tools/list` payload — schemas + descriptions for every tool
 /// the brain exposes. When `lite` is true only the 6 core tools are included.
@@ -1346,15 +1353,106 @@ pub fn canonicalize_tool_arguments(name: &str, mut args: Value) -> Value {
             }
         }
     }
-    if name == "read_symbols"
-        && let Some(value) = object.get_mut("token_budget")
-        && let Some(budget) = read_symbols_token_budget(value)
-    {
-        // JSON Schema accepts integral decimal/exponent forms. Send the
-        // integer representation on every hop, including to older peers.
-        *value = Value::from(budget);
+    if let Some(properties) = integral_tool_properties().get(name) {
+        for (property, is_array) in properties {
+            if let Some(value) = object.get_mut(property) {
+                normalize_integral_property(value, *is_array);
+            }
+        }
     }
     args
+}
+
+type IntegralToolProperties = std::collections::HashMap<String, Vec<(String, bool)>>;
+
+fn integral_tool_properties() -> &'static IntegralToolProperties {
+    static PROPERTIES: std::sync::OnceLock<IntegralToolProperties> = std::sync::OnceLock::new();
+    PROPERTIES.get_or_init(|| {
+        all_tool_schemas()
+            .into_iter()
+            .filter_map(|tool| {
+                let name = tool["name"].as_str()?.to_owned();
+                let properties = tool["inputSchema"]["properties"]
+                    .as_object()?
+                    .iter()
+                    .filter_map(|(property, schema)| {
+                        if schema["type"] == "integer" {
+                            Some((property.clone(), false))
+                        } else if schema["type"] == "array" && schema["items"]["type"] == "integer"
+                        {
+                            Some((property.clone(), true))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                Some((name, properties))
+            })
+            .collect()
+    })
+}
+
+fn normalize_integral_property(value: &mut Value, array: bool) {
+    if array {
+        if let Some(elements) = value.as_array_mut() {
+            elements.iter_mut().for_each(normalize_integral_number);
+        }
+    } else {
+        normalize_integral_number(value);
+    }
+}
+
+fn normalize_integral_number(value: &mut Value) {
+    let Some(decimal) = value
+        .as_number()
+        .filter(|number| number.is_f64())
+        .and_then(|number| number.as_f64())
+    else {
+        return;
+    };
+    if !decimal.is_finite() || decimal.fract() != 0.0 {
+        return;
+    }
+    // u64::MAX rounds up to 2^64 as f64. The exclusive upper bound is
+    // essential to avoid saturating a value outside the integer range.
+    if (0.0..u64::MAX as f64).contains(&decimal) {
+        *value = Value::from(decimal as u64);
+    } else if (i64::MIN as f64..0.0).contains(&decimal) {
+        *value = Value::from(decimal as i64);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn integer_tool_arguments_normalize_integral_numbers() {
+    for (tool, properties) in integral_tool_properties() {
+        for (property, array) in properties {
+            let decimal = if *array {
+                json!([1.0, -2.0])
+            } else {
+                json!(1.0)
+            };
+            let integer = if *array { json!([1, -2]) } else { json!(1) };
+            assert_eq!(
+                canonicalize_tool_arguments(tool, json!({ (property): decimal })),
+                canonicalize_tool_arguments(tool, json!({ (property): integer })),
+                "{tool}.{property}",
+            );
+        }
+    }
+    let mixed = json!({"limit": 5, "top": 5.0});
+    assert!(validate_tool_arguments("hub_nodes", &mixed).is_ok());
+    assert_eq!(
+        canonicalize_tool_arguments("hub_nodes", mixed),
+        json!({"limit":5}),
+    );
+    assert!(validate_tool_arguments("hub_nodes", &json!({"limit":5,"top":5.5})).is_err());
+    for input in [json!(1.5), json!("5"), json!(1e308), json!(u64::MAX as f64)] {
+        assert_eq!(
+            canonicalize_tool_arguments("hub_nodes", json!({"limit": input.clone()}))["limit"],
+            input,
+        );
+    }
 }
 
 /// nw-860: `uid` and `uid_digest` are two ways to name the same entry:
@@ -1391,9 +1489,23 @@ fn conflicting_alias_error(name: &str, args: &Value) -> Option<String> {
                 .filter_map(|key| args.get(*key).map(|value| (*key, value)))
                 .collect();
             let (first, first_value) = *present.first()?;
+            let numeric = integral_tool_properties().get(name).and_then(|properties| {
+                properties.iter().find(|(property, _)| property == group[0])
+                    .map(|(_, is_array)| *is_array)
+            });
             present
                 .iter()
-                .find(|(_, value)| *value != first_value)
+                .find(|(_, value)| {
+                    if *value == first_value {
+                        return false;
+                    }
+                    let Some(is_array) = numeric else { return true };
+                    let mut left = (*first_value).clone();
+                    let mut right = (**value).clone();
+                    normalize_integral_property(&mut left, is_array);
+                    normalize_integral_property(&mut right, is_array);
+                    left != right
+                })
                 .map(|(other, _)| {
                     format!(
                         "conflicting arguments: '{first}' and '{other}' are aliases — pass only one, or the same value in both"
@@ -1905,7 +2017,7 @@ fn compact_tool_description(name: &str) -> &'static str {
             "Permanently remove a repo or vault by name, path, URL or UID. committed: true means it happened even with reconciliation_warnings; ambiguous needs a UID."
         }
         "prune_stale" => {
-            "Remove every indexed repo and vault whose directory no longer exists. committed: true means done; reconciliation_warnings are bookkeeping only."
+            "Remove every indexed repo and vault whose directory no longer exists. committed: true means done; reconciliation_failures are bookkeeping only."
         }
         "compact_embeddings" => {
             "Reclaim vectors of deleted nodes and rewrite the embedding sidecar; never re-embeds. dry_run counts only already tombstoned rows (a floor). Daemon only."
@@ -2433,7 +2545,7 @@ mod tool_schema_validation_tests {
             ),
             (
                 "prune_stale",
-                "Remove every indexed repo and vault whose directory no longer exists. committed: true means done; reconciliation_warnings are bookkeeping only.",
+                "Remove every indexed repo and vault whose directory no longer exists. committed: true means done; reconciliation_failures are bookkeeping only.",
             ),
             (
                 "compact_embeddings",
@@ -7727,8 +7839,8 @@ pub fn wrap_tool_result(value: Value) -> Value {
     // the same failed lookup as one that raises `ToolTargetNotFound`.
     let not_found = value.get("status").and_then(Value::as_str) == Some("not_found");
     // nw-745: `memory_consolidate` returns `Ok` with `applied: false` when
-    // apply moved nothing. A clean noop (no proposals, no failure warning)
-    // stays a success. A rejection or an apply failure is `isError: true`.
+    // apply failed. Earlier moves may still have completed. A clean noop
+    // stays a success; a rejection or apply failure is `isError: true`.
     let apply_failed = consolidate_apply_failed(&value);
     crate::output_budget::finalize(json!({
         "content": [],
@@ -7755,7 +7867,7 @@ mod output_budget_tests {
     /// to a tool's wire text or schema changes it; update this number in the
     /// same commit so the cost and the remaining headroom are visible in
     /// review. `CATALOGUE_BYTES` stays the hard ceiling.
-    const CATALOGUE_WIRE_BYTES: usize = 39_315;
+    const CATALOGUE_WIRE_BYTES: usize = 39_449;
 
     #[test]
     fn catalogue_wire_size_is_recorded_exactly() {
@@ -11071,7 +11183,7 @@ fn tool_schema_note_get() -> Value {
                 "title": { "type": "string", "description": "Note title (case-insensitive). Ambiguous titles refuse with candidate UIDs; pass a UID or vault-relative path to pin one note." },
                 "include_body": {
                     "type": "boolean",
-                    "description": "Include the note body (default true). Native CLI returns the full requested body; MCP may truncate within its independent wire bound. False returns metadata only (outline, frontmatter, section count).",
+                    "description": "Include the note body (default true). Invalid UTF-8 is replaced with U+FFFD and body_lossy reports true; null means decode quality is unknown. Native CLI returns the full requested body; MCP may truncate within its independent wire bound. False returns metadata only (outline, frontmatter, section count).",
                     "default": true
                 },
                 "body_version": { "type": "string", "description": "Pass body_version from the first page on every continuation; changed sources refuse. Unicode character offsets." },
@@ -11130,7 +11242,7 @@ fn note_body_window(
     include_body: bool,
     offset: u64,
     expected: Option<&str>,
-) -> Result<Option<(String, bool, String)>, anyhow::Error> {
+) -> Result<Option<(String, bool, String, Option<bool>)>, anyhow::Error> {
     const WINDOW: usize = 12_001;
     if offset > 0 && expected.is_none() {
         return Err(anyhow!(
@@ -11282,12 +11394,12 @@ fn note_body_window(
         version_data.hash(&mut stamp);
         let version = format!("sections-v1:{:016x}", stamp.finish());
         check_version(&version)?;
-        return Ok(Some((text, offset + (chars as u64) < total, version)));
+        return Ok(Some((text, offset + (chars as u64) < total, version, None)));
     }
     if !include_body {
         return Ok(None);
     }
-    let unavailable = || -> Result<Option<(String, bool, String)>, anyhow::Error> {
+    let unavailable = || -> Result<Option<(String, bool, String, Option<bool>)>, anyhow::Error> {
         if offset > 0 || expected.is_some() {
             Err(anyhow!(
                 "note body changed or became unavailable; restart pagination"
@@ -11339,6 +11451,8 @@ fn note_body_window(
     let mut position = 0u64;
     let mut text = String::new();
     let mut chars = 0usize;
+    let mut pending = std::collections::VecDeque::new();
+    let mut lossy = false;
     loop {
         let mut bytes = [0u8; 4];
         if position.is_multiple_of(1024) && started.elapsed() > std::time::Duration::from_secs(2) {
@@ -11346,7 +11460,9 @@ fn note_body_window(
                 "note body seek/read exceeded 2-second work budget; use a narrower section"
             ));
         }
-        if reader.read(&mut bytes[..1])? == 0 {
+        if let Some(byte) = pending.pop_front() {
+            bytes[0] = byte;
+        } else if reader.read(&mut bytes[..1])? == 0 {
             break;
         }
         let length = match bytes[0] {
@@ -11354,11 +11470,28 @@ fn note_body_window(
             194..=223 => 2,
             224..=239 => 3,
             240..=244 => 4,
-            _ => return Err(anyhow!("note body is not UTF-8")),
+            _ => 1,
         };
-        reader.read_exact(&mut bytes[1..length])?;
-        let ch =
-            std::str::from_utf8(&bytes[..length]).map_err(|_| anyhow!("note body is not UTF-8"))?;
+        let mut actual = 1;
+        while actual < length {
+            if let Some(byte) = pending.pop_front() {
+                bytes[actual] = byte;
+            } else if reader.read(&mut bytes[actual..actual + 1])? == 0 {
+                break;
+            }
+            actual += 1;
+        }
+        let character = match std::str::from_utf8(&bytes[..actual]) {
+            Ok(text) => text.chars().next().unwrap_or('\u{fffd}'),
+            Err(error) => {
+                lossy = true;
+                let consumed = error.error_len().unwrap_or(actual);
+                for byte in bytes[consumed..actual].iter().rev() {
+                    pending.push_front(*byte);
+                }
+                '\u{fffd}'
+            }
+        };
         if position >= offset {
             if chars == WINDOW {
                 if file_version(&reader.get_ref().metadata()?)? != version
@@ -11368,9 +11501,9 @@ fn note_body_window(
                         "note body changed while reading; restart pagination"
                     ));
                 }
-                return Ok(Some((text, true, version)));
+                return Ok(Some((text, true, version, Some(lossy))));
             }
-            text.push_str(ch);
+            text.push(character);
             chars += 1;
         }
         position += 1;
@@ -11385,7 +11518,7 @@ fn note_body_window(
             "note body changed while reading; restart pagination"
         ));
     }
-    Ok(Some((text, false, version)))
+    Ok(Some((text, false, version, Some(lossy))))
 }
 
 fn tool_note_get(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error> {
@@ -11504,6 +11637,30 @@ fn tool_note_get(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
             .then_with(|| a.uid.cmp(&b.uid))
     });
     let mut body_truncated = false;
+    // Stored-section bodies are known lossy only when the indexer's durable
+    // byte-level evidence says so; an absent row may predate this feature.
+    let mut body_lossy = if include_body {
+        store
+            .db_path()
+            .and_then(|db| {
+                nestweaver_engine::lossy_notes::load_if_present(db)
+                    .ok()
+                    .flatten()
+            })
+            .filter(|records| records.matches_store(store))
+            .and_then(|records| {
+                store.lookup_vault(&note.vault_uid).ok().and_then(|vault| {
+                    records
+                        .vaults
+                        .get(&vault.root_path)
+                        .and_then(|paths| paths.get(&note.file_path))
+                        .is_some_and(|generation| *generation == store.graph_generation())
+                        .then_some(true)
+                })
+            })
+    } else {
+        None
+    };
     // MCP reads a bounded character window before JSON presentation. Unicode
     // character offsets also match the indexed section substring operation.
     let body = if bounded_delivery() || args.get("body_offset").is_some() {
@@ -11515,9 +11672,15 @@ fn tool_note_get(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
             body_offset,
             args.get("body_version").and_then(Value::as_str),
         )?;
-        body_truncated = window.as_ref().is_some_and(|(_, more, _)| *more);
-        window.map(|(text, _, version)| {
+        body_truncated = window.as_ref().is_some_and(|(_, more, _, _)| *more);
+        window.map(|(text, _, version, observed_lossy)| {
             body_version = Some(version);
+            body_lossy = match observed_lossy {
+                Some(true) => Some(true),
+                Some(false) if !body_truncated => Some(false),
+                Some(false) => None,
+                None => body_lossy,
+            };
             text
         })
     } else {
@@ -11622,9 +11785,8 @@ fn tool_note_get(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
                             {
                                 bytes.pop();
                             }
-                            String::from_utf8(bytes).map_err(|error| {
-                                std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                            })
+                            body_lossy = Some(std::str::from_utf8(&bytes).is_err());
+                            Ok(String::from_utf8_lossy(&bytes).into_owned())
                         }) {
                             Ok(text) => Some(text),
                             Err(error) => {
@@ -11644,6 +11806,9 @@ fn tool_note_get(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
         }
     };
 
+    if body.is_none() {
+        body_lossy = None;
+    }
     let mut headings = Vec::new();
     let mut outline_bytes = delivery_limit(3000);
     let mut outline_text_truncated = false;
@@ -11768,6 +11933,7 @@ fn tool_note_get(store: &GraphStore, args: Value) -> Result<Value, anyhow::Error
         "outline": headings,
         "section_count": section_count,
         "body": body,
+        "body_lossy": body_lossy,
         "outline_total": outline_total,
         "outline_text_truncated": outline_text_truncated,
         "outline_returned": headings.len(),
@@ -11837,16 +12003,21 @@ fn looks_like_note_path(input: &str) -> bool {
     input.contains('/') || input.contains('\\') || input.to_lowercase().ends_with(".md")
 }
 
+#[test]
+fn note_paths_match_unicode_canonical_forms_without_rewriting_paths() {
+    assert!(note_path_matches("Folder/Café.md", "folder/Café"));
+    assert!(note_path_matches("Folder/Café.md", "folder/Café.md"));
+    assert!(!note_path_matches("Folder/Café.md", "folder/Cafe"));
+}
+
 /// A path-qualified wikilink (`Workspaces/Payments/Decisions`) omits `.md`,
 /// so a path query without it also matches `<path>.md`.
 fn note_path_matches(file_path: &str, query: &str) -> bool {
-    let fp = file_path.replace('\\', "/").to_lowercase();
-    let q = query
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_lowercase();
+    let fp = nestweaver_engine::index_md::wikilink_lookup_key(file_path);
+    let query = nestweaver_engine::index_md::wikilink_lookup_key(query);
+    let q = query.trim_start_matches("./");
     let matches = |q: &str| fp == q || fp.ends_with(&format!("/{q}"));
-    matches(&q) || (q.contains('/') && !q.ends_with(".md") && matches(&format!("{q}.md")))
+    matches(q) || (q.contains('/') && !q.ends_with(".md") && matches(&format!("{q}.md")))
 }
 
 /// Resolve a note by UID, vault-relative path, or title.
@@ -11898,10 +12069,17 @@ fn resolve_note_by_title_with(
 
     let hydrate_one =
         |uid: &str| hydrate(uid).with_context(|| format!("hydrate note '{uid}' matched by title"));
-    let mut all_notes = if looks_like_note_path(trimmed) {
+    use nestweaver_engine::index_md::wikilink_lookup_key;
+
+    let needle = wikilink_lookup_key(trimmed);
+    // NFC can map three non-ASCII singleton characters to ASCII.
+    // Otherwise an ASCII key can use the original exact-title fast path.
+    let scan_all =
+        looks_like_note_path(trimmed) || !needle.is_ascii() || needle.contains(['k', ';', '`']);
+    let mut all_notes = if scan_all {
         store.note_lookup_metadata()
     } else {
-        store.note_lookup_metadata_by_title(title)
+        store.note_lookup_metadata_by_title(trimmed)
     }
     .with_context(|| format!("scan notes while resolving title '{title}'"))?;
     let hydrate_all = |uids: Vec<String>,
@@ -11941,7 +12119,7 @@ fn resolve_note_by_title_with(
 
     let matches: Vec<_> = all_notes
         .iter()
-        .filter(|note| note.title.to_lowercase() == title.to_lowercase())
+        .filter(|note| wikilink_lookup_key(&note.title) == needle)
         .cloned()
         .collect();
     match matches.len() {
@@ -11952,21 +12130,20 @@ fn resolve_note_by_title_with(
         _ => return Ok(StrictNoteResolve::Ambiguous(matches)),
     }
 
-    if !looks_like_note_path(trimmed) {
+    if !scan_all {
         all_notes = store
             .note_lookup_metadata()
             .with_context(|| format!("scan notes while resolving title '{title}'"))?;
     }
-    let needle = title.to_lowercase();
-    let wanted_slug = slug_normalize(title);
+    let wanted_slug = slug_normalize(&needle);
     let stem_of = |path: &str| {
         std::path::Path::new(path)
             .file_stem()
-            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .map(|stem| wikilink_lookup_key(&stem.to_string_lossy()))
     };
     let title_uids: Vec<String> = all_notes
         .iter()
-        .filter(|n| n.title.to_lowercase() == needle || slug_normalize(&n.title) == wanted_slug)
+        .filter(|n| slug_normalize(&wikilink_lookup_key(&n.title)) == wanted_slug)
         .map(|n| n.uid.clone())
         .collect();
     match title_uids.len() {
@@ -12602,7 +12779,7 @@ pub fn brain_status_json(
     // a caller has ONE place to look for "what could not be read".
     let (unavailable, counts_complete) = counts_disclosure(unavailable, vault_count_failures);
     let (skipped_notes, notes_near_size_limit) =
-        nestweaver_engine::index_md::skipped_notes_status_json(db_path.as_deref());
+        nestweaver_engine::index_md::skipped_notes_status_json_for_store(store, db_path.as_deref());
     // nw-670 review M3: owed note->code links, in their own object.
     let code_links = nestweaver_engine::code_links::code_links_status_json(db_path.as_deref());
     // Name-inferred cross-repo links owed a whole-graph pass.
@@ -12835,6 +13012,68 @@ fn daemon_unclean_exit_warning(exit: &nestweaver_store::daemon_exit::UncleanExit
     })
 }
 
+fn store_reopen_warning(
+    reason: nestweaver_store::ReopenReason,
+    engine_error: Option<String>,
+) -> Value {
+    use nestweaver_store::ReopenReason;
+
+    let (warning, action) = match reason {
+        ReopenReason::FrozenWalPending => (
+            "an earlier checkpoint left a frozen write-ahead log on disk; reopening lets recovery finish it",
+            "the daemon reopens the store automatically at the next point with no write in flight; if reads keep it busy, it briefly holds off new reads after about a minute",
+        ),
+        ReopenReason::BulkCopyNotDurable => (
+            "a bulk load failed to checkpoint; its copied rows were not written durably and can be lost when the database reopens",
+            "after the daemon automatically reopens the store, run nestweaver index again to restore the missing rows",
+        ),
+        ReopenReason::ForcedCheckpointFailed => (
+            "a required storage checkpoint failed; its changes may be lost during recovery",
+            "check the outcome after the daemon reopens the store before retrying",
+        ),
+        ReopenReason::WalPoisoned => (
+            "the storage engine detected a poisoned write-ahead log; the last write's outcome is unknown until recovery",
+            "wait for the daemon to reopen the store and check whether the write applied before retrying",
+        ),
+    };
+    let mut payload = json!({"kind": "store_reopen_pending", "warning": warning, "action": action});
+    if let Some(error) = engine_error {
+        payload["engine_error"] = error.into();
+    }
+    payload
+}
+
+#[test]
+fn status_warning_says_a_bulk_copy_was_not_written() {
+    use nestweaver_store::ReopenReason;
+
+    let bulk = store_reopen_warning(ReopenReason::BulkCopyNotDurable, None);
+    assert!(
+        bulk["warning"]
+            .as_str()
+            .unwrap()
+            .contains("not written durably")
+    );
+    assert!(
+        bulk["action"]
+            .as_str()
+            .unwrap()
+            .contains("nestweaver index")
+    );
+    let ordinary = store_reopen_warning(ReopenReason::FrozenWalPending, None);
+    assert!(
+        ordinary["warning"]
+            .as_str()
+            .unwrap()
+            .contains("frozen write-ahead log")
+    );
+    let poison = store_reopen_warning(
+        ReopenReason::WalPoisoned,
+        Some("original I/O error".to_string()),
+    );
+    assert_eq!(poison["engine_error"], "original I/O error");
+}
+
 /// Core of [`brain_status_warnings`] with the index-publication status
 /// already read, so `tool_brain_status` can share ONE marker read — against
 /// ONE db path — between the wedge warning and its `index_publication`
@@ -12949,18 +13188,63 @@ fn brain_status_warnings_for(
         }));
     }
 
+    // Only the process holding this database's writer authority can interpret
+    // its own publication lease. A read-only MCP process must not mistake its
+    // independent, empty lease state for an idle daemon's state.
+    if let (Some(path), Some(status)) = (db_path, publication)
+        && status.dirty
+        && status.determinable
+        && !status.is_wedged()
+        && store.is_read_write()
+        && nestweaver_store::current_process_claims_write_lease(path)
+        && let Ok(Some(_lease)) = store.try_acquire_index_publication_lease()
+        && let nestweaver_store::index_publication::MarkerState::Present(marker) =
+            nestweaver_store::index_publication::read_marker(path)
+        && marker.writer_pid == Some(std::process::id() as i32)
+    {
+        warnings.push(json!({
+            "kind": "index_publication_owner_inactive",
+            "warning": "The publication marker was present while no in-process publisher held the lease. Ranked queries may fail closed; the daemon can attempt recovery after its grace period.",
+            "action": format!("If it remains dirty, stop the daemon with `nestweaver daemon --db {} stop`, then retry.", path.display()),
+        }));
+    }
+
     // The previous daemon for this database did not shut down. Present only
     // when a daemon is serving this call; cleared by its clean shutdown.
     if let Some(exit) = nestweaver_store::daemon_exit::armed_report() {
         warnings.push(daemon_unclean_exit_warning(&exit));
     }
 
-    if store.reopen_required() {
-        warnings.push(json!({
-            "kind": "store_reopen_pending",
-            "warning": "a write committed, but the storage engine deferred its checkpoint until the database is reopened (an earlier checkpoint was interrupted); nothing was lost, and the write was not retried",
-            "action": "the daemon reopens the store automatically at the next point with no write in flight; if reads keep it busy, it briefly holds off new reads after about a minute",
-        }));
+    if let Some(db_path) = db_path {
+        use nestweaver_store::storage_upgrade::{SnapshotOutcome, existing_snapshot_info};
+
+        let snapshot = existing_snapshot_info(db_path);
+        match snapshot {
+            SnapshotOutcome::Existing { path, bytes } => warnings.push(json!({
+                "kind": "storage_upgrade_snapshot",
+                "warning": "A pre-upgrade rollback copy is available.",
+                "severity": "info",
+                "path": path,
+                "bytes": bytes,
+                "action": "Keep this copy until you no longer need to downgrade. NestWeaver does not remove it automatically."
+            })),
+            SnapshotOutcome::Skipped { reason } => warnings.push(json!({
+                "kind": "storage_upgrade_snapshot",
+                "warning": format!("The pre-upgrade rollback copy could not be verified: {reason}")
+            })),
+            SnapshotOutcome::NotNeeded | SnapshotOutcome::Created { .. } => {
+                if let Some(reason) = store.upgrade_snapshot_skip() {
+                    warnings.push(json!({
+                        "kind": "storage_upgrade_snapshot",
+                        "warning": format!("The storage upgrade proceeded without a confirmed rollback copy: {reason}")
+                    }));
+                }
+            }
+        }
+    }
+
+    if let Some(reason) = store.reopen_reason() {
+        warnings.push(store_reopen_warning(reason, store.wal_poison_error()));
     }
 
     if let Some(error) = store.embedding_identity_error() {
@@ -13117,7 +13401,7 @@ fn tool_brain_add_source(store: &GraphStore, args: Value) -> Result<Value, anyho
         let sock_path = inline_ensure_daemon(&db_path_buf)
             .map_err(|e| anyhow::anyhow!("failed to start daemon: {e}"))?;
 
-        let mut client = rt.block_on(inline_connect_daemon(&sock_path))?;
+        let mut client = rt.block_on(inline_connect_daemon(&sock_path, &db_path_buf))?;
 
         dispatch_add_source_via_daemon(&mut client, &rt, args)
     }
@@ -13454,7 +13738,7 @@ fn tool_brain_remove_source(store: &GraphStore, args: Value) -> Result<Value, an
             .map_err(|e| anyhow::anyhow!("failed to create tokio runtime: {e}"))?;
         let sock_path = inline_ensure_daemon(&db_path_buf)
             .map_err(|e| anyhow::anyhow!("failed to start daemon: {e}"))?;
-        let mut client = rt.block_on(inline_connect_daemon(&sock_path))?;
+        let mut client = rt.block_on(inline_connect_daemon(&sock_path, &db_path_buf))?;
         match resolved {
             RemoveTarget::Repo(repo) => {
                 let repo_uid = repo.uid.clone();
@@ -13503,7 +13787,7 @@ fn tool_brain_remove_source(store: &GraphStore, args: Value) -> Result<Value, an
 fn tool_schema_prune_stale() -> Value {
     json!({
         "name": "prune_stale",
-        "description": "Remove all indexed repos and vaults whose source directories no longer exist on disk. No parameters required.\n\nGuidelines:\n- Use after moving, renaming, or deleting project directories\n- Returns the list of removed repos and vaults\n\nReading the response:\n- `committed: true` means the prune HAPPENED and is durable. If `reconciliation_warnings` is also non-empty, some post-commit bookkeeping step failed — the prune still succeeded. Do NOT retry as though nothing happened; re-run only to retry the bookkeeping.\n- `committed: false` means nothing was pruned.\n- `skipped_warnings` lists sources KEPT because their root could not be checked (permission denied, I/O error); only a root that is definitely gone is pruned.\n\nLimitations:\n- Only checks filesystem existence, not content staleness (use stale_check for that)\n- Cannot undo — removed sources must be re-indexed with brain_add_source",
+        "description": "Remove all indexed repos and vaults whose source directories no longer exist on disk. No parameters required.\n\nGuidelines:\n- Use after moving, renaming, or deleting project directories\n- Returns the list of removed repos and vaults\n\nReading the response:\n- `committed: true` means the prune HAPPENED and is durable. If `reconciliation_failures` is also non-empty, some post-commit bookkeeping step failed — the prune still succeeded. Do NOT retry as though nothing happened; re-run only to retry the bookkeeping.\n- `committed: false` means nothing was pruned.\n- `skipped_warnings` lists sources KEPT because their root could not be checked (permission denied, I/O error); only a root that is definitely gone is pruned.\n\nLimitations:\n- Only checks filesystem existence, not content staleness (use stale_check for that)\n- Cannot undo — removed sources must be re-indexed with brain_add_source",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -13522,7 +13806,7 @@ fn tool_prune_stale(store: &GraphStore) -> Result<Value, anyhow::Error> {
             .map_err(|e| anyhow::anyhow!("failed to create tokio runtime: {e}"))?;
         let sock_path = inline_ensure_daemon(&db_path_buf)
             .map_err(|e| anyhow::anyhow!("failed to start daemon: {e}"))?;
-        let mut client = rt.block_on(inline_connect_daemon(&sock_path))?;
+        let mut client = rt.block_on(inline_connect_daemon(&sock_path, &db_path_buf))?;
         let resp = rt
             .block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {}))
             .map_err(|e| anyhow!("prune_stale RPC failed: {e}"))?;
@@ -13570,7 +13854,7 @@ fn tool_compact_embeddings(store: &GraphStore, args: Value) -> Result<Value, any
             .map_err(|e| anyhow::anyhow!("failed to create tokio runtime: {e}"))?;
         let sock_path = inline_ensure_daemon(&db_path_buf)
             .map_err(|e| anyhow::anyhow!("failed to start daemon: {e}"))?;
-        let mut client = rt.block_on(inline_connect_daemon(&sock_path))?;
+        let mut client = rt.block_on(inline_connect_daemon(&sock_path, &db_path_buf))?;
         let resp = rt
             .block_on(
                 client.compact_embeddings(nestweaver_proto::CompactEmbeddingsRequest { dry_run }),
@@ -13602,6 +13886,7 @@ fn tool_compact_embeddings(store: &GraphStore, args: Value) -> Result<Value, any
 #[cfg(feature = "daemon")]
 async fn inline_connect_daemon(
     sock_path: &std::path::Path,
+    db_path: &std::path::Path,
 ) -> Result<
     nestweaver_proto::nest_weaver_daemon_client::NestWeaverDaemonClient<tonic::transport::Channel>,
     anyhow::Error,
@@ -13624,6 +13909,10 @@ async fn inline_connect_daemon(
         .await
         .map_err(|e| anyhow::anyhow!("daemon health check failed: {e}"))?
         .into_inner();
+    let expected_instance = mcp_instance_id(db_path);
+    if health.instance_id != expected_instance {
+        anyhow::bail!("daemon socket identifies a different instance; refusing the request");
+    }
     if let Some(skew) =
         nestweaver_schema::describe_version_skew(&health.version, env!("CARGO_PKG_VERSION"))
     {
@@ -13790,9 +14079,15 @@ async fn mcp_daemon_heartbeat(
 /// depend on the daemon crate (cycle), so the leaf schema crate owns it.
 #[cfg(feature = "daemon")]
 fn mcp_socket_candidates(instance_id: &str) -> Vec<std::path::PathBuf> {
-    mcp_socket_candidates_from(nestweaver_schema::runtime_paths::runtime_candidate_dirs(
-        instance_id,
-    ))
+    let dirs = nestweaver_schema::runtime_paths::runtime_candidate_dirs(instance_id);
+    let mut paths = mcp_socket_candidates_from(dirs);
+    if paths.iter().any(|path| path.as_os_str().len() >= 104) {
+        let fallback = mcp_fallback_root().join(instance_id).join("daemon.sock");
+        if !paths.contains(&fallback) {
+            paths.push(fallback);
+        }
+    }
+    paths
 }
 
 #[cfg(feature = "daemon")]
@@ -13800,6 +14095,44 @@ fn mcp_socket_candidates_from(dirs: Vec<std::path::PathBuf>) -> Vec<std::path::P
     dirs.into_iter()
         .map(|dir| dir.join("daemon.sock"))
         .collect()
+}
+
+#[cfg(feature = "daemon")]
+fn mcp_fallback_root() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("NESTWEAVER_SOCK_FALLBACK_DIR")
+        && !path.is_empty()
+    {
+        return path.into();
+    }
+    std::path::PathBuf::from("/tmp").join(format!("nw-sock-{}", unsafe { libc::getuid() }))
+}
+
+/// Never connect through a foreign, shared or symlinked fallback directory.
+#[cfg(feature = "daemon")]
+fn mcp_socket_candidate_is_trusted(path: &std::path::Path) -> bool {
+    let root = mcp_fallback_root();
+    if !path.starts_with(&root) {
+        return true;
+    }
+    mcp_fallback_is_trusted(&root, path, unsafe { libc::getuid() })
+}
+
+#[cfg(feature = "daemon")]
+fn mcp_fallback_is_trusted(root: &std::path::Path, path: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    mcp_fallback_root_is_private(root, uid)
+        && path.parent().is_some_and(|dir| {
+            std::fs::symlink_metadata(dir)
+                .is_ok_and(|meta| meta.file_type().is_dir() && meta.uid() == uid)
+        })
+}
+
+#[cfg(feature = "daemon")]
+fn mcp_fallback_root_is_private(root: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(root).is_ok_and(|meta| {
+        meta.file_type().is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700
+    })
 }
 
 #[cfg(feature = "daemon")]
@@ -13828,7 +14161,10 @@ fn mcp_instance_id(db_path: &std::path::Path) -> String {
 fn accepting_mcp_socket(db_path: &std::path::Path) -> Option<std::path::PathBuf> {
     mcp_socket_candidates(&mcp_instance_id(db_path))
         .into_iter()
-        .find(|sock| std::os::unix::net::UnixStream::connect(sock).is_ok())
+        .find(|sock| {
+            mcp_socket_candidate_is_trusted(sock)
+                && std::os::unix::net::UnixStream::connect(sock).is_ok()
+        })
 }
 
 #[cfg(feature = "daemon")]
@@ -13872,9 +14208,21 @@ fn inline_ensure_daemon(db_path: &std::path::Path) -> anyhow::Result<std::path::
     // Already listening — including a launchd job whose socket is not under
     // this process's XDG_RUNTIME_DIR. Do not spawn `daemon start` over it.
     for sock in &candidates {
-        if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+        if mcp_socket_candidate_is_trusted(sock)
+            && std::os::unix::net::UnixStream::connect(sock).is_ok()
+        {
             return Ok(sock.clone());
         }
+    }
+
+    let fallback_root = mcp_fallback_root();
+    if candidates
+        .iter()
+        .any(|path| path.starts_with(&fallback_root))
+        && std::fs::symlink_metadata(&fallback_root).is_ok()
+        && !mcp_fallback_root_is_private(&fallback_root, unsafe { libc::getuid() })
+    {
+        anyhow::bail!("socket fallback root is untrusted; refusing daemon startup");
     }
 
     let caller = candidates[0].clone();
@@ -13898,7 +14246,9 @@ fn inline_ensure_daemon(db_path: &std::path::Path) -> anyhow::Result<std::path::
     let mut delay = std::time::Duration::from_millis(50);
     while start.elapsed() < timeout {
         for sock in &candidates {
-            if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+            if mcp_socket_candidate_is_trusted(sock)
+                && std::os::unix::net::UnixStream::connect(sock).is_ok()
+            {
                 return Ok(sock.clone());
             }
         }
@@ -18808,14 +19158,6 @@ fn tool_schema_clusters() -> Value {
                 "repos": {
                     "type": "array",
                     "items": { "type": "string", "minLength": 1, "maxLength": MAX_IDENTIFIER_LEN },
-                    // nw-646 review: an empty `repos: []` is a contradiction
-                    // for `compute_clusters_scoped` ("induced by these repos"
-                    // with no repos named) -- the engine already refuses it
-                    // with an untyped anyhow error. `minItems: 1` moves that
-                    // refusal to the SCHEMA, so an empty array is a typed
-                    // JSON-Schema validation failure at the transport, not an
-                    // internal error surfacing from the handler.
-                    "minItems": 1,
                     "maxItems": 100,
                     "description": "Restrict to the repo-INDUCED SUBGRAPH of these repos (names or UIDs): communities are computed from scratch over only these repos' symbols and their internal edges, not filtered post-hoc from the global partition. The response's `scope.id_space` is \"repo_scoped\" — community ids are NOT comparable across different scopes or to an unscoped call, and this result is never written to the clusters sidecar (hub_nodes/bridge_nodes/blast_radius/`cluster <id>` keep reading the unscoped, cached partition). `scope.cross_repo_edges_excluded` counts edges cut by the scope boundary. An unknown repo name is an error, never a silent empty result. Must be non-empty when present — omit the key entirely to run unscoped."
                 }
@@ -19095,6 +19437,8 @@ fn tool_clusters(
     // nw-888: a snapshot replica writes no derived sidecar; the tool still
     // answers. A plain read-only handle on a normal database still persists.
     if !store.is_snapshot_replica()
+        && nestweaver_engine::resolver_generation::incompatible_repos_for_store(store)
+            .is_ok_and(|repos| repos.is_empty())
         && let Ok(db_path) = current_db_path(store)
         && let Err(e) =
             nestweaver_engine::save_clusters(&db_path, &output, store.graph_generation())
@@ -19518,7 +19862,7 @@ fn tool_unset_extension(args: Value) -> Result<Value, anyhow::Error> {
             .map_err(|e| anyhow::anyhow!("failed to create tokio runtime: {e}"))?;
         let sock_path = inline_ensure_daemon(&db_path_buf)
             .map_err(|e| anyhow::anyhow!("failed to start daemon: {e}"))?;
-        let mut client = rt.block_on(inline_connect_daemon(&sock_path))?;
+        let mut client = rt.block_on(inline_connect_daemon(&sock_path, &db_path_buf))?;
         let req = nestweaver_proto::JsonRequest {
             args_json: args.to_string(),
         };
@@ -19570,7 +19914,7 @@ fn tool_set_extension(args: Value) -> Result<Value, anyhow::Error> {
             .map_err(|e| anyhow::anyhow!("failed to create tokio runtime: {e}"))?;
         let sock_path = inline_ensure_daemon(&db_path_buf)
             .map_err(|e| anyhow::anyhow!("failed to start daemon: {e}"))?;
-        let mut client = rt.block_on(inline_connect_daemon(&sock_path))?;
+        let mut client = rt.block_on(inline_connect_daemon(&sock_path, &db_path_buf))?;
         dispatch_set_extension_via_daemon(&mut client, &rt, args)
     }
 
@@ -23438,7 +23782,7 @@ fn reconnect_stdio_daemon(
     let sock = inline_ensure_daemon(&db).map_err(|restart| {
         anyhow::anyhow!("the daemon is not running ({original:#}). Restart failed: {restart:#}")
     })?;
-    let replacement = rt.block_on(inline_connect_daemon(&sock)).map_err(|connect| {
+    let replacement = rt.block_on(inline_connect_daemon(&sock, &db)).map_err(|connect| {
         anyhow::anyhow!(
             "the daemon is not running ({original:#}). The socket at {} did not accept a new session: {connect:#}",
             sock.display()
@@ -27122,89 +27466,14 @@ mod project_context_bug12_tests {
         );
     }
 
-    /// nw-470 follow-up (code-quality review). `"repos": []` (an explicit
-    /// empty array, distinct from omitting `repos` entirely) must keep
-    /// meaning "zero repos selected, so nothing matches" — the SAME
-    /// contract this tool already had before nw-470 pushed `repos` into the
-    /// PageRank seed-selection query. Before nw-470, `repos: []` resolved
-    /// to an empty `HashSet` via `resolve_repo_filter` and was applied only
-    /// by the post-hoc `retain_nodes_in_repos` at step 5b, which keeps
-    /// nothing against an empty set (and drops vault content unconditionally
-    /// whenever `repos` is set at all, per the tool's schema). nw-470 must
-    /// not change this: seeding now also passes the same empty set into
-    /// `list_project_symbol_uids_by_pagerank`, which must independently
-    /// match nothing rather than falling back to "unrestricted".
     #[test]
-    fn project_context_repos_empty_array_matches_nothing_same_as_before_nw470() {
-        let store = GraphStore::in_memory().unwrap();
-        store
-            .insert_vault(&Vault {
-                uid: "vlt:nw470b".into(),
-                name: "nw470b".into(),
-                root_path: "/v".into(),
-                instance_id: "default".into(),
-            })
-            .unwrap();
-        let proj = Project {
-            uid: "proj:nw470b".into(),
-            name: "NW470B".into(),
-            summary: None,
-            instance_id: "default".into(),
-        };
-        store.insert_project(&proj).unwrap();
-
-        store
-            .insert_note(&mk_note(
-                "note:nw470b",
-                "vlt:nw470b",
-                "Projects/nw470b/doc.md",
-                "note:nw470b",
-            ))
-            .unwrap();
-        store
-            .batch_insert_project_note_edges(&[("proj:nw470b", "note:nw470b")])
-            .unwrap();
-
-        let sym_uids: Vec<String> = (0..10)
-            .map(|i| {
-                let uid = format!("sym:nw470b{i}");
-                store
-                    .insert_symbol(&mk_symbol(
-                        &uid,
-                        "repo:nw470b",
-                        &format!("src/f{i}.rs"),
-                        &uid,
-                    ))
-                    .unwrap();
-                uid
-            })
-            .collect();
-        store
-            .batch_insert_project_symbol_edges("proj:nw470b", &sym_uids, 1.0)
-            .unwrap();
-
-        let resp = tool_project_context(
-            &store,
-            None,
-            json!({
-                "project": "NW470B",
-                "token_budget": 5000,
-                "response_format": "detailed",
-                "repos": [],
-            }),
-            None,
-            None,
-            None,
+    fn project_context_rejects_an_explicit_empty_repo_scope() {
+        let error = validate_tool_arguments(
+            "project_context",
+            &json!({"project": "NW470B", "repos": []}),
         )
-        .unwrap();
-
-        let connected = resp["connected"].as_array().expect("connected array");
-        assert!(
-            connected.is_empty(),
-            "\"repos\": [] must match NOTHING (same pre-nw-470 contract as \
-             resolve_repo_filter + retain_nodes_in_repos on an empty set), \
-             not fall back to unrestricted; got {connected:?}"
-        );
+        .unwrap_err();
+        assert!(error.to_string().contains("/repos"), "{error}");
     }
 }
 
@@ -28734,6 +29003,52 @@ mod cache_dispatch_tests {
 
     /// QA #11: a requested section that matches no heading is named in
     /// `missing_sections` instead of silently yielding an empty body.
+    #[test]
+    fn note_get_returns_lossy_utf8_body_in_bounded_and_cli_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bad.md"),
+            b"# Bad\ninvalid \xff and \xc3( text\n",
+        )
+        .unwrap();
+        let store = GraphStore::in_memory().unwrap();
+        let mut vault = vault_fixture();
+        vault.root_path = dir.path().to_string_lossy().into_owned();
+        store.insert_vault(&vault).unwrap();
+        let mut note = note_fixture("note:invalid-utf8");
+        note.vault_uid = vault.uid;
+        note.file_path = "bad.md".to_string();
+        store.insert_note(&note).unwrap();
+        for profile in [
+            nestweaver_schema::ToolDeliveryProfile::BoundedMcp,
+            nestweaver_schema::ToolDeliveryProfile::FullCli,
+        ] {
+            let _delivery = scoped_tool_delivery(profile);
+            let result = tool_note_get(&store, json!({"uid": note.uid.clone()})).unwrap();
+            assert_eq!(result["body_lossy"], true, "{result}");
+            assert_eq!(
+                result["body"],
+                "# Bad\ninvalid \u{fffd} and \u{fffd}( text\n"
+            );
+        }
+        let mut long = vec![b'a'; 12_000];
+        long.extend_from_slice(b"\xffb");
+        std::fs::write(dir.path().join("bad.md"), long).unwrap();
+        let _delivery = scoped_tool_delivery(nestweaver_schema::ToolDeliveryProfile::BoundedMcp);
+        let first = tool_note_get(&store, json!({"uid": note.uid.clone()})).unwrap();
+        assert_eq!(first["body_lossy"], true);
+        assert_eq!(first["body_truncated"], true);
+        let second = tool_note_get(&store, json!({"uid": note.uid, "body_offset": first["next_body_offset"], "body_version": first["body_version"]})).unwrap();
+        assert_eq!(
+            format!(
+                "{}{}",
+                first["body"].as_str().unwrap(),
+                second["body"].as_str().unwrap()
+            ),
+            format!("{}\u{fffd}b", "a".repeat(12_000))
+        );
+    }
+
     #[test]
     fn note_get_names_requested_sections_that_do_not_exist() {
         let store = GraphStore::in_memory().unwrap();
@@ -30296,6 +30611,31 @@ mod cache_dispatch_tests {
             "a reader must never acquire or queue on the publication lease"
         );
         set_index_publication_wait_ms(env_index_publication_wait_ms());
+    }
+
+    #[test]
+    fn status_reports_inactive_local_publication_but_not_active_owner() {
+        let (_dir, db_path) = index_on_disk();
+        let authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
+        let store = GraphStore::open_or_create_with_authority(&db_path, &authority).unwrap();
+        write_marker(&db_path, std::process::id(), None);
+        let status = nestweaver_engine::index_publication::status(&db_path);
+        let active = store.acquire_index_publication_lease().unwrap();
+        let warnings = brain_status_warnings_for(&store, Some(&db_path), Some(&status));
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning["kind"] == "index_publication_owner_inactive")
+        );
+        drop(active);
+        let warnings = brain_status_warnings_for(&store, Some(&db_path), Some(&status));
+        let warning = warnings
+            .iter()
+            .find(|warning| warning["kind"] == "index_publication_owner_inactive")
+            .expect("abandoned local publication must be disclosed");
+        let text = warning.to_string();
+        assert!(!text.contains("Retry shortly") && !text.contains("in flight"));
+        assert!(text.contains("daemon --db"));
     }
 
     #[test]
@@ -35095,7 +35435,12 @@ mod destructive_tool_contract_tests {
                 .as_str()
                 .unwrap_or_else(|| panic!("tool `{name}` has no description"));
 
-            for required in ["committed", "reconciliation_warnings"] {
+            let expected = if *name == "prune_stale" {
+                "reconciliation_failures"
+            } else {
+                "reconciliation_warnings"
+            };
+            for required in ["committed", expected] {
                 assert!(
                     description.contains(required),
                     "`{name}` description does not explain `{required}`. A caller that cannot \
@@ -42207,6 +42552,9 @@ mod empty_identifier_tests {
             };
             for (key, property) in properties {
                 let kind = property["type"].as_str();
+                if matches!(key.as_str(), "repos" | "vaults") && kind == Some("array") {
+                    assert_eq!(property["minItems"], 1, "{name}.{key}");
+                }
                 let args = if kind == Some("string")
                     && NONEMPTY_STRING_PARAMS.contains(&key.as_str())
                 {
@@ -42666,6 +43014,31 @@ mod daemon_supervision_tests {
     }
 
     #[test]
+    fn fallback_socket_requires_private_owned_real_directories() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fallback");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let instance = root.join("abcdef12");
+        std::fs::create_dir(&instance).unwrap();
+        let socket = instance.join("daemon.sock");
+        let uid = unsafe { libc::getuid() };
+        assert!(super::mcp_fallback_is_trusted(&root, &socket, uid));
+        assert!(!super::mcp_fallback_is_trusted(
+            &root,
+            &socket,
+            uid.wrapping_add(1)
+        ));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!super::mcp_fallback_is_trusted(&root, &socket, uid));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&instance).unwrap();
+        symlink(temp.path(), &instance).unwrap();
+        assert!(!super::mcp_fallback_is_trusted(&root, &socket, uid));
+    }
+
+    #[test]
     fn socket_candidates_match_the_shared_runtime_paths() {
         // nw-829 parity: the MCP crate resolves the same directories as the
         // daemon/CLI because both call `nestweaver_schema::runtime_paths`. With
@@ -42688,10 +43061,10 @@ mod daemon_supervision_tests {
             ]
         );
         // The env-driven entry point is built from the same function.
-        assert_eq!(
-            super::mcp_socket_candidates(id),
-            super::mcp_socket_candidates_from(rp::runtime_candidate_dirs(id))
-        );
+        let candidates = super::mcp_socket_candidates(id);
+        assert!(candidates.starts_with(&super::mcp_socket_candidates_from(
+            rp::runtime_candidate_dirs(id)
+        )));
     }
 }
 

@@ -365,6 +365,21 @@ impl DbWriteLease {
             && self.db_path == canonical_db_path(db_path)
     }
 
+    /// Borrow the already-open locked graph descriptor. Never clone or close a
+    /// second descriptor for this inode: POSIX would release this process's
+    /// record locks even if the original descriptor remains open.
+    pub(crate) fn checked_database_file(&self, db_path: &Path) -> std::io::Result<&std::fs::File> {
+        let canonical = canonical_db_path(db_path);
+        if !self.authorizes(db_path)
+            || !crate::stable_anchor::descriptor_matches_path(&self._db_file, &canonical)
+        {
+            return Err(std::io::Error::other(
+                "write lease no longer identifies the database file",
+            ));
+        }
+        Ok(&self._db_file)
+    }
+
     /// Whether this exact authority atomically created `db_path` while taking
     /// the canonical lease.
     pub fn authorizes_fresh_creation(&self, db_path: &Path) -> bool {

@@ -72,6 +72,38 @@
 (call_expression
   function: (identifier) @name) @reference.call
 
+; Generic calls parse the instantiated callee as a type_instantiation_expression.
+(call_expression
+  function: (type_instantiation_expression
+    type: (type_identifier) @name)) @reference.call
+
+(call_expression
+  function: (type_instantiation_expression
+    type: (qualified_type name: (type_identifier) @name))) @reference.call
+
+; A one-type-argument generic call with multiple value arguments is parsed by
+; this grammar as an index_expression callee (`pkg.Apply[T](x, y)`). Requiring
+; a selector operand avoids treating ordinary `callbacks[i]()` as a call to
+; `callbacks`.
+(call_expression
+  function: (index_expression
+    operand: (selector_expression
+      field: (field_identifier) @name)
+    index: (identifier))) @reference.call
+
+; A one-value-argument `pkg.Apply[T](x)` is ambiguous in Go syntax: this
+; grammar emits type_conversion_expression for both generic calls and generic
+; type conversions. The resolver admits it only for an exact imported generic
+; function target; non-callable type conversions are dropped there.
+(type_conversion_expression
+  type: (generic_type
+    type: (qualified_type
+      name: (type_identifier) @name))) @reference.call
+
+(type_conversion_expression
+  type: (generic_type
+    type: (type_identifier) @name)) @reference.call
+
 (call_expression
   function: (selector_expression
     field: (field_identifier) @name)) @reference.call

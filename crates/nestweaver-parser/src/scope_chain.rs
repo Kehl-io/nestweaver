@@ -126,6 +126,7 @@ fn scope_types_for_language(lang: &str) -> &'static [&'static str] {
         ],
         "typescript" | "javascript" | "tsx" | "jsx" => &[
             "class_declaration",
+            "abstract_class_declaration",
             "class",
             "namespace_declaration",
             "module",

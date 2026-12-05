@@ -80,6 +80,8 @@ pub(crate) struct TreeWatch<W: Watcher> {
     emulate_inotify: bool,
 }
 
+pub(crate) const WATCH_LIMIT_DETAIL: &str = "inotify watch limit reached; edits under new directories may not be seen live; raise fs.inotify.max_user_watches and restart the watcher";
+
 /// Whether `error` is about a directory strictly below `dir`: a subdirectory
 /// the recursive walk could not watch (or that vanished mid-walk).
 fn is_about_subpath(error: &notify::Error, dir: &Path) -> bool {
@@ -239,19 +241,26 @@ impl<W: Watcher> TreeWatch<W> {
     /// below the root counts; anything else (a loop, the root itself, a
     /// vanished path) is left to the caller. Returns whether it was recorded.
     pub(crate) fn record_watch_error(&mut self, error: &notify::Error) -> bool {
-        if !matches!(error.kind, notify::ErrorKind::Io(_))
-            || is_not_found(error)
+        if !matches!(
+            error.kind,
+            notify::ErrorKind::Io(_) | notify::ErrorKind::MaxFilesWatch
+        ) || is_not_found(error)
             || error.paths.is_empty()
-            || !error
-                .paths
-                .iter()
-                .all(|path| path != &self.root && path.starts_with(&self.root))
+            || !error.paths.iter().all(|path| path.starts_with(&self.root))
         {
             return false;
         }
-        let detail = error_detail(error);
+        let detail = if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) {
+            WATCH_LIMIT_DETAIL.to_string()
+        } else {
+            error_detail(error)
+        };
         for path in &error.paths {
-            if !self.unwatchable.iter().any(|(dir, _)| dir == path) {
+            if let Some((_, previous)) = self.unwatchable.iter_mut().find(|(dir, _)| dir == path) {
+                if detail == WATCH_LIMIT_DETAIL {
+                    *previous = detail.clone();
+                }
+            } else {
                 self.unwatchable.push((path.clone(), detail.clone()));
             }
         }
@@ -305,9 +314,12 @@ impl<W: Watcher> TreeWatch<W> {
             .iter()
             .filter(|path| self.unwatchable.iter().any(|(dir, _)| dir == *path))
             .filter(|path| {
-                !path
-                    .parent()
-                    .is_some_and(|parent| self.shallow.contains(parent))
+                self.unwatchable
+                    .iter()
+                    .any(|(dir, detail)| dir == *path && detail == WATCH_LIMIT_DETAIL)
+                    || !path
+                        .parent()
+                        .is_some_and(|parent| self.shallow.contains(parent))
             })
             .cloned()
             .collect();
@@ -315,15 +327,26 @@ impl<W: Watcher> TreeWatch<W> {
         candidates.dedup();
         let mut found = Vec::new();
         for path in candidates {
+            let limit = self
+                .unwatchable
+                .iter()
+                .any(|(dir, detail)| dir == &path && detail == WATCH_LIMIT_DETAIL);
             match std::fs::symlink_metadata(&path) {
                 Err(_) => {
-                    self.forget(&path);
+                    if !limit {
+                        self.forget(&path);
+                    }
                     continue;
                 }
                 Ok(meta) if !meta.is_dir() => continue,
                 Ok(_) => {}
             }
-            if self.watch(&path, RecursiveMode::Recursive).is_ok() {
+            if self.watch(&path, RecursiveMode::Recursive).is_ok()
+                && (!limit
+                    || self
+                        .watch(&self.root.clone(), RecursiveMode::Recursive)
+                        .is_ok())
+            {
                 self.unwatchable.retain(|(dir, _)| dir != &path);
                 self.recursive.insert(path.clone());
                 tracing::info!(dir = %path.display(), "directory is watchable again");
@@ -491,7 +514,8 @@ impl<W: Watcher> TreeWatch<W> {
     fn forget(&mut self, path: &Path) {
         self.recursive.retain(|dir| !dir.starts_with(path));
         self.shallow.retain(|dir| !dir.starts_with(path));
-        self.unwatchable.retain(|(dir, _)| !dir.starts_with(path));
+        self.unwatchable
+            .retain(|(dir, detail)| detail == WATCH_LIMIT_DETAIL || !dir.starts_with(path));
     }
 }
 
@@ -611,9 +635,9 @@ mod tests {
         let recorded: Vec<&PathBuf> = tree.unwatchable().iter().map(|(dir, _)| dir).collect();
         assert_eq!(recorded, vec![&root.join("a"), &root.join("b/locked")]);
         assert_eq!(tree.unwatchable()[0].1, "permission denied");
-        // Not recorded: the root itself, a path outside it, no path at all,
+        // The root is also disclosed; outside paths, no path at all,
         // a vanished path, and a non-I/O error (a symlink loop).
-        assert!(!tree.record_watch_error(&denied().add_path(root.clone())));
+        assert!(tree.record_watch_error(&denied().add_path(root.clone())));
         assert!(!tree.record_watch_error(&denied().add_path(PathBuf::from("/elsewhere/x"))));
         assert!(!tree.record_watch_error(&denied()));
         assert!(
@@ -622,7 +646,29 @@ mod tests {
         assert!(!tree.record_watch_error(
             &notify::Error::generic("symbolic link loop").add_path(root.join("d/loop"))
         ));
-        assert_eq!(tree.unwatchable().len(), 2);
+        assert_eq!(tree.unwatchable().len(), 3);
+    }
+
+    #[test]
+    fn runtime_watch_limit_is_recorded_and_cleared_only_after_root_rewatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let failed = root.join("node_modules/new");
+        std::fs::create_dir_all(&failed).unwrap();
+        let mut tree = TreeWatch::start(Recorder::default(), &root).unwrap();
+        tree.absorb_errors(&[
+            notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(failed.clone())
+        ]);
+        assert_eq!(
+            tree.unwatchable(),
+            &[(failed.clone(), WATCH_LIMIT_DETAIL.to_string())]
+        );
+        tree.adopt_new_dirs(&[failed]);
+        assert!(tree.unwatchable().is_empty());
+        assert_eq!(
+            tree.inner.calls.last(),
+            Some(&(root, RecursiveMode::Recursive))
+        );
     }
 
     /// A recorded directory named in a batch (its permissions changed) is

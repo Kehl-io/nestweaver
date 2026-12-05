@@ -284,7 +284,16 @@ pub(crate) fn run_brain(
                         &message,
                         &skipped,
                         &unparsed,
+                        terminal.as_ref().map_or((None, &[]), |done| {
+                            (
+                                done.utf8_quality_complete,
+                                done.invalid_utf8_notes.as_slice(),
+                            )
+                        }),
                     );
+                }
+                if let Some(done) = &terminal {
+                    report_invalid_utf8(&done.invalid_utf8_notes);
                 }
                 if !skipped_files.is_empty() {
                     out.status(&format!("Skipped {} file(s):", skipped_files.len()));
@@ -417,6 +426,9 @@ pub(crate) fn run_brain(
                 out.status(&unparsed);
             }
 
+            if !json {
+                report_invalid_utf8(&full_refresh.invalid_utf8_notes);
+            }
             let stats = format!("{} notes in {}", notes_count, format_elapsed(t0.elapsed()));
             if json {
                 let (code, _) = finish_vault_refresh(
@@ -435,6 +447,10 @@ pub(crate) fn run_brain(
                         .iter()
                         .map(RefreshSkipRow::from_engine)
                         .collect::<Vec<_>>(),
+                    (
+                        Some(full_refresh.utf8_quality_complete),
+                        &full_refresh.invalid_utf8_notes,
+                    ),
                 )?;
                 if code != EXIT_SUCCESS {
                     return Ok((code, Some(stats)));
@@ -1608,6 +1624,9 @@ pub(crate) fn run_brain(
                     .iter()
                     .map(RefreshSkipRow::from_wire)
                     .collect();
+                if !json {
+                    report_invalid_utf8(&terminal.invalid_utf8_notes);
+                }
                 return finish_vault_refresh(
                     json,
                     fail_on_skip,
@@ -1616,6 +1635,7 @@ pub(crate) fn run_brain(
                     &terminal.message,
                     &skipped,
                     &unparsed,
+                    (terminal.utf8_quality_complete, &terminal.invalid_utf8_notes),
                 );
             }
 
@@ -1639,7 +1659,12 @@ pub(crate) fn run_brain(
             };
             // (summary text, skip rows, frontmatter-unparsed rows), rendered by
             // `finish_vault_refresh` once the link and search rebuilds ran.
-            let refresh_outcome: (String, Vec<RefreshSkipRow>, Vec<RefreshSkipRow>);
+            let refresh_outcome: (
+                String,
+                Vec<RefreshSkipRow>,
+                Vec<RefreshSkipRow>,
+                (bool, Vec<String>),
+            );
             let incremental = since.is_some();
             let mut full_refresh = None;
             let mut clean_incremental = false;
@@ -1716,6 +1741,10 @@ pub(crate) fn run_brain(
                         .iter()
                         .map(RefreshSkipRow::from_engine)
                         .collect(),
+                    (
+                        result.utf8_quality_complete,
+                        result.invalid_utf8_notes.clone(),
+                    ),
                 );
             } else {
                 // Full refresh: the markdown indexer's writable store performs
@@ -1759,6 +1788,10 @@ pub(crate) fn run_brain(
                         .iter()
                         .map(RefreshSkipRow::from_engine)
                         .collect(),
+                    (
+                        result.utf8_quality_complete,
+                        result.invalid_utf8_notes.clone(),
+                    ),
                 );
                 full_refresh = Some(result);
             }
@@ -1812,7 +1845,10 @@ pub(crate) fn run_brain(
                 Err(e) => tracing::warn!("Tantivy open failed: {e}"),
             }
 
-            let (message, skipped, unparsed) = refresh_outcome;
+            let (message, skipped, unparsed, (utf8_complete, invalid_utf8)) = refresh_outcome;
+            if !json {
+                report_invalid_utf8(&invalid_utf8);
+            }
             finish_vault_refresh(
                 json,
                 fail_on_skip,
@@ -1821,6 +1857,7 @@ pub(crate) fn run_brain(
                 &message,
                 &skipped,
                 &unparsed,
+                (Some(utf8_complete), &invalid_utf8),
             )
         }
 
@@ -3903,6 +3940,18 @@ mod stale_check_tests {
     }
 }
 
+fn report_invalid_utf8(notes: &[String]) {
+    if !notes.is_empty() {
+        eprintln!(
+            "Warning: {} note(s) indexed with UTF-8 replacement characters.",
+            notes.len()
+        );
+        for path in notes {
+            eprintln!("  - {path}");
+        }
+    }
+}
+
 /// Render a finished `brain refresh`'s `--json` payload and pick its exit
 /// code (nw-196). The text summary is printed by each route as before.
 ///
@@ -3911,6 +3960,7 @@ mod stale_check_tests {
 /// directory, configured exclude) never fails the run: the engine's
 /// `skip_degrades_coverage` predicate decides it (nw-959), the same one the
 /// summary, MCP and daemon use. `excluded_by_request` keeps its own meaning.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_vault_refresh(
     json: bool,
     fail_on_skip: bool,
@@ -3919,6 +3969,7 @@ pub(crate) fn finish_vault_refresh(
     message: &str,
     skipped: &[RefreshSkipRow],
     frontmatter_unparsed: &[RefreshSkipRow],
+    (utf8_quality_complete, invalid_utf8): (Option<bool>, &[String]),
 ) -> anyhow::Result<(i32, Option<String>)> {
     let unrequested = skipped.iter().filter(|row| row.degrades_coverage).count();
     let excluded_by_request = skipped.iter().filter(|row| row.excluded_by_request).count();
@@ -3936,6 +3987,8 @@ pub(crate) fn finish_vault_refresh(
                     .iter()
                     .map(|row| row.to_json(false))
                     .collect::<Vec<_>>(),
+                "invalid_utf8_notes": invalid_utf8,
+                "utf8_quality_complete": utf8_quality_complete,
                 "message": message,
             }))?
         );
@@ -3972,7 +4025,8 @@ mod refresh_coverage_tests {
     /// flags are what `coverage_status` and `--fail-on-skip` derive from.
     fn exit_for(rows: &[RefreshSkipRow]) -> (i32, bool) {
         let degraded = rows.iter().any(|row| row.degrades_coverage);
-        let (code, _) = finish_vault_refresh(false, true, "v", false, "m", rows, &[]).unwrap();
+        let (code, _) =
+            finish_vault_refresh(false, true, "v", false, "m", rows, &[], (None, &[])).unwrap();
         (code, degraded)
     }
 

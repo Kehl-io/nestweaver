@@ -17549,7 +17549,7 @@ fn pr_impact_outside_git_repo_is_not_database_empty() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains("nestweaver::not_a_git_repository"),
         "{stderr}"

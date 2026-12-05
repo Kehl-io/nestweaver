@@ -135,7 +135,7 @@ the build compiles Ladybug from source, rather than linking a prebuilt archive
 whose hidden ELF symbols cause zstd link errors.
 
 **Use the pinned `LBUG_SOURCE_DIR`.** The source build uses LadybugDB
-`v0.22.3`, matching the Rust dependency. `scripts/fetch-lbug-source.sh` makes a
+`v0.23.1`, matching the Rust dependency. `scripts/fetch-lbug-source.sh` makes a
 shallow clone of that tag (no submodules) under `target/`, verifies its commit,
 and prints the `export` line; `eval` applies it to the current shell. Pass a
 directory to put the clone elsewhere, or point `LBUG_SOURCE_DIR` at your own

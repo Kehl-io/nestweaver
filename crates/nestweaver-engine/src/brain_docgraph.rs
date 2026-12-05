@@ -585,9 +585,69 @@ pub fn tag_graph_bounded(
     limit: usize,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
-    let (sets, work_cut) = store.note_tag_sets_bounded(2000)?;
+    let normalized_focus = focus.map(|value| value.trim().trim_start_matches('#').to_lowercase());
+    if normalized_focus.is_none() {
+        match store.all_focus_tag_counts(500, limit.min(32), 20_000) {
+            Ok((counts, co_tags, population_cut, co_tag_cut)) => {
+                return tag_graph_all_bounded(counts, co_tags, population_cut, co_tag_cut, limit);
+            }
+            Err(error) => {
+                GraphStore::check_read_deadline()?;
+                tracing::warn!(%error, "all-tag aggregation unavailable; using bounded membership read");
+            }
+        }
+    }
+    let aggregate = if let Some(focus) = normalized_focus.as_deref() {
+        match store.focus_tag_counts(focus, 2000) {
+            Ok((count, exact_count, rows, cut)) => {
+                let prefix = format!("{focus}/");
+                let mut descendants = Vec::new();
+                let mut co_occurring = Vec::new();
+                for (tag, count) in rows {
+                    let normalized = tag.to_lowercase();
+                    if normalized == focus {
+                        continue;
+                    }
+                    if normalized.starts_with(&prefix) {
+                        descendants.push(tag);
+                    } else {
+                        co_occurring.push(CoOccurringTag { tag, count });
+                    }
+                }
+                descendants.sort();
+                co_occurring.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+                Some((
+                    TagGraph {
+                        tag: focus.to_string(),
+                        count,
+                        descendants,
+                        exact_count,
+                        co_occurring,
+                    },
+                    cut,
+                ))
+            }
+            Err(error) => {
+                // Preserve the existing bounded path when a store cannot run
+                // the aggregation; a deadline must still stop the request.
+                GraphStore::check_read_deadline()?;
+                tracing::warn!(%error, "tag aggregation unavailable; using bounded membership read");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (sets, work_cut) = match &aggregate {
+        Some((_, cut)) => (Vec::new(), *cut),
+        None => store.note_tag_sets_bounded(2000)?,
+    };
     let render = |focus: &str| {
-        let mut graph = tag_graph_from_sets(focus, &sets);
+        let mut graph = aggregate
+            .as_ref()
+            .filter(|(graph, _)| graph.tag == focus)
+            .map(|(graph, _)| graph.clone())
+            .unwrap_or_else(|| tag_graph_from_sets(focus, &sets));
         let neighbors_total = graph.co_occurring.len();
         let descendants_total = graph.descendants.len();
         let mut bytes = 3000usize;
@@ -651,7 +711,7 @@ pub fn tag_graph_bounded(
         let mut value = render(&focus.trim().trim_start_matches('#').to_lowercase());
         if work_cut {
             value["retry_guidance"] = json!(
-                "Tag membership work stopped; counts are lower bounds. Narrow the vault population and retry."
+                "Tag membership work stopped; counts are lower bounds. Use `nestweaver brain tag-graph` for complete counts."
             );
         }
         return Ok(value);
@@ -693,8 +753,100 @@ pub fn tag_graph_bounded(
         tags.push(graph);
     }
     Ok(
-        json!({"total":ranked.len(),"returned":tags.len(),"truncated":work_cut || ranked.len()>tags.len() || tags.iter().any(|tag|tag["truncated"]==true),"total_relation":if work_cut {"gte"} else {"eq"},"population_complete":!work_cut,"tags":tags,"retry_guidance":if work_cut {Some("Tag membership work stopped; totals and counts are lower bounds. Narrow the vault population and retry.")} else {None}}),
+        json!({"total":ranked.len(),"returned":tags.len(),"truncated":work_cut || ranked.len()>tags.len() || tags.iter().any(|tag|tag["truncated"]==true),"total_relation":if work_cut {"gte"} else {"eq"},"population_complete":!work_cut,"tags":tags,"retry_guidance":if work_cut {Some("Tag membership work stopped; totals and counts are lower bounds. Use `nestweaver brain tag-graph` for complete counts.")} else {None}}),
     )
+}
+
+/// Build the bounded all-tags response from database-aggregated exact focus
+/// counts. Co-occurrence details are fetched only for selected tags, capped at
+/// 32 focus queries and by the existing response byte budget.
+fn tag_graph_all_bounded(
+    mut counts: Vec<(String, usize, usize)>,
+    co_tags: Vec<(String, String, usize)>,
+    population_cut: bool,
+    co_tag_cut: bool,
+    limit: usize,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total = counts.len();
+    let selection_limit = limit.min(32);
+    let mut co_tags_by_focus: HashMap<String, Vec<CoOccurringTag>> = HashMap::new();
+    for (focus, tag, count) in co_tags {
+        co_tags_by_focus
+            .entry(focus)
+            .or_default()
+            .push(CoOccurringTag { tag, count });
+    }
+    let mut tags = Vec::new();
+    let mut remaining_bytes = 14_000usize;
+    let mut graph_cut = false;
+    for (focus, count, exact_count) in counts.iter().take(selection_limit) {
+        let prefix = format!("{focus}/");
+        let mut descendants = Vec::new();
+        let mut co_occurring = Vec::new();
+        for row in co_tags_by_focus.remove(focus).unwrap_or_default() {
+            let tag = row.tag;
+            let normalized = tag.to_lowercase();
+            if normalized == *focus {
+                continue;
+            }
+            if normalized.starts_with(&prefix) {
+                descendants.push(tag);
+            } else {
+                co_occurring.push(CoOccurringTag {
+                    tag,
+                    count: row.count,
+                });
+            }
+        }
+        descendants.sort();
+        co_occurring.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+        let neighbors_total = co_occurring.len();
+        let descendants_total = descendants.len();
+        co_occurring.truncate(limit);
+        descendants.truncate(limit);
+        let graph = TagGraph {
+            tag: focus.clone(),
+            count: *count,
+            descendants,
+            exact_count: *exact_count,
+            co_occurring,
+        };
+        let mut value = serde_json::to_value(graph)?;
+        value["co_occurring_total"] = json!(neighbors_total);
+        value["descendants_total"] = json!(descendants_total);
+        value["co_occurring_total_relation"] = json!(if co_tag_cut { "gte" } else { "eq" });
+        value["truncated"] = json!(
+            co_tag_cut
+                || neighbors_total > value["co_occurring"].as_array().map_or(0, Vec::len)
+                || descendants_total > value["descendants"].as_array().map_or(0, Vec::len)
+        );
+        graph_cut |= co_tag_cut;
+        let cost = serde_json::to_vec(&value)?.len().saturating_mul(2);
+        if cost > remaining_bytes {
+            break;
+        }
+        remaining_bytes -= cost;
+        tags.push(value);
+    }
+    let truncated = population_cut
+        || graph_cut
+        || total > tags.len()
+        || counts.len() > selection_limit
+        || tags.iter().any(|tag| tag["truncated"] == true);
+    Ok(json!({
+        "total": total,
+        "returned": tags.len(),
+        "truncated": truncated,
+        "total_relation": if population_cut { "gte" } else { "eq" },
+        "population_complete": !population_cut,
+        "tags": tags,
+        "retry_guidance": if population_cut || graph_cut {
+            Some("Tag aggregation reached its distinct-tag or co-tag bound; use `nestweaver brain tag-graph <tag>` for a focused exact result.")
+        } else { None },
+    }))
 }
 
 /// Build a [`TagGraph`] for every distinct tag in the vault, sorted by note
@@ -1344,6 +1496,82 @@ mod tests {
         // Alpha/Beta are linked, so never orphans.
         assert!(!titles.contains("Alpha"));
         assert!(!titles.contains("Beta"));
+    }
+
+    #[test]
+    fn bounded_tag_graph_counts_ordinary_vault_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..400 {
+            let rare = if i >= 398 { "rare, " } else { "" };
+            // `mixed` is direct on half the notes and an inline section tag
+            // on every note. It must count each carrier once across both
+            // edge types. `sectioned` is section-only; `common` is direct.
+            std::fs::write(
+                dir.path().join(format!("note-{i}.md")),
+                format!(
+                    "---\ntags: [bulk, {rare}{}]\n---\n# Note {i}\n\nMixed #mixed section #sectioned.\n",
+                    if i % 2 == 0 { "mixed, common" } else { "common" },
+                ),
+            )
+            .unwrap();
+        }
+        let (_, store) = index_markdown_directory_in_memory(dir.path(), "default", "v").unwrap();
+        for (tag, expected) in [("bulk", 400), ("rare", 2)] {
+            let graph = tag_graph_bounded(&store, Some(tag), 20).unwrap();
+            assert_eq!(graph["count"], expected);
+            assert_eq!(graph["count_relation"], "eq");
+            assert_eq!(graph["population_complete"], true);
+            assert_eq!(tag_graph(&store, tag).unwrap().count, expected);
+        }
+        let graph = tag_graph_bounded(&store, Some("bulk"), 20).unwrap();
+        let co_occurring = graph["co_occurring"].as_array().unwrap();
+        let count_for = |tag: &str| {
+            co_occurring
+                .iter()
+                .find(|row| row["tag"] == tag)
+                .unwrap_or_else(|| panic!("missing co-occurring tag {tag}: {co_occurring:?}"))["count"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(count_for("common"), 400);
+        assert_eq!(count_for("sectioned"), 400);
+        assert_eq!(
+            count_for("mixed"),
+            400,
+            "direct and section membership is deduplicated per note"
+        );
+        assert_eq!(count_for("rare"), 2);
+
+        let all = tag_graph_bounded(&store, None, 20).unwrap();
+        assert_eq!(all["total"], 5);
+        assert_eq!(all["total_relation"], "eq");
+        assert_eq!(all["population_complete"], true);
+        let graphs = all["tags"].as_array().unwrap();
+        let graph_for = |tag: &str| {
+            graphs
+                .iter()
+                .find(|graph| graph["tag"] == tag)
+                .unwrap_or_else(|| panic!("missing graph {tag}: {graphs:?}"))
+        };
+        assert_eq!(graph_for("bulk")["count"], 400);
+        assert_eq!(graph_for("common")["count"], 400);
+        assert_eq!(graph_for("mixed")["count"], 400);
+        assert_eq!(graph_for("sectioned")["count"], 400);
+        assert_eq!(graph_for("rare")["count"], 2);
+        let all_bulk_co = graph_for("bulk")["co_occurring"].as_array().unwrap();
+        assert_eq!(
+            all_bulk_co
+                .iter()
+                .find(|row| row["tag"] == "mixed")
+                .unwrap()["count"],
+            400
+        );
+
+        let limited = tag_graph_bounded(&store, None, 1).unwrap();
+        assert_eq!(limited["total"], 5);
+        assert_eq!(limited["returned"], 1);
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(limited["population_complete"], true);
     }
 
     #[test]

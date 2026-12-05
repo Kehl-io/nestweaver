@@ -107,6 +107,12 @@ pub trait ContentReader: Send + Sync {
     /// Read the full content of a file at `rel_path` (repo-relative).
     fn read_file(&self, rel_path: &Path) -> Result<String>;
 
+    /// The decoded text and whether its original bytes were invalid UTF-8.
+    /// `None` means this reader cannot report the decode quality.
+    fn read_file_with_utf8_quality(&self, rel_path: &Path) -> Result<(String, Option<bool>)> {
+        self.read_file(rel_path).map(|text| (text, None))
+    }
+
     /// List the repo's files (repo-relative paths), skipping the shared skip-dirs.
     ///
     /// The two backends differ by design and callers should be aware:
@@ -1213,6 +1219,11 @@ impl ContentReader for FilesystemReader {
     }
 
     fn read_file(&self, rel_path: &Path) -> Result<String> {
+        self.read_file_with_utf8_quality(rel_path)
+            .map(|(source, _)| source)
+    }
+
+    fn read_file_with_utf8_quality(&self, rel_path: &Path) -> Result<(String, Option<bool>)> {
         let abs = self.contained_path(rel_path)?;
         let observed_bytes = std::fs::metadata(&abs)
             .map_err(|e| io_read_error("stat", &abs, e))?
@@ -1244,6 +1255,7 @@ impl ContentReader for FilesystemReader {
         bounded
             .read_to_end(&mut raw)
             .map_err(|e| io_read_error("read", &abs, e))?;
+        let lossy = std::str::from_utf8(&raw).is_err();
         let source = decode_source_bytes(rel_path, raw)?;
         if source.len() as u64 > self.limits.max_source_file_bytes() {
             return Err(SourceTooLarge {
@@ -1253,7 +1265,7 @@ impl ContentReader for FilesystemReader {
             }
             .into());
         }
-        Ok(source)
+        Ok((source, Some(lossy)))
     }
 
     fn list_files(&self) -> Result<Vec<PathBuf>> {

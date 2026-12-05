@@ -272,19 +272,19 @@ pub fn compute_clusters_scoped_visible(
     // the typed failure's class and candidates.
     let resolved_repos = crate::node_scope::resolve_repo_filter(store, repo_selectors, visible)?;
 
-    let (mut symbols, edges) = store
-        .load_code_symbols_and_edges()
+    let mut scope_repos: Vec<String> = resolved_repos.iter().cloned().collect();
+    scope_repos.sort();
+    let visible_repos = match visible {
+        Some(crate::authz::VisibleRepos::Only(repos)) => {
+            Some(repos.iter().cloned().collect::<Vec<_>>())
+        }
+        _ => None,
+    };
+    let ((mut symbols, edges), cross_repo_edges_excluded) = store
+        .load_code_graph_for_repos(&scope_repos, visible_repos.as_deref())
         .map_err(|e| anyhow::anyhow!(e))
         .context("failed to load graph data for scoped clustering")?;
     retain_cluster_candidates(&mut symbols);
-    // nw-502: a no-op unless visibility is restricted. Dropping an invisible
-    // repo's symbols here makes the edge loop below skip every edge that
-    // touches one, so it is never counted as a cut edge.
-    symbols.retain(|symbol| crate::authz::repo_is_visible(&symbol.repo_uid, visible));
-
-    let mut scope_repos: Vec<String> = resolved_repos.iter().cloned().collect();
-    scope_repos.sort();
-
     if symbols.is_empty() {
         let resolution = sanitize_resolution(
             resolution.unwrap_or_else(|| default_cluster_resolution_for_symbol_count(0)),
@@ -301,9 +301,8 @@ pub fn compute_clusters_scoped_visible(
         });
     }
 
-    // Global uid -> full-symbol index, needed to classify EVERY edge
-    // endpoint (including ones outside scope) so a cross-repo exclusion can
-    // be counted even though it never enters the induced subgraph below.
+    // The loader has already restricted both endpoints to the scope and
+    // counted visible cut edges without materializing their endpoints.
     let global_uid_to_idx: HashMap<&str, usize> = symbols
         .iter()
         .enumerate()
@@ -316,7 +315,6 @@ pub fn compute_clusters_scoped_visible(
     // `Graph`/`leiden` never allocate or iterate over out-of-scope nodes.
     let scoped_indices: Vec<usize> = (0..symbols.len()).filter(|&i| in_scope(i)).collect();
     let n = scoped_indices.len();
-    let mut cross_repo_edges_excluded: usize = 0;
     let mut induced_edges: Vec<(&str, &str, f64)> = Vec::new();
 
     for (src, dst, confidence) in &edges {
@@ -329,9 +327,8 @@ pub fn compute_clusters_scoped_visible(
         match (in_scope(sg), in_scope(dg)) {
             // Both endpoints in scope: part of the induced subgraph.
             (true, true) => induced_edges.push((src.as_str(), dst.as_str(), *confidence)),
-            // Exactly one endpoint is in scope: this edge touches the scope
-            // but is cut by the induced-subgraph boundary.
-            (true, false) | (false, true) => cross_repo_edges_excluded += 1,
+            // Defensive: the store query returns only in-scope edges.
+            (true, false) | (false, true) => {}
             // Neither endpoint is in scope: unrelated to this scope entirely.
             (false, false) => {}
         }
@@ -1683,6 +1680,42 @@ mod tests {
                     .into_iter()
                     .collect(),
             )
+        }
+
+        #[test]
+        fn scoped_loader_returns_only_requested_symbols_and_visible_cut_count() {
+            let store = visibility_store(true);
+            let ((symbols, edges), cut) = store
+                .load_code_graph_for_repos(
+                    &["repo-a".to_string()],
+                    Some(&["repo-a".to_string(), "repo-b".to_string()]),
+                )
+                .unwrap();
+            assert_eq!(symbols.len(), 2);
+            assert!(symbols.iter().all(|symbol| symbol.repo_uid == "repo-a"));
+            assert_eq!(edges.len(), 1);
+            assert_eq!(cut, 1);
+            let (_, unrestricted_cut) = store
+                .load_code_graph_for_repos(&["repo-a".to_string()], None)
+                .unwrap();
+            assert_eq!(unrestricted_cut, 3);
+            let module = nestweaver_schema::uid::symbol_uid(
+                "repo-b",
+                "owner.js",
+                nestweaver_schema::MODULE_OWNER_NAME,
+                1,
+            );
+            store
+                .insert_symbol(&make_symbol_in_repo(&module, "<module>", "repo-b"))
+                .unwrap();
+            store.insert_edge(&make_edge("a0", &module)).unwrap();
+            let (_, with_module) = store
+                .load_code_graph_for_repos(&["repo-a".to_string()], None)
+                .unwrap();
+            assert_eq!(
+                with_module, 3,
+                "module-owner edges do not count as cut edges"
+            );
         }
 
         /// nw-502: under a restricted visible set an invisible repo resolves

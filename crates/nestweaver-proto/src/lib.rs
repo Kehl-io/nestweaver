@@ -314,6 +314,11 @@ pub fn skipped_notes_from_status_json(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u32,
             frontmatter_unparsed_notes: path_reason_notes(skipped, "frontmatter_unparsed_notes"),
+            invalid_utf8: skipped
+                .get("invalid_utf8")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|count| u32::try_from(count).ok()),
+            invalid_utf8_notes: path_reason_notes(skipped, "invalid_utf8_notes"),
         });
     let near = value
         .get("notes_near_size_limit")

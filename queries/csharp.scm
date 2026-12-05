@@ -52,8 +52,15 @@
   function: (identifier) @name) @reference.call
 
 (invocation_expression
+  function: (generic_name (identifier) @name)) @reference.call
+
+(invocation_expression
   function: (member_access_expression
     name: (identifier) @name)) @reference.call
+
+(invocation_expression
+  function: (member_access_expression
+    name: (generic_name (identifier) @name))) @reference.call
 
 ; Using directives
 (using_directive

@@ -1048,8 +1048,23 @@ fn setup_codex(ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error> {
     ));
 
     let agents_path = base.join("AGENTS.md");
-    let wrote =
-        crate::guide_section::write_marked_section(&agents_path, &generate_agents_md_content())?;
+    use crate::guide_section::{BEGIN_MARKER, END_MARKER, NoSectionMarkers};
+    let wrote = match crate::guide_section::write_marked_section(
+        &agents_path,
+        &generate_agents_md_content(),
+    ) {
+        Ok(wrote) => wrote,
+        Err(error) if error.is::<NoSectionMarkers>() => {
+            items.push((
+                "AGENTS.md".to_string(),
+                format!(
+                    "left unchanged: no NestWeaver section markers. Add these lines where the guide should go, then rerun setup:\n{BEGIN_MARKER}\n{END_MARKER}"
+                ),
+            ));
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let agents_status = match wrote {
         crate::guide_section::GuideSectionWrite::Created => "codebase guide written",
         crate::guide_section::GuideSectionWrite::Updated => "generated section updated",
@@ -2051,7 +2066,7 @@ mod setup_base_dir_tests {
     }
 
     #[test]
-    fn setup_codex_refuses_an_unmarked_agents_md() {
+    fn setup_codex_preserves_an_unmarked_agents_md_and_prints_markers() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("repo");
         std::fs::create_dir_all(&base).unwrap();
@@ -2060,13 +2075,19 @@ mod setup_base_dir_tests {
         std::fs::write(&agents, original).unwrap();
         let db = tmp.path().join("t.lbug");
 
-        let error = setup_codex(&test_ctx(&db, &base), &mut Items::new()).unwrap_err();
-        let message = format!("{error:#}");
+        let mut items = Items::new();
+        setup_codex(&test_ctx(&db, &base), &mut items).unwrap();
+        let (_, message) = items.iter().find(|(path, _)| path == "AGENTS.md").unwrap();
+        assert!(message.contains("left unchanged"), "{message}");
         assert!(
-            message.contains("no NestWeaver section markers"),
+            message.contains(crate::guide_section::BEGIN_MARKER),
             "{message}"
         );
-        assert!(message.contains("left unchanged"), "{message}");
+        assert!(
+            message.contains(crate::guide_section::END_MARKER),
+            "{message}"
+        );
+        assert!(base.join(".codex/config.toml").is_file());
         assert_eq!(std::fs::read_to_string(&agents).unwrap(), original);
     }
 

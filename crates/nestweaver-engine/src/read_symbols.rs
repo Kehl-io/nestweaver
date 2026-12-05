@@ -580,7 +580,10 @@ fn verified_current_span(
             return None;
         }
     }
-    let body = read_span(text, raw.start_line, raw.end_line)?;
+    let body = match (raw.start_byte, raw.end_byte) {
+        (Some(start), Some(end)) if start <= end => text.get(start..end)?.to_owned(),
+        _ => read_span(text, raw.start_line, raw.end_line)?,
+    };
     span_holds_symbol(&body, &sym.name, &sym.file_path, &sym.signature).then_some((
         raw.start_line,
         raw.end_line,
@@ -947,9 +950,16 @@ pub fn read_symbols_budgeted(
 
     attach_not_found_suggestions(store, &mut result);
 
-    // 2. Expand with neighbours (adjacent symbols in the same file), de-duped.
+    // 2. Keep explicit targets ahead of every neighbour. This makes the
+    // first-window budget exemption useful to the caller's requested symbol,
+    // even when it has a preceding neighbour.
     let mut ordered: Vec<(Symbol, bool)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for sym in &primary {
+        if seen.insert(sym.uid.clone()) {
+            ordered.push((sym.clone(), false));
+        }
+    }
     for sym in primary {
         if neighbors > 0 {
             let mut in_file = store
@@ -965,17 +975,14 @@ pub fn read_symbols_budgeted(
                     if j < lo || j > hi {
                         continue;
                     }
-                    let is_self = n.uid == sym.uid;
-                    if seen.insert(n.uid.clone()) {
-                        ordered.push((n, !is_self));
+                    if n.uid != sym.uid && seen.insert(n.uid.clone()) {
+                        ordered.push((n, true));
                     }
                 }
                 continue;
             }
         }
-        if seen.insert(sym.uid.clone()) {
-            ordered.push((sym, false));
-        }
+        // The explicit target was queued above, even when file lookup failed.
     }
 
     // 3. Build windows, honoring the token budget (input order).
@@ -1116,39 +1123,27 @@ pub fn read_symbols_from_repo_roots(
     _fallback_root: &Path,
     limits: crate::index_limits::IndexLimits,
 ) -> ReadSymbolsResult {
-    use std::collections::HashMap;
-
     use crate::content_reader::FilesystemReader;
 
-    let mut repo_groups: Vec<(String, Vec<String>)> = Vec::new();
-    let mut repo_index: HashMap<String, usize> = HashMap::new();
-    let mut unresolved: Vec<String> = Vec::new();
-
-    for spec in specs {
-        if let Some(repo_uid) = repo_uid_for_spec(store, spec) {
-            if let Some(&idx) = repo_index.get(&repo_uid) {
-                repo_groups[idx].1.push(spec.clone());
-            } else {
-                let idx = repo_groups.len();
-                repo_index.insert(repo_uid.clone(), idx);
-                repo_groups.push((repo_uid, vec![spec.clone()]));
-            }
-        } else {
-            unresolved.push(spec.clone());
-        }
-    }
-
-    if repo_groups.is_empty() {
+    if specs
+        .iter()
+        .all(|spec| repo_uid_for_spec(store, spec).is_none())
+    {
         let reader = FilesystemReader::with_limits(Path::new(""), limits);
         return read_symbols(store, specs, &reader, neighbors, token_budget);
     }
 
     let mut merged = ReadSymbolsResult::default();
-    merged.not_found.extend(unresolved);
     let mut remaining_budget = token_budget;
 
-    for (repo_uid, group_targets) in &repo_groups {
-        let root = repo_local_root(store, repo_uid).unwrap_or_default();
+    // Process each requested spec in order. Grouping by repo would reorder an
+    // A/B/A request into A/A/B and could spend the budget on a later target.
+    for spec in specs {
+        let Some(repo_uid) = repo_uid_for_spec(store, spec) else {
+            merged.not_found.push(spec.clone());
+            continue;
+        };
+        let root = repo_local_root(store, &repo_uid).unwrap_or_default();
         let reader = FilesystemReader::with_limits(&root, limits);
         // Only the overall first returned window may exceed the budget.
         // Passing the leftover budget into a fresh `read_symbols` would
@@ -1156,7 +1151,7 @@ pub fn read_symbols_from_repo_roots(
         let exempt_first = merged.symbols.is_empty();
         let partial = read_symbols_budgeted(
             store,
-            group_targets,
+            std::slice::from_ref(spec),
             &reader,
             neighbors,
             remaining_budget,
@@ -1478,6 +1473,58 @@ mod tests {
     }
 
     #[test]
+    fn same_line_symbol_reads_return_only_the_selected_declaration() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "function a() { return b(); } function b() { return c(); } function c() { return 1; }\n";
+        fs::write(dir.path().join("main.js"), source).unwrap();
+        let (_root, store) = index_directory_in_memory(
+            dir.path(),
+            "same-line",
+            "https://example.com/same-line",
+            "sha",
+        )
+        .unwrap();
+        let reader = FilesystemReader::new(dir.path());
+        for (name, expected) in [
+            ("a", "function a() { return b(); }"),
+            ("b", "function b() { return c(); }"),
+            ("c", "function c() { return 1; }"),
+        ] {
+            let result = read_symbols(&store, &[name.to_owned()], &reader, 0, None);
+            assert_eq!(result.symbols.len(), 1);
+            assert_eq!(result.symbols[0].body, expected);
+            assert!(!result.symbols[0].stale_span);
+        }
+    }
+
+    #[test]
+    fn zero_budget_with_neighbors_exempts_the_explicit_target() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("main.js"),
+            "function before() { return 0; }\nfunction target() { return 1; }\nfunction after() { return 2; }\n",
+        ).unwrap();
+        let (_root, store) = index_directory_in_memory(
+            dir.path(),
+            "target-first",
+            "https://example.com/target-first",
+            "sha",
+        )
+        .unwrap();
+        let result = read_symbols(
+            &store,
+            &["target".to_owned()],
+            &FilesystemReader::new(dir.path()),
+            1,
+            Some(0),
+        );
+        assert_eq!(result.symbols.len(), 1);
+        assert_eq!(result.symbols[0].name, "target");
+        assert!(!result.symbols[0].is_neighbor);
+        assert!(result.truncated);
+    }
+
+    #[test]
     fn neighbors_never_cross_repositories_with_the_same_paths_names_and_spans() {
         let dir = tempfile::tempdir().unwrap();
         let merged = GraphStore::in_memory().unwrap();
@@ -1620,6 +1667,70 @@ mod tests {
             res.dropped
         );
         assert!(res.truncated);
+    }
+
+    #[test]
+    fn explicit_targets_keep_request_order_across_repo_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("a");
+        let repo_b = dir.path().join("b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::write(
+            repo_a.join("main.js"),
+            "function a1() { return 1; }\nfunction a2() { return 2; }\n",
+        )
+        .unwrap();
+        fs::write(repo_b.join("main.js"), "function b1() { return 3; }\n").unwrap();
+        let (_r, store) =
+            index_directory_in_memory(&repo_a, "test", "https://example.com/a", "aaa").unwrap();
+        crate::index::index_with_reader(
+            &FilesystemReader::new(&repo_b),
+            &store,
+            "test",
+            "https://example.com/b",
+            "bbb",
+            Some("b"),
+        )
+        .unwrap();
+
+        let uid = |name: &str| {
+            store
+                .lookup_symbols_by_name(name)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .uid
+        };
+        let a1 = uid("a1");
+        let b1 = uid("b1");
+        let a2 = uid("a2");
+        let first_two_cost = [a1.as_str(), b1.as_str()]
+            .iter()
+            .map(|spec| {
+                let symbol = store.lookup_symbol(spec).unwrap();
+                let reader = FilesystemReader::new(Path::new(&symbol.file_path).parent().unwrap());
+                let result = read_symbols(&store, &[(*spec).to_owned()], &reader, 0, None);
+                window_cost(&result.symbols[0].body)
+            })
+            .sum();
+        let result = read_symbols_from_repo_roots(
+            &store,
+            &[a1, b1, a2],
+            0,
+            Some(first_two_cost),
+            dir.path(),
+            crate::index_limits::IndexLimits::default(),
+        );
+        assert_eq!(
+            result
+                .symbols
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a1", "b1"]
+        );
     }
 
     /// Write `rel` (with `src`) under a fresh tempdir and index it.

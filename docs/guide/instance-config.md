@@ -16,7 +16,7 @@ nestweaver config validate nestweaver-instance.toml
 
 The daemon applies the same rules when it starts, when `daemon restart` or the automatic restart after an upgrade prepares a replacement, and when the admin API reloads the config. A negative or non-finite weight, or a duplicate `url`, stops it. The daemon refuses to start. A restart is refused before the running daemon is stopped. A reload leaves the running config in place. Weights that do not sum to 1.0, and a duplicate `name`, only print a warning at daemon start, because the daemon ranks by the weights' proportions; `config validate` still rejects them. While a daemon runs, an edit that adds a duplicate `url` makes `index` and `watch` refuse until the file is fixed.
 
-A config file larger than 4 MiB, or one that is not a regular file (a FIFO, socket, device or directory), is refused on every route, including process substitution (`--config <(…)`) and `/dev/stdin`: write the config to a file. A FIFO, socket or device given as `--db` is refused the same way, before any database or lock file is created.
+A config file larger than 4 MiB, or one that is not a regular file (a FIFO, socket, device or directory), is refused on every route, including process substitution (`--config <(…)`) and `/dev/stdin`: write the config to a file. Use a regular database file or a new database path for `--db`; special files are not supported.
 
 It contains every required setting and no repository declarations:
 
@@ -460,8 +460,9 @@ Notes:
   are not retroactively removed by editing the config alone.
 - **Server mode honours `exclude` and `unskip` too.** Repos the server clones and
   indexes (blobless bare clones) apply them exactly as a local index does. A
-  change takes effect at that repo's next indexed commit, or immediately if you
-  force a re-index; the next index after the change is a full one. Source files
+  change queues a full re-index on reload and, if needed, on the next server
+  start. Dead-lettered repositories stay quarantined until explicitly retried.
+  Source files
   that are not valid UTF-8 are indexed with the invalid bytes replaced, as they
   are locally, rather than failing the repo.
 

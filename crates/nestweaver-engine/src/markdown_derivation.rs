@@ -1902,6 +1902,8 @@ mod tests {
                 warnings: Vec::new(),
             },
             notes_near_size_limit: Vec::new(),
+            invalid_utf8_notes: Vec::new(),
+            utf8_quality_complete: true,
         };
 
         let mut record = VaultDerivationRecord::pending(&vault, source.clone(), coverage.clone());

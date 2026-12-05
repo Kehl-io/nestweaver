@@ -126,6 +126,8 @@ pub fn parse_cobol(path: &Path, source: &str) -> ParsedFile {
                     kind: SymbolKind::Module,
                     start_line: line_no,
                     end_line: line_no,
+                    start_byte: None,
+                    end_byte: None,
                     signature: line.trim().to_string(),
                     content_hash: sha256_hex(line.trim()),
                     is_entry_point: ep_kind.is_some(),
@@ -154,6 +156,8 @@ pub fn parse_cobol(path: &Path, source: &str) -> ParsedFile {
                     kind: SymbolKind::Function,
                     start_line: line_no,
                     end_line: line_no,
+                    start_byte: None,
+                    end_byte: None,
                     signature: line.trim().to_string(),
                     content_hash: sha256_hex(line.trim()),
                     is_entry_point: ep_kind.is_some(),
@@ -174,6 +178,7 @@ pub fn parse_cobol(path: &Path, source: &str) -> ParsedFile {
                 name: cap[1].to_string(),
                 kind: ReferenceKind::Call,
                 start_line: line_no,
+                start_byte: None,
                 context: line.trim().to_string(),
                 receiver: None,
             });
@@ -185,6 +190,7 @@ pub fn parse_cobol(path: &Path, source: &str) -> ParsedFile {
                 name: cap[1].to_string(),
                 kind: ReferenceKind::Call,
                 start_line: line_no,
+                start_byte: None,
                 context: line.trim().to_string(),
                 receiver: None,
             });
@@ -196,6 +202,7 @@ pub fn parse_cobol(path: &Path, source: &str) -> ParsedFile {
                 name: cap[1].to_string(),
                 kind: ReferenceKind::Includes,
                 start_line: line_no,
+                start_byte: None,
                 context: line.trim().to_string(),
                 receiver: None,
             });

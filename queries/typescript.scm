@@ -74,6 +74,9 @@
 (method_definition
   name: (property_identifier) @name) @definition.method
 
+(method_definition
+  name: (private_property_identifier) @name) @definition.method
+
 (method_signature
   name: (property_identifier) @name) @definition.method
 

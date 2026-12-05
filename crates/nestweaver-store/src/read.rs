@@ -3819,6 +3819,101 @@ impl GraphStore {
         Ok((symbols, edges))
     }
 
+    /// The induced code graph of `repos` and the number of visible edges cut
+    /// by its boundary. Out-of-scope symbols and edges never cross the store
+    /// API; `visible` limits the other endpoint of a cut edge.
+    pub fn load_code_graph_for_repos(
+        &self,
+        repos: &[String],
+        visible: Option<&[String]>,
+    ) -> Result<(CodeGraph, usize), StoreError> {
+        if repos.is_empty() {
+            return Ok(((Vec::new(), Vec::new()), 0));
+        }
+        let conn = self.conn()?;
+        let scope = || {
+            Value::List(
+                lbug::LogicalType::String,
+                repos.iter().cloned().map(Value::String).collect(),
+            )
+        };
+        let mut stmt = conn.prepare("MATCH (s:Symbol) WHERE s.repo_uid IN $scope RETURN s.uid, s.name, s.file_path, s.kind, s.repo_uid")
+            .map_err(|e| StoreError::Query(format!("prepare scoped symbols: {e}")))?;
+        let rows = conn
+            .execute(&mut stmt, vec![("scope", scope())])
+            .map_err(|e| StoreError::Query(format!("load scoped symbols: {e}")))?;
+        let mut symbols = Vec::new();
+        for row in rows {
+            Self::check_read_deadline()?;
+            symbols.push(SymbolBasic {
+                uid: extract_string(&row, 0)?,
+                name: extract_string(&row, 1)?,
+                file_path: extract_string(&row, 2)?,
+                kind: extract_string(&row, 3)?,
+                repo_uid: extract_string(&row, 4)?,
+            });
+        }
+        let mut edges = Vec::new();
+        let mut cut = 0usize;
+        let suffix = format!(
+            ":{}:1",
+            nestweaver_schema::uid::truncated_hash(nestweaver_schema::MODULE_OWNER_NAME)
+        );
+        for edge_type in nestweaver_schema::ALL_SYMBOL_EDGE_TYPES {
+            Self::check_read_deadline()?;
+            let table = edge_type.rel_table_name();
+            let query = format!(
+                "MATCH (a:Symbol)-[r:{table}]->(b:Symbol) WHERE a.repo_uid IN $scope AND b.repo_uid IN $scope RETURN a.uid, b.uid, r.confidence"
+            );
+            let mut stmt = conn
+                .prepare(&query)
+                .map_err(|e| StoreError::Query(format!("prepare scoped edges {table}: {e}")))?;
+            let rows = conn
+                .execute(&mut stmt, vec![("scope", scope())])
+                .map_err(|e| StoreError::Query(format!("load scoped edges {table}: {e}")))?;
+            for row in rows {
+                Self::check_read_deadline()?;
+                edges.push((
+                    extract_string(&row, 0)?,
+                    extract_string(&row, 1)?,
+                    extract_f64(&row, 2)?,
+                ));
+            }
+            let visibility = if visible.is_some() {
+                " AND a.repo_uid IN $visible AND b.repo_uid IN $visible"
+            } else {
+                ""
+            };
+            let query = format!(
+                "MATCH (a:Symbol)-[:{table}]->(b:Symbol) WHERE ((a.repo_uid IN $scope AND NOT (b.repo_uid IN $scope)) OR (b.repo_uid IN $scope AND NOT (a.repo_uid IN $scope))) AND NOT (a.uid STARTS WITH 'sym:' AND a.uid ENDS WITH $suffix) AND NOT (b.uid STARTS WITH 'sym:' AND b.uid ENDS WITH $suffix){visibility} RETURN count(*)"
+            );
+            let mut stmt = conn
+                .prepare(&query)
+                .map_err(|e| StoreError::Query(format!("prepare scoped cut edges {table}: {e}")))?;
+            let mut params = vec![
+                ("scope", scope()),
+                ("suffix", Value::String(suffix.clone())),
+            ];
+            if let Some(visible) = visible {
+                params.push((
+                    "visible",
+                    Value::List(
+                        lbug::LogicalType::String,
+                        visible.iter().cloned().map(Value::String).collect(),
+                    ),
+                ));
+            }
+            let rows = conn
+                .execute(&mut stmt, params)
+                .map_err(|e| StoreError::Query(format!("count scoped cut edges {table}: {e}")))?;
+            for row in rows {
+                cut = cut
+                    .saturating_add(usize::try_from(extract_i64(&row, 0)?).unwrap_or(usize::MAX));
+            }
+        }
+        Ok(((symbols, edges), cut))
+    }
+
     /// Returns all code-level edges with their type label, confidence, and evidence.
     ///
     /// Each tuple is `(source_uid, target_uid, edge_type, confidence, evidence)`.

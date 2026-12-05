@@ -382,6 +382,8 @@ impl AppState {
 /// `POST /auth/device/approve`, then exchanged for the org query token by the
 /// developer via `POST /auth/token`.
 pub struct PendingDevice {
+    /// Canonical admission key shared by all listeners for this grant.
+    pub client_key: String,
     /// Short, human-readable code shown to the developer and approved by an
     /// admin. Stored canonicalized (uppercase alnum, no separators).
     pub user_code: String,
@@ -395,6 +397,8 @@ pub struct PendingDevice {
 /// Shared state for admin API routes. Provides access to daemon-level
 /// resources (store, queue depth, drain state) that the admin API needs.
 pub struct AdminState {
+    /// Authorization rules in force since daemon startup; changes require restart.
+    pub startup_authz_rules: std::collections::HashMap<String, Vec<String>>,
     pub runtime_repo_configs: nestweaver_engine::worker::RuntimeRepoConfigs,
     /// nw-932: canonical ids of repos whose settings-only reload enqueue
     /// failed. The runtime settings are swapped before reconciliation, so a

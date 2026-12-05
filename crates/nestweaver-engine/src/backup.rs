@@ -63,6 +63,7 @@ const SIDECAR_SUFFIXES: &[&str] = &[
     ".parsed_cache.log",
     ".resolution_deps.bin",
     crate::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+    crate::lossy_notes::SUFFIX,
     // nw-670: the link-rules version travels with the links it describes, so
     // a restored pre-upgrade graph is migrated rather than trusted.
     crate::code_links::CODE_LINKS_SIDECAR,
@@ -3387,6 +3388,14 @@ fn copy_db_files(
 
     // Copy known sidecars (skip missing ones silently).
     for suffix in SIDECAR_SUFFIXES {
+        if *suffix == crate::lossy_notes::SUFFIX {
+            if let Some(records) = crate::lossy_notes::load_if_present(db_path)? {
+                let mut name = staged_db_filename.to_os_string();
+                name.push(*suffix);
+                std::fs::write(staging.join(name), serde_json::to_vec(&records)?)?;
+            }
+            continue;
+        }
         let sidecar = crate::sidecar_path(db_path, suffix);
         let present = if *suffix == ".gitactivity.json" {
             // A broken symlink or inaccessible payload is not an absent cache.
@@ -3646,6 +3655,24 @@ fn backup_artifact_contract_for_path_inner(
     source_graph_generation: u64,
 ) -> anyhow::Result<(crate::publication::ArtifactKind, u32, String)> {
     match path.strip_prefix(db_filename) {
+        Some(crate::lossy_notes::SUFFIX) => {
+            let records = crate::lossy_notes::load_path(absolute)?
+                .ok_or_else(|| anyhow::anyhow!("decode-quality sidecar is missing"))?;
+            anyhow::ensure!(
+                records.brain_uuid == identity.brain_uuid
+                    && records.publication_uuid == identity.publication_uuid,
+                "decode-quality sidecar belongs to a different graph publication"
+            );
+            anyhow::ensure!(
+                records.generations_at_most(source_graph_generation),
+                "decode-quality sidecar contains a future generation"
+            );
+            return Ok((
+                crate::publication::ArtifactKind::CompatibilityStamp,
+                1,
+                "nestweaver-lossy-notes-v1".to_string(),
+            ));
+        }
         Some(".gitactivity.json") => {
             anyhow::ensure!(
                 !legacy_git_activity_payload(&std::fs::read(absolute)?)?,
@@ -3776,6 +3803,11 @@ fn backup_artifact_contract(
                 ArtifactKind::CompatibilityStamp,
                 1,
                 "nestweaver-resolver-generation-v1",
+            ),
+            Some(crate::lossy_notes::SUFFIX) => (
+                ArtifactKind::CompatibilityStamp,
+                1,
+                "nestweaver-lossy-notes-v1",
             ),
             // nw-670 review L7: the link-rules version the stored links were
             // built with, plus any owed-link debt. A compatibility stamp like
@@ -4109,6 +4141,9 @@ fn recognised_live_sidecar(data_dir: &Path, graph: &str, name: &str) -> anyhow::
         return Ok(records.vaults.values().all(|record| {
             record.derivation_version <= crate::markdown_derivation::DERIVATION_VERSION
         }));
+    }
+    if name == format!("{graph}{}", crate::lossy_notes::SUFFIX) {
+        return Ok(crate::lossy_notes::load_path(&path)?.is_some());
     }
     if name == format!("{graph}.skipped_notes.json") {
         let bytes = bounded_live_read(&path)?;
@@ -4502,11 +4537,7 @@ fn publish_backup_archive(staging: &Path, output: &Path, overwrite: bool) -> any
         let prefix = format!("{}.partial.", name.to_string_lossy());
         sweep_dead_pid_leftovers(parent, &prefix, false);
     }
-    let packaged = package_tar_zstd(staging, &temp);
-    if packaged.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    packaged?;
+    package_tar_zstd(staging, &temp)?;
     let published = if overwrite {
         publish_replacing(&temp, output)
     } else if output.exists() {
@@ -4703,14 +4734,27 @@ fn package_tar_zstd(staging: &Path, output: &Path) -> anyhow::Result<()> {
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::File::create(output)?;
-    let encoder = nestweaver_store::zstd::Encoder::new(file, 3)?;
-    let mut tar_builder = tar::Builder::new(encoder);
-    tar_builder.append_dir_all(".", staging)?;
-    let encoder = tar_builder.into_inner()?;
-    let file = encoder.finish()?;
-    file.sync_all()?;
-    Ok(())
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(output)?;
+    let result = (|| -> anyhow::Result<()> {
+        let encoder = nestweaver_store::zstd::Encoder::new(file, 3)?;
+        let mut tar_builder = tar::Builder::new(encoder);
+        tar_builder.append_dir_all(".", staging)?;
+        let encoder = tar_builder.into_inner()?;
+        let file = encoder.finish()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(output);
+    }
+    result
 }
 
 /// Verify SHA-256 checksums recorded in the manifest against the extracted files.
@@ -5000,6 +5044,28 @@ fn is_leap(y: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn backup_package_creates_private_archive() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("instance.toml"), "sensitive config").unwrap();
+        let partial = dir.path().join("backup.partial");
+        super::package_tar_zstd(&staging, &partial).unwrap();
+        assert_eq!(
+            std::fs::metadata(&partial).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let archive = dir.path().join("backup.nwsnap.zst");
+        std::fs::rename(&partial, &archive).unwrap();
+        assert_eq!(
+            std::fs::metadata(archive).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
     use super::*;
 
     fn backup_symbol(uid: &str, name: &str) -> nestweaver_schema::Symbol {

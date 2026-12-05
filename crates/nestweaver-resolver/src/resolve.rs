@@ -150,7 +150,13 @@ fn returned_constructions(
         for reference in references {
             if reference.kind != ReferenceKind::Call
                 || reference.receiver.is_some()
-                || !returns_construction_of(&reference.context, &reference.name)
+                || !returns_construction_of(
+                    reference
+                        .context
+                        .strip_prefix("go_generic_conversion_candidate:")
+                        .unwrap_or(&reference.context),
+                    &reference.name,
+                )
             {
                 continue;
             }
@@ -763,12 +769,38 @@ fn resolve_single_reference(
             .copied()
             .filter(|s| edge_type == EdgeType::Calls && s.is_module_owner())
     };
-    let source_sym = match find_enclosing_symbol_for(sorted_syms, reference.start_line, language) {
+    let source_sym = match find_enclosing_symbol_at(
+        sorted_syms,
+        reference.start_line,
+        reference.start_byte,
+        language,
+    ) {
         Enclosing::Exact(s) => s,
         Enclosing::Degenerate(s) => module_owner().unwrap_or(s),
         Enclosing::ModuleScope => module_owner()?,
     };
     let source_uid = symbol_uid(repo_uid, file_path, &source_sym.name, source_sym.start_line);
+
+    // In the Go grammar, `pkg.Name[T](x)` with one value argument is
+    // structurally indistinguishable from a generic type conversion. The
+    // parser marks only that ambiguous syntax here. It becomes a CALL only
+    // when the exact imported package member resolves uniquely to a generic
+    // top-level function; generic type conversions and unknown package
+    // members produce no edge and cannot fall back to a workspace homonym.
+    if language == Language::Go
+        && reference
+            .context
+            .starts_with("go_generic_conversion_candidate:")
+        && !go_generic_conversion_targets_function(
+            reference,
+            file_path,
+            local_bindings,
+            symbol_map,
+            graph,
+        )
+    {
+        return None;
+    }
 
     if language == Language::Php
         && let Some(target) = php_functions.resolve(file_path, reference, source_sym)
@@ -828,15 +860,17 @@ fn resolve_single_reference(
             .as_deref()
             .and_then(|receiver| receiver.strip_prefix("this."))
         && let Some(owner) = source_sym.parent_name.as_deref()
-        && symbol_map.get(field).is_some_and(|symbols| {
-            let properties: Vec<_> = symbols
-                .iter()
-                .filter(|(file, symbol)| {
-                    *file == file_path
-                        && symbol.kind == SymbolKind::Property
-                        && symbol.parent_name.as_deref() == Some(owner)
-                })
-                .collect();
+        && js_field_properties(
+            file_path,
+            owner,
+            field,
+            reference,
+            symbol_map,
+            extends_map,
+            graph,
+            language,
+        )
+        .is_some_and(|properties| {
             !properties.is_empty()
                 && properties
                     .iter()
@@ -883,7 +917,10 @@ fn resolve_single_reference(
     };
     if edge_type == EdgeType::Calls
         && let Some(ref receiver) = reference.receiver
-        && (file_env.is_some() || inferred_receiver.is_some())
+        && (file_env.is_some()
+            || inferred_receiver.is_some()
+            || matches!(language, Language::JavaScript | Language::TypeScript)
+                && receiver.starts_with("this."))
     {
         // A direct `this.field` receiver can use that owning class's exact
         // declared property type. A longer chain or unknown factory supplies
@@ -899,26 +936,38 @@ fn resolve_single_reference(
                 })
                 .and_then(|field| {
                     let owner = source_sym.parent_name.as_deref()?;
-                    let properties: Vec<_> = symbol_map
-                        .get(field)?
+                    let properties = js_field_properties(
+                        file_path,
+                        owner,
+                        field,
+                        reference,
+                        symbol_map,
+                        extends_map,
+                        graph,
+                        language,
+                    )?;
+                    let typed: Vec<_> = properties
                         .iter()
-                        .filter(|(file, symbol)| {
-                            *file == file_path
-                                && symbol.kind == SymbolKind::Property
-                                && symbol.parent_name.as_deref() == Some(owner)
-                                && symbol
-                                    .type_info
-                                    .as_ref()
-                                    .and_then(|info| info.declared_type.as_ref())
-                                    .is_some()
+                        .filter(|(_, symbol)| {
+                            symbol
+                                .type_info
+                                .as_ref()
+                                .and_then(|info| info.declared_type.as_ref())
+                                .is_some()
                         })
                         .collect();
-                    if properties.len() != 1 {
+                    if typed.len() != 1 {
                         return None;
                     }
-                    let symbol = properties[0].1;
+                    let (field_file, symbol) = typed[0];
+                    let raw_type = symbol.type_info.as_ref()?.declared_type.as_deref()?;
                     Some(crate::type_extractors::TypeBinding {
-                        type_name: symbol.type_info.as_ref()?.declared_type.clone()?,
+                        type_name: crate::type_extractors::TypeNameParts {
+                            origin_file: Some(field_file),
+                            raw_type,
+                            origin_line: Some(symbol.start_line),
+                        }
+                        .encode(),
                         line: symbol.start_line,
                         confidence: 0.95,
                         source: crate::type_extractors::BindingSource::Annotation,
@@ -992,13 +1041,31 @@ fn resolve_single_reference(
                 && matches!(language, Language::JavaScript | Language::TypeScript)
                 && active_lexical_binding(scope_index, reference, unqualified_type, language)
                     .is_some();
-            let origin = if constructor_shadowed {
+            let go_type_parameter = language == Language::Go
+                && go_type_parameter_in_scope(local_bindings, reference, unqualified_type);
+            let origin = if constructor_shadowed || go_type_parameter {
                 None
             } else {
+                // An inherited field's annotation is resolved in its declaring
+                // file, at the field declaration, not at the caller's byte offset.
+                let mut declaration_reference = reference.clone();
+                if origin_file != file_path
+                    && let Some(scope) = declaration_reference.scope.as_mut()
+                {
+                    scope.position = symbol_map
+                        .get(receiver.strip_prefix("this.").unwrap_or(""))
+                        .into_iter()
+                        .flatten()
+                        .find(|(file, symbol)| {
+                            *file == origin_file && symbol.start_line == binding.line
+                        })
+                        .and_then(|(_, symbol)| symbol.start_byte)
+                        .unwrap_or(scope.position);
+                }
                 typed_receiver_origin(
                     origin_file,
                     unqualified_type,
-                    reference,
+                    &declaration_reference,
                     symbol_map,
                     graph,
                     language,
@@ -2034,6 +2101,94 @@ fn resolve_single_reference(
     Some(unresolved_edge(source_uid, name, edge_type))
 }
 
+fn go_type_parameter_in_scope(
+    local_bindings: &[&RawReference],
+    reference: &RawReference,
+    type_name: &str,
+) -> bool {
+    let Some(position) = reference.scope.map(|scope| scope.position) else {
+        return false;
+    };
+    local_bindings.iter().any(|binding| {
+        binding.kind == ReferenceKind::LocalBinding
+            && binding.context == "go_type_parameter"
+            && binding.name == type_name
+            && binding.scope.is_some_and(|scope| {
+                scope.start <= position
+                    && position < scope.end
+                    && scope.position <= position
+                    && scope.initialized_at <= position
+            })
+    })
+}
+
+fn go_generic_conversion_targets_function(
+    reference: &RawReference,
+    source_file: &str,
+    local_bindings: &[&RawReference],
+    symbol_map: &std::collections::HashMap<String, Vec<(&str, &RawSymbol)>>,
+    graph: &ImportGraph,
+) -> bool {
+    if reference.receiver.is_none()
+        && reference.scope.is_some_and(|call| {
+            local_bindings.iter().any(|binding| {
+                binding.kind == ReferenceKind::LocalBinding
+                    && binding.name == reference.name
+                    && binding.scope.is_some_and(|scope| {
+                        scope.start <= call.position
+                            && call.position < scope.end
+                            && scope.initialized_at <= call.position
+                    })
+            })
+        })
+    {
+        return false;
+    }
+    let package_files = if let Some(package) = reference.receiver.as_deref() {
+        let Some(files) = graph.go_qualified_package(source_file, package) else {
+            return false;
+        };
+        files
+    } else {
+        let same_package: Vec<_> = symbol_map
+            .get(reference.name.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|(file, symbol)| {
+                parent_dir(file) == parent_dir(source_file)
+                    && go_same_package(graph, source_file, file)
+                    && symbol.parent_name.is_none()
+                    && symbol.kind == SymbolKind::Function
+                    && go_function_signature_is_generic(&symbol.signature, &symbol.name)
+            })
+            .map(|(file, _)| *file)
+            .collect();
+        return same_package.len() == 1;
+    };
+    let generic_functions: Vec<_> = symbol_map
+        .get(reference.name.as_str())
+        .into_iter()
+        .flatten()
+        .filter(|(file, symbol)| {
+            package_files.iter().any(|path| path.as_str() == *file)
+                && symbol.parent_name.is_none()
+                && symbol.kind == SymbolKind::Function
+                && go_function_signature_is_generic(&symbol.signature, &symbol.name)
+        })
+        .collect();
+    generic_functions.len() == 1
+}
+
+fn go_function_signature_is_generic(signature: &str, name: &str) -> bool {
+    let Some(prefix) = signature.split('(').next() else {
+        return false;
+    };
+    let prefix = prefix.trim().strip_prefix("func").unwrap_or(prefix).trim();
+    prefix
+        .strip_prefix(name)
+        .is_some_and(|suffix| suffix.trim_start().starts_with('['))
+}
+
 /// Whether `reference` may name `sym`.
 ///
 /// nw-724. A call is not a field access and a macro invocation is not a
@@ -2410,6 +2565,84 @@ fn typed_receiver_origin(
         name: type_name.into(),
         rust_class_position: None,
     })
+}
+
+/// Find the first declaring owner of a JS/TS `this.field` through the class
+/// inheritance chain. A declaration stops lookup even when it has no usable
+/// type annotation, so the file-stem fallback cannot borrow a decoy field.
+fn js_field_properties<'a>(
+    source_file: &str,
+    owner: &str,
+    field: &str,
+    reference: &RawReference,
+    symbol_map: &std::collections::HashMap<String, Vec<(&'a str, &'a RawSymbol)>>,
+    extends_map: &std::collections::HashMap<String, Vec<String>>,
+    graph: &ImportGraph,
+    language: Language,
+) -> Option<Vec<(&'a str, &'a RawSymbol)>> {
+    let mut level = vec![(source_file.to_string(), owner.to_string())];
+    let mut seen = std::collections::HashSet::new();
+    for depth in 0..=5 {
+        let mut declared = Vec::new();
+        for (class_file, class_name) in &level {
+            if !seen.insert((class_file.clone(), class_name.clone())) {
+                continue;
+            }
+            declared.extend(
+                symbol_map
+                    .get(field)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(file, symbol)| {
+                        *file == class_file
+                            && symbol.kind == SymbolKind::Property
+                            && symbol.parent_name.as_deref() == Some(class_name.as_str())
+                    })
+                    .copied(),
+            );
+        }
+        if !declared.is_empty() {
+            return Some(declared);
+        }
+        if depth == 5 {
+            break;
+        }
+        let mut next = Vec::new();
+        for (class_file, class_name) in &level {
+            for parent_name in extends_map.get(class_name).into_iter().flatten() {
+                let mut declaration_reference = reference.clone();
+                if let Some(scope) = declaration_reference.scope.as_mut()
+                    && let Some(position) = symbol_map
+                        .get(class_name)
+                        .into_iter()
+                        .flatten()
+                        .find(|(file, symbol)| {
+                            *file == class_file && symbol.kind == SymbolKind::Class
+                        })
+                        .and_then(|(_, symbol)| symbol.start_byte)
+                {
+                    scope.position = position;
+                }
+                if let Some(origin) = typed_receiver_origin(
+                    class_file,
+                    parent_name,
+                    &declaration_reference,
+                    symbol_map,
+                    graph,
+                    language,
+                    None,
+                    true,
+                ) {
+                    next.push((origin.file, origin.name));
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        level = next;
+    }
+    None
 }
 
 /// The Kotlin/Java declaration a type name in `source_file` denotes, by the
@@ -4591,6 +4824,43 @@ fn find_enclosing_symbol_for<'a>(
     }
 }
 
+/// Position-aware variant used for AST references. Legacy cache records have
+/// no byte positions and retain the established line-based behavior.
+fn find_enclosing_symbol_at<'a>(
+    symbols: &'a [&'a RawSymbol],
+    ref_line: u32,
+    ref_byte: Option<usize>,
+    language: Language,
+) -> Enclosing<'a> {
+    let enclosing = ref_byte
+        .and_then(|byte| {
+            symbols
+                .iter()
+                .filter(|symbol| {
+                    symbol.start_byte.is_some_and(|start| start <= byte)
+                        && symbol.end_byte.is_some_and(|end| byte < end)
+                        && can_contain_code(symbol)
+                })
+                .min_by_key(|symbol| {
+                    symbol
+                        .end_byte
+                        .unwrap_or(usize::MAX)
+                        .saturating_sub(symbol.start_byte.unwrap_or(0))
+                })
+                .copied()
+        })
+        .map(Enclosing::Exact)
+        .unwrap_or_else(|| find_enclosing_symbol(symbols, ref_line));
+    match enclosing {
+        Enclosing::Degenerate(_)
+            if !degenerate_spans_possible(language) && !module_owner_language(language) =>
+        {
+            Enclosing::ModuleScope
+        }
+        other => other,
+    }
+}
+
 /// nw-963: whether a bare same-directory name may bind across these two
 /// languages. Compatible means same family. The families are {JavaScript,
 /// TypeScript, Vue, Svelte, Astro}, {C, Cpp, ObjectiveC, Swift} (mixed Apple
@@ -4695,6 +4965,8 @@ mod tests {
             // Real parser spans cover the body; keep fixtures realistic so the
             // enclosing-symbol end_line check behaves like production.
             end_line: line + 5,
+            start_byte: None,
+            end_byte: None,
             signature: format!("function {name}()"),
             content_hash: String::new(),
             is_entry_point: false,
@@ -4712,9 +4984,98 @@ mod tests {
             name: name.to_string(),
             kind,
             start_line: line,
+            start_byte: None,
             context: String::new(),
             receiver: None,
         }
+    }
+
+    #[test]
+    fn rust_invoked_fn_value_alias_resolves_and_shadowed_uninvoked_values_do_not() {
+        let source = "\
+            fn on_ready() {}\n\
+            fn decoy() {}\n\
+            fn direct() { let cb = on_ready; cb(); }\n\
+            fn nested() { let cb = decoy; { let cb = on_ready; } cb(); }\n\
+            fn uninvoked() { let cb = on_ready; }\n\
+            fn reassigned() { let mut cb = on_ready; cb = decoy; cb(); }\n";
+        let parsed =
+            nestweaver_parser::parse_source(std::path::Path::new("src/lib.rs"), source).unwrap();
+        let files = vec![("src/lib.rs".to_string(), parsed.symbols, parsed.references)];
+        let edges = resolve_references(&files, Language::Rust, "repo:test:abc");
+        let target_uid =
+            |target: &str, line| symbol_uid("repo:test:abc", "src/lib.rs", target, line);
+        let call_targets: Vec<_> = edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Calls)
+            .map(|edge| edge.target_uid.as_str())
+            .collect();
+        assert_eq!(
+            call_targets
+                .iter()
+                .filter(|uid| **uid == target_uid("on_ready", 1))
+                .count(),
+            1
+        );
+        assert_eq!(
+            call_targets
+                .iter()
+                .filter(|uid| **uid == target_uid("decoy", 2))
+                .count(),
+            1
+        );
+
+        let main = nestweaver_parser::parse_source(
+            std::path::Path::new("src/main.rs"),
+            "use crate::config::on_ready;\nfn dispatch() { let cb = on_ready; cb(); }\n",
+        )
+        .unwrap();
+        let config = nestweaver_parser::parse_source(
+            std::path::Path::new("src/config.rs"),
+            "pub fn on_ready() {}\n",
+        )
+        .unwrap();
+        let imported = vec![
+            ("src/main.rs".to_string(), main.symbols, main.references),
+            (
+                "src/config.rs".to_string(),
+                config.symbols,
+                config.references,
+            ),
+        ];
+        let edges = resolve_references(&imported, Language::Rust, "repo:test:abc");
+        assert!(
+            edges.iter().any(|edge| {
+                edge.edge_type == EdgeType::Calls
+                    && edge.target_uid
+                        == symbol_uid("repo:test:abc", "src/config.rs", "on_ready", 1)
+            }),
+            "the rewritten direct call should use ordinary Rust import resolution: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn byte_position_attributes_same_line_calls_to_their_own_function() {
+        let mut first = make_symbol("a", 1);
+        first.start_byte = Some(0);
+        first.end_byte = Some(27);
+        let mut second = make_symbol("b", 1);
+        second.start_byte = Some(29);
+        second.end_byte = Some(56);
+        let symbols = vec![&first, &second];
+        assert!(matches!(
+            find_enclosing_symbol_at(&symbols, 1, Some(18), Language::JavaScript),
+            Enclosing::Exact(symbol) if symbol.name == "a"
+        ));
+        assert!(matches!(
+            find_enclosing_symbol_at(&symbols, 1, Some(45), Language::JavaScript),
+            Enclosing::Exact(symbol) if symbol.name == "b"
+        ));
+        // Old parsed-cache records still use the line-granular fallback.
+        assert!(matches!(
+            find_enclosing_symbol_at(&symbols, 1, None, Language::JavaScript),
+            Enclosing::Exact(symbol) if symbol.name == "b"
+        ));
     }
 
     #[test]
@@ -4782,6 +5143,7 @@ mod tests {
             name: local.into(),
             kind: ReferenceKind::ImportAlias,
             start_line: line,
+            start_byte: None,
             context: specifier.into(),
             receiver: Some(original.into()),
         }
@@ -4793,6 +5155,7 @@ mod tests {
             name: public.into(),
             kind: ReferenceKind::ExportAlias,
             start_line: line,
+            start_byte: None,
             context: local.into(),
             receiver: source.map(str::to_string),
         }
@@ -6284,6 +6647,7 @@ mod tests {
                         name: "helperFn".into(),
                         kind: ReferenceKind::ImportAlias,
                         start_line: 1,
+                        start_byte: None,
                         context: "./helper".into(),
                         receiver: Some("helperFn".into()),
                     },
@@ -7288,6 +7652,8 @@ mod tests {
             kind: SymbolKind::Class,
             start_line: 1,
             end_line: 100,
+            start_byte: None,
+            end_byte: None,
             signature: "pub struct GraphStore".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7449,6 +7815,8 @@ mod tests {
             kind: SymbolKind::Class,
             start_line: 1,
             end_line: 20,
+            start_byte: None,
+            end_byte: None,
             signature: "class Foo".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7469,6 +7837,8 @@ mod tests {
             kind: SymbolKind::Class,
             start_line: 1,
             end_line: 20,
+            start_byte: None,
+            end_byte: None,
             signature: "class Baz".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7486,6 +7856,7 @@ mod tests {
             name: "bar".to_string(),
             kind: ReferenceKind::Call,
             start_line: 3,
+            start_byte: None,
             context: String::new(),
             receiver: Some("foo_instance".to_string()),
         };
@@ -7561,6 +7932,7 @@ mod tests {
             name: "helper".to_string(),
             kind: ReferenceKind::Call,
             start_line: 12,
+            start_byte: None,
             context: String::new(),
             receiver: Some("this".to_string()),
         };
@@ -7573,6 +7945,8 @@ mod tests {
                     kind: SymbolKind::Class,
                     start_line: 1,
                     end_line: 30,
+                    start_byte: None,
+                    end_byte: None,
                     signature: "class MyClass".to_string(),
                     content_hash: String::new(),
                     is_entry_point: false,
@@ -7644,6 +8018,8 @@ mod tests {
             kind: SymbolKind::Class,
             start_line: 1,
             end_line: 20,
+            start_byte: None,
+            end_byte: None,
             signature: "class BaseClass".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7660,6 +8036,8 @@ mod tests {
             kind: SymbolKind::Class,
             start_line: 30,
             end_line: 50,
+            start_byte: None,
+            end_byte: None,
             signature: "class ChildClass extends BaseClass".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7675,6 +8053,7 @@ mod tests {
             name: "BaseClass".to_string(),
             kind: ReferenceKind::Extends,
             start_line: 30,
+            start_byte: None,
             context: String::new(),
             receiver: None,
         };
@@ -7686,6 +8065,7 @@ mod tests {
             name: "save".to_string(),
             kind: ReferenceKind::Call,
             start_line: 5,
+            start_byte: None,
             context: String::new(),
             receiver: Some("child_instance".to_string()),
         };
@@ -7765,6 +8145,7 @@ mod tests {
             name: "bar".to_string(),
             kind: ReferenceKind::Call,
             start_line: 3,
+            start_byte: None,
             context: String::new(),
             receiver: Some("foo_instance".to_string()),
         };
@@ -7805,6 +8186,8 @@ mod tests {
                 kind: SymbolKind::Class,
                 start_line: line,
                 end_line: line + 20,
+                start_byte: None,
+                end_byte: None,
                 signature: format!("class {name}"),
                 content_hash: String::new(),
                 is_entry_point: false,
@@ -7822,6 +8205,8 @@ mod tests {
                 kind: SymbolKind::Function,
                 start_line: line,
                 end_line: line,
+                start_byte: None,
+                end_byte: None,
                 signature: format!("function {name}()"),
                 content_hash: String::new(),
                 is_entry_point: false,
@@ -7951,6 +8336,8 @@ mod tests {
             kind: SymbolKind::Class,
             start_line: 1,
             end_line: 20,
+            start_byte: None,
+            end_byte: None,
             signature: "class Store".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7969,6 +8356,8 @@ mod tests {
             kind: SymbolKind::Class,
             start_line: 1,
             end_line: 30,
+            start_byte: None,
+            end_byte: None,
             signature: "class MyService".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7986,6 +8375,7 @@ mod tests {
             name: "query".to_string(),
             kind: ReferenceKind::Call,
             start_line: 12,
+            start_byte: None,
             context: String::new(),
             receiver: Some("self.store".to_string()),
         };
@@ -8060,6 +8450,7 @@ mod tests {
             name: alias.to_string(),
             kind: ReferenceKind::ImportAlias,
             start_line: line,
+            start_byte: None,
             context: specifier.to_string(),
             receiver: None,
         }
@@ -12511,17 +12902,16 @@ export function readIt() { return value(); }
             vec![uid_at(&files, "src/box.ts", "value", 5)],
             "a bare call binds the free function, never the setter"
         );
-        // Known residual (tracked on nw-113): the caller is chosen by LINE, so a call on the same line as a one-line arrow declaration is credited to the arrow (a sendPacket -> sendPacket self-edge), not to lexicalCaller. This assertion pins the nw-113 fix itself: the call AFTER the block binds the import, not the block-local.
-        assert_eq!(
-            before("src/oneline.ts", "lexicalCaller"),
-            vec![uid(&files, "src/lib.ts", "sendPacket")]
-        );
-        let one_line_local = uid_at(&files, "src/oneline.ts", "sendPacket", 3);
-        assert_eq!(
-            before("src/oneline.ts", "sendPacket"),
-            vec![one_line_local],
-            "today's same-line self-edge; a caller-attribution fix must update this deliberately"
-        );
+        // Byte spans attribute the in-block call to lexicalCaller, not to the
+        // arrow declaration that ended before the call. The local call binds
+        // the block-local arrow; the later call binds the import.
+        let mut expected = vec![
+            uid_at(&files, "src/oneline.ts", "sendPacket", 3),
+            uid(&files, "src/lib.ts", "sendPacket"),
+        ];
+        expected.sort();
+        assert_eq!(before("src/oneline.ts", "lexicalCaller"), expected);
+        assert!(before("src/oneline.ts", "sendPacket").is_empty());
     }
 
     #[test]

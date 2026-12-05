@@ -212,6 +212,12 @@ pub struct RawSymbol {
     pub kind: SymbolKind,
     pub start_line: u32,
     pub end_line: u32,
+    /// Zero-based UTF-8 byte range of this declaration when the parser has an
+    /// exact syntax node. Older parsed-cache records omit these fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_byte: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_byte: Option<usize>,
     pub signature: String,
     pub content_hash: String,
     pub is_entry_point: bool,
@@ -252,6 +258,9 @@ pub struct RawReference {
     pub name: String,
     pub kind: ReferenceKind,
     pub start_line: u32,
+    /// Zero-based UTF-8 byte position of the captured reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_byte: Option<usize>,
     pub context: String,
     /// The receiver of a method call: `"store"` in `store.method()`,
     /// `"self"` in `self.method()`, `None` for free function calls.
@@ -852,6 +861,7 @@ fn expand_rust_use_tree(
                     name: format!("{prefix}{text}"),
                     kind: ReferenceKind::Import,
                     start_line: node.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: context.to_string(),
                     receiver: None,
                 });
@@ -864,6 +874,7 @@ fn expand_rust_use_tree(
                 name: prefix.trim_end_matches("::").to_string(),
                 kind: ReferenceKind::Import,
                 start_line: node.start_position().row as u32 + 1,
+                start_byte: None,
                 context: context.to_string(),
                 receiver: None,
             });
@@ -888,6 +899,7 @@ fn expand_rust_use_tree(
                             name: alias_text.to_string(),
                             kind: ReferenceKind::ImportAlias,
                             start_line: node.start_position().row as u32 + 1,
+                            start_byte: None,
                             context: specifier,
                             receiver: None,
                         });
@@ -1691,6 +1703,17 @@ fn find_parent_name(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
                     .and_then(|n| n.utf8_text(source).ok())
                     .map(|s| s.to_string());
             }
+            // A class expression is an ownership boundary too. Give a direct
+            // `const Name = class {}` its variable name; anonymous or nested
+            // expressions must not inherit an unrelated outer class owner.
+            "class" => {
+                return parent
+                    .parent()
+                    .filter(|node| node.kind() == "variable_declarator")
+                    .and_then(|declaration| declaration.child_by_field_name("name"))
+                    .and_then(|name| name.utf8_text(source).ok())
+                    .map(str::to_string);
+            }
             // TS/Java: interface Name { ... }
             "interface_declaration" => {
                 return parent
@@ -1759,6 +1782,53 @@ pub fn validate_manifest_syntax(path: &Path, source: &str) -> Result<(), ParseEr
     Ok(())
 }
 
+/// Same-length compatibility rewrite for TypeScript's valid
+/// `export type * from './module'` declaration, unsupported by older bundled
+/// grammars. It is deliberately limited to a whole-line export and declines
+/// sources containing comments, where a textual candidate could be inert.
+/// Replacing the four-byte modifier with spaces preserves all AST byte ranges.
+fn rewrite_type_star_exports(source: &str) -> Option<String> {
+    if source.contains("//") || source.contains("/*") || source.contains("*/") {
+        return None;
+    }
+    let mut rewritten = source.to_owned();
+    let mut found = false;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        let Some(rest) = trimmed.strip_prefix("export type * from") else {
+            continue;
+        };
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let target = rest.trim_start();
+        if !(target.starts_with('\'') || target.starts_with('"')) {
+            continue;
+        }
+        // Refuse escapes and trailing tokens. Module specifiers rarely need
+        // escapes, and refusing them keeps this lexical recognizer simple.
+        let quote = target.as_bytes()[0];
+        let Some(end) = target.as_bytes()[1..]
+            .iter()
+            .position(|byte| *byte == quote)
+        else {
+            continue;
+        };
+        if target.as_bytes()[1..end + 1].contains(&b'\\') {
+            continue;
+        }
+        let tail = target[end + 2..].trim();
+        if !tail.is_empty() && tail != ";" {
+            continue;
+        }
+        let modifier = indent + "export ".len();
+        rewritten.replace_range(modifier..modifier + "type".len(), "    ");
+        found = true;
+    }
+    found.then_some(rewritten)
+}
+
 /// Parse a single source file and extract symbols and references.
 pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError> {
     // Arena for intermediate string allocations during tree-sitter traversal.
@@ -1785,7 +1855,22 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
         .set_language(&ts_lang)
         .map_err(|_| ParseError::ParseFailed)?;
 
-    let tree = parser.parse(source, None).ok_or(ParseError::ParseFailed)?;
+    let original_tree = parser.parse(source, None).ok_or(ParseError::ParseFailed)?;
+    // tree-sitter-typescript before export-type-star support rejects the valid
+    // `export type * from` form. Admit only this narrowly recognized spelling
+    // by replacing its four-byte modifier with spaces in a private parse copy;
+    // every node offset still maps to the caller's original source bytes.
+    let rewritten = (lang == Language::TypeScript && original_tree.root_node().has_error())
+        .then(|| rewrite_type_star_exports(source))
+        .flatten();
+    let tree = if let Some(rewritten) = rewritten.as_deref() {
+        parser
+            .parse(rewritten, None)
+            .filter(|tree| !tree.root_node().has_error())
+            .unwrap_or(original_tree)
+    } else {
+        original_tree
+    };
 
     let query_src = query_source(lang, path);
     let is_jsx = path
@@ -1849,7 +1934,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
 
     let mut symbols: Vec<RawSymbol> = Vec::new();
     let mut references: Vec<RawReference> = Vec::new();
-    let mut seen_symbols: std::collections::HashSet<(String, u32)> =
+    let mut seen_symbols: std::collections::HashSet<(String, u32, usize)> =
         std::collections::HashSet::new();
     // JS/TS `this.x = …` assignments minted as properties: (index into
     // `symbols`, whether the assignment sits in a constructor). Deduplicated
@@ -2151,7 +2236,15 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     None
                 };
 
-                if !seen_symbols.insert((name.clone(), start_line)) {
+                if !seen_symbols.insert((
+                    name.clone(),
+                    start_line,
+                    if matches!(lang, Language::JavaScript | Language::TypeScript) {
+                        node.start_byte()
+                    } else {
+                        0
+                    },
+                )) {
                     continue;
                 }
 
@@ -2225,6 +2318,13 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                         || commonjs_object_methods.contains(&node.start_byte())
                         || (exported_locals.contains(name.as_str())
                             && is_local_runtime_declaration(node))
+                        // nw-1051: members inherit the visibility of a class
+                        // named by a local export clause (`export { Repo }`).
+                        || is_member_of_clause_exported_class(
+                            node,
+                            &exported_locals,
+                            source_bytes,
+                        )
                         // nw-687 (review): `module.exports.X = function` /
                         // `exports.X = function` definitions have no
                         // `export_statement` ancestor at all (CommonJS has no
@@ -2293,6 +2393,8 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     kind,
                     start_line,
                     end_line: trimmed_end_line(node, node_text),
+                    start_byte: Some(node.start_byte()),
+                    end_byte: Some(node.end_byte()),
                     signature,
                     content_hash,
                     is_entry_point: ep_kind.is_some(),
@@ -2352,6 +2454,14 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     _ => node,
                 };
                 let context = first_line(context_node.utf8_text(source_bytes).unwrap_or(""));
+                let context = if lang == Language::Go
+                    && kind == ReferenceKind::Call
+                    && node.kind() == "type_conversion_expression"
+                {
+                    format!("go_generic_conversion_candidate:{context}")
+                } else {
+                    context
+                };
 
                 let name = name_text.clone().unwrap_or_else(|| strip_quotes(node_text));
 
@@ -2407,22 +2517,25 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                 //   PHP:       member_call_expression > object
                 let receiver = if matches!(kind, ReferenceKind::Call | ReferenceKind::PhpStaticCall)
                 {
-                    // A Rust turbofish (`x.parse::<T>()`, `Type::f::<T>()`)
-                    // wraps the callee in a `generic_function`; the receiver
-                    // lives on the wrapped node, exactly as without the
-                    // type arguments.
-                    let function = node.child_by_field_name("function").map(|f| {
-                        if f.kind() == "generic_function" {
-                            f.child_by_field_name("function").unwrap_or(f)
-                        } else {
-                            f
-                        }
-                    });
+                    // Rust turbofish and Go generic calls wrap the callee;
+                    // unwrap those nodes before looking for a receiver.
+                    let function = node
+                        .child_by_field_name("function")
+                        .map(|f| match f.kind() {
+                            "generic_function" => f.child_by_field_name("function").unwrap_or(f),
+                            "type_instantiation_expression" => {
+                                f.child_by_field_name("type").unwrap_or(f)
+                            }
+                            "index_expression" => f.child_by_field_name("operand").unwrap_or(f),
+                            _ => f,
+                        });
                     // Strategy 1: function child contains a member/field/selector/attribute node
                     let from_function_child = function
                         .and_then(|f| {
                             let k = f.kind();
-                            if k.contains("field")
+                            if k == "qualified_type" {
+                                f.child_by_field_name("package")
+                            } else if k.contains("field")
                                 || k.contains("member")
                                 || k.contains("selector")
                                 || k.contains("attribute")
@@ -2438,6 +2551,22 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                         })
                         .and_then(|obj| obj.utf8_text(source_bytes).ok())
                         .map(|s| arena.alloc_str(s) as &str);
+
+                    // The Go grammar represents the ambiguous one-value form
+                    // `pkg.Apply[T](x)` as a type conversion. Retain its exact
+                    // package receiver; the resolver admits it only when this
+                    // qualified target is an imported generic function.
+                    let from_go_generic_conversion =
+                        if lang == Language::Go && node.kind() == "type_conversion_expression" {
+                            node.child_by_field_name("type")
+                                .and_then(|generic| generic.child_by_field_name("type"))
+                                .filter(|qualified| qualified.kind() == "qualified_type")
+                                .and_then(|qualified| qualified.child_by_field_name("package"))
+                                .and_then(|package| package.utf8_text(source_bytes).ok())
+                                .map(|text| arena.alloc_str(text) as &str)
+                        } else {
+                            None
+                        };
 
                     // Strategy 2: direct object field (Java method_invocation)
                     let from_direct_object = if from_function_child.is_none() {
@@ -2522,6 +2651,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                         .or(from_scoped_path)
                         .or(from_php_scope)
                         .or(from_swift_navigation)
+                        .or(from_go_generic_conversion)
                         .map(|s| s.to_string())
                 } else if matches!(kind, ReferenceKind::ReadAccess | ReferenceKind::WriteAccess) {
                     // nw-308: a FIELD ACCESS has a receiver too, and until this
@@ -2561,6 +2691,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     // Named free and scoped static calls retain exact PHP
                     // namespace positions. Ordinary instance/constructor calls
                     // keep their established unscoped TypeEnvironment lookup.
+                    start_byte: Some(node.start_byte()),
                     scope: if lang == Language::Php
                         && ((node.kind() == "scoped_call_expression"
                             && matches!(kind, ReferenceKind::Call | ReferenceKind::PhpStaticCall))
@@ -2636,6 +2767,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     // nw-151: recover calls written inside Rust macro bodies.
     if lang == Language::Rust {
         collect_rust_macro_calls(tree.root_node(), source_bytes, &mut references);
+        rewrite_invoked_rust_fn_aliases(tree.root_node(), source_bytes, &mut references);
     }
 
     // nw-724: parameters and local declarations shadow same-named symbols.
@@ -2657,10 +2789,24 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     } else {
         collect_local_bindings(tree.root_node(), source_bytes, &mut references, lang);
     }
+    if lang == Language::Go {
+        collect_go_type_parameter_bindings(tree.root_node(), source_bytes, &mut references);
+    }
 
     // nw-291 follow-up: recover constant/static reads written as a bare name.
     if let Some(rules) = constant_read_rules(lang) {
-        collect_constant_reads(tree.root_node(), source_bytes, &rules, &mut references);
+        let package_names =
+            (lang == Language::Go).then(|| go_package_scope_names(tree.root_node(), source_bytes));
+        collect_constant_reads(
+            tree.root_node(),
+            source_bytes,
+            &rules,
+            package_names.as_ref(),
+            &mut references,
+        );
+    }
+    if matches!(lang, Language::C | Language::Cpp) {
+        collect_c_macro_alias_calls(tree.root_node(), source_bytes, &mut references);
     }
     // nw-964: `println!("{LIMIT}")` reads LIMIT through a format-string
     // inline capture, which no `identifier` node records.
@@ -2879,6 +3025,8 @@ fn module_owner_symbol(
         kind: SymbolKind::Module,
         start_line: 1,
         end_line: line_count.max(1) as u32,
+        start_byte: None,
+        end_byte: None,
         signature: String::new(),
         content_hash: sha256_hex(&region),
         is_entry_point: true,
@@ -2932,6 +3080,7 @@ fn is_local_runtime_declaration(node: tree_sitter::Node<'_>) -> bool {
         "function_declaration"
             | "generator_function_declaration"
             | "class_declaration"
+            | "abstract_class_declaration"
             | "lexical_declaration"
             | "variable_declaration"
             | "enum_declaration"
@@ -2946,6 +3095,39 @@ fn is_local_runtime_declaration(node: tree_sitter::Node<'_>) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_member_of_clause_exported_class(
+    node: tree_sitter::Node<'_>,
+    exported_locals: &std::collections::HashSet<&str>,
+    source: &[u8],
+) -> bool {
+    if !matches!(
+        node.kind(),
+        "method_definition"
+            | "method_signature"
+            | "abstract_method_signature"
+            | "public_field_definition"
+            | "field_definition"
+    ) {
+        return false;
+    }
+    let Some(body) = node.parent().filter(|parent| parent.kind() == "class_body") else {
+        return false;
+    };
+    let Some(class) = body.parent() else {
+        return false;
+    };
+    matches!(
+        class.kind(),
+        "class_declaration" | "abstract_class_declaration"
+    ) && class
+        .parent()
+        .is_some_and(|container| container.kind() == "program")
+        && class
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(source).ok())
+            .is_some_and(|name| exported_locals.contains(name))
 }
 
 /// Local value exports only: re-exports and TypeScript type-only clauses do
@@ -3669,6 +3851,7 @@ fn collect_calls_in_token_tree(
                         ReferenceKind::Call
                     },
                     start_line: child.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: String::new(),
                     receiver: if macro_call {
                         None
@@ -3684,6 +3867,168 @@ fn collect_calls_in_token_tree(
             pending.push((nested, 0));
         }
     }
+}
+
+/// Reattribute only an immediately invoked, immutable Rust function-value
+/// alias declared and called in the same lexical block. This records the
+/// actual `cb()` invocation as a direct call to its initializer target; merely
+/// assigning or passing a callback never creates an edge.
+fn rewrite_invoked_rust_fn_aliases(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    references: &mut [RawReference],
+) {
+    #[derive(Clone)]
+    struct Alias {
+        name: String,
+        target: String,
+        block_start: usize,
+        block_end: usize,
+        declaration_end: usize,
+    }
+
+    let mut aliases = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "let_declaration"
+            && let (Some(pattern), Some(value), Some(block)) = (
+                node.child_by_field_name("pattern"),
+                node.child_by_field_name("value"),
+                nearest_rust_block(node),
+            )
+            && pattern.kind() == "identifier"
+            && value.kind() == "identifier"
+            && let (Ok(name), Ok(target), Ok(declaration)) = (
+                pattern.utf8_text(source),
+                value.utf8_text(source),
+                node.utf8_text(source),
+            )
+            && !declaration
+                .split('=')
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .any(|token| token == "mut")
+        {
+            aliases.push(Alias {
+                name: name.to_string(),
+                target: target.to_string(),
+                block_start: block.start_byte(),
+                block_end: block.end_byte(),
+                declaration_end: node.end_byte(),
+            });
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+
+    let mut calls = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call_expression"
+            && let (Some(function), Some(block)) = (
+                node.child_by_field_name("function"),
+                nearest_rust_block(node),
+            )
+            && function.kind() == "identifier"
+            && let Ok(name) = function.utf8_text(source)
+        {
+            calls.push((name.to_string(), block.start_byte(), block.end_byte(), node));
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+
+    for (name, block_start, block_end, call) in calls {
+        let Some(alias) = aliases
+            .iter()
+            .filter(|alias| {
+                alias.name == name
+                    && alias.block_start == block_start
+                    && alias.block_end == block_end
+                    && alias.declaration_end < call.start_byte()
+            })
+            .max_by_key(|alias| alias.declaration_end)
+        else {
+            continue;
+        };
+        if rust_alias_reassigned(
+            root,
+            source,
+            &alias.name,
+            alias.declaration_end,
+            alias.block_start,
+            alias.block_end,
+            call.start_byte(),
+        ) {
+            continue;
+        }
+        if let Some(reference) = references.iter_mut().find(|reference| {
+            reference.kind == ReferenceKind::Call
+                && reference.name == name
+                && reference.start_byte == Some(call.start_byte())
+        }) {
+            reference.name = alias.target.clone();
+        }
+    }
+}
+
+fn nearest_rust_block<'tree>(
+    mut node: tree_sitter::Node<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "block" {
+            return Some(parent);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn rust_alias_reassigned(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    alias_name: &str,
+    alias_declaration_end: usize,
+    alias_block_start: usize,
+    alias_block_end: usize,
+    before: usize,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.start_byte() > before {
+            continue;
+        }
+        if node.start_byte() > alias_declaration_end
+            && node.end_byte() < before
+            && node.kind() == "let_declaration"
+            && node.parent().is_some_and(|parent| {
+                parent.start_byte() == alias_block_start && parent.end_byte() == alias_block_end
+            })
+            && node
+                .child_by_field_name("pattern")
+                .and_then(|pattern| pattern.utf8_text(source).ok())
+                == Some(alias_name)
+        {
+            return true;
+        }
+        if node.kind() == "assignment_expression"
+            && node.start_byte() > alias_declaration_end
+            && node.start_byte() < before
+            && node
+                .child_by_field_name("left")
+                .and_then(|left| left.utf8_text(source).ok())
+                == Some(alias_name)
+            && nearest_rust_block(node).is_some_and(|block| {
+                block.start_byte() == alias_block_start && block.end_byte() == alias_block_end
+            })
+        {
+            return true;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
 }
 
 /// Receiver of a call written inside a macro token tree.
@@ -3930,6 +4275,7 @@ fn emit_binding_names(
                 name: name.to_string(),
                 kind: ReferenceKind::LocalBinding,
                 start_line: current.start_position().row as u32 + 1,
+                start_byte: None,
                 context: String::new(),
                 receiver: None,
             });
@@ -4045,6 +4391,7 @@ fn collect_hoisted_declarations(
             name: name.to_string(),
             kind: ReferenceKind::HoistedDeclaration,
             start_line: line,
+            start_byte: None,
             context: String::new(),
             receiver: None,
         });
@@ -4325,6 +4672,18 @@ fn constant_read_rules(lang: Language) -> Option<ConstantReadRules> {
             skip_subtrees: &["import_statement", "export_clause"],
             definition_sites: &[("variable_declarator", "name")],
         }),
+        Language::C | Language::Cpp => Some(ConstantReadRules {
+            skip_subtrees: &[],
+            definition_sites: &[
+                ("preproc_def", "name"),
+                ("enumerator", "name"),
+                ("init_declarator", "declarator"),
+            ],
+        }),
+        Language::Go => Some(ConstantReadRules {
+            skip_subtrees: &["import_declaration"],
+            definition_sites: &[("const_spec", "name"), ("var_spec", "name")],
+        }),
         _ => None,
     }
 }
@@ -4333,6 +4692,7 @@ fn collect_constant_reads(
     root: tree_sitter::Node<'_>,
     source_bytes: &[u8],
     rules: &ConstantReadRules,
+    package_names: Option<&std::collections::HashSet<String>>,
     references: &mut Vec<RawReference>,
 ) {
     let mut stack = vec![root];
@@ -4342,7 +4702,8 @@ fn collect_constant_reads(
         }
         if current.kind() == "identifier"
             && let Ok(name) = current.utf8_text(source_bytes)
-            && is_screaming_snake_case(name)
+            && (is_screaming_snake_case(name)
+                || package_names.is_some_and(|names| names.contains(name)))
             && !is_own_definition_name(current, rules.definition_sites)
         {
             references.push(RawReference {
@@ -4350,6 +4711,7 @@ fn collect_constant_reads(
                 name: name.to_string(),
                 kind: ReferenceKind::ReadAccess,
                 start_line: current.start_position().row as u32 + 1,
+                start_byte: None,
                 context: String::new(),
                 receiver: None,
             });
@@ -4359,6 +4721,228 @@ fn collect_constant_reads(
             stack.push(child);
         }
     }
+}
+
+fn go_package_scope_names(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let mut root_cursor = root.walk();
+    for declaration in root.named_children(&mut root_cursor) {
+        if !matches!(declaration.kind(), "const_declaration" | "var_declaration") {
+            continue;
+        }
+        let mut stack = vec![declaration];
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "const_spec" | "var_spec")
+                && let Some(name) = node.child_by_field_name("name")
+                && let Ok(name) = name.utf8_text(source)
+            {
+                names.insert(name.to_string());
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+    }
+    names
+}
+
+fn collect_go_type_parameter_bindings(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    references: &mut Vec<RawReference>,
+) {
+    fn emit_parameters(
+        parameters: tree_sitter::Node<'_>,
+        region: tree_sitter::Node<'_>,
+        source: &[u8],
+        references: &mut Vec<RawReference>,
+    ) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut stack = vec![parameters];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "type_parameter_declaration" {
+                let mut cursor = node.walk();
+                for name_node in node.children_by_field_name("name", &mut cursor) {
+                    if let Ok(name) = name_node.utf8_text(source) {
+                        names.push(name.to_string());
+                        references.push(RawReference {
+                            scope: Some(LexicalScope {
+                                start: region.start_byte(),
+                                end: region.end_byte(),
+                                position: name_node.start_byte(),
+                                initialized_at: region.start_byte(),
+                                hoisted_var: false,
+                            }),
+                            name: name.to_string(),
+                            kind: ReferenceKind::LocalBinding,
+                            start_line: name_node.start_position().row as u32 + 1,
+                            start_byte: None,
+                            context: "go_type_parameter".to_string(),
+                            receiver: None,
+                        });
+                    }
+                }
+                continue;
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        names
+    }
+
+    let mut generic_types = std::collections::HashMap::<String, Vec<String>>::new();
+    let mut root_cursor = root.walk();
+    for declaration in root.named_children(&mut root_cursor) {
+        if declaration.kind() != "type_declaration" {
+            continue;
+        }
+        let mut cursor = declaration.walk();
+        for child in declaration.named_children(&mut cursor) {
+            if !matches!(child.kind(), "type_spec" | "type_alias")
+                || child.child_by_field_name("type_parameters").is_none()
+            {
+                continue;
+            }
+            let Some(type_name) = child
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(source).ok())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(parameters) = child.child_by_field_name("type_parameters") else {
+                continue;
+            };
+            let names = emit_parameters(parameters, child, source, references);
+            generic_types.insert(type_name, names);
+        }
+    }
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "function_declaration"
+            && let Some(parameters) = node.child_by_field_name("type_parameters")
+        {
+            emit_parameters(parameters, node, source, references);
+        }
+        if node.kind() == "method_declaration"
+            && let Some(receiver) = node.child_by_field_name("receiver")
+        {
+            let mut receiver_stack = vec![receiver];
+            while let Some(candidate) = receiver_stack.pop() {
+                if candidate.kind() == "generic_type"
+                    && let (Some(type_node), Some(arguments)) = (
+                        candidate.child_by_field_name("type"),
+                        candidate.child_by_field_name("type_arguments"),
+                    )
+                    && let Ok(type_name) = type_node.utf8_text(source)
+                    && let Some(parameters) = generic_types.get(type_name)
+                {
+                    let mut names = std::collections::HashMap::new();
+                    let mut args = vec![arguments];
+                    while let Some(arg) = args.pop() {
+                        if arg.kind() == "type_identifier"
+                            && let Ok(name) = arg.utf8_text(source)
+                            && parameters.iter().any(|parameter| parameter == name)
+                        {
+                            names.entry(name.to_string()).or_insert(arg);
+                        }
+                        let mut cursor = arg.walk();
+                        args.extend(arg.named_children(&mut cursor));
+                    }
+                    for (name, name_node) in names {
+                        references.push(RawReference {
+                            scope: Some(LexicalScope {
+                                start: node.start_byte(),
+                                end: node.end_byte(),
+                                position: name_node.start_byte(),
+                                initialized_at: node.start_byte(),
+                                hoisted_var: false,
+                            }),
+                            name,
+                            kind: ReferenceKind::LocalBinding,
+                            start_line: name_node.start_position().row as u32 + 1,
+                            start_byte: None,
+                            context: "go_type_parameter".to_string(),
+                            receiver: None,
+                        });
+                    }
+                    break;
+                }
+                let mut cursor = candidate.walk();
+                receiver_stack.extend(candidate.named_children(&mut cursor));
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+}
+
+fn collect_c_macro_alias_calls(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    references: &mut Vec<RawReference>,
+) {
+    let mut aliases = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "preproc_def"
+            && let (Some(name), Some(value)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            )
+            && let (Ok(name), Ok(value)) = (name.utf8_text(source), value.utf8_text(source))
+            && let Some(target) = single_identifier_macro_target(value)
+            && name != target
+        {
+            aliases.push((
+                name.to_string(),
+                target.to_string(),
+                node.start_position().row as u32 + 1,
+            ));
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+
+    let aliases_at_calls: Vec<_> = references
+        .iter()
+        .filter(|reference| reference.kind == ReferenceKind::Call)
+        .filter_map(|reference| {
+            aliases
+                .iter()
+                .filter(|(name, _, line)| name == &reference.name && *line < reference.start_line)
+                .max_by_key(|(_, _, line)| *line)
+                .map(|(_, target, _)| (reference, target))
+        })
+        .map(|(reference, target)| RawReference {
+            scope: reference.scope,
+            name: target.clone(),
+            kind: ReferenceKind::Call,
+            start_line: reference.start_line,
+            start_byte: None,
+            context: reference.context.clone(),
+            receiver: reference.receiver.clone(),
+        })
+        .collect();
+    references.extend(aliases_at_calls);
+}
+
+fn single_identifier_macro_target(value: &str) -> Option<&str> {
+    let mut target = value.trim();
+    if target.starts_with('(') && target.ends_with(')') {
+        target = target[1..target.len().checked_sub(1)?].trim();
+    }
+    let mut chars = target.chars();
+    let first = chars.next()?;
+    if !(first == '_' || first.is_ascii_alphabetic())
+        || !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(target)
 }
 
 /// Where the format string sits in a macro's top-level arguments (nw-964).
@@ -4488,6 +5072,7 @@ fn collect_format_captures_in_macro(
             name,
             kind: ReferenceKind::ReadAccess,
             start_line: base_row + newlines + 1,
+            start_byte: None,
             context: String::new(),
             receiver: None,
         });
@@ -4573,11 +5158,20 @@ fn is_screaming_snake_case(name: &str) -> bool {
 /// True when `node` is the name of the declaration that BINDS it, per the
 /// language's [`ConstantReadRules::definition_sites`].
 fn is_own_definition_name(node: tree_sitter::Node<'_>, sites: &[(&str, &str)]) -> bool {
-    node.parent().is_some_and(|parent| {
-        sites.iter().any(|(kind, field)| {
-            parent.kind() == *kind && parent.child_by_field_name(field) == Some(node)
-        })
-    })
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if sites.iter().any(|(kind, field)| {
+            parent.kind() == *kind
+                && parent.child_by_field_name(field).is_some_and(|field_node| {
+                    field_node.start_byte() <= node.start_byte()
+                        && node.end_byte() <= field_node.end_byte()
+                })
+        }) {
+            return true;
+        }
+        current = parent.parent();
+    }
+    false
 }
 
 // ── type extraction helpers ────────────────────────────────────────────────
@@ -6605,6 +7199,7 @@ fn collect_js_import_bindings(
                     name: exported,
                     kind: ReferenceKind::ExportAlias,
                     start_line: local.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: if matches!(
                         local.kind(),
                         "function_expression" | "generator_function" | "arrow_function"
@@ -6691,6 +7286,7 @@ fn collect_js_import_bindings(
                     name: "*".into(),
                     kind: ReferenceKind::ExportAlias,
                     start_line: statement.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: "*".into(),
                     receiver: Some(strip_quotes(&text(source))),
                 });
@@ -6721,6 +7317,7 @@ fn collect_js_import_bindings(
                     name: text(key),
                     kind: ReferenceKind::ExportAlias,
                     start_line: key.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: if value.kind() == "identifier" {
                         text(value)
                     } else {
@@ -6739,6 +7336,7 @@ fn collect_js_import_bindings(
                     name: exported,
                     kind: ReferenceKind::ExportAlias,
                     start_line: local.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: text(local),
                     receiver: None,
                 });
@@ -6769,6 +7367,7 @@ fn collect_js_import_bindings(
                     name: specifier.clone(),
                     kind: ReferenceKind::Import,
                     start_line: statement.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: text(statement),
                     receiver: None,
                 });
@@ -6787,6 +7386,7 @@ fn collect_js_import_bindings(
                     name: specifier.clone(),
                     kind: ReferenceKind::Import,
                     start_line: statement.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: text(statement),
                     receiver: None,
                 });
@@ -6903,6 +7503,7 @@ fn collect_js_import_bindings(
                         name: specifier.clone(),
                         kind: ReferenceKind::Import,
                         start_line: value.start_position().row as u32 + 1,
+                        start_byte: None,
                         context: text(value),
                         receiver: None,
                     });
@@ -6934,6 +7535,7 @@ fn collect_js_import_bindings(
                 name: name.clone(),
                 kind: ReferenceKind::ImportAlias,
                 start_line,
+                start_byte: None,
                 context: specifier.clone(),
                 receiver: Some(original),
             });
@@ -6943,6 +7545,7 @@ fn collect_js_import_bindings(
                     name,
                     kind: ReferenceKind::PackageBinding,
                     start_line,
+                    start_byte: None,
                     context: specifier.clone(),
                     receiver: None,
                 });
@@ -7093,6 +7696,7 @@ fn collect_python_import_bindings(
                     name: local.utf8_text(source).unwrap_or("").into(),
                     kind: ReferenceKind::ImportAlias,
                     start_line: local.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: module.utf8_text(source).unwrap_or("").into(),
                     receiver: Some("*".into()),
                 });
@@ -7124,6 +7728,7 @@ fn collect_python_import_bindings(
                 name: local.utf8_text(source).unwrap_or("").into(),
                 kind: ReferenceKind::ImportAlias,
                 start_line: local.start_position().row as u32 + 1,
+                start_byte: None,
                 context: specifier.into(),
                 receiver: Some(original.utf8_text(source).unwrap_or("").into()),
             });
@@ -8684,6 +9289,40 @@ class Config:
             imports.contains(&"./app-error.js"),
             "`export {{ … }} from` must yield an Import reference; got: {imports:?}"
         );
+    }
+
+    #[test]
+    fn ts_type_star_reexport_uses_offset_preserving_fallback_with_negative_controls() {
+        let source = "  export type * from './types.js';\n";
+        let parsed = parse_source(Path::new("barrel.ts"), source).unwrap();
+        assert!(!parsed.has_syntax_errors);
+        let reference = parsed
+            .references
+            .iter()
+            .find(|reference| reference.kind == ReferenceKind::Import)
+            .expect("type-star re-export source is an import reference");
+        assert_eq!(reference.name, "./types.js");
+        assert_eq!(reference.start_byte, Some(source.find("export").unwrap()));
+        let rewritten = rewrite_type_star_exports(source).unwrap();
+        assert_eq!(rewritten.len(), source.len());
+        assert_eq!(&rewritten[2..13], "export     ");
+
+        // A valid named type export is a grammar negative: do not rewrite it.
+        let valid_other = "export { type Shape, value } from './types.js';\n";
+        assert!(rewrite_type_star_exports(valid_other).is_none());
+        assert!(
+            !parse_source(Path::new("named.ts"), valid_other)
+                .unwrap()
+                .has_syntax_errors
+        );
+
+        // An incomplete type-star statement is not made admissible by the
+        // compatibility pass and keeps its ordinary malformed-file signal.
+        let malformed = "export type * from ;\n";
+        assert!(rewrite_type_star_exports(malformed).is_none());
+        let malformed = parse_source(Path::new("broken.ts"), malformed).unwrap();
+        assert!(malformed.has_syntax_errors);
+        assert!(malformed.unparsable_skip("broken.ts").is_some());
     }
 
     #[test]
@@ -17334,6 +17973,8 @@ export function G(a) {\n\
                 kind: SymbolKind::Module,
                 start_line: 1,
                 end_line: 3,
+                start_byte: None,
+                end_byte: None,
                 signature: String::new(),
                 content_hash: String::new(),
                 is_entry_point: true,
@@ -17655,6 +18296,36 @@ export function G(a) {\n\
         assert_eq!(call("parse"), Some(Some("x".to_string())));
         assert_eq!(call("generic"), Some(None));
         assert_eq!(call("make"), Some(Some("T".to_string())));
+    }
+
+    #[test]
+    fn rust_fn_value_alias_is_a_call_only_when_same_block_alias_is_invoked() {
+        let source = "\
+            fn on_ready() {}\n\
+            fn decoy() {}\n\
+            fn direct() { let cb = on_ready; cb(); }\n\
+            fn outer_scope() { let cb = decoy; { let cb = on_ready; } cb(); }\n\
+            fn uninvoked() { let cb = on_ready; }\n\
+            fn reassigned() { let mut cb = on_ready; cb = decoy; cb(); }\n";
+        let parsed = parse_source(Path::new("src/lib.rs"), source).unwrap();
+        let call_names: Vec<_> = parsed
+            .references
+            .iter()
+            .filter(|reference| reference.kind == ReferenceKind::Call)
+            .map(|reference| reference.name.as_str())
+            .collect();
+        assert_eq!(
+            call_names
+                .iter()
+                .filter(|name| **name == "on_ready")
+                .count(),
+            1
+        );
+        assert_eq!(
+            call_names.iter().filter(|name| **name == "decoy").count(),
+            1
+        );
+        assert_eq!(call_names.iter().filter(|name| **name == "cb").count(), 1);
     }
     #[test]
     fn anonymous_default_exports_have_one_callable_owner() {

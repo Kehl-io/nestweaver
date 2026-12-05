@@ -114,7 +114,7 @@ export function OverviewCommandShelf({
           <p className="mt-0.5 truncate text-[11px] text-[var(--color-text-muted)]">
             {overview
               ? emptyOverview
-                ? "No indexed content"
+                ? "No locally indexed content"
                 : `${overview.start_here.length} entry points`
               : loading
                 ? "Loading overview"
@@ -141,6 +141,21 @@ export function OverviewCommandShelf({
           </button>
         </div>
       </div>
+
+      {overview?.upstream_repositories && overview.upstream_repositories.length > 0 && (
+        <ul aria-label="Upstream repositories" className="space-y-1 border-t border-[var(--color-border)] px-3 py-2 text-xs text-[var(--color-text-muted)]">
+          {overview.upstream_repositories.map((peer) => (
+            <li key={peer.source} className="flex justify-between gap-2">
+              <span className="truncate" title={peer.source}>{peer.source}</span>
+              <span className="shrink-0">
+                {peer.indexed_repositories === null
+                  ? "Unavailable"
+                  : `${peer.indexed_repositories} indexed repos`}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
 
       {!emptyOverview && (
         <div className="space-y-2 border-t border-[var(--color-border)] px-3 py-2">

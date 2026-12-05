@@ -1669,6 +1669,14 @@ fn read_bounded_config(path: &std::path::Path) -> Result<String, anyhow::Error> 
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
+    if let Ok(metadata) = std::fs::metadata(path)
+        && !metadata.is_file()
+    {
+        anyhow::bail!(
+            "{} is not a regular file (FIFO, socket, device or directory); refusing to read it",
+            path.display()
+        );
+    }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         anyhow::bail!(
@@ -3444,6 +3452,16 @@ path_deboost = []
         make_fifo(&fifo);
         let error = within_watchdog(move || InstanceConfig::from_file(&fifo).unwrap_err());
         assert!(error.to_string().contains("regular file"), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_config_is_refused_as_non_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let error = InstanceConfig::from_file(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("not a regular file"));
     }
 
     #[cfg(unix)]

@@ -97,6 +97,9 @@ const SIDECAR_MANIFESTS: &str = "manifests.json";
 const SIDECAR_TANTIVY_DIR: &str = "tantivy";
 const SIDECAR_REGEX_DIR: &str = "regex-v3";
 const SIDECAR_EMBEDDINGS: &str = "embeddings.bin";
+const SIDECAR_RESOLVER: &str = "resolver_generation.json";
+const SIDECAR_LOSSY_NOTES: &str = "lossy-notes.json";
+const RESOLVER_CAPABILITY: &str = "resolver-generation-v1";
 const SIDECAR_DERIVATION: &str = "markdown-derivation.json";
 const SIDECAR_GENERATION: &str = "generation";
 const DERIVATION_CAPABILITY: &str = "markdown-derivation-proof-v1";
@@ -111,6 +114,8 @@ const SIDECAR_FILES: &[&str] = &[
     SIDECAR_EMBEDDINGS,
     SIDECAR_DERIVATION,
     SIDECAR_GENERATION,
+    SIDECAR_RESOLVER,
+    SIDECAR_LOSSY_NOTES,
 ];
 
 /// Compute per-file BLAKE3 checksums for all core files and any present
@@ -365,6 +370,21 @@ pub fn build_snapshot_from_store(
         authoritative_stamp.embedding_count = embedding.count;
         authoritative_stamp.brain_uuid = publication_identity.brain_uuid;
         authoritative_stamp.publication_uuid = publication_identity.publication_uuid;
+        if let Some(records) = crate::lossy_notes::load_if_present(db_path)? {
+            if records.brain_uuid == authoritative_stamp.brain_uuid
+                && records.publication_uuid == authoritative_stamp.publication_uuid
+                && records.generations_at_most(store.graph_generation())
+            {
+                std::fs::write(
+                    staging.join(SIDECAR_LOSSY_NOTES),
+                    serde_json::to_vec(&records)?,
+                )?;
+            } else {
+                tracing::warn!(
+                    "omitting decode-quality observations from another graph publication"
+                );
+            }
+        }
         if let Some((records, generation)) = crate::markdown_derivation::snapshot_record_pair(store)
         {
             std::fs::write(staging.join(SIDECAR_DERIVATION), records)?;
@@ -372,6 +392,21 @@ pub fn build_snapshot_from_store(
             authoritative_stamp
                 .capabilities
                 .push(DERIVATION_CAPABILITY.to_string());
+        }
+        let resolver = crate::resolver_generation::load_strict(db_path)?;
+        let resolver = if resolver.is_none() && store.list_repos(None)?.is_empty() {
+            Some(crate::resolver_generation::ResolverGenerations::default())
+        } else {
+            resolver
+        };
+        if let Some(resolver) = resolver {
+            std::fs::write(
+                staging.join(SIDECAR_RESOLVER),
+                serde_json::to_vec(&resolver)?,
+            )?;
+            authoritative_stamp
+                .capabilities
+                .push(RESOLVER_CAPABILITY.to_string());
         }
         build_snapshot_files(
             &staging,
@@ -626,6 +661,20 @@ fn artifact_contract_for_payload(
     source_graph_generation: u64,
     payload: Option<&[u8]>,
 ) -> anyhow::Result<(ArtifactKind, u32, String)> {
+    if path == SIDECAR_LOSSY_NOTES {
+        return Ok((
+            ArtifactKind::CompatibilityStamp,
+            1,
+            "nestweaver-lossy-notes-v1".to_string(),
+        ));
+    }
+    if path == SIDECAR_RESOLVER {
+        return Ok((
+            ArtifactKind::ResolverGeneration,
+            1,
+            RESOLVER_CAPABILITY.to_string(),
+        ));
+    }
     if path == SIDECAR_DERIVATION || path == SIDECAR_GENERATION {
         let payload =
             payload.ok_or_else(|| anyhow::anyhow!("snapshot derivation payload is missing"))?;
@@ -709,6 +758,23 @@ fn artifact_contract_for_path(
     stamp: &Stamp,
     source_graph_generation: u64,
 ) -> anyhow::Result<(ArtifactKind, u32, String)> {
+    if path == SIDECAR_LOSSY_NOTES {
+        let records = crate::lossy_notes::load_path(absolute)?
+            .ok_or_else(|| anyhow::anyhow!("snapshot decode-quality artifact is missing"))?;
+        anyhow::ensure!(
+            records.brain_uuid == stamp.brain_uuid
+                && records.publication_uuid == stamp.publication_uuid,
+            "snapshot decode-quality artifact belongs to a different graph publication"
+        );
+        anyhow::ensure!(
+            records.generations_at_most(source_graph_generation),
+            "snapshot decode-quality artifact contains a future generation"
+        );
+    }
+    if path == SIDECAR_RESOLVER {
+        crate::resolver_generation::load_strict_path(absolute)?
+            .ok_or_else(|| anyhow::anyhow!("snapshot resolver generation artifact is missing"))?;
+    }
     if path == SIDECAR_EMBEDDINGS {
         let identity = nestweaver_store::PublicationIdentity {
             brain_uuid: stamp.brain_uuid.clone(),
@@ -1051,6 +1117,23 @@ fn verify_snapshot_envelope(snapshot_dir: &Path) -> Result<Stamp, anyhow::Error>
             }
         }
     }
+    let resolver_declared = stamp
+        .capabilities
+        .iter()
+        .any(|value| value == RESOLVER_CAPABILITY);
+    let resolver_present = snapshot_dir.join(SIDECAR_RESOLVER).is_file();
+    if resolver_declared != resolver_present {
+        anyhow::bail!("snapshot resolver capability and artifact disagree");
+    }
+    if resolver_present {
+        let checksums = std::fs::read_to_string(snapshot_dir.join(CHECKSUM_FILE))?;
+        anyhow::ensure!(
+            checksums
+                .lines()
+                .any(|line| line.ends_with("  resolver_generation.json")),
+            "snapshot resolver generation is not covered by the checksum manifest"
+        );
+    }
     let declared = stamp
         .capabilities
         .iter()
@@ -1317,6 +1400,24 @@ impl MaterializedSnapshot {
     }
 }
 
+pub fn materialize_replica_snapshot(
+    snapshot_dir: &Path,
+    working_dir: &Path,
+    engine_version: &str,
+    expected_schema_hash: Option<&str>,
+    expected_embedding_model: Option<&str>,
+) -> anyhow::Result<MaterializedSnapshot> {
+    materialize_snapshot_receipt_with_hook(
+        snapshot_dir,
+        working_dir,
+        engine_version,
+        expected_schema_hash,
+        expected_embedding_model,
+        true,
+        || {},
+    )
+}
+
 pub fn materialize_snapshot_with_config_receipt(
     snapshot_dir: &Path,
     working_dir: &Path,
@@ -1330,6 +1431,7 @@ pub fn materialize_snapshot_with_config_receipt(
         engine_version,
         expected_schema_hash,
         expected_embedding_model,
+        false,
         || {},
     )
 }
@@ -1365,9 +1467,22 @@ fn materialize_snapshot_with_config_and_hook(
         engine_version,
         expected_schema_hash,
         expected_embedding_model,
+        false,
         after_source_verification,
     )
     .map(|receipt| receipt.db_path)
+}
+
+fn check_replica_resolver_record(stamp: &Stamp, required: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !required
+            || stamp
+                .capabilities
+                .iter()
+                .any(|value| value == RESOLVER_CAPABILITY),
+        "snapshot has no resolver generation record; re-index the repositories and run nestweaver snapshot build on the origin using the current NestWeaver version"
+    );
+    Ok(())
 }
 
 fn materialize_snapshot_receipt_with_hook(
@@ -1376,15 +1491,17 @@ fn materialize_snapshot_receipt_with_hook(
     engine_version: &str,
     expected_schema_hash: Option<&str>,
     expected_embedding_model: Option<&str>,
+    require_resolver_record: bool,
     after_source_verification: impl FnOnce(),
 ) -> anyhow::Result<MaterializedSnapshot> {
     // Compat gate first — refuse an incompatible snapshot before touching disk.
-    load_snapshot_with_config(
+    let (stamp, _) = load_snapshot_with_config(
         snapshot_dir,
         engine_version,
         expected_schema_hash,
         expected_embedding_model,
     )?;
+    check_replica_resolver_record(&stamp, require_resolver_record)?;
     after_source_verification();
 
     let staging = sibling_staging_path(working_dir, "snapshot-restore")?;
@@ -1398,12 +1515,13 @@ fn materialize_snapshot_receipt_with_hook(
         // The source can change after the initial gate; only this staged,
         // checksum-verified copy is allowed to become the live replica.
         nestweaver_storage::copy_dir_all(snapshot_dir, &verified_snapshot)?;
-        load_snapshot_with_config(
+        let (stamp, _) = load_snapshot_with_config(
             &verified_snapshot,
             engine_version,
             expected_schema_hash,
             expected_embedding_model,
         )?;
+        check_replica_resolver_record(&stamp, require_resolver_record)?;
 
         let (proof, graph_digest) = if verified_snapshot.join(SIDECAR_DERIVATION).exists() {
             let bundle: PublicationBundleV3 =
@@ -1447,6 +1565,11 @@ fn materialize_snapshot_receipt_with_hook(
                 crate::markdown_derivation::RECORD_SUFFIX,
             ),
             (SIDECAR_GENERATION, ".generation"),
+            (
+                SIDECAR_RESOLVER,
+                crate::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+            ),
+            (SIDECAR_LOSSY_NOTES, crate::lossy_notes::SUFFIX),
         ] {
             let src = verified_snapshot.join(src_name);
             if src.exists() {
@@ -2384,6 +2507,102 @@ mod tests {
             .expect_err("a pre-v3 reader must be refused by the raised floor");
         load_snapshot_with_config(&snap_dir, MIN_SNAPSHOT_READER_VERSION, None, None)
             .expect("the v3-capable reader must accept the v3 snapshot it wrote");
+    }
+
+    #[test]
+    fn replica_refuses_a_snapshot_without_an_origin_resolver_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("origin.lbug");
+        let snapshot = dir.path().join("snapshot");
+        let replica = dir.path().join("replica");
+        let store = nestweaver_store::GraphStore::create(&database).unwrap();
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:unknown".into(),
+                url: "file:///unknown".into(),
+                indexed_sha: "abc123".into(),
+                staleness_commits_behind: 0,
+                instance_id: "default".into(),
+                name: None,
+                root_path: None,
+            })
+            .unwrap();
+        drop(store);
+        let stamp = make_stamp(
+            env!("CARGO_PKG_VERSION"),
+            MIN_SNAPSHOT_READER_VERSION,
+            &nestweaver_schema::core_schema_hash(),
+            "",
+        );
+        build_snapshot(&snapshot, &stamp, &make_manifest(), &database).unwrap();
+        assert!(!snapshot.join(SIDECAR_RESOLVER).exists());
+        let error = materialize_replica_snapshot(
+            &snapshot,
+            &replica,
+            env!("CARGO_PKG_VERSION"),
+            None,
+            None,
+        )
+        .err()
+        .expect("replica cannot prove the origin's resolver generation");
+        assert!(
+            error.to_string().contains("nestweaver snapshot build"),
+            "{error}"
+        );
+        assert!(!replica.exists());
+    }
+
+    #[test]
+    fn replica_materializes_the_resolver_generation_and_detects_tampering() {
+        use crate::resolver_generation::{self, RESOLVER_GENERATION, RESOLVER_GENERATION_SIDECAR};
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("origin.lbug");
+        let snapshot = dir.path().join("snapshot");
+        let replica = dir.path().join("replica");
+        let store = nestweaver_store::GraphStore::create(&database).unwrap();
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:fixture".into(),
+                url: "file:///fixture".into(),
+                indexed_sha: "abc123".into(),
+                staleness_commits_behind: 0,
+                instance_id: "default".into(),
+                name: None,
+                root_path: None,
+            })
+            .unwrap();
+        drop(store);
+        std::fs::write(
+            crate::sidecar_path(&database, RESOLVER_GENERATION_SIDECAR),
+            format!(r#"{{"repos":{{"repo:fixture":{RESOLVER_GENERATION}}}}}"#),
+        )
+        .unwrap();
+
+        let stamp = make_stamp(
+            env!("CARGO_PKG_VERSION"),
+            MIN_SNAPSHOT_READER_VERSION,
+            &nestweaver_schema::core_schema_hash(),
+            "",
+        );
+        build_snapshot(&snapshot, &stamp, &make_manifest(), &database).unwrap();
+        let receipt = materialize_replica_snapshot(
+            &snapshot,
+            &replica,
+            env!("CARGO_PKG_VERSION"),
+            None,
+            None,
+        )
+        .unwrap();
+        let store = nestweaver_store::GraphStore::open_read_only(receipt.db_path()).unwrap();
+        assert!(
+            resolver_generation::incompatible_repos_for_store(&store)
+                .unwrap()
+                .is_empty()
+        );
+
+        std::fs::write(snapshot.join(SIDECAR_RESOLVER), r#"{"repos":{}}"#).unwrap();
+        assert!(verify_snapshot(&snapshot).is_err());
     }
 
     #[test]

@@ -719,6 +719,19 @@ pub(super) async fn run(state: Arc<DaemonState>) {
         if state.shutdown_started.load(Ordering::SeqCst) {
             break;
         }
+        if let Err(error) = state.store.verify_backing_file() {
+            runtime.publish(
+                "blocked",
+                retry.attempts,
+                None,
+                Some(ManifestUnavailable::new(
+                    ManifestUnavailableReason::SourceUnavailable,
+                    state.store.graph_generation(),
+                    error.to_string(),
+                )),
+            );
+            break;
+        }
         let inspect_state = Arc::clone(&state);
         let health = tokio::task::spawn_blocking(move || {
             manifest::current_manifest_snapshot(&inspect_state.store, &inspect_state.db_path)
@@ -862,7 +875,7 @@ pub(super) async fn run(state: Arc<DaemonState>) {
         // sighting) when the generation differs from the previous attempt's.
         let trend = generation_watch.observe(problem.expected_generation);
         publish_attempt(&runtime, "running", retry.attempts, None, problem, trend);
-        let guard = match ConnectionGuard::write(&state) {
+        let guard = match ConnectionGuard::background_write(&state) {
             Ok(guard) => guard,
             Err(_) => break,
         };

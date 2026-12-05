@@ -341,6 +341,7 @@ pub(crate) fn render_scoped_clusters_text(payload: &serde_json::Value) -> String
 }
 
 pub(crate) fn print_clusters_output(
+    store: &nestweaver_store::GraphStore,
     output: &nestweaver_engine::ClusteringOutput,
     json: bool,
     limit: usize,
@@ -348,6 +349,11 @@ pub(crate) fn print_clusters_output(
     graph_generation: u64,
     cached: bool,
 ) -> anyhow::Result<()> {
+    if json {
+        let payload =
+            bounded_clusters_payload(output, limit, members, Some(graph_generation), cached);
+        return super::super::print_json_payload_for_store(store, &payload);
+    }
     // The direct path holds the whole population, so the total IS the length.
     let total = output.communities.len();
     print_clusters_output_with_total(

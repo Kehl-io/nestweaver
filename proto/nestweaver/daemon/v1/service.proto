@@ -203,6 +203,9 @@ message IndexProgress {
   // YAML would not parse. Not in `skipped_files`/`skipped_count`: they were
   // indexed, and coverage stays complete. Empty for repos and older daemons.
   repeated IndexSkipDetail frontmatter_unparsed = 11;
+  // Vault-relative paths decoded with UTF-8 replacements during this run.
+  repeated string invalid_utf8_notes = 12;
+  optional bool utf8_quality_complete = 13;
 }
 
 message ExclusionInventory {
@@ -711,6 +714,8 @@ message SkippedNotesStatus {
   // The first few, with the parse error as their reason (a path + reason pair,
   // hence the shared message type).
   repeated PendingReconciliationNote frontmatter_unparsed_notes = 7;
+  optional uint32 invalid_utf8 = 8;
+  repeated PendingReconciliationNote invalid_utf8_notes = 9;
 }
 
 message PendingReconciliationNote {

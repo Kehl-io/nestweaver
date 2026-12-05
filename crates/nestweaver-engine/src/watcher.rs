@@ -566,7 +566,9 @@ impl BrainWatcher {
     fn disclose_unwatchable_dirs(&self, store: &GraphStore, dirs: &[(PathBuf, String)], log: bool) {
         let dirs: Vec<(PathBuf, String)> = dirs
             .iter()
-            .filter(|(dir, _)| !path_in_skip_dir(dir))
+            .filter(|(dir, detail)| {
+                detail == crate::watch_tree::WATCH_LIMIT_DETAIL || !path_in_skip_dir(dir)
+            })
             .cloned()
             .collect();
         for (dir, error) in dirs.iter().filter(|_| log) {
@@ -1209,6 +1211,30 @@ impl BrainWatcher {
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         self.ensure_policy_current()?;
         let mut unique_paths = batch;
+        // A directory link is never traversed by the vault walk. Disclose
+        // it without taking a graph publication marker for its descendants.
+        let mut links = Vec::new();
+        unique_paths.retain(|path| {
+            let Some(link) = crate::index_md::watched_symlink(&self.vault_root, path) else {
+                return true;
+            };
+            // Leaf links still go through the graph path so an old indexed
+            // note at that name can be removed.
+            if link == *path {
+                return true;
+            }
+            let rel = link
+                .strip_prefix(&self.vault_root)
+                .unwrap_or(&link)
+                .to_string_lossy();
+            if !crate::brainignore::is_ignored(&rel, &self.ignore_set) {
+                links.push(link);
+            }
+            false
+        });
+        links.sort();
+        links.dedup();
+        crate::index_md::disclose_watched_symlinks(&self.db_path, &self.vault_root, &links);
         // A directory rename arrives as the directory, not as each note.
         // Those paths are not markdown, so the batch used to be a no-op
         // (`mutation_batch = false`) and the old spellings stayed indexed.
@@ -1411,11 +1437,23 @@ impl BrainWatcher {
         if graph_batch {
             let finalize_started = Instant::now();
             let _lease = self.try_acquire_batch_lease(true, "watch_vault_batch")?;
+            let reserved_generation = store.graph_generation();
             let finalization = self.finalize_graph_publication_with_io(
                 publication.expect("graph batch established publication lease"),
                 &crate::index::FileSystemIndexEpilogueIo,
             );
             if finalization.is_ok() {
+                if let Err(error) = crate::lossy_notes::finish_watch_batch(
+                    store,
+                    &self.vault_root,
+                    &graph_paths,
+                    reserved_generation,
+                    store.graph_generation(),
+                ) {
+                    batch_failures.push(format!(
+                        "persist watcher decode-quality evidence: {error:#}"
+                    ));
+                }
                 tracing::debug!(
                     generation = store.pagerank_generation(),
                     "PPR durably published after watcher batch"
@@ -3981,6 +4019,62 @@ mod tests {
     /// outside the vault used to fail the whole batch ("watched note escapes
     /// vault"), and one pointing inside was indexed through the link although
     /// a refresh skips it.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_skips_changes_under_a_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+        let _guard = serial_watcher_test();
+        let (dir, root) = make_vault(&[("keep.md", "# Keep\n"), ("real/inner.md", "# Inner\n")]);
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::write(outside.join("nested/ext.md"), "# Outside\n").unwrap();
+        fs::create_dir_all(root.join("a")).unwrap();
+        symlink(&outside, root.join("a/linked")).unwrap();
+        symlink(root.join("real"), root.join("inside")).unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let watcher = BrainWatcher::new(&db_path, &root, "default", "test");
+        let linked = root.join("a/linked/nested/ext.md");
+        watcher
+            .process_batch(&store, None, &v_uid, vec![linked.clone()], &None)
+            .unwrap();
+        assert!(!crate::sidecar_path(&db_path, ".index-dirty").exists());
+        fs::write(root.join("keep.md"), "# Changed\n").unwrap();
+        watcher
+            .process_batch(
+                &store,
+                None,
+                &v_uid,
+                vec![linked, root.join("inside/inner.md"), root.join("keep.md")],
+                &None,
+            )
+            .unwrap();
+        assert_eq!(
+            indexed_paths(&store),
+            vec!["keep.md".to_string(), "real/inner.md".to_string()]
+        );
+        assert!(
+            store
+                .list_notes(Some(&v_uid))
+                .unwrap()
+                .iter()
+                .any(|note| note.title == "Changed")
+        );
+        let sidecar = crate::index_md::load_skipped_notes_sidecar(&db_path);
+        for path in ["a/linked", "inside"] {
+            assert!(
+                sidecar
+                    .merged_skipped()
+                    .iter()
+                    .any(|row| row.path == path && row.reason.contains("symlink")),
+                "{path}: {sidecar:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn watcher_skips_and_discloses_symlink_events() {

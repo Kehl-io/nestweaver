@@ -105,6 +105,8 @@ pub fn parse_svelte(path: &Path, source: &str) -> ParsedFile {
         // because `find_enclosing_symbol` returns the INNERMOST containing
         // span, a call inside a function still attributes to that function.
         end_line: source.lines().count().max(1) as u32,
+        start_byte: None,
+        end_byte: None,
         signature: format!("<svelte:component name=\"{component_name}\">"),
         content_hash: sha256_hex(&component_name),
         is_entry_point: entry_point.is_some(),
@@ -158,6 +160,8 @@ pub fn parse_svelte(path: &Path, source: &str) -> ParsedFile {
                     kind,
                     start_line: line_no,
                     end_line,
+                    start_byte: None,
+                    end_byte: None,
                     signature: trimmed.to_string(),
                     content_hash: sha256_hex(trimmed),
                     is_entry_point: entry_point.is_some(),
@@ -180,6 +184,8 @@ pub fn parse_svelte(path: &Path, source: &str) -> ParsedFile {
                     kind: SymbolKind::Function,
                     start_line: line_no,
                     end_line,
+                    start_byte: None,
+                    end_byte: None,
                     signature: trimmed.to_string(),
                     content_hash: sha256_hex(trimmed),
                     is_entry_point: entry_point.is_some(),
@@ -200,6 +206,7 @@ pub fn parse_svelte(path: &Path, source: &str) -> ParsedFile {
                     name: cap[1].to_string(),
                     kind: ReferenceKind::Import,
                     start_line: line_no,
+                    start_byte: None,
                     context: trimmed.to_string(),
                     receiver: None,
                 });
@@ -209,6 +216,7 @@ pub fn parse_svelte(path: &Path, source: &str) -> ParsedFile {
                     name: cap[1].to_string(),
                     kind: ReferenceKind::Import,
                     start_line: line_no,
+                    start_byte: None,
                     context: trimmed.to_string(),
                     receiver: None,
                 });
@@ -224,6 +232,7 @@ pub fn parse_svelte(path: &Path, source: &str) -> ParsedFile {
                             name,
                             kind: ReferenceKind::Call,
                             start_line: line_no,
+                            start_byte: None,
                             context: trimmed.to_string(),
                             receiver: None,
                         });

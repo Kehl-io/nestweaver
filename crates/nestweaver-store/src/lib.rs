@@ -10,6 +10,7 @@ pub mod generation;
 pub mod git_activity_sidecar;
 pub mod index_publication;
 mod native_admission;
+pub mod storage_upgrade;
 pub use native_admission::WriteObserver;
 mod open_crash_guard;
 pub mod ranking;
@@ -18,6 +19,7 @@ pub mod regex;
 pub mod regex_index;
 pub mod search;
 pub mod stable_anchor;
+mod tag_aggregation;
 pub mod tantivy_index;
 pub mod traverse;
 pub mod write;
@@ -27,7 +29,7 @@ pub mod zstd;
 pub use db::{
     EmbeddingIndexOccupancy, EmbeddingIndexReconciliation, EmbeddingSnapshotLease,
     EmbeddingSnapshotState, GraphStore, GraphStoreAccessMode, IndexPublicationLease,
-    PublicationIdentity, ReopenOutcome, StoreConnection,
+    PublicationIdentity, ReopenOutcome, ReopenReason, StoreConnection,
 };
 pub use error::{
     CancelReason, CheckpointFailure, CorruptionKind, DB_REBUILD_REQUIRED_CODE, EngineCorruption,

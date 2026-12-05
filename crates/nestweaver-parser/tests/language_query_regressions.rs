@@ -14,6 +14,209 @@ fn parse_fixture(relative: &str) -> nestweaver_parser::ParsedFile {
 }
 
 #[test]
+fn exported_class_clause_members_and_explicit_generic_calls_are_parsed() {
+    let ts = parse_source(
+        Path::new("src/repo.ts"),
+        "class Repo { save() {} #hidden() {} private secret() {} }\nexport { Repo as Renamed };\nfunction build() { class Repo { nested() {} } return Repo; }",
+    ).unwrap();
+    for (name, visibility) in [
+        ("save", Visibility::Public),
+        ("#hidden", Visibility::Private),
+        ("secret", Visibility::Private),
+        ("nested", Visibility::Private),
+    ] {
+        assert!(
+            ts.symbols
+                .iter()
+                .any(|symbol| symbol.name == name && symbol.visibility == visibility),
+            "{name}: {:?}",
+            ts.symbols
+        );
+    }
+
+    let go = parse_source(Path::new("main.go"), "package main\nfunc Apply[T any](x T) T { return x }\nfunc main() { Apply[int](1); pkg.Apply[int](1); callbacks[i]() }\n").unwrap();
+    assert_eq!(
+        go.references
+            .iter()
+            .filter(|reference| reference.name == "Apply"
+                && reference.kind == nestweaver_parser::ReferenceKind::Call)
+            .count(),
+        2,
+        "{:?}",
+        go.references
+    );
+    assert!(
+        go.references
+            .iter()
+            .any(|reference| reference.name == "Apply"
+                && reference.receiver.as_deref() == Some("pkg")),
+        "{:?}",
+        go.references
+    );
+
+    let cs = parse_source(Path::new("main.cs"), "class D { static T Ident<T>(T x) => x; int Use() { return Ident<int>(1); } int Use2() { return obj.Get<int>(); } }\n").unwrap();
+    assert!(
+        cs.references
+            .iter()
+            .any(|reference| reference.name == "Ident"
+                && reference.kind == nestweaver_parser::ReferenceKind::Call)
+    );
+    assert!(cs.references.iter().any(|reference| reference.name == "Get"
+        && reference.kind == nestweaver_parser::ReferenceKind::Call
+        && reference.receiver.as_deref() == Some("obj")));
+}
+
+#[test]
+fn c_cpp_and_go_package_values_emit_bare_read_references() {
+    for path in ["main.c", "main.cpp"] {
+        let parsed = parse_source(
+            Path::new(path),
+            "#define MAXN 9\nenum { E_ONE = 1 };\nint main(void) { return MAXN + E_ONE; }\n",
+        )
+        .unwrap();
+        for name in ["MAXN", "E_ONE"] {
+            let reads: Vec<_> = parsed
+                .references
+                .iter()
+                .filter(|reference| {
+                    reference.name == name
+                        && reference.kind == nestweaver_parser::ReferenceKind::ReadAccess
+                })
+                .collect();
+            assert_eq!(reads.len(), 1, "{path} {name}: {:?}", parsed.references);
+            assert_eq!(
+                reads[0].start_line, 3,
+                "definition should not count as a read"
+            );
+        }
+    }
+
+    let go = parse_source(
+        Path::new("values.go"),
+        "package values\nconst Limit = 3\nvar counter = 0\nfunc use() { counter += Limit }\n",
+    )
+    .unwrap();
+    for name in ["Limit", "counter"] {
+        assert!(
+            go.references.iter().any(|reference| {
+                reference.name == name
+                    && reference.kind == nestweaver_parser::ReferenceKind::ReadAccess
+                    && reference.start_line == 4
+            }),
+            "missing Go read of {name}: {:?}",
+            go.references
+        );
+        assert!(
+            !go.references.iter().any(|reference| {
+                reference.name == name
+                    && reference.kind == nestweaver_parser::ReferenceKind::ReadAccess
+                    && reference.start_line < 4
+            }),
+            "definition counted as read for {name}"
+        );
+    }
+}
+
+#[test]
+fn c_and_cpp_single_identifier_alias_macros_add_target_call_references() {
+    for path in ["main.c", "main.cpp"] {
+        let parsed = parse_source(
+            Path::new(path),
+            "#define run (do_run)\n#define MAX_ITEMS 100\n#define SQUARE(x) ((x) * (x))\nint do_run(void) { return 1; }\nint main(void) { return run() + MAX_ITEMS + SQUARE(2); }\n",
+        ).unwrap();
+        assert!(
+            parsed.references.iter().any(|reference| {
+                reference.name == "do_run"
+                    && reference.kind == nestweaver_parser::ReferenceKind::Call
+                    && reference.start_line == 5
+            }),
+            "{path}: {:?}",
+            parsed.references
+        );
+        assert!(!parsed.references.iter().any(|reference| {
+            reference.kind == nestweaver_parser::ReferenceKind::Call
+                && reference.name == "MAX_ITEMS"
+        }));
+        assert!(
+            parsed.references.iter().any(|reference| {
+                reference.kind == nestweaver_parser::ReferenceKind::Call
+                    && reference.name == "SQUARE"
+            }),
+            "ordinary function-like macro invocation should keep its original reference"
+        );
+    }
+}
+
+#[test]
+fn abstract_class_export_and_class_expression_ownership_are_preserved() {
+    let abstract_class = parse_source(
+        Path::new("shapes.ts"),
+        "abstract class Shape { static create() {} }\nexport { Shape };\n",
+    )
+    .unwrap();
+    assert!(
+        abstract_class
+            .symbols
+            .iter()
+            .any(|symbol| { symbol.name == "Shape" && symbol.visibility == Visibility::Public })
+    );
+    let create = abstract_class
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "create")
+        .unwrap();
+    assert!(
+        create
+            .scope_chain
+            .as_deref()
+            .is_some_and(|scope| scope.contains("Shape"))
+    );
+
+    let expressions = parse_source(
+        Path::new("outer.ts"),
+        "class Outer { make() { return class { run() {} }; } run() {} go() { this.run(); } }\nconst Expr = class { work() {} };",
+    ).unwrap();
+    let runs: Vec<_> = expressions
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.name == "run")
+        .collect();
+    assert!(
+        runs.iter()
+            .any(|symbol| symbol.parent_name.as_deref() == Some("Outer"))
+    );
+    assert!(runs.iter().any(|symbol| symbol.parent_name.is_none()));
+    assert!(
+        expressions.symbols.iter().any(|symbol| {
+            symbol.name == "work" && symbol.parent_name.as_deref() == Some("Expr")
+        })
+    );
+}
+
+#[test]
+fn go_generic_function_and_receiver_type_parameters_are_scoped_bindings() {
+    let parsed = parse_source(
+        Path::new("generic.go"),
+        "package p\ntype Box[T any] struct { value T }\nfunc Apply[T any](values []T) { var first T; _ = first }\nfunc (b Box[T]) Show(x T) { _ = b.value; _ = x }\n",
+    ).unwrap();
+    let bindings: Vec<_> = parsed
+        .references
+        .iter()
+        .filter(|reference| {
+            reference.kind == nestweaver_parser::ReferenceKind::LocalBinding
+                && reference.context == "go_type_parameter"
+                && reference.name == "T"
+        })
+        .collect();
+    assert!(
+        bindings.len() >= 3,
+        "type declaration, function and receiver bindings: {:?}",
+        parsed.references
+    );
+    assert!(bindings.iter().all(|binding| binding.scope.is_some()));
+}
+
+#[test]
 fn pascal_interface_declarations_have_own_spans_and_signatures() {
     let parsed = parse_fixture("pascal/declarations.pas");
     for (name, declaration_line, signature) in [

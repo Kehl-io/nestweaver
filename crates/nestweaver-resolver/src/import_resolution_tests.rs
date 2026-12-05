@@ -67,6 +67,200 @@ fn php_functions_use_repo_namespace_identity_and_refuse_ambiguity() {
 }
 
 #[test]
+fn javascript_package_imports_resolve_to_the_internal_module() {
+    let input = [
+        (
+            "src/index.js",
+            "import { slugify } from '#utils/text';\nexport function title(s) { return slugify(s); }\n",
+        ),
+        (
+            "src/utils/text.js",
+            "export function slugify(s) { return helper(s); }\nfunction helper(s) { return s; }\n",
+        ),
+    ];
+    let context = WorkspaceContext {
+        package_imports: vec![crate::workspace::PackageImports {
+            directory: String::new(),
+            entries: vec![("#utils/*".into(), serde_json::json!("./src/utils/*.js"))],
+        }],
+        ..Default::default()
+    };
+    let (files, edges) = resolve(&input, Language::JavaScript, &context);
+    let actual = calls(&files, &edges);
+    assert!(
+        actual.contains("src/index.js::title -> src/utils/text.js::slugify"),
+        "{actual:?}"
+    );
+    assert!(
+        actual.contains("src/utils/text.js::slugify -> src/utils/text.js::helper"),
+        "{actual:?}"
+    );
+}
+
+#[test]
+fn typescript_inherited_field_receivers_resolve_through_two_bases() {
+    let input = [
+        ("src/user-repo.ts", "export class UserRepo { find() {} }"),
+        (
+            "src/grand.ts",
+            "import { UserRepo } from './user-repo';\nexport class Grand { constructor(protected repo: UserRepo) {} }\n",
+        ),
+        (
+            "src/base.ts",
+            "import { Grand } from './grand';\nexport class Base extends Grand {}\n",
+        ),
+        (
+            "src/child.ts",
+            "import { Base } from './base';\nexport class Child extends Base { load() { this.repo.find(); } }\n",
+        ),
+    ];
+    let (files, edges) = resolve(&input, Language::TypeScript, &WorkspaceContext::default());
+    let actual = calls(&files, &edges);
+    assert!(
+        actual.contains("src/child.ts::load -> src/user-repo.ts::find"),
+        "{actual:?}"
+    );
+}
+
+#[test]
+fn typescript_inherited_untyped_field_blocks_file_stem_borrow() {
+    let input = [
+        ("base.ts", "export class Base { repo; }\n"),
+        ("repo.ts", "export function find() {}\n"),
+        (
+            "child.ts",
+            "import { Base } from './base';\nimport { find } from './repo';\nclass Child extends Base { load() { this.repo.find(); } }\n",
+        ),
+    ];
+    let (files, edges) = resolve(&input, Language::TypeScript, &WorkspaceContext::default());
+    let actual = calls(&files, &edges);
+    assert!(
+        !actual.contains("child.ts::load -> repo.ts::find"),
+        "borrowed the decoy from the file named after the field: {actual:?}"
+    );
+}
+
+#[test]
+fn typescript_exported_abstract_class_clause_resolves_static_member() {
+    let input = [
+        (
+            "shapes.ts",
+            "abstract class Shape { static create() {} }\nexport { Shape };\n",
+        ),
+        (
+            "use.ts",
+            "import { Shape } from './shapes';\nShape.create();\n",
+        ),
+    ];
+    let (files, edges) = resolve(&input, Language::TypeScript, &WorkspaceContext::default());
+    let actual = calls(&files, &edges);
+    assert!(
+        actual.contains("use.ts::<module> -> shapes.ts::create"),
+        "{actual:?}"
+    );
+}
+
+#[test]
+fn typescript_class_expression_member_does_not_belong_to_outer_class() {
+    let source =
+        "class Outer { make() { return class { run() {} }; } run() {} go() { this.run(); } }\n";
+    let (files, edges) = resolve(
+        &[("outer.ts", source)],
+        Language::TypeScript,
+        &WorkspaceContext::default(),
+    );
+    let symbols = &files[0].1;
+    let runs: Vec<_> = symbols
+        .iter()
+        .filter(|symbol| symbol.name == "run")
+        .collect();
+    assert_eq!(runs.len(), 2, "{symbols:?}");
+    assert!(
+        runs.iter()
+            .any(|symbol| symbol.parent_name.as_deref() == Some("Outer"))
+    );
+    assert!(runs.iter().any(|symbol| symbol.parent_name.is_none()));
+    assert!(calls(&files, &edges).contains("outer.ts::go -> outer.ts::run"));
+}
+
+#[test]
+fn c_and_cpp_alias_macro_calls_reach_the_replacement_function() {
+    for path in ["main.c", "main.cpp"] {
+        let source = "#define run do_run\n#define MAX_ITEMS 100\n#define SQUARE(x) ((x) * (x))\nstatic int helper(void) { return 1; }\nint do_run(void) { return helper(); }\nint main(void) { return run() + MAX_ITEMS + SQUARE(2); }\n";
+        let (files, edges) = resolve(&[(path, source)], Language::C, &WorkspaceContext::default());
+        let actual = calls(&files, &edges);
+        assert!(
+            actual.contains(&format!("{path}::main -> {path}::do_run")),
+            "{path}: {actual:?}"
+        );
+        assert!(
+            actual.contains(&format!("{path}::do_run -> {path}::helper")),
+            "{path}: {actual:?}"
+        );
+        assert!(
+            !actual.iter().any(|edge| edge.ends_with("::MAX_ITEMS")),
+            "{path}: {actual:?}"
+        );
+    }
+}
+
+#[test]
+fn go_package_variable_reads_respect_a_shadowing_local() {
+    let source = "package values\nvar counter = 0\nfunc use() { counter++ }\nfunc shadow() { counter := 0; counter++ }\n";
+    let (files, edges) = resolve(
+        &[("values.go", source)],
+        Language::Go,
+        &WorkspaceContext::default(),
+    );
+    let uid = |name: &str| {
+        let symbol = files[0]
+            .1
+            .iter()
+            .find(|symbol| {
+                symbol.name == name && symbol.kind == nestweaver_schema::SymbolKind::Variable
+            })
+            .unwrap_or_else(|| panic!("missing {name}: {:?}", files[0].1));
+        symbol_uid(REPO, "values.go", &symbol.name, symbol.start_line)
+    };
+    let counter = uid("counter");
+    let use_fn = symbol_uid(REPO, "values.go", "use", 3);
+    let shadow_fn = symbol_uid(REPO, "values.go", "shadow", 4);
+    assert!(
+        edges.iter().any(|edge| edge.edge_type == EdgeType::Accesses
+            && edge.source_uid == use_fn
+            && edge.target_uid == counter),
+        "{edges:?}"
+    );
+    assert!(
+        !edges.iter().any(|edge| edge.edge_type == EdgeType::Accesses
+            && edge.source_uid == shadow_fn
+            && edge.target_uid == counter),
+        "{edges:?}"
+    );
+}
+
+#[test]
+fn go_generic_type_parameters_do_not_bind_to_same_named_package_type() {
+    let source = "package main\ntype Stringer interface { M() }\ntype T struct{}\nfunc (t T) M() {}\nfunc Apply[T Stringer](items []T) { var first T; first.M(); items[0].M(); for _, it := range items { it.M() } }\nfunc Wrap[T Stringer](x T) { x.M() }\ntype Box[T Stringer] struct { v T }\nfunc (b Box[T]) Show() { b.v.M() }\nfunc Plain(x T) { x.M() }\n";
+    let (files, edges) = resolve(
+        &[("main.go", source)],
+        Language::Go,
+        &WorkspaceContext::default(),
+    );
+    let actual = calls(&files, &edges);
+    assert!(
+        actual.contains("main.go::Plain -> main.go::M"),
+        "non-generic control missing: {actual:?}"
+    );
+    for generic in ["Apply", "Wrap", "Show"] {
+        assert!(
+            !actual.contains(&format!("main.go::{generic} -> main.go::M")),
+            "false type-parameter binding from {generic}: {actual:?}"
+        );
+    }
+}
+
+#[test]
 fn php_braced_and_semicolon_regions_keep_same_file_homonyms_separate() {
     for source in [
         "<?php\nnamespace A {\nfunction x() {}\nfunction first() { x(); }\n}\nnamespace B {\nfunction x() {}\nfunction second() { x(); }\n}\n",
@@ -399,6 +593,55 @@ fn go_module_import_needs_the_module_path() {
         calls(&files, &edges).contains("cmd/app/main.go::main -> internal/calc/lib.go::New"),
         "{:#?}",
         calls(&files, &edges)
+    );
+}
+
+#[test]
+fn go_single_argument_qualified_generic_call_resolves_without_type_conversion_edges() {
+    let main = r#"package main
+import c "example.com/go1/internal/calc"
+func Apply(x int) {}
+func Local[T any](x T) {}
+func run(x int) { Apply[int](x); Local[int](x); c.Apply[int](x); c.Box[int](x) }
+func shadow(x int) { Local := 0; Local[int](x) }
+"#;
+    let calc = r#"package calc
+type Box[T any] int
+func Apply[T any](x T) {}
+"#;
+    let (files, edges) = resolve(
+        &[("cmd/app/main.go", main), ("internal/calc/calc.go", calc)],
+        Language::Go,
+        &go_workspace(),
+    );
+    let actual = calls(&files, &edges);
+    assert!(
+        actual.contains("cmd/app/main.go::run -> internal/calc/calc.go::Apply"),
+        "qualified generic call should resolve to the imported function only: {actual:?}"
+    );
+    assert!(
+        actual.contains("cmd/app/main.go::run -> cmd/app/main.go::Local"),
+        "bare generic call should resolve to the unique same-package function: {actual:?}"
+    );
+    assert!(
+        !actual
+            .iter()
+            .any(|call| call.starts_with("cmd/app/main.go::run -> cmd/app/main.go::Apply")),
+        "a bare call to a non-generic same-package homonym must not bind: {actual:?}"
+    );
+    assert!(
+        !edges.iter().any(|edge| {
+            edge.edge_type == EdgeType::Calls
+                && edge.source_uid == symbol_uid(REPO, "cmd/app/main.go", "run", 5)
+                && edge.target_uid == "unresolved:Box"
+        }),
+        "a generic type conversion is not a call edge: {edges:?}"
+    );
+    assert!(
+        !actual
+            .iter()
+            .any(|call| call.starts_with("cmd/app/main.go::shadow ->")),
+        "a local value shadows the same-named generic function: {actual:?}"
     );
 }
 

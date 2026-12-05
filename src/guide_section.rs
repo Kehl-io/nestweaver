@@ -10,6 +10,14 @@ use std::path::Path;
 pub const BEGIN_MARKER: &str = "<!-- nestweaver:begin -->";
 pub const END_MARKER: &str = "<!-- nestweaver:end -->";
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "no NestWeaver section markers ({BEGIN_MARKER} … {END_MARKER}). \
+     Refusing to overwrite. Add the two marker lines where the guide should go, \
+     or remove the file to have it created."
+)]
+pub struct NoSectionMarkers;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuideSectionWrite {
     Created,
@@ -80,11 +88,7 @@ pub fn splice_marked(existing: &str, generated: &str) -> Result<String, anyhow::
         .map(|(index, _)| index)
         .collect();
     if begins.is_empty() && ends.is_empty() {
-        anyhow::bail!(
-            "no NestWeaver section markers ({BEGIN_MARKER} … {END_MARKER}). \
-             Refusing to overwrite. Add that pair around the generated section, \
-             or remove the file to have it created."
-        );
+        return Err(NoSectionMarkers.into());
     }
     if begins.len() != 1 || ends.len() != 1 {
         anyhow::bail!(

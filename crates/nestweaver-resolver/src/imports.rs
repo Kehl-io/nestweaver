@@ -1263,6 +1263,8 @@ mod tests {
             kind: SymbolKind::Function,
             start_line: 1,
             end_line: 1,
+            start_byte: None,
+            end_byte: None,
             signature: format!("function {name}()"),
             content_hash: String::new(),
             is_entry_point: false,
@@ -1280,6 +1282,7 @@ mod tests {
             name: specifier.to_string(),
             kind: ReferenceKind::Import,
             start_line: 1,
+            start_byte: None,
             context: String::new(),
             receiver: None,
         }
@@ -1291,6 +1294,7 @@ mod tests {
             name: specifier.to_string(),
             kind: ReferenceKind::Includes,
             start_line: 1,
+            start_byte: None,
             context: String::new(),
             receiver: None,
         }
@@ -1470,6 +1474,7 @@ mod tests {
             name: alias.to_string(),
             kind: ReferenceKind::ImportAlias,
             start_line: 1,
+            start_byte: None,
             context: specifier.to_string(),
             receiver: None,
         };

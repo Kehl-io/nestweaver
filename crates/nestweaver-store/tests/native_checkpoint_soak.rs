@@ -38,6 +38,8 @@ fn native_checkpoint_scan_soak() {
     let db = Database::new(
         root.join("stress.lbug"),
         SystemConfig::default()
+            .throw_on_wal_replay_failure(true)
+            .enable_multi_writes(false)
             .max_db_size(4 * 1024 * 1024 * 1024)
             .buffer_pool_size(128 * 1024 * 1024)
             .max_num_threads(threads)
@@ -75,6 +77,7 @@ fn native_checkpoint_scan_soak() {
                             let mut count = 0u64;
                             let mut seen = std::collections::HashSet::new();
                             for row in result {
+                                let row = row.expect("LadybugDB row conversion");
                                 count += 1;
                                 match (&row[0], &row[1]) {
                                     (Value::Int64(id), Value::String(value))

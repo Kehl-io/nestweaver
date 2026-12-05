@@ -315,8 +315,10 @@ impl DaemonService {
             nestweaver_engine::cross_repo_links::cross_repo_links_status_json(Some(
                 &self.state.db_path,
             ));
-        let (skipped, near) =
-            nestweaver_engine::index_md::skipped_notes_status_json(Some(&self.state.db_path));
+        let (skipped, near) = nestweaver_engine::index_md::skipped_notes_status_json_for_store(
+            &self.state.store,
+            Some(&self.state.db_path),
+        );
         value["skipped_notes"] = skipped;
         value["notes_near_size_limit"] = near;
         // Only runtime progress is overlaid here; record identity and policy

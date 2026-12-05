@@ -413,7 +413,7 @@ pub struct StoreConnection<'a> {
     #[cfg(test)]
     native_timeout_ms: std::sync::atomic::AtomicU64,
     _native_registration: Option<ConnectionRegistration<'a>>,
-    deferred: Option<&'a std::sync::atomic::AtomicBool>,
+    deferred: Option<&'a PendingReopen>,
     /// An explicit `BEGIN TRANSACTION` is open on this connection.
     explicit_transaction: std::sync::atomic::AtomicBool,
     /// The open transaction (explicit, or the statement now running) ran a
@@ -480,7 +480,10 @@ pub struct StoreRows<'c, 'a> {
 impl Iterator for StoreRows<'_, '_> {
     type Item = Vec<lbug::Value>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.as_mut()?.next()
+        self.inner
+            .as_mut()?
+            .next()
+            .map(|row| row.expect("LadybugDB row value conversion failed"))
     }
 }
 
@@ -546,11 +549,11 @@ fn statement_effect(query: &str) -> StatementEffect {
 /// [`crate::error::CheckpointFailure::CommittedCheckpointDeferred`] and no
 /// caller can read it as committed.
 fn bulk_copy_not_durable(message: &str) -> String {
-    const RESTART: &str = "recovered on restart:";
+    const RETRY_CHECKPOINT: &str = "statement again:";
     const FROZEN: &str = "the frozen wal of an earlier checkpoint is still pending";
     let lower = message.to_ascii_lowercase();
-    let mut cause = match lower.rfind(RESTART) {
-        Some(at) => message[at + RESTART.len()..].trim().to_string(),
+    let mut cause = match lower.find(RETRY_CHECKPOINT) {
+        Some(at) => message[at + RETRY_CHECKPOINT.len()..].trim().to_string(),
         None => message.to_string(),
     };
     while let Some(at) = cause.to_ascii_lowercase().find(FROZEN) {
@@ -562,28 +565,11 @@ fn bulk_copy_not_durable(message: &str) -> String {
     format!(
         "bulk COPY was NOT made durable: the storage engine loads COPY rows into data \
          pages that only its post-COPY checkpoint persists, and that checkpoint failed, so \
-         the rows are lost when the store reopens (the daemon reopens it automatically). \
+         the rows can be lost when the store reopens (the daemon reopens it automatically). \
          Nothing this transaction loaded by COPY may be treated as written. Cause: {cause}"
     )
 }
 
-/// True when `query` has a `RETURN` clause: its rows are part of its answer.
-fn statement_returns_rows(query: &str) -> bool {
-    // EXPLAIN/PROFILE return a plan even when the explained mutation has no
-    // RETURN clause. Preserve that native result for diagnostics.
-    if query.split_whitespace().next().is_some_and(|word| {
-        word.eq_ignore_ascii_case("EXPLAIN") || word.eq_ignore_ascii_case("PROFILE")
-    }) {
-        return true;
-    }
-    query
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|word| word.eq_ignore_ascii_case("RETURN"))
-}
-
-// Conservative control override: the native analyzer reports these as reads.
-// Matches in comments/strings/identifiers only choose stronger exclusion.
-/// `BEGIN TRANSACTION`, but not `BEGIN TRANSACTION READ ONLY`.
 fn statement_begins_write_transaction(query: &str) -> bool {
     let mut words = query
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -694,7 +680,6 @@ fn statement_has_checkpoint(query: &str) -> bool {
 /// A prepared statement, borrowing the [`StoreConnection`] that prepared it.
 pub struct StoreStatement<'c> {
     inner: lbug::PreparedStatement,
-    returns_rows: bool,
     effect: StatementEffect,
     exclusive: bool,
     checkpoint: bool,
@@ -745,7 +730,7 @@ impl<'a> StoreConnection<'a> {
         let effect = statement_effect(query);
         self.note_statement_start(effect);
         let result = self.conn.query(query);
-        let settled = self.settle(result, statement_returns_rows(query));
+        let settled = self.settle(result);
         self.note_statement_end(effect);
         settled
     }
@@ -759,7 +744,6 @@ impl<'a> StoreConnection<'a> {
         let exclusive = !inner.is_read_only() || statement_controls_transaction(query);
         Ok(StoreStatement {
             inner,
-            returns_rows: statement_returns_rows(query),
             effect: statement_effect(query),
             exclusive,
             checkpoint: statement_has_checkpoint(query),
@@ -789,7 +773,7 @@ impl<'a> StoreConnection<'a> {
         }
         self.note_statement_start(statement.effect);
         let result = self.conn.execute(&mut statement.inner, params);
-        let settled = self.settle(result, statement.returns_rows);
+        let settled = self.settle(result);
         self.note_statement_end(statement.effect);
         settled
     }
@@ -935,8 +919,9 @@ impl<'a> StoreConnection<'a> {
     fn settle(
         &self,
         result: Result<lbug::QueryResult<'a>, lbug::Error>,
-        returns_rows: bool,
     ) -> Result<StoreRows<'_, 'a>, lbug::Error> {
+        use crate::error::CheckpointFailure;
+
         match result {
             Ok(rows) => Ok(StoreRows {
                 inner: Some(rows),
@@ -944,54 +929,40 @@ impl<'a> StoreConnection<'a> {
             }),
             Err(error) => {
                 let message = error.to_string();
-                if crate::error::classify_checkpoint_failure(&message)
-                    != Some(crate::error::CheckpointFailure::CommittedCheckpointDeferred)
-                {
-                    return Err(error);
-                }
-                if let Some(deferred) = self.deferred {
-                    deferred.store(true, std::sync::atomic::Ordering::Release);
-                }
-                if self
+                let bulk_copy = self
                     .bulk_copy_pending
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    // Not durable, whatever the engine says: see
-                    // `bulk_copy_not_durable`. The reopen is still flagged, so
-                    // the visible-but-lost rows go away at the next safe point.
-                    let detail = bulk_copy_not_durable(&message);
-                    tracing::error!("{detail}");
-                    return Err(lbug::Error::FailedQuery(detail));
-                }
-                if message
-                    .to_lowercase()
-                    .contains(crate::error::POST_COMMIT_CHECKPOINT_FAILED)
-                {
-                    tracing::warn!(
-                        "a write COMMITTED and is durable, but the storage engine deferred its \
-                         checkpoint; the store reopens to finish it. The write was NOT \
-                         retried. Engine: {message}"
-                    );
-                    if returns_rows {
-                        // The engine returned no rows for a statement that
-                        // RETURNs some: never hand back an empty result that
-                        // reads as "nothing matched". An error that still says
-                        // committed (`StoreError::is_committed_despite_error`).
-                        return Err(lbug::Error::FailedQuery(format!(
-                            "the statement COMMITTED but its rows are unavailable, because \
-                             the storage engine deferred its checkpoint; do NOT retry it. \
-                             {message}"
-                        )));
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                match classify_checkpoint_failure(&message) {
+                    Some(CheckpointFailure::WalPoisoned) => {
+                        if let Some(reopen) = self.deferred {
+                            reopen.flag(ReopenReason::WalPoisoned, &message);
+                        }
+                        Err(lbug::Error::FailedQuery(format!(
+                            "the storage engine refused the write after a WAL failure; its outcome is unknown until the database reopens. Engine: {message}"
+                        )))
                     }
-                    // Committed: success, with no rows to read.
-                    Ok(StoreRows {
-                        inner: None,
-                        _connection: std::marker::PhantomData,
-                    })
-                } else {
-                    // A bare "frozen WAL still pending" from an explicit
-                    // CHECKPOINT: nothing new committed, the log is not merged.
-                    Err(error)
+                    Some(CheckpointFailure::ForcedCheckpointFailed)
+                        if bulk_copy
+                            && message
+                                .to_ascii_lowercase()
+                                .contains(crate::error::FROZEN_WAL_STILL_PENDING) =>
+                    {
+                        // This refusal occurs before a new checkpoint starts.
+                        // Later failures do not establish whether copied pages
+                        // reached durable storage.
+                        if let Some(reopen) = self.deferred {
+                            reopen.flag(ReopenReason::BulkCopyNotDurable, &message);
+                        }
+                        Err(lbug::Error::FailedQuery(bulk_copy_not_durable(&message)))
+                    }
+                    reason => {
+                        if let Some(reopen) = self.deferred
+                            && let Some(reason) = ReopenReason::from_checkpoint_failure(reason)
+                        {
+                            reopen.flag(reason, &message);
+                        }
+                        Err(error)
+                    }
                 }
             }
         }
@@ -1147,11 +1118,78 @@ pub struct GraphStore {
     /// `(sorted seed_uids, damping, max_iterations, scope_hash, intent, graph_generation)`.
     /// Repeated queries with the same seeds skip the iterative PPR computation entirely.
     pub(crate) ppr_result_cache: Mutex<lru::LruCache<u64, crate::ranking::FloorWalk>>,
-    /// Set when the engine reported a COMMITTED write whose checkpoint it had
-    /// to defer (see [`crate::error::CheckpointFailure::CommittedCheckpointDeferred`]).
-    /// The data is durable; the handle needs a reopen so recovery can finish
-    /// the pending checkpoint. See [`GraphStore::reopen_required`].
-    checkpoint_deferred: std::sync::atomic::AtomicBool,
+    /// Reason the handle needs a reopen, or zero if none is pending.
+    pending_reopen: PendingReopen,
+    upgrade_snapshot_skip: Option<String>,
+}
+
+/// Reasons are ordered by severity so a later deferred checkpoint cannot
+/// overwrite a pending disclosure about a failed bulk load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ReopenReason {
+    FrozenWalPending = 1,
+    ForcedCheckpointFailed = 2,
+    BulkCopyNotDurable = 3,
+    WalPoisoned = 4,
+}
+
+impl ReopenReason {
+    fn from_checkpoint_failure(failure: Option<crate::error::CheckpointFailure>) -> Option<Self> {
+        use crate::error::CheckpointFailure;
+
+        match failure {
+            Some(CheckpointFailure::FrozenWalPending) => Some(Self::FrozenWalPending),
+            Some(CheckpointFailure::ForcedCheckpointFailed) => Some(Self::ForcedCheckpointFailed),
+            Some(CheckpointFailure::WalPoisoned) => Some(Self::WalPoisoned),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingReopen {
+    reason: std::sync::atomic::AtomicU8,
+    first_poison: Mutex<Option<String>>,
+}
+
+impl PendingReopen {
+    fn flag(&self, reason: ReopenReason, message: &str) {
+        if reason == ReopenReason::WalPoisoned {
+            self.first_poison
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert_with(|| crate::error::redact_build_paths(message));
+        }
+        let previous = self
+            .reason
+            .fetch_max(reason as u8, std::sync::atomic::Ordering::Release);
+        if previous < reason as u8 {
+            tracing::warn!(
+                ?reason,
+                "storage engine needs recovery on reopen: {message}"
+            );
+        }
+    }
+
+    fn reason(&self) -> Option<ReopenReason> {
+        let value = self.reason.load(std::sync::atomic::Ordering::Acquire);
+        match value {
+            1 => Some(ReopenReason::FrozenWalPending),
+            2 => Some(ReopenReason::ForcedCheckpointFailed),
+            3 => Some(ReopenReason::BulkCopyNotDurable),
+            4 => Some(ReopenReason::WalPoisoned),
+            _ => None,
+        }
+    }
+
+    fn clear(&self) {
+        *self
+            .first_poison
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        self.reason.store(0, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Capability fixed by the constructor that opened a [`GraphStore`].
@@ -1479,6 +1517,9 @@ fn env_u64(key: &str) -> Option<u64> {
 /// measures it.
 fn bounded_system_config() -> lbug::SystemConfig {
     lbug::SystemConfig::default()
+        // LadybugDB 0.23 uses native defaults when these options are absent.
+        .throw_on_wal_replay_failure(true)
+        .enable_multi_writes(false)
         .max_db_size(env_u64("NESTWEAVER_LBUG_MAX_DB_SIZE").unwrap_or(DEFAULT_MAX_DB_SIZE_BYTES))
         // nw-240 / nw-238: the engine thread bound now applies to READ opens
         // too, not only write-capable ones.
@@ -1839,6 +1880,7 @@ fn open_lbug_with_recovery(
     read_write: bool,
     recovery_authority: Option<&DbWriteLease>,
     make_config: impl Fn() -> lbug::SystemConfig,
+    upgrade_skip: Option<&mut Option<String>>,
 ) -> Result<lbug::Database, StoreError> {
     // nw-285. Every arm below inspects an `Err` that `lbug::Database::new`
     // RETURNED. A corrupt on-disk index makes the vendored C++ dereference
@@ -1851,6 +1893,26 @@ fn open_lbug_with_recovery(
     // Refuse a database an older storage engine built BEFORE the engine sees
     // it: a writable open replays the log and checkpoints it into the file.
     let precheck = crate::engine_format::check(path)?;
+    if let (Some(lease), Some(upgrade_skip)) = (recovery_authority, upgrade_skip) {
+        use crate::storage_upgrade::SnapshotOutcome;
+
+        match crate::storage_upgrade::prepare_snapshot(path, lease) {
+            SnapshotOutcome::Created {
+                path: snapshot,
+                bytes,
+            } => {
+                tracing::warn!(
+                    database = %path.display(), rollback = %snapshot.display(), bytes,
+                    "the first LadybugDB 0.23 checkpoint upgrades the database to format 53; restore this rollback copy before opening with an older NestWeaver"
+                );
+            }
+            SnapshotOutcome::Skipped { reason } => {
+                tracing::error!(database = %path.display(), %reason, "proceeding without a confirmed rollback copy for the LadybugDB storage upgrade");
+                *upgrade_skip = Some(reason);
+            }
+            SnapshotOutcome::NotNeeded | SnapshotOutcome::Existing { .. } => {}
+        }
+    }
     if precheck == crate::engine_format::Precheck::NeedsProbe {
         // Only a writable open rewrites the sidecar: a read-only open (a
         // sealed snapshot, a restore being validated) must not add a file to
@@ -2319,7 +2381,14 @@ impl GraphStore {
     }
 
     fn create_inner(path: &Path, authority: Option<&DbWriteLease>) -> Result<Self, StoreError> {
-        let db = open_lbug_with_recovery(path, true, authority, hardened_system_config)?;
+        let mut upgrade_snapshot_skip = None;
+        let db = open_lbug_with_recovery(
+            path,
+            true,
+            authority,
+            hardened_system_config,
+            Some(&mut upgrade_snapshot_skip),
+        )?;
         let store = GraphStore {
             db: ReopenableDatabase::new(db),
             access_mode: GraphStoreAccessMode::ReadWrite,
@@ -2349,7 +2418,8 @@ impl GraphStore {
             ppr_result_cache: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(128).unwrap(),
             )),
-            checkpoint_deferred: std::sync::atomic::AtomicBool::new(false),
+            pending_reopen: PendingReopen::default(),
+            upgrade_snapshot_skip,
         };
         store.init_schema()?;
         store.ensure_publication_identity()?;
@@ -2418,7 +2488,14 @@ impl GraphStore {
         identity: &PublicationIdentity,
         authority: Option<&DbWriteLease>,
     ) -> Result<Self, StoreError> {
-        let db = open_lbug_with_recovery(path, true, authority, hardened_system_config)?;
+        let mut upgrade_snapshot_skip = None;
+        let db = open_lbug_with_recovery(
+            path,
+            true,
+            authority,
+            hardened_system_config,
+            Some(&mut upgrade_snapshot_skip),
+        )?;
         let store = GraphStore {
             db: ReopenableDatabase::new(db),
             access_mode: GraphStoreAccessMode::ReadWrite,
@@ -2448,7 +2525,8 @@ impl GraphStore {
             ppr_result_cache: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(128).unwrap(),
             )),
-            checkpoint_deferred: std::sync::atomic::AtomicBool::new(false),
+            pending_reopen: PendingReopen::default(),
+            upgrade_snapshot_skip,
         };
         store.init_schema()?;
         store.initialize_publication_identity(identity)?;
@@ -2499,7 +2577,14 @@ impl GraphStore {
         authority: Option<&DbWriteLease>,
         expected: Option<&PublicationIdentity>,
     ) -> Result<Self, StoreError> {
-        let db = open_lbug_with_recovery(path, true, authority, hardened_system_config)?;
+        let mut upgrade_snapshot_skip = None;
+        let db = open_lbug_with_recovery(
+            path,
+            true,
+            authority,
+            hardened_system_config,
+            Some(&mut upgrade_snapshot_skip),
+        )?;
         if let Some(expected) = expected {
             verify_identity_before_writes(path, &db, expected)?;
         }
@@ -2532,7 +2617,8 @@ impl GraphStore {
             ppr_result_cache: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(128).unwrap(),
             )),
-            checkpoint_deferred: std::sync::atomic::AtomicBool::new(false),
+            pending_reopen: PendingReopen::default(),
+            upgrade_snapshot_skip,
         };
         store.init_schema()?;
         store.ensure_publication_identity()?;
@@ -2575,9 +2661,13 @@ impl GraphStore {
     /// verification, where even a compatible DDL upgrade would invalidate the
     /// bytes whose identity was just checked.
     pub fn open_read_only_without_migration(path: &Path) -> Result<Self, StoreError> {
-        let db = open_lbug_with_recovery(path, false, None, || {
-            bounded_system_config().read_only(true)
-        })?;
+        let db = open_lbug_with_recovery(
+            path,
+            false,
+            None,
+            || bounded_system_config().read_only(true),
+            None,
+        )?;
         Self::finish_read_only_open(path, db)
     }
 
@@ -2662,9 +2752,13 @@ impl GraphStore {
         // new same-inode descriptor, then again after the attempt in case the
         // engine opened and closed internal descriptors or failed outright.
         Self::rearm_borrowed_authority(path, authority)?;
-        let initial = open_lbug_with_recovery(path, false, None, || {
-            bounded_system_config().read_only(true)
-        });
+        let initial = open_lbug_with_recovery(
+            path,
+            false,
+            None,
+            || bounded_system_config().read_only(true),
+            None,
+        );
         Self::rearm_borrowed_authority(path, authority)?;
         let mut db = initial?;
         let stale = lbug::Connection::new(&db)
@@ -2706,9 +2800,13 @@ impl GraphStore {
                     stale.join(", ")
                 ),
             }
-            let reopened = open_lbug_with_recovery(path, false, None, || {
-                bounded_system_config().read_only(true)
-            });
+            let reopened = open_lbug_with_recovery(
+                path,
+                false,
+                None,
+                || bounded_system_config().read_only(true),
+                None,
+            );
             // A failed engine open closes a same-inode descriptor too. Restore
             // the borrowed authority before propagating either outcome.
             Self::rearm_borrowed_authority(path, authority)?;
@@ -2752,7 +2850,8 @@ impl GraphStore {
             ppr_result_cache: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(128).unwrap(),
             )),
-            checkpoint_deferred: std::sync::atomic::AtomicBool::new(false),
+            pending_reopen: PendingReopen::default(),
+            upgrade_snapshot_skip: None,
         };
         store.load_graph_generation(&store.generation_sidecar_path());
         store.load_recorded_embedding_model_into_index();
@@ -2836,7 +2935,8 @@ impl GraphStore {
             ppr_result_cache: Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(128).unwrap(),
             )),
-            checkpoint_deferred: std::sync::atomic::AtomicBool::new(false),
+            pending_reopen: PendingReopen::default(),
+            upgrade_snapshot_skip: None,
         };
         store.init_schema()?;
         store.ensure_publication_identity()?;
@@ -4917,7 +5017,7 @@ impl GraphStore {
             native_timeout_ms: std::sync::atomic::AtomicU64::new(0),
             _native_registration: Some(registration),
             _open: Some(open),
-            deferred: Some(&self.checkpoint_deferred),
+            deferred: Some(&self.pending_reopen),
             explicit_transaction: std::sync::atomic::AtomicBool::new(false),
             bulk_copy_pending: std::sync::atomic::AtomicBool::new(false),
             native_admission: Some(&self.db.native_admission),
@@ -5378,51 +5478,63 @@ impl GraphStore {
 
     /// Turn a COMMIT result into the caller's answer.
     ///
-    /// LadybugDB 0.21 can return an error from a COMMIT that SUCCEEDED: the
-    /// transaction is durable and only the checkpoint after it failed, most
-    /// often because the frozen log of an earlier interrupted checkpoint is
-    /// still pending (`WAL::rotateForCheckpoint`, `src/storage/wal/wal.cpp`;
-    /// wrapped by `TransactionManager::commit`,
-    /// `src/transaction/transaction_manager.cpp`). Reporting that as a failure
-    /// invites a retry that applies the write twice, or a rollback that the
-    /// engine can no longer perform. So it is reported as committed, and the
-    /// handle is flagged: it needs a reopen for recovery to finish the pending
-    /// checkpoint. See [`Self::reopen_required`].
     pub(crate) fn settle_commit(&self, result: Result<(), String>) -> Result<(), StoreError> {
-        match result {
-            Ok(()) => Ok(()),
-            Err(message)
-                if classify_checkpoint_failure(&message)
-                    == Some(crate::error::CheckpointFailure::CommittedCheckpointDeferred) =>
-            {
-                self.note_checkpoint_deferred(&message);
-                Ok(())
-            }
-            Err(message) => Err(StoreError::Query(format!("commit: {message}"))),
+        result.map_err(|message| {
+            self.flag_checkpoint_error(&message);
+            StoreError::Query(format!("commit: {message}"))
+        })
+    }
+
+    fn flag_checkpoint_error(&self, message: &str) {
+        if let Some(reason) =
+            ReopenReason::from_checkpoint_failure(classify_checkpoint_failure(message))
+        {
+            self.pending_reopen.flag(reason, message);
         }
     }
 
-    fn note_checkpoint_deferred(&self, message: &str) {
-        self.checkpoint_deferred
-            .store(true, std::sync::atomic::Ordering::Release);
-        tracing::warn!(
-            "{}: a write COMMITTED and is durable, but the storage engine deferred its \
-             checkpoint and needs the database reopened to finish it; the daemon reopens \
-             it automatically. The write was NOT retried. Engine: {message}",
-            self.db_path
-                .as_deref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "in-memory graph".to_string())
+    pub fn flag_frozen_wal_pending(&self) {
+        self.pending_reopen.flag(
+            ReopenReason::FrozenWalPending,
+            "a frozen WAL remained on disk across checkpoint probes",
         );
     }
 
-    /// True once the engine has deferred a checkpoint behind a committed write
-    /// on this handle. Nothing was lost; the database must be reopened (for the
-    /// daemon, a restart) so recovery completes the pending checkpoint. Until
-    /// then every later checkpoint fails the same way and the log keeps growing.
+    /// Inspect checkpoint sidecars while native statements are paused briefly.
+    pub fn probe_checkpoint_state(&self) -> Option<(bool, u64)> {
+        let path = self.db_path.as_deref().filter(|_| self.is_read_write())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let _admission = self
+            .db
+            .native_admission
+            .acquire(Mode::Exclusive, Some(deadline))
+            .ok()?;
+        let frozen = std::fs::symlink_metadata(path.with_added_extension("wal.checkpoint")).is_ok();
+        let bytes = std::fs::metadata(path.with_added_extension("wal"))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        Some((frozen, bytes))
+    }
+
+    /// Whether the handle needs a reopen for recovery to finish.
     pub fn reopen_required(&self) -> bool {
-        self.checkpoint_deferred
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.reopen_reason().is_some()
+    }
+
+    pub fn reopen_reason(&self) -> Option<ReopenReason> {
+        self.pending_reopen.reason()
+    }
+
+    pub fn wal_poison_error(&self) -> Option<String> {
+        self.pending_reopen
+            .first_poison
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub fn upgrade_snapshot_skip(&self) -> Option<&str> {
+        self.upgrade_snapshot_skip.as_deref()
     }
 
     /// Why the last reopen attempt failed, while the handle is closed and the
@@ -5481,8 +5593,7 @@ impl GraphStore {
         }
         let Some(path) = self.db_path.clone() else {
             // In-memory stores never checkpoint to a file.
-            self.checkpoint_deferred
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.pending_reopen.clear();
             return Ok(ReopenOutcome::NotNeeded);
         };
         if self.access_mode != GraphStoreAccessMode::ReadWrite {
@@ -5521,7 +5632,7 @@ impl GraphStore {
         // Never let the reopen CREATE a database: a file that disappeared is
         // reported, not replaced with an empty graph.
         let reopened = if matches!(path.try_exists(), Ok(true)) {
-            open_lbug_with_recovery(&path, true, authority, hardened_system_config)
+            open_lbug_with_recovery(&path, true, authority, hardened_system_config, None)
         } else {
             Err(StoreError::Database(format!(
                 "{} is missing; not reopening it",
@@ -5556,8 +5667,7 @@ impl GraphStore {
             .last_reopen_error
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = None;
-        self.checkpoint_deferred
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.pending_reopen.clear();
         tracing::info!(
             "store reopened after an interrupted checkpoint: {}",
             path.display()
@@ -5584,14 +5694,7 @@ impl GraphStore {
         let conn = self.conn()?;
         conn.query("CHECKPOINT").map_err(|e| {
             let message = e.to_string();
-            // Nothing is lost when the engine refuses to checkpoint over a
-            // pending frozen log, but the log is NOT merged, so the caller
-            // still gets an error; the handle is flagged for a reopen.
-            if classify_checkpoint_failure(&message)
-                == Some(crate::error::CheckpointFailure::CommittedCheckpointDeferred)
-            {
-                self.note_checkpoint_deferred(&message);
-            }
+            self.flag_checkpoint_error(&message);
             StoreError::Query(format!("checkpoint: {message}"))
         })?;
         Ok(())
@@ -5640,11 +5743,7 @@ impl GraphStore {
             .observe(Mode::Exclusive, "checkpoint");
         conn.query("CHECKPOINT").map(|_| ()).map_err(|e| {
             let message = e.to_string();
-            if classify_checkpoint_failure(&message)
-                == Some(crate::error::CheckpointFailure::CommittedCheckpointDeferred)
-            {
-                self.note_checkpoint_deferred(&message);
-            }
+            self.flag_checkpoint_error(&message);
             StoreError::Query(format!("checkpoint: {message}"))
         })
     }
@@ -6265,7 +6364,13 @@ impl GraphStore {
         // DDL is authorized by the borrowed lease above, but a read-only
         // convenience open must never turn into WAL/checkpoint recovery. An
         // orphaned WAL here is reported, not moved.
-        let db = open_lbug_with_recovery(path, false, Some(authority), hardened_system_config)?;
+        let db = open_lbug_with_recovery(
+            path,
+            false,
+            Some(authority),
+            hardened_system_config,
+            Some(&mut None),
+        )?;
         let conn = crate::db::StoreConnection::unguarded(lbug::Connection::new(&db)?);
         // Only what is actually missing, re-derived under the writer so the
         // decision is made against the schema we are about to change rather
@@ -6908,7 +7013,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.checkpoint_failure(),
-            Some(crate::error::CheckpointFailure::CommittedCheckpointDeferred)
+            Some(crate::error::CheckpointFailure::FrozenWalPending)
         );
         assert!(store.reopen_required());
     }
@@ -10100,6 +10205,7 @@ pub(crate) mod engine_format_open_tests {
             .query("MATCH (m:Meta) RETURN m.key, m.value")
             .unwrap()
             .map(|row| {
+                let row = row.unwrap();
                 (
                     crate::read::extract_string(&row, 0).unwrap(),
                     crate::read::extract_string(&row, 1).unwrap(),
@@ -10248,7 +10354,7 @@ pub(crate) mod engine_format_open_tests {
         let scanned: Vec<String> = conn
             .query("MATCH (r:Repo) RETURN r.uid")
             .unwrap()
-            .map(|row| crate::read::extract_string(&row, 0).unwrap())
+            .map(|row| crate::read::extract_string(&row.unwrap(), 0).unwrap())
             .collect();
         assert!(
             scanned.iter().any(|uid| uid == "repo:default:café"),
@@ -10688,11 +10794,88 @@ mod wal_recovery_arm_tests {
         assert!(frozen_checkpoint_already_applied(&db, &shadow_missing(&db)).is_none());
     }
 
-    /// The real engine: a frozen log still pending makes the next checkpoint
-    /// refuse. The COMMIT that triggers it succeeded, and the classifier must
-    /// say so from the engine's exact words.
+    fn format_49_fixture(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/lbug-0.22.3")
+            .join(name);
+        std::fs::read(path).unwrap()
+    }
+
     #[test]
-    fn a_post_commit_checkpoint_over_a_pending_frozen_log_is_committed() {
+    fn format_49_read_only_does_not_upgrade_or_create_a_rollback_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let original =
+            crate::zstd::decode_all(&format_49_fixture("upgrade-clean.lbug.zst")).unwrap();
+        std::fs::write(&db, &original).unwrap();
+        std::fs::write(
+            db.with_added_extension("engine-format"),
+            format_49_fixture("upgrade-clean.lbug.engine-format"),
+        )
+        .unwrap();
+        let store = GraphStore::open_read_only_without_migration(&db).unwrap();
+        assert!(store.count_symbols().unwrap() > 0);
+        drop(store);
+        assert_eq!(std::fs::read(&db).unwrap(), original);
+        assert!(!db.with_added_extension("pre-format-53").exists());
+    }
+
+    #[test]
+    fn format_49_torn_wal_is_refused_and_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let graph = crate::zstd::decode_all(&format_49_fixture("upgrade-wal.lbug.zst")).unwrap();
+        let wal = crate::zstd::decode_all(&format_49_fixture("upgrade-torn.lbug.wal.zst")).unwrap();
+        std::fs::write(&db, graph).unwrap();
+        std::fs::write(db.with_added_extension("wal"), &wal).unwrap();
+        std::fs::write(
+            db.with_added_extension("engine-format"),
+            format_49_fixture("upgrade-wal.lbug.engine-format"),
+        )
+        .unwrap();
+        let lease = crate::write_lease::acquire_existing_db_write_lease(&db).unwrap();
+        assert!(GraphStore::open_with_authority(&db, &lease).is_err());
+        assert_eq!(std::fs::read(db.with_added_extension("wal")).unwrap(), wal);
+    }
+
+    #[test]
+    fn format_49_wal_replays_and_retains_a_byte_identical_upgrade_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade.lbug");
+        let graph = crate::zstd::decode_all(&format_49_fixture("upgrade-wal.lbug.zst")).unwrap();
+        let wal = crate::zstd::decode_all(&format_49_fixture("upgrade-wal.lbug.wal.zst")).unwrap();
+        std::fs::write(&path, &graph).unwrap();
+        std::fs::write(path.with_added_extension("wal"), &wal).unwrap();
+        std::fs::write(
+            path.with_added_extension("engine-format"),
+            format_49_fixture("upgrade-wal.lbug.engine-format"),
+        )
+        .unwrap();
+        let lease = crate::write_lease::acquire_existing_db_write_lease(&path).unwrap();
+        let store = GraphStore::open_with_authority(&path, &lease).unwrap();
+        let symbols = store.count_symbols().unwrap();
+        assert!(symbols > 0, "fixture symbol rows remain readable");
+        let copied = dir.path().join("upgrade.lbug.pre-format-53");
+        assert_eq!(std::fs::read(copied.join("upgrade.lbug")).unwrap(), graph);
+        assert_eq!(std::fs::read(copied.join("upgrade.lbug.wal")).unwrap(), wal);
+        let conn = store.conn().unwrap();
+        assert_eq!(
+            conn.query("MATCH (r:Repo) WHERE r.uid = 'repo:default:wal-雪' RETURN r.uid")
+                .unwrap()
+                .count(),
+            1
+        );
+        drop(conn);
+        store.checkpoint().unwrap();
+        drop(store);
+        assert_eq!(
+            crate::storage_upgrade::read_storage_version(&path, &lease).unwrap(),
+            Some(53)
+        );
+    }
+
+    #[test]
+    fn automatic_checkpoint_failure_after_commit_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raw.lbug");
         let db = lbug::Database::new(
@@ -10705,57 +10888,47 @@ mod wal_recovery_arm_tests {
         let conn = lbug::Connection::new(&db).unwrap();
         conn.query("CREATE NODE TABLE T(k STRING, PRIMARY KEY(k))")
             .unwrap();
-        std::fs::write(format!("{}.wal.checkpoint", path.display()), b"").unwrap();
-        let message = match conn.query("CREATE (:T {k: 'kept'})") {
-            Ok(_) => panic!("the post-commit checkpoint must refuse over a pending frozen log"),
-            Err(error) => error.to_string(),
-        };
+        let frozen = path.with_added_extension("wal.checkpoint");
+        std::fs::write(&frozen, b"").unwrap();
+        conn.query("CREATE (:T {k: 'kept'})").unwrap();
+        assert_eq!(conn.query("MATCH (t:T) RETURN t.k").unwrap().count(), 1);
+        assert!(frozen.exists());
+        let error = conn
+            .query("CHECKPOINT")
+            .err()
+            .expect("explicit checkpoint must fail");
         assert_eq!(
-            classify_checkpoint_failure(&message),
-            Some(CheckpointFailure::CommittedCheckpointDeferred),
-            "{message}"
+            classify_checkpoint_failure(&error.to_string()),
+            Some(CheckpointFailure::FrozenWalPending),
         );
-        assert!(
-            crate::error::classify_engine_corruption(&message).is_none(),
-            "{message}"
-        );
-        let rows: Vec<_> = conn.query("MATCH (t:T) RETURN t.k").unwrap().collect();
-        assert_eq!(rows.len(), 1, "the write committed: {message}");
     }
 
-    /// Through the store: a committed write is reported as committed (never
-    /// an error that invites a retry), and the handle asks for a reopen.
     #[test]
-    fn the_store_reports_a_deferred_checkpoint_as_committed_and_flags_a_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("brain.lbug");
-        let store = GraphStore::create(&db).unwrap();
-        assert!(!store.reopen_required());
-        let committed_elsewhere = "Checkpoint exception: Transaction committed successfully, \
-             but the post-commit checkpoint failed. The committed data is durable and will be \
-             recovered on restart: Runtime exception: Cannot checkpoint: the frozen WAL of an \
-             earlier checkpoint is still pending. Reopen the database to recover it.";
-        store
-            .settle_commit(Err(committed_elsewhere.to_string()))
-            .expect("a committed write is not a failure");
-        assert!(store.reopen_required());
-        assert!(
-            store
-                .settle_commit(Err("Runtime exception: write-write conflict".to_string()))
-                .is_err(),
-            "counterweight: a genuine commit failure is still an error"
-        );
-
-        // And the real engine refusal on an explicit checkpoint.
-        let fresh = GraphStore::create(&dir.path().join("second.lbug")).unwrap();
-        std::fs::write(dir.path().join("second.lbug.wal.checkpoint"), b"").unwrap();
-        let error = fresh.checkpoint().unwrap_err();
-        assert_eq!(
-            error.checkpoint_failure(),
-            Some(CheckpointFailure::CommittedCheckpointDeferred),
-            "{error}"
-        );
-        assert!(fresh.reopen_required());
+    fn a_poisoned_write_error_flags_a_reopen_and_reports_uncertain_outcome() {
+        let store = GraphStore::in_memory().unwrap();
+        let conn = store.conn().unwrap();
+        for prefix in [
+            "",
+            "Transaction committed successfully, but the checkpoint it requires failed. ",
+        ] {
+            let message = format!(
+                "{prefix}WAL is in a panic state and refuses further writes until restart. Original error: test disk error"
+            );
+            let error = conn
+                .settle(Err(lbug::Error::FailedQuery(message)))
+                .unwrap_err();
+            let error = StoreError::from(error);
+            assert!(!error.is_committed_despite_error(), "{error}");
+            assert!(error.to_string().contains("outcome is unknown"), "{error}");
+            assert_eq!(store.reopen_reason(), Some(ReopenReason::WalPoisoned));
+            assert!(
+                store
+                    .wal_poison_error()
+                    .unwrap()
+                    .contains("test disk error")
+            );
+        }
+        assert!(classify_checkpoint_failure("write-write conflict").is_none());
     }
 
     pub(super) fn bulk_copy_symbol(uid: &str) -> nestweaver_schema::Symbol {
@@ -10794,7 +10967,7 @@ mod wal_recovery_arm_tests {
         let count = |db: &lbug::Database| -> i64 {
             let conn = lbug::Connection::new(db).unwrap();
             let mut rows = conn.query("MATCH (t:T) RETURN count(t)").unwrap();
-            match rows.next().unwrap().remove(0) {
+            match rows.next().unwrap().unwrap().remove(0) {
                 lbug::Value::Int64(n) => n,
                 other => panic!("count returned {other:?}"),
             }
@@ -10815,7 +10988,7 @@ mod wal_recovery_arm_tests {
             };
             assert_eq!(
                 classify_checkpoint_failure(&message),
-                Some(CheckpointFailure::CommittedCheckpointDeferred),
+                Some(CheckpointFailure::ForcedCheckpointFailed),
                 "{message}"
             );
             drop(conn);
@@ -10851,7 +11024,15 @@ mod wal_recovery_arm_tests {
             .expect_err("a COPY whose checkpoint failed was not written");
         assert!(!error.is_committed_despite_error(), "{error}");
         assert!(error.to_string().contains("NOT made durable"), "{error}");
-        assert!(store.reopen_required());
+        assert_eq!(
+            store.reopen_reason(),
+            Some(ReopenReason::BulkCopyNotDurable)
+        );
+        store.flag_frozen_wal_pending();
+        assert_eq!(
+            store.reopen_reason(),
+            Some(ReopenReason::BulkCopyNotDurable)
+        );
         assert_eq!(
             store.reopen_after_deferred_checkpoint(None).unwrap(),
             ReopenOutcome::Reopened
@@ -10885,7 +11066,15 @@ mod wal_recovery_arm_tests {
         store
             .insert_symbol(&bulk_copy_symbol("logged"))
             .expect("a logged write whose checkpoint was deferred committed");
-        assert!(store.reopen_required());
+        assert!(
+            !store.reopen_required(),
+            "automatic checkpoint failures are reported by the probe"
+        );
+        assert_eq!(
+            store.probe_checkpoint_state().map(|probe| probe.0),
+            Some(true)
+        );
+        store.flag_frozen_wal_pending();
         assert_eq!(
             store.reopen_after_deferred_checkpoint(None).unwrap(),
             ReopenOutcome::Reopened
@@ -10955,12 +11144,8 @@ mod wal_recovery_arm_tests {
         );
     }
 
-    /// An ordinary auto-commit writer (no explicit transaction) whose commit
-    /// the engine follows with a refused checkpoint: the write is reported as
-    /// the success it is, the store is flagged for a reopen, and nothing is
-    /// written twice.
     #[test]
-    fn an_auto_commit_write_that_committed_before_a_deferred_checkpoint_is_ok() {
+    fn a_write_over_a_pending_frozen_log_is_recovered_by_reopen() {
         super::CHECKPOINT_EVERY_COMMIT.with(|flag| flag.set(true));
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("brain.lbug");
@@ -10979,7 +11164,17 @@ mod wal_recovery_arm_tests {
         store
             .insert_repo(&repo)
             .expect("a committed write must not be reported as failed");
-        assert!(store.reopen_required());
+        assert!(!store.reopen_required());
+        assert_eq!(
+            store.probe_checkpoint_state().map(|probe| probe.0),
+            Some(true)
+        );
+        store.flag_frozen_wal_pending();
+        assert_eq!(
+            store.reopen_after_deferred_checkpoint(None).unwrap(),
+            ReopenOutcome::Reopened
+        );
+        assert!(!store.reopen_required());
         let repos = store.list_repos(None).unwrap();
         assert_eq!(
             repos.iter().filter(|row| row.uid == "repo:once").count(),
@@ -11078,9 +11273,6 @@ mod wal_recovery_arm_tests {
         );
     }
 
-    /// A committed write that RETURNs rows cannot hand back its rows after the
-    /// engine defers its checkpoint. It must not read as an empty result: the
-    /// caller gets an error that still says the write committed.
     #[test]
     fn a_committed_write_with_return_is_never_mistaken_for_an_empty_result() {
         super::CHECKPOINT_EVERY_COMMIT.with(|flag| flag.set(true));
@@ -11090,12 +11282,12 @@ mod wal_recovery_arm_tests {
         super::CHECKPOINT_EVERY_COMMIT.with(|flag| flag.set(false));
         std::fs::write(dir.path().join("brain.lbug.wal.checkpoint"), b"").unwrap();
         let conn = store.conn().unwrap();
-        let error = conn
-            .query("CREATE (m:Meta {key: 'probe', value: 'v'}) RETURN m.key")
-            .expect_err("rows the engine did not return must not read as none");
-        let error = StoreError::from(error);
-        assert!(error.is_committed_despite_error(), "{error}");
-        assert!(store.reopen_required());
+        assert_eq!(
+            conn.query("CREATE (m:Meta {key: 'probe', value: 'v'}) RETURN m.key")
+                .unwrap()
+                .count(),
+            1
+        );
         drop(conn);
         let conn = store.conn().unwrap();
         let rows: Vec<_> = conn
@@ -11103,10 +11295,6 @@ mod wal_recovery_arm_tests {
             .unwrap()
             .collect();
         assert_eq!(rows.len(), 1, "the write committed exactly once");
-        assert!(super::statement_returns_rows("match (n) return n"));
-        assert!(!super::statement_returns_rows(
-            "CREATE (:Meta {key: 'returned'})"
-        ));
     }
 
     /// The hold-off never parks an async executor: a connection taken on a

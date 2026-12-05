@@ -1257,9 +1257,9 @@ The list below is the actual difference between "tried it once, gave up" and "us
 | **Power loss during write** | LadybugDB writes are transactional. PPR sidecars are written via tempfile + atomic rename. | Recover by reopening, rerun catch-up. |
 | **Schema upgrade between versions** | Detect via `effective_schema_hash` mismatch on startup. Prompt once: "Schema changed, full reindex (~30s). Continue?" Default yes after 5s. | One-time pain, transparent rationale. Never silent data loss. |
 | **Watcher backpressure** | The mpsc channel has bounded capacity (4096 events). On full, log WARN and trigger a scheduled catch-up rather than blocking the watcher thread. | A 10K-file `find . -exec touch` won't lock up the daemon. |
-| **Watch limit exhausted (Linux)** | Catch `ENOSPC` from inotify init; print clear remediation (`echo fs.inotify.max_user_watches=524288 | sudo tee /etc/sysctl.d/99-nestweaver.conf`); fall back to polling-mode watcher (less efficient but functional). | Linux's default 8192 watch limit is the single most common surprise for users with large trees. |
+| **Watch limit exhausted (Linux)** | Startup fails if the limit is reached. A runtime failure is disclosed as incomplete watcher coverage; increase `fs.inotify.max_user_watches` and restart the watcher. There is no polling fallback. | A runtime failure can leave additional directories unwatched. |
 
-These rules are encoded as tests. The integration suite includes a fixture vault that exercises every row in this table — that's the gate for shipping.
+The test suite covers selected cases in this table; it does not exercise every row.
 
 ### 9.8 Delta computation and incremental PPR
 

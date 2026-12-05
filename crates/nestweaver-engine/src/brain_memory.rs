@@ -692,6 +692,10 @@ pub struct ConsolidationManifest {
     /// A rejection or a failed apply, independent of warning wording.
     /// A clean noop and a stale-graph skip stay false.
     pub apply_errors: bool,
+    /// At least one move completed in this run while another apply failed.
+    /// A false value with apply_errors does not rule out a partial journal.
+    #[serde(default)]
+    pub partially_applied: bool,
     pub proposals: Vec<ConsolidationProposal>,
     /// Apply summaries, recovery locations, and re-index guidance.
     pub warnings: Vec<String>,
@@ -801,6 +805,7 @@ pub fn memory_consolidate_limited(
             dry_run: !apply,
             applied: false,
             apply_errors: false,
+            partially_applied: false,
             proposals: vec![],
             warnings,
             proposals_discovered: 0,
@@ -977,6 +982,8 @@ pub fn memory_consolidate_limited(
                     dry_run: false,
                     applied: outcome.all_succeeded && outcome.had_work,
                     apply_errors: outcome.apply_errors,
+                    partially_applied: outcome.apply_errors
+                        && !outcome.moved_vault_roots.is_empty(),
                     proposals: outcome.proposals,
                     warnings,
                     proposals_discovered,
@@ -990,6 +997,7 @@ pub fn memory_consolidate_limited(
                     dry_run: false,
                     applied: false,
                     apply_errors: true,
+                    partially_applied: false,
                     proposals,
                     warnings,
                     proposals_discovered,
@@ -1004,6 +1012,7 @@ pub fn memory_consolidate_limited(
         dry_run: !apply,
         applied: false,
         apply_errors: false,
+        partially_applied: false,
         proposals,
         warnings,
         proposals_discovered,

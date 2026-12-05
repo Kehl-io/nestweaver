@@ -1063,6 +1063,14 @@ impl ConnectionGuard {
     /// extend the drain, and continuing to serve them for the whole drain is
     /// the point of this design.
     fn write(state: &DaemonState) -> Result<Self, Status> {
+        Self::write_with_activity(state, true)
+    }
+
+    pub(crate) fn background_write(state: &DaemonState) -> Result<Self, Status> {
+        Self::write_with_activity(state, false)
+    }
+
+    fn write_with_activity(state: &DaemonState, client_activity: bool) -> Result<Self, Status> {
         // Increment first, then recheck shutdown. With SeqCst this gives the
         // drain and admission one total order: an increment before shutdown is
         // visible to the drain; an increment after shutdown rolls itself back
@@ -1076,7 +1084,9 @@ impl ConnectionGuard {
                  Retry against the daemon that starts next.",
             ));
         }
-        state.idle_notify.notify_one();
+        if client_activity {
+            state.idle_notify.notify_one();
+        }
         Ok(Self {
             counter: Arc::clone(&state.active_writes),
         })
@@ -1726,6 +1736,15 @@ pub struct SearchRuntime {
     /// durable debt.
     recovery_context: std::sync::OnceLock<SearchRecoveryContext>,
     recovery_in_flight: Arc<AtomicBool>,
+    /// Proof of the last completed full rebuild, usable only while the
+    /// daemon write gate is held and the current writer still matches.
+    last_full_rebuild: std::sync::Mutex<Option<SearchRebuildProof>>,
+}
+
+struct SearchRebuildProof {
+    generation: u64,
+    owner: u64,
+    writer: std::sync::Weak<TantivyIndex>,
 }
 
 /// Readiness and the exact usable handle as one value, so a caller can never
@@ -1789,6 +1808,7 @@ impl SearchRuntime {
             next_attempt: std::sync::Mutex::new(Instant::now()),
             recovery_context: std::sync::OnceLock::new(),
             recovery_in_flight: Arc::new(AtomicBool::new(false)),
+            last_full_rebuild: std::sync::Mutex::new(None),
         }
     }
 
@@ -3033,8 +3053,134 @@ impl Drop for EffectiveConfigBindingCleanup {
     }
 }
 
+type RepoStatesResult = Result<Arc<Vec<RepoState>>, Status>;
+
+struct RepoStatesFlight {
+    result: tokio::sync::watch::Sender<Option<RepoStatesResult>>,
+}
+
+#[cfg(test)]
+struct RepoStatesTestGate {
+    starts: std::sync::atomic::AtomicUsize,
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+/// Coalesce only overlapping work, without caching across generations or
+/// combining callers' authorization. The owned task outlives a cancelled RPC.
+async fn shared_repo_states(state: Arc<DaemonState>, light: bool) -> RepoStatesResult {
+    let index = usize::from(light);
+    let (flight, start) = {
+        let mut flights = state
+            .repo_states_flights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = &flights[index] {
+            (Arc::clone(existing), false)
+        } else {
+            let (result, _) = tokio::sync::watch::channel(None);
+            let flight = Arc::new(RepoStatesFlight { result });
+            flights[index] = Some(Arc::clone(&flight));
+            (flight, true)
+        }
+    };
+    let mut receiver = flight.result.subscribe();
+    if start {
+        let owner = Arc::clone(&state);
+        let job = Arc::clone(&flight);
+        tokio::spawn(async move {
+            let worker_state = Arc::clone(&owner);
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = ConnectionGuard::read(&worker_state);
+                #[cfg(test)]
+                if let Some(gate) = worker_state.repo_states_test_gate.lock().unwrap().clone() {
+                    gate.starts.fetch_add(1, Ordering::SeqCst);
+                    let ready = gate.release.0.lock().unwrap();
+                    let (ready, _) = gate
+                        .release
+                        .1
+                        .wait_timeout_while(ready, Duration::from_secs(10), |ready| !*ready)
+                        .unwrap();
+                    assert!(*ready, "repo-state test gate timed out");
+                }
+                compute_repo_states(&worker_state, light).map(Arc::new)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                Err(Status::internal(format!(
+                    "repo states worker failed: {error}"
+                )))
+            });
+            job.result.send_replace(Some(result));
+            let mut flights = owner
+                .repo_states_flights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if flights[index]
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &job))
+            {
+                flights[index] = None;
+            }
+        });
+    }
+    loop {
+        if let Some(result) = receiver.borrow_and_update().clone() {
+            return result;
+        }
+        receiver
+            .changed()
+            .await
+            .map_err(|_| Status::internal("repo states worker disappeared"))?;
+    }
+}
+
+fn compute_repo_states(state: &DaemonState, light: bool) -> Result<Vec<RepoState>, Status> {
+    let repos = state
+        .store
+        .list_repos(None)
+        .map_err(|e| Status::internal(format!("list_repos failed: {e:#}")))?;
+    let counts = if light {
+        std::collections::HashMap::new()
+    } else {
+        state
+            .store
+            .symbol_counts_by_repo()
+            .map_err(|e| Status::internal(format!("symbol counts failed: {e:#}")))?
+    };
+    repos
+        .into_iter()
+        .map(|r| {
+            let symbol_count = if light {
+                -1
+            } else {
+                i64::try_from(counts.get(&r.uid).copied().unwrap_or(0))
+                    .map_err(|_| Status::internal("symbol count exceeds i64"))?
+            };
+            Ok(RepoState {
+                local_checkout_path: if state.server_mode {
+                    String::new()
+                } else {
+                    r.root_path.clone().unwrap_or_default()
+                },
+                repo_uid: r.uid,
+                repo_url: r.url.clone(),
+                repo_name: r.name.clone().unwrap_or_else(|| {
+                    nestweaver_schema::repo_name(&r.url).unwrap_or_else(|| r.url.clone())
+                }),
+                indexed_sha: r.indexed_sha,
+                symbol_count,
+            })
+        })
+        .collect()
+}
+
 pub struct DaemonState {
     pub store: Arc<GraphStore>,
+    // Full and light requests have separate single flights. Results are global;
+    // caller visibility is applied only after joining the shared computation.
+    repo_states_flights: std::sync::Mutex<[Option<Arc<RepoStatesFlight>>; 2]>,
+    #[cfg(test)]
+    repo_states_test_gate: std::sync::Mutex<Option<Arc<RepoStatesTestGate>>>,
     /// Full-text search, held behind interior mutability so a daemon that
     /// booted without its Tantivy sidecar can pick it up later instead of
     /// serving substring fallback for the rest of its life. See
@@ -3387,6 +3533,32 @@ impl DaemonState {
 /// boundary). No `[authz]` config ⇒ an empty, disabled source ⇒ every identity
 /// resolves to [`nestweaver_engine::authz::VisibleRepos::All`] (zero behavior
 /// change for the single-trust-domain default).
+/// Compare the persisted index policy with the configured bare-reader policy.
+fn startup_repo_policy_needs_index(
+    config: &nestweaver_engine::InstanceConfig,
+    repo_url: &str,
+    recorded: Option<&str>,
+) -> anyhow::Result<bool> {
+    use nestweaver_engine::content_reader::{ContentReader, GitBareReader};
+    use nestweaver_engine::worker::RepoReadPolicy;
+    let policy = RepoReadPolicy::for_url(config, repo_url);
+    // The fingerprint depends on settings, not the clone's contents or SHA.
+    let reader = policy.apply(GitBareReader::with_limits(
+        Path::new("."),
+        "",
+        config.indexing.limits(),
+    ))?;
+    Ok(!recorded.is_some_and(|recorded| {
+        recorded == reader.eligibility_fingerprint()
+            || (policy.exclude.is_empty()
+                && policy.unskip.is_empty()
+                && reader
+                    .superseded_eligibility_fingerprints()
+                    .iter()
+                    .any(|old| old == recorded))
+    }))
+}
+
 fn build_daemon_permission_source(
     instance_cfg: Option<&Arc<nestweaver_engine::InstanceConfig>>,
 ) -> Arc<dyn nestweaver_engine::authz::PermissionSource> {
@@ -3793,6 +3965,7 @@ async fn run_shutdown_drain(state: Arc<DaemonState>, ceiling: u64) {
 const DEFERRED_CHECKPOINT_REOPEN_INTERVAL: Duration = Duration::from_secs(5);
 /// Consecutive busy non-blocking attempts (about a minute) before the daemon
 /// escalates to a bounded hold-off of new connections.
+const WAL_STALL_BYTES: u64 = 4 * 16 * 1024 * 1024;
 const DEFERRED_CHECKPOINT_ESCALATE_AFTER: u32 = 12;
 /// How long an escalated reopen may hold off new connections.
 const DEFERRED_CHECKPOINT_ESCALATION_WAIT: Duration = Duration::from_secs(10);
@@ -5022,6 +5195,8 @@ impl DaemonService {
                     };
                     let _ = tx.blocking_send(Ok(IndexProgress {
                         frontmatter_unparsed: frontmatter_unparsed.clone(),
+                        invalid_utf8_notes: result.invalid_utf8_notes.clone(),
+                        utf8_quality_complete: Some(result.utf8_quality_complete),
                         phase: Phase::Writing as i32,
                         message: format!(
                             "Indexed {} notes, {} headings, {} sections",
@@ -5039,17 +5214,27 @@ impl DaemonService {
                         exclusion_inventory: None,
                     }));
 
-                    let mutation = indexed_search_mutation(
-                        indexed_before,
-                        &state.store,
-                        IndexedSearchMutationScope::MayIncludeVaultFiles,
-                    );
-                    if let Err(error) = finish_search_reconciliation(
+                    let reconciliation = if later_full_search_rebuild_covers_vault_write(
                         &state,
-                        mutation,
-                        "index_vault",
                         search_admission,
+                        cancel.load(Ordering::Acquire),
                     ) {
+                        tracing::info!("a later full search rebuild already covers IndexVault");
+                        Ok(())
+                    } else {
+                        let mutation = indexed_search_mutation(
+                            indexed_before,
+                            &state.store,
+                            IndexedSearchMutationScope::MayIncludeVaultFiles,
+                        );
+                        finish_search_reconciliation(
+                            &state,
+                            mutation,
+                            "index_vault",
+                            search_admission,
+                        )
+                    };
+                    if let Err(error) = reconciliation {
                         tracing::error!(error = %error, "search reconciliation failed after vault indexing");
                         let _ = tx.blocking_send(Ok(IndexProgress {
                             phase: Phase::Error as i32,
@@ -5069,6 +5254,8 @@ impl DaemonService {
                     {
                         let _ = tx.blocking_send(Ok(IndexProgress {
                             frontmatter_unparsed: frontmatter_unparsed.clone(),
+                            invalid_utf8_notes: result.invalid_utf8_notes.clone(),
+                            utf8_quality_complete: Some(result.utf8_quality_complete),
                             phase: Phase::Error as i32,
                             message,
                             files_processed: result.index.notes_count as u64,
@@ -5094,6 +5281,8 @@ impl DaemonService {
                         Err(error) => {
                             let _ = tx.blocking_send(Ok(IndexProgress {
                                 frontmatter_unparsed: frontmatter_unparsed.clone(),
+                                invalid_utf8_notes: result.invalid_utf8_notes.clone(),
+                        utf8_quality_complete: Some(result.utf8_quality_complete),
                                 phase: Phase::Error as i32,
                                 message: format!(
                                     "IndexVault committed graph and search but could not persist Markdown derivation: {error:#}"
@@ -5140,6 +5329,8 @@ impl DaemonService {
                     }
                     let _ = tx.blocking_send(Ok(IndexProgress {
                         frontmatter_unparsed: frontmatter_unparsed.clone(),
+                        invalid_utf8_notes: result.invalid_utf8_notes.clone(),
+                        utf8_quality_complete: Some(result.utf8_quality_complete),
                         phase: Phase::Done as i32,
                         message,
                         files_processed: result.index.notes_count as u64,
@@ -6808,6 +6999,18 @@ fn finish_search_reconciliation(
     operation: &str,
     admission: SearchDebtAdmission,
 ) -> Result<(), anyhow::Error> {
+    finish_search_reconciliation_with_proof(state, mutation, operation, admission, false)
+}
+
+/// `gate_held` may be true only when this exact caller owns the daemon write
+/// gate across the entire rebuild and proof creation.
+fn finish_search_reconciliation_with_proof(
+    state: &DaemonState,
+    mutation: IndexedSearchMutation,
+    operation: &str,
+    admission: SearchDebtAdmission,
+    gate_held: bool,
+) -> Result<(), anyhow::Error> {
     let reconciliation = state.search_reconciliation();
     // A prior failed mutation owns the earliest divergence point. A later
     // no-op may not clear that debt; it must retry a full reconciliation.
@@ -6816,8 +7019,30 @@ fn finish_search_reconciliation(
     } else {
         mutation
     };
+    let proof_generation = (gate_held && !state.store.is_index_publication_dirty())
+        .then(|| state.store.graph_generation());
     match reconcile_search_index(&reconciliation, &state.store, mutation, operation) {
-        Ok(()) => clear_owned_search_debt(&state.db_path, admission.owner),
+        Ok(()) => {
+            clear_owned_search_debt(&state.db_path, admission.owner)?;
+            if proof_generation
+                .is_some_and(|generation| generation == state.store.graph_generation())
+                && mutation != IndexedSearchMutation::Unchanged
+                && let SearchIndexReconciliation::Available(writer) = &reconciliation
+                && matches!(load_search_reconciliation_debt(&state.db_path), Ok(None))
+                && !state.store.is_index_publication_dirty()
+            {
+                *state
+                    .search
+                    .last_full_rebuild
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(SearchRebuildProof {
+                    generation: state.store.graph_generation(),
+                    owner: admission.owner,
+                    writer: Arc::downgrade(writer),
+                });
+            }
+            Ok(())
+        }
         Err(error) => {
             if let Err(marker_error) =
                 record_search_reconciliation_failure(state, operation, &error)
@@ -6829,6 +7054,39 @@ fn finish_search_reconciliation(
             Err(error)
         }
     }
+}
+
+/// Called only while holding the write gate after the vault write. A rebuild
+/// that finished after this operation's write-boundary admission can cover it
+/// only if no graph publication or search debt has appeared since, and the
+/// same Tantivy writer is still active.
+fn later_full_search_rebuild_covers_vault_write(
+    state: &DaemonState,
+    admission: SearchDebtAdmission,
+    cancelled: bool,
+) -> bool {
+    if cancelled
+        || state.store.is_index_publication_dirty()
+        || !matches!(load_search_reconciliation_debt(&state.db_path), Ok(None))
+    {
+        return false;
+    }
+    let SearchIndexReconciliation::Available(current) = state.search_reconciliation() else {
+        return false;
+    };
+    let proof = state
+        .search
+        .last_full_rebuild
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    proof.as_ref().is_some_and(|proof| {
+        proof.owner > admission.owner
+            && proof.generation == state.store.graph_generation()
+            && proof
+                .writer
+                .upgrade()
+                .is_some_and(|writer| Arc::ptr_eq(&writer, &current))
+    })
 }
 
 /// Full vault replacement removes retained notes' code links too. Record debt
@@ -7084,14 +7342,16 @@ fn finish_reconciled_mutation<T>(
             }
             Ok(response)
         }
-        // Genuine failure: the mutation did NOT commit. Fold in any finalize noise.
+        // A failed multi-step mutation can be partial; preserve its structured
+        // outcome while folding in any reconciliation failure.
         Err(status) if failures.is_empty() => Err(status),
         Err(status) => {
             let reconciliation =
                 nestweaver_engine::DeletionReconciliationError::new(operation, failures);
-            Err(Status::new(
+            Err(Status::with_details(
                 status.code(),
                 format!("{}; {reconciliation}", status.message()),
+                status.details().to_vec().into(),
             ))
         }
     }
@@ -7170,14 +7430,43 @@ where
         .flatten()
         .and_then(|repo| repo.local_root().map(PathBuf::from));
     let mutation = match bulk_delete(&state.store, repo_uid) {
-        Ok((file_count, sym_count)) => clear_derived(&state.store, repo_uid)
-            .and_then(|()| delete_repo(&state.store, repo_uid))
-            .map(|()| RemoveRepoResponse {
-                files_deleted: file_count as u64,
-                symbols_deleted: sym_count as u64,
-                ..Default::default()
-            }),
-        Err(error) => Err(error),
+        Ok((file_count, sym_count)) => {
+            match clear_derived(&state.store, repo_uid)
+                .and_then(|()| delete_repo(&state.store, repo_uid))
+            {
+                Ok(()) => Ok(RemoveRepoResponse {
+                    files_deleted: file_count as u64,
+                    symbols_deleted: sym_count as u64,
+                    ..Default::default()
+                }),
+                Err(error) => {
+                    let details = serde_json::json!({
+                        "partial": true, "committed": true, "repo_uid": repo_uid,
+                        "files_deleted": file_count, "symbols_deleted": sym_count,
+                    });
+                    Err(Status::with_details(
+                        error.code(),
+                        format!(
+                            "{}; file and symbol deletion committed before the failure; repo removal is incomplete",
+                            error.message()
+                        ),
+                        details.to_string().into_bytes().into(),
+                    ))
+                }
+            }
+        }
+        Err(error) => {
+            let details =
+                serde_json::json!({"partial": null, "committed": null, "repo_uid": repo_uid});
+            Err(Status::with_details(
+                error.code(),
+                format!(
+                    "{}; the deletion outcome is unknown and may be partial",
+                    error.message()
+                ),
+                details.to_string().into_bytes().into(),
+            ))
+        }
     };
     // nw-664: only this repo's (now gone) watcher would ever clear it.
     if mutation.is_ok()
@@ -7416,7 +7705,28 @@ where
     }
 
     let mutation = match error {
-        Some(error) => Err(Status::internal(format!("prune_stale failed: {error:#}"))),
+        Some(error) => {
+            let committed = !removed_repos.names.is_empty() || !removed_vaults.is_empty();
+            let details = serde_json::json!({
+                "partial": if committed { Some(true) } else { None },
+                "committed": if committed { Some(true) } else { None },
+                "removed_repos": removed_repos.names,
+                "removed_vaults": removed_vaults,
+                "skipped_warnings": skipped_warnings,
+            });
+            let message = if changed {
+                format!(
+                    "prune_stale failed after changes may have committed; inspect removed sources and retry: {error:#}; outcome: {details}"
+                )
+            } else {
+                format!("prune_stale failed before a deletion was attempted: {error:#}")
+            };
+            Err(Status::with_details(
+                tonic::Code::Internal,
+                message,
+                details.to_string().into_bytes().into(),
+            ))
+        }
         None => Ok(PruneStaleResponse {
             removed_repos: removed_repos.names,
             removed_vaults,
@@ -9808,6 +10118,8 @@ impl NestWeaverDaemon for DaemonService {
                     };
                     let _ = tx.blocking_send(Ok(IndexProgress {
                         frontmatter_unparsed: Vec::new(),
+                        invalid_utf8_notes: Vec::new(),
+                        utf8_quality_complete: None,
                         phase: Phase::Writing as i32,
                         message: format!(
                             "Indexed {} files, {} symbols{}",
@@ -9850,6 +10162,8 @@ impl NestWeaverDaemon for DaemonService {
                     if cancel_for_index.load(std::sync::atomic::Ordering::Acquire) {
                         let _ = tx.blocking_send(Ok(IndexProgress {
                             frontmatter_unparsed: Vec::new(),
+                            invalid_utf8_notes: Vec::new(),
+                            utf8_quality_complete: None,
                             phase: Phase::Done as i32,
                             message: index_done_message(
                                 result.files_count,
@@ -9996,6 +10310,8 @@ impl NestWeaverDaemon for DaemonService {
                     // plainly rather than claim a clean `Done`.
                     let _ = tx.blocking_send(Ok(IndexProgress {
                         frontmatter_unparsed: Vec::new(),
+                        invalid_utf8_notes: Vec::new(),
+                        utf8_quality_complete: None,
                         phase: Phase::Done as i32,
                         message: index_done_message(
                             result.files_count,
@@ -10230,6 +10546,8 @@ impl NestWeaverDaemon for DaemonService {
                         Err(error) => {
                             let _ = tx.blocking_send(Ok(IndexProgress {
                                 frontmatter_unparsed: frontmatter_unparsed.clone(),
+                                invalid_utf8_notes: result.invalid_utf8_notes.clone(),
+                        utf8_quality_complete: Some(result.utf8_quality_complete),
                                 phase: Phase::Error as i32,
                                 message: format!(
                                     "RefreshVaultSince committed graph and search but could not demote Markdown derivation over a coverage gap: {error:#}"
@@ -10271,6 +10589,8 @@ impl NestWeaverDaemon for DaemonService {
                     }
                     let _ = tx.blocking_send(Ok(IndexProgress {
                         frontmatter_unparsed: frontmatter_unparsed.clone(),
+                        invalid_utf8_notes: result.invalid_utf8_notes.clone(),
+                        utf8_quality_complete: Some(result.utf8_quality_complete),
                         phase: Phase::Done as i32,
                         message,
                         files_processed: result.files_checked as u64,
@@ -10727,6 +11047,11 @@ impl NestWeaverDaemon for DaemonService {
             return Err(Status::permission_denied("admin token required"));
         }
         let req = request.into_inner();
+        if req.instance_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "PurgeInstance requires an explicit instance_id",
+            ));
+        }
         let instance_id = resolve_effective_instance_id(&req.instance_id, &self.state)?;
         let state = self.state.clone();
 
@@ -11473,63 +11798,18 @@ impl NestWeaverDaemon for DaemonService {
         request: Request<RepoStatesRequest>,
     ) -> Result<Response<RepoStatesResponse>, Status> {
         let visible = self.state.visible_repos_for(request.extensions())?;
+        let light = request
+            .metadata()
+            .get("x-nestweaver-repo-states-light")
+            .is_some_and(|value| value.as_bytes() == b"1");
         let _guard = ConnectionGuard::read(&self.state);
-        let state = self.state.clone();
-
-        let result = tokio::task::spawn_blocking(move || {
-            let repos = state
-                .store
-                .list_repos(None)
-                .map_err(|e| Status::internal(format!("list_repos failed: {e:#}")))?
-                .into_iter()
-                .filter(|repo| visible.allows(&repo.uid))
-                .collect::<Vec<_>>();
-
-            // `unwrap_or(0)` made a failed read indistinguishable from a repo
-            // that genuinely has no symbols — which reads as "this repo was
-            // never indexed", the single most alarming thing this response can
-            // say, produced by a transient query error.
-            //
-            // `symbol_count` is an `i64` on the wire, so there is no null to
-            // return. The alternatives are a sentinel (which every caller would
-            // have to know about) or failing the RPC — and failing is what the
-            // sibling read three lines up already does: `list_repos` maps its
-            // error to `Status::internal`. These counts ARE this response, so a
-            // response that cannot compute them is not a degraded answer, it is
-            // no answer.
-            let repo_states: Vec<RepoState> = repos
-                .into_iter()
-                .map(|r| {
-                    let symbol_count = state
-                        .store
-                        .symbol_names_by_repo(&r.uid)
-                        .map(|v| v.len() as i64)
-                        .map_err(|e| {
-                            Status::internal(format!("symbol count for {} failed: {e:#}", r.uid))
-                        })?;
-                    Ok(RepoState {
-                        local_checkout_path: if state.server_mode {
-                            String::new()
-                        } else {
-                            r.root_path.clone().unwrap_or_default()
-                        },
-                        repo_uid: r.uid,
-                        repo_url: r.url.clone(),
-                        repo_name: r.name.clone().unwrap_or_else(|| {
-                            nestweaver_schema::repo_name(&r.url).unwrap_or_else(|| r.url.clone())
-                        }),
-                        indexed_sha: r.indexed_sha,
-                        symbol_count,
-                    })
-                })
-                .collect::<Result<Vec<_>, Status>>()?;
-
-            Ok::<_, Status>(RepoStatesResponse { repos: repo_states })
-        })
-        .await
-        .map_err(|e| Status::internal(format!("spawn_blocking panicked: {e}")))?;
-
-        result.map(Response::new)
+        let rows = shared_repo_states(Arc::clone(&self.state), light).await?;
+        let repos = rows
+            .iter()
+            .filter(|repo| visible.allows(&repo.repo_uid))
+            .cloned()
+            .collect();
+        Ok(Response::new(RepoStatesResponse { repos }))
     }
 
     // ── Phase 4 — typed RPCs ───────────────────────────────────────
@@ -16198,6 +16478,30 @@ fn reconcile_index_publication_before_ppr_warm(
     }
 }
 
+/// Opportunistically repair a readable, old marker only after acquiring the
+/// daemon's writer gate. Recovery itself validates exact database authority,
+/// tries the publication lease without waiting, and confirms the marker again
+/// under that lease. A live publisher therefore cannot be mistaken for an
+/// abandoned one even when it is waiting for this gate.
+fn recover_idle_index_publication(
+    store: &GraphStore,
+    authority: &nestweaver_store::DbWriteLease,
+    grace: std::time::Duration,
+) {
+    let Some(path) = store.db_path() else {
+        return;
+    };
+    let nestweaver_store::index_publication::MarkerState::Present(marker) =
+        nestweaver_store::index_publication::read_marker(path)
+    else {
+        return;
+    };
+    if !marker.age().is_some_and(|age| age >= grace) {
+        return;
+    }
+    nestweaver_engine::index::recover_abandoned_index_publication_best_effort(store, authority);
+}
+
 /// nw-258(a). Make a freshly written git-activity sidecar visible to the
 /// RUNNING daemon.
 ///
@@ -16505,7 +16809,7 @@ pub async fn run_server(
         // mutable path and clobber each other's materialized copy.
         let working_dir = replica_working_dir(&db_path, &instance_id);
         tracing::info!(snapshot = %snapshot_dir.display(), "booting as read-only snapshot replica");
-        let receipt = nestweaver_engine::snapshot::materialize_snapshot_with_config_receipt(
+        let receipt = nestweaver_engine::snapshot::materialize_replica_snapshot(
             &snapshot_dir,
             &working_dir,
             env!("CARGO_PKG_VERSION"),
@@ -16916,6 +17220,9 @@ pub async fn run_server(
         tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
     let state = Arc::new(DaemonState {
         store,
+        repo_states_flights: Default::default(),
+        #[cfg(test)]
+        repo_states_test_gate: Default::default(),
         snapshot_derivation,
 
         search: Arc::clone(&search),
@@ -17052,6 +17359,48 @@ pub async fn run_server(
         .context("boot publication recovery/PPR warm task panicked")?;
     }
 
+    // Keep this task joined at shutdown: the blocking repair can write after
+    // the async task starts and must not outlive database writer authority.
+    let publication_recovery_handle = write_authority.clone().map(|authority| {
+        let state = state.clone();
+        let mut recovery_shutdown = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+                    _ = recovery_shutdown.changed() => break,
+                }
+                if !state.store.is_index_publication_dirty() {
+                    continue;
+                }
+                let Ok(guard) = ConnectionGuard::write(&state) else {
+                    break;
+                };
+                let lease = tokio::select! {
+                    lease = state.write_gate.lock("idle_index_publication_recovery") => lease,
+                    _ = recovery_shutdown.changed() => break,
+                };
+                let store = state.store.clone();
+                let authority = authority.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let _ownership = MutationWorkerOwnership {
+                        _write_lease: lease,
+                        _connection_guard: guard,
+                    };
+                    recover_idle_index_publication(
+                        &store,
+                        &authority,
+                        std::time::Duration::from_secs(30),
+                    );
+                })
+                .await;
+                if let Err(error) = result {
+                    tracing::error!(%error, "idle index publication recovery worker panicked");
+                }
+            }
+        })
+    });
+
     // Spawn periodic rate limiter cleanup (every 10 minutes).
     if let Some(ref rl) = state.rate_limiters {
         let rl = rl.clone();
@@ -17069,11 +17418,9 @@ pub async fn run_server(
         });
     }
 
-    // LadybugDB 0.21 can report a write as committed and then refuse every
-    // later checkpoint until the database is reopened. The store flags that
-    // (`GraphStore::reopen_required`); this loop reopens it at the next safe
-    // point: holding the write gate (no write in flight) and only when no
-    // connection is open (`reopen_after_deferred_checkpoint` never waits).
+    // LadybugDB 0.23 reports automatic checkpoint failures to stderr and
+    // still acknowledges the committed write. Detect a persistent frozen WAL,
+    // or a growing WAL, on the recovery tick.
     if !read_only {
         let store = state.store.clone();
         let write_gate = state.write_gate.clone();
@@ -17081,6 +17428,9 @@ pub async fn run_server(
         let mut reopen_shutdown = shutdown_tx.subscribe();
         tokio::spawn(async move {
             let mut busy_attempts = 0_u32;
+            let mut frozen_ticks = 0_u32;
+            let mut large_wal_ticks = 0_u32;
+            let mut last_watchdog_warning: Option<std::time::Instant> = None;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(DEFERRED_CHECKPOINT_REOPEN_INTERVAL) => {}
@@ -17088,8 +17438,58 @@ pub async fn run_server(
                 }
                 if !store.reopen_required() {
                     busy_attempts = 0;
-                    continue;
+                    let probe_store = store.clone();
+                    let probe =
+                        tokio::task::spawn_blocking(move || probe_store.probe_checkpoint_state())
+                            .await
+                            .ok()
+                            .flatten();
+                    let Some((frozen, wal_bytes)) = probe else {
+                        frozen_ticks = 0;
+                        large_wal_ticks = 0;
+                        continue;
+                    };
+                    frozen_ticks = if frozen {
+                        frozen_ticks.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    large_wal_ticks = if wal_bytes > WAL_STALL_BYTES {
+                        large_wal_ticks.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    if frozen_ticks >= 2 {
+                        store.flag_frozen_wal_pending();
+                    } else if large_wal_ticks >= 12 {
+                        let mutex = write_gate.mutex();
+                        if let Ok(guard) = mutex.try_lock_owned() {
+                            let checkpoint_store = store.clone();
+                            let result = tokio::task::spawn_blocking(move || {
+                                let _write_gate = guard;
+                                checkpoint_store.checkpoint_waiting(Duration::from_secs(5))
+                            })
+                            .await;
+                            match result {
+                                Ok(Ok(())) => large_wal_ticks = 0,
+                                Ok(Err(error))
+                                    if last_watchdog_warning.is_none_or(|last| {
+                                        last.elapsed() >= Duration::from_secs(600)
+                                    }) =>
+                                {
+                                    last_watchdog_warning = Some(std::time::Instant::now());
+                                    tracing::warn!(%error, "checkpoint of a persistently large WAL failed");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !store.reopen_required() {
+                        continue;
+                    }
                 }
+                frozen_ticks = 0;
+                large_wal_ticks = 0;
                 // Readers that always hold a connection starve the
                 // non-blocking attempt; after a run of those, escalate to a
                 // bounded hold-off of new connections.
@@ -17517,7 +17917,28 @@ pub async fn run_server(
                     .flatten()
                     .map(|repo| repo.indexed_sha.is_empty())
                     .unwrap_or(true);
-                if needs_initial_index {
+                let policy_mismatch = if needs_initial_index {
+                    false
+                } else {
+                    match state
+                        .store
+                        .get_repo_index_policy(&repo_uid)
+                        .and_then(|recorded| {
+                            startup_repo_policy_needs_index(cfg, &repo_cfg.url, recorded.as_deref())
+                                .map_err(|e| nestweaver_store::StoreError::Query(e.to_string()))
+                        }) {
+                        Ok(mismatch) => mismatch,
+                        Err(error) => {
+                            tracing::warn!(repo = %repo_cfg.url, %error,
+                                "startup: could not verify index policy; queuing a repair");
+                            true
+                        }
+                    }
+                };
+                if needs_initial_index || policy_mismatch {
+                    if policy_mismatch {
+                        tracing::info!(repo = %repo_cfg.url, "startup: index policy changed; queuing a repair");
+                    }
                     // SSRF guard: repos declared in instance.toml bypass the
                     // add_repo API and its validation, so a hostile config could
                     // otherwise smuggle an internal/private target that gets
@@ -17540,7 +17961,11 @@ pub async fn run_server(
                     if let Err(e) = queue.enqueue_declared_repo(
                         &canonical_id,
                         &repo_cfg.url,
-                        nestweaver_engine::jobs::JobTrigger::Unindexed,
+                        if needs_initial_index {
+                            nestweaver_engine::jobs::JobTrigger::Unindexed
+                        } else {
+                            nestweaver_engine::jobs::JobTrigger::Webhook
+                        },
                         repo_cfg.branch.as_deref(),
                     ) {
                         tracing::warn!(
@@ -17644,6 +18069,12 @@ pub async fn run_server(
             let admin_state = std::sync::Arc::new(nestweaver_web::state::AdminState {
                 runtime_repo_configs: runtime_repo_configs.clone(),
                 reload_enqueue_debt: Default::default(),
+                startup_authz_rules: state
+                    .instance_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.authz.as_ref())
+                    .map(|authz| authz.rules.clone())
+                    .unwrap_or_default(),
                 admin_token: admin_tok.clone(),
                 auth_token: opts.auth_token.clone(),
                 device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -18996,6 +19427,10 @@ pub async fn run_server(
         && let Err(error) = handle.await
     {
         tracing::error!(%error, "manifest reconciliation task failed while draining");
+    }
+
+    if let Some(handle) = publication_recovery_handle {
+        let _ = handle.await;
     }
 
     // This retained task can own a blocking status read admitted before a
@@ -25655,6 +26090,25 @@ repos = ["alpha"]
         }
     }
 
+    #[tokio::test]
+    async fn purge_instance_refuses_an_empty_target_for_an_admin() {
+        let state = test_state_with_writer();
+        let generation = state.store.graph_generation();
+        let service = DaemonService::new(state.clone());
+        for (admin, expected) in [
+            (true, tonic::Code::InvalidArgument),
+            (false, tonic::Code::PermissionDenied),
+        ] {
+            let mut request = Request::new(PurgeInstanceRequest::default());
+            request.extensions_mut().insert(crate::auth::IsAdmin(admin));
+            let Err(error) = service.purge_instance(request).await else {
+                panic!("purge accepted an empty target");
+            };
+            assert_eq!(error.code(), expected);
+            assert_eq!(state.store.graph_generation(), generation);
+        }
+    }
+
     #[test]
     fn purge_vault_only_instance_prunes_note_and_heading_embeddings() {
         let state = test_state_with_writer();
@@ -26116,6 +26570,11 @@ repos = ["alpha"]
         .unwrap_err();
 
         assert_eq!(error.code(), tonic::Code::Internal);
+        let outcome: serde_json::Value = serde_json::from_slice(error.details()).unwrap();
+        assert_eq!(outcome["committed"], true);
+        assert_eq!(outcome["partial"], true);
+        assert_eq!(outcome["removed_repos"].as_array().unwrap().len(), 1);
+        assert!(error.message().contains("outcome:"));
         assert_eq!(calls, 2);
         assert_eq!(
             reconciliations, 0,
@@ -26683,6 +27142,65 @@ repos = ["alpha"]
         assert!(
             Arc::ptr_eq(&first_handle, &second_handle),
             "a healthy runtime must hand back the SAME handle, not re-open"
+        );
+    }
+
+    #[test]
+    fn later_search_rebuild_proof_requires_fresh_owner_generation_and_no_debt() {
+        let state = test_state_with_writer();
+        let _gate = state.write_gate.blocking_lock("test_search_proof");
+        let original = establish_search_reconciliation_debt(&state, "index_vault").unwrap();
+        let off_gate = establish_search_reconciliation_debt(&state, "off_gate_derivation").unwrap();
+        finish_search_reconciliation_with_proof(
+            &state,
+            IndexedSearchMutation::Changed,
+            "off_gate_derivation",
+            off_gate,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !later_full_search_rebuild_covers_vault_write(&state, original, false),
+            "an off-gate rebuild cannot certify a graph snapshot"
+        );
+        let _pending = establish_search_reconciliation_debt(&state, "prior_debt").unwrap();
+        let later = establish_search_reconciliation_debt(&state, "vault_derivation").unwrap();
+        assert!(
+            later.had_existing_debt,
+            "the later rebuild must inherit prior debt"
+        );
+        assert!(!later_full_search_rebuild_covers_vault_write(
+            &state, original, false
+        ));
+        finish_search_reconciliation_with_proof(
+            &state,
+            IndexedSearchMutation::Changed,
+            "vault_derivation",
+            later,
+            true,
+        )
+        .unwrap();
+        assert!(later_full_search_rebuild_covers_vault_write(
+            &state, original, false
+        ));
+        assert!(
+            !later_full_search_rebuild_covers_vault_write(&state, later, false),
+            "the proof must belong to a later operation"
+        );
+        assert!(
+            !later_full_search_rebuild_covers_vault_write(&state, original, true),
+            "a cancelled request must reconcile normally"
+        );
+        let pending = establish_search_reconciliation_debt(&state, "other").unwrap();
+        assert!(
+            !later_full_search_rebuild_covers_vault_write(&state, original, false),
+            "new debt invalidates the proof"
+        );
+        clear_owned_search_debt(&state.db_path, pending.owner).unwrap();
+        state.store.bump_graph_generation();
+        assert!(
+            !later_full_search_rebuild_covers_vault_write(&state, original, false),
+            "a newer graph invalidates the proof"
         );
     }
 
@@ -28003,6 +28521,10 @@ repos = ["alpha"]
         .unwrap_err();
 
         assert_eq!(error.code(), tonic::Code::Internal);
+        let outcome: serde_json::Value = serde_json::from_slice(error.details()).unwrap();
+        assert_eq!(outcome["committed"], true);
+        assert_eq!(outcome["partial"], true);
+        assert!(error.message().contains("deletion committed"));
         assert!(
             state.store.list_files_by_repo(repo_uid).unwrap().is_empty(),
             "precondition: the first delete transaction must have committed"
@@ -28088,6 +28610,9 @@ repos = ["alpha"]
         )
         .unwrap_err();
 
+        let outcome: serde_json::Value = serde_json::from_slice(error.details()).unwrap();
+        assert_eq!(outcome["committed"], serde_json::Value::Null);
+        assert_eq!(outcome["partial"], serde_json::Value::Null);
         assert!(
             error
                 .message()
@@ -29480,6 +30005,7 @@ repos = ["alpha"]
         let state = std::sync::Arc::new(nestweaver_web::state::AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            startup_authz_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: None,
             device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -30981,6 +31507,8 @@ repos = ["alpha"]
             tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
         let state = Arc::new(DaemonState {
             store,
+            repo_states_flights: Default::default(),
+            repo_states_test_gate: Default::default(),
             search: Arc::new(SearchRuntime::from_parts(
                 dir_path.join("tantivy"),
                 false,
@@ -31152,6 +31680,41 @@ repos = ["alpha"]
         assert_eq!(state.active_writes.load(Ordering::SeqCst), 0);
         assert!(state.write_gate.holder_snapshot().is_none());
         assert_eq!(state.manifest_recovery.status().state, "stopped");
+    }
+
+    #[test]
+    fn startup_repo_policy_checks_current_and_superseded_fingerprints() {
+        use nestweaver_engine::content_reader::{ContentReader, GitBareReader};
+        let base = r#"instance_id = "test"
+[snapshot_storage]
+backend = "local"
+path = "/tmp/snapshots"
+[workspace]
+backend = "local"
+path = "/tmp/workspace"
+[inference]
+endpoint = "http://localhost:8080"
+embedding_model = "embed"
+summary_model = "summary"
+[git]
+credential_method = "ssh"
+[[repos]]
+url = "https://example.com/repo"
+"#;
+        let config = nestweaver_engine::InstanceConfig::from_toml_str(base).unwrap();
+        let url = "https://example.com/repo";
+        let reader = GitBareReader::with_limits(Path::new("."), "", config.indexing.limits());
+        let current = reader.eligibility_fingerprint();
+        let old = reader.superseded_eligibility_fingerprints().remove(0);
+        assert!(!startup_repo_policy_needs_index(&config, url, Some(&current)).unwrap());
+        assert!(!startup_repo_policy_needs_index(&config, url, Some(&old)).unwrap());
+        let changed = nestweaver_engine::InstanceConfig::from_toml_str(&format!(
+            "{base}exclude = [\"private/**\"]\n"
+        ))
+        .unwrap();
+        assert!(startup_repo_policy_needs_index(&changed, url, Some(&current)).unwrap());
+        assert!(startup_repo_policy_needs_index(&changed, url, Some(&old)).unwrap());
+        assert!(startup_repo_policy_needs_index(&config, url, None).unwrap());
     }
 
     /// nw-680: outstanding manifest debt is paid even when a repo's recorded
@@ -32127,6 +32690,8 @@ credential_method = "gh"
             tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
         Arc::new(DaemonState {
             store,
+            repo_states_flights: Default::default(),
+            repo_states_test_gate: Default::default(),
             search: Arc::new(SearchRuntime::from_parts(
                 std::path::PathBuf::from(":memory:.tantivy"),
                 false,
@@ -35758,6 +36323,120 @@ external_model = "unavailable-test-model"
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_repo_states_share_work_without_blocking_writers() {
+        let state = test_state_with_writer();
+        let gate = Arc::new(RepoStatesTestGate {
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            release: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        });
+        *state.repo_states_test_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let mut tasks = Vec::new();
+        for _ in 0..30 {
+            let state = Arc::clone(&state);
+            tasks.push(tokio::spawn(async move {
+                shared_repo_states(state, false).await.unwrap()
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let joined = state.repo_states_flights.lock().unwrap()[0]
+                    .as_ref()
+                    .map_or(0, |flight| flight.result.receiver_count());
+                if joined == 30 && gate.starts.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(gate.starts.load(Ordering::SeqCst), 1);
+        let write_state = Arc::clone(&state);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                write_state
+                    .store
+                    .insert_repo(&test_repo(
+                        "repo:flight:added",
+                        "file:///flight/added",
+                        None,
+                    ))
+                    .unwrap();
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // While the thirty requests still share the parked computation, an
+        // unrelated indexed-text search must also finish within the bound.
+        let search_state = Arc::clone(&state);
+        let search = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                search_state
+                    .store
+                    .regex_search("flight", None, None, None, Some(2_000))
+            }),
+        )
+        .await
+        .expect("search must progress while RepoStates callers overlap")
+        .expect("search worker must not panic")
+        .expect("search must succeed");
+        assert!(!search.truncated, "fixture search must finish completely");
+        assert_eq!(gate.starts.load(Ordering::SeqCst), 1);
+        *gate.release.0.lock().unwrap() = true;
+        gate.release.1.notify_all();
+        for task in tasks {
+            assert!(
+                task.await
+                    .unwrap()
+                    .iter()
+                    .any(|repo| repo.repo_uid == "repo:flight:added")
+            );
+        }
+        *state.repo_states_test_gate.lock().unwrap() = None;
+        assert_eq!(gate.starts.load(Ordering::SeqCst), 1);
+        assert!(
+            shared_repo_states(Arc::clone(&state), false)
+                .await
+                .unwrap()
+                .iter()
+                .any(|repo| repo.repo_uid == "repo:flight:added")
+        );
+    }
+
+    #[tokio::test]
+    async fn repo_states_counts_match_names_and_light_omits_counts() {
+        use nestweaver_engine::authz::Identity;
+        let service = nw415_service();
+        let full = service
+            .repo_states(nw415_request(RepoStatesRequest {}, Identity::Admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!full.repos.is_empty());
+        for repo in &full.repos {
+            assert_eq!(
+                repo.symbol_count,
+                service
+                    .state
+                    .store
+                    .symbol_names_by_repo(&repo.repo_uid)
+                    .unwrap()
+                    .len() as i64
+            );
+        }
+        let mut request = nw415_request(RepoStatesRequest {}, Identity::Admin);
+        request
+            .metadata_mut()
+            .insert("x-nestweaver-repo-states-light", "1".parse().unwrap());
+        let light = service.repo_states(request).await.unwrap().into_inner();
+        assert_eq!(light.repos.len(), full.repos.len());
+        assert!(light.repos.iter().all(|repo| repo.symbol_count == -1));
+    }
+
     /// nw-415 — every one of the six RPCs now resolves the request `Identity`
     /// the way `json_rpc!` already did, so nw-403's table actually decides.
     ///
@@ -38594,6 +39273,27 @@ external_model = "unavailable-test-model"
         assert!(!missing_backing.backing_file_error.is_empty());
     }
 
+    #[tokio::test]
+    async fn background_write_does_not_reset_client_idle_timer() {
+        let state = test_state_with_writer();
+        let notified = state.idle_notify.notified();
+        let guard = ConnectionGuard::background_write(&state).unwrap();
+        assert_eq!(state.active_writes.load(Ordering::SeqCst), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), notified)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        assert_eq!(state.active_writes.load(Ordering::SeqCst), 0);
+        let notified = state.idle_notify.notified();
+        let guard = ConnectionGuard::write(&state).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .unwrap();
+        drop(guard);
+    }
+
     /// nw-730. The watcher's health poll is the only traffic a `brain watch`
     /// session produces. It has to reset the idle timer or the daemon exits
     /// out from under the watcher.
@@ -40295,6 +40995,23 @@ mod boot_reconciliation_tests {
     /// (`!read_only` → `false`) with no test failing. Asserted against the
     /// recovery contract: the marker is retired, the clean N+2 generation is
     /// published, and the recomputed ranks cover the committed graph.
+    #[test]
+    fn idle_publication_recovery_respects_live_owner_and_recovers_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("writer.lbug");
+        abandoned_publication_fixture(&db_path);
+        let authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
+        let store = GraphStore::open_or_create_with_authority(&db_path, &authority).unwrap();
+        let marker = nestweaver_engine::sidecar_path(&db_path, ".index-dirty");
+        let live = store.acquire_index_publication_lease().unwrap();
+        recover_idle_index_publication(&store, &authority, std::time::Duration::ZERO);
+        assert!(marker.exists(), "a live publication must not be repaired");
+        drop(live);
+        recover_idle_index_publication(&store, &authority, std::time::Duration::ZERO);
+        assert!(!marker.exists(), "the abandoned marker must be retired");
+        assert!(!store.is_index_publication_dirty());
+    }
+
     #[test]
     fn read_write_boot_reconciliation_recovers_the_abandoned_publication() {
         let dir = tempfile::tempdir().unwrap();

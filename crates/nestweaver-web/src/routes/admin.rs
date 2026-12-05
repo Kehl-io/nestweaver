@@ -299,26 +299,35 @@ pub async fn list_repos(
 
     let store = state.daemon_store.clone();
     let repo_infos = tokio::task::spawn_blocking(move || {
+        let counts = store.symbol_counts_by_repo().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("symbol counts failed: {e}"),
+            )
+        })?;
         repos
             .into_iter()
             .map(|r| {
-                let symbol_count = store
-                    .symbol_names_by_repo(&r.uid)
-                    .map(|v| v.len() as i64)
-                    .unwrap_or(0);
+                let symbol_count = i64::try_from(counts.get(&r.uid).copied().unwrap_or(0))
+                    .map_err(|_| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "symbol count exceeds i64".to_string(),
+                        )
+                    })?;
                 let name = r.name.clone().unwrap_or_else(|| {
                     nestweaver_schema::repo_name(&r.url).unwrap_or_else(|| r.url.clone())
                 });
-                RepoInfo {
+                Ok(RepoInfo {
                     id: r.uid,
                     url: r.url,
                     name,
                     status: "indexed".to_string(),
                     indexed_sha: r.indexed_sha,
                     symbol_count,
-                }
+                })
             })
-            .collect::<Vec<_>>()
+            .collect::<Result<Vec<_>, (StatusCode, String)>>()
     })
     .await
     .map_err(|e| {
@@ -326,7 +335,7 @@ pub async fn list_repos(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("task panicked: {e}"),
         )
-    })?;
+    })??;
 
     Ok(Json(repo_infos))
 }
@@ -1258,11 +1267,19 @@ async fn reload_config_owned(
     let job_queue = state.job_queue.clone();
     let runtime_repos = state.runtime_repo_configs.clone();
     let enqueue_debt = state.reload_enqueue_debt.clone();
+    let startup_authz_rules = state.startup_authz_rules.clone();
     let write_gate = state.write_gate.clone();
     let (message, reloaded_cfg) = tokio::task::spawn_blocking(move || {
         let _guard = write_gate.as_ref().map(|gate| gate.blocking_lock("config_reload"));
         match nestweaver_engine::InstanceConfig::from_file_validated(&path) {
             Ok((cfg, warnings)) => {
+                let next_authz = cfg.authz.as_ref().map(|authz| &authz.rules);
+                if next_authz.is_some_and(|rules| rules != &startup_authz_rules)
+                    || (next_authz.is_none() && !startup_authz_rules.is_empty())
+                {
+                    return Err((StatusCode::CONFLICT,
+                        "authorization changes require a daemon restart; reload was not applied".to_string()));
+                }
                 for warning in &warnings {
                     tracing::warn!(
                         path = %path.display(),
@@ -1788,6 +1805,19 @@ impl AuthRateLimiter {
     }
 }
 
+fn auth_peer_key(ip: std::net::IpAddr) -> String {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => format!("ip:{ip}"),
+        std::net::IpAddr::V6(ip) => {
+            let network = std::net::Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64));
+            format!("ip:{network}/64")
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AuthAdmissionKey(String);
+
 /// Derive the rate-limit key for an inbound `/auth` request.
 ///
 /// Prefers the direct peer address (`ConnectInfo`, unspoofable). The daemon
@@ -1802,7 +1832,7 @@ fn auth_rate_limit_key(req: &axum::extract::Request) -> String {
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
     {
-        return format!("ip:{}", ci.0.ip());
+        return auth_peer_key(ci.0.ip());
     }
     if let Some(ip) = req
         .headers()
@@ -1831,7 +1861,7 @@ fn auth_rate_limit_key(req: &axum::extract::Request) -> String {
 /// error (so polling clients back off); other endpoints get a plain 429.
 pub async fn auth_rate_limit(
     limiter: Arc<AuthRateLimiter>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -1854,6 +1884,7 @@ pub async fn auth_rate_limit(
         )
             .into_response();
     }
+    req.extensions_mut().insert(AuthAdmissionKey(key));
     next.run(req).await
 }
 
@@ -1893,6 +1924,7 @@ const USER_CODE_LEN: usize = 8;
 /// but the cap bounds memory against an unauthenticated flood on `/auth/device`
 /// (the endpoint is public, so without this it could grow without bound).
 const MAX_PENDING_DEVICES: usize = 1024;
+const MAX_PENDING_PER_CLIENT: usize = 16;
 /// Bound on how many times we re-roll a colliding `user_code` before giving up.
 /// With a 30^8 space and ≤1024 pending grants, a single roll almost never
 /// collides; the cap just guarantees termination.
@@ -1980,6 +2012,7 @@ fn device_error(error: &str) -> (StatusCode, Json<DeviceErrorResponse>) {
 /// the result is handed to a client that opens it. So the scheme is restricted
 /// to `http`/`https` and the host to a plain `host[:port]` authority; anything
 /// else falls back to the safe defaults rather than being echoed.
+#[cfg(test)]
 fn verification_base(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
@@ -2007,6 +2040,7 @@ fn verification_base(
 
 /// A syntactically valid `host[:port]` authority: no userinfo, a DNS name /
 /// IPv4 / bracketed IPv6 host, and a numeric port <= 65535 when present.
+#[cfg(test)]
 fn valid_authority(raw: &str) -> Option<String> {
     let h = raw.trim();
     if h.is_empty()
@@ -2052,8 +2086,7 @@ fn valid_authority(raw: &str) -> Option<String> {
 /// along with the verification URIs and polling parameters per RFC 8628 §3.2.
 pub async fn device_authorize(
     State(state): State<Arc<AdminState>>,
-    uri: axum::http::Uri,
-    headers: axum::http::HeaderMap,
+    axum::Extension(AuthAdmissionKey(client_key)): axum::Extension<AuthAdmissionKey>,
 ) -> Result<Json<DeviceAuthResponse>, (StatusCode, String)> {
     let device_code = uuid::Uuid::new_v4().to_string();
 
@@ -2063,6 +2096,21 @@ pub async fn device_authorize(
     let user_code = {
         let mut map = state.device_flow.write().await;
         prune_expired(&mut map);
+
+        let oldest = map
+            .iter()
+            .filter(|(_, grant)| grant.client_key == client_key)
+            .min_by_key(|(_, grant)| grant.expires_at)
+            .map(|(code, _)| code.clone());
+        let client_count = map
+            .values()
+            .filter(|grant| grant.client_key == client_key)
+            .count();
+        if client_count >= MAX_PENDING_PER_CLIENT
+            && let Some(code) = oldest
+        {
+            map.remove(&code);
+        }
 
         // Bound the pending map: the endpoint is unauthenticated, so without a
         // cap a flood could grow it without limit (TTL pruning alone lags). Once
@@ -2085,6 +2133,7 @@ pub async fn device_authorize(
         map.insert(
             device_code.clone(),
             PendingDevice {
+                client_key,
                 user_code: code.clone(),
                 expires_at,
                 approved_token: None,
@@ -2093,9 +2142,10 @@ pub async fn device_authorize(
         code
     };
 
-    let base = verification_base(&headers, &uri, state.advertised_authority.as_deref());
-    let verification_uri = format!("{base}/admin/device-approve");
-    let verification_uri_complete = format!("{base}/admin/device-approve?user_code={user_code}");
+    // No browser approval page is hosted on this listener. Empty fields tell
+    // clients to direct the administrator to the approval API instead.
+    let verification_uri = String::new();
+    let verification_uri_complete = String::new();
 
     Ok(Json(DeviceAuthResponse {
         device_code,
@@ -2463,6 +2513,7 @@ mod tests {
         Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            startup_authz_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token,
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -2561,6 +2612,59 @@ mod tests {
         let handle = acquire_job_queue(&None, &db_path).expect("acquire");
         assert!(matches!(handle, JobQueueHandle::Owned(_)));
         assert_eq!(handle.queue_depth().expect("depth").pending, 0);
+    }
+
+    #[tokio::test]
+    async fn admin_repo_list_reports_exact_grouped_symbol_counts() {
+        let state = test_admin_state();
+        let url = "https://example.test/counted";
+        insert_indexed_repo(&state, url);
+        let uid = nestweaver_schema::repo_uid("test", url);
+        for index in 0..2 {
+            state
+                .daemon_store
+                .insert_symbol(&nestweaver_schema::Symbol {
+                    uid: format!("sym:test:{index}"),
+                    name: format!("name{index}"),
+                    kind: nestweaver_schema::SymbolKind::Function,
+                    repo_uid: uid.clone(),
+                    file_path: "src/main.rs".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    signature: String::new(),
+                    summary: None,
+                    content_hash: String::new(),
+                    embedding: None,
+                    pagerank_score: None,
+                    is_entry_point: false,
+                    entry_point_kind: None,
+                    visibility: nestweaver_schema::Visibility::Public,
+                    type_info: None,
+                    framework_hint: None,
+                    canonical_id: None,
+                })
+                .unwrap();
+        }
+        let app = Router::new()
+            .route("/admin/api/repos", get(list_repos))
+            .with_state(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/repos")
+                    .header("Authorization", "Bearer test-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows[0]["id"], uid);
+        assert_eq!(rows[0]["symbol_count"], 2);
     }
 
     fn test_router() -> Router {
@@ -2788,6 +2892,7 @@ url = "https://github.com/example/existing"
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            startup_authz_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3311,6 +3416,18 @@ url = "https://example.com/org/kept"
         std::fs::rename(jobs_path.with_extension("aside"), &jobs_path).unwrap();
     }
 
+    #[tokio::test]
+    async fn reload_refuses_authorization_change_before_applying_repo_settings() {
+        let url = "https://example.com/org/test";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        let before = state.runtime_repo_configs.read().unwrap().clone();
+        std::fs::write(&config_path, format!("{CONFIG_HEAD}\n[authz.rules]\ntest_token = [\"*\"]\n[[repos]]\nurl = \"{url}\"\nexclude = [\"private/**\"]\n")).unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("authorization changes require a daemon restart"));
+        assert_eq!(*state.runtime_repo_configs.read().unwrap(), before);
+    }
+
     /// nw-932: a settings-only change whose enqueue failed is retried by the
     /// next reload even though the config file is unchanged, and a third
     /// identical reload does not queue it again.
@@ -3710,6 +3827,7 @@ credential_method = "ssh"
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            startup_authz_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3869,6 +3987,7 @@ credential_method = "ssh"
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            startup_authz_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -4133,11 +4252,7 @@ credential_method = "ssh"
     }
 
     fn device_router(state: Arc<AdminState>) -> Router {
-        Router::new()
-            .route("/auth/device", post(device_authorize))
-            .route("/auth/token", post(device_token))
-            .route("/auth/device/approve", post(device_approve))
-            .with_state(state)
+        Router::new().nest("/auth", crate::create_device_flow_router(state))
     }
 
     async fn post_json(
@@ -4193,12 +4308,8 @@ credential_method = "ssh"
         let user_code = auth["user_code"].as_str().unwrap().to_string();
         assert_eq!(auth["expires_in"], 600);
         assert_eq!(auth["interval"], 5);
-        assert!(
-            auth["verification_uri_complete"]
-                .as_str()
-                .unwrap()
-                .contains(&user_code)
-        );
+        assert_eq!(auth["verification_uri"], "");
+        assert_eq!(auth["verification_uri_complete"], "");
 
         // 2. Polling before approval → authorization_pending.
         let (status, body) = post_json(
@@ -4268,6 +4379,7 @@ credential_method = "ssh"
             map.insert(
                 "expired-code".to_string(),
                 PendingDevice {
+                    client_key: "fixture-other".to_string(),
                     user_code: "ABCD1234".to_string(),
                     expires_at: std::time::Instant::now() - std::time::Duration::from_secs(1),
                     approved_token: Some("test-query-token".to_string()),
@@ -4318,6 +4430,7 @@ credential_method = "ssh"
         state.device_flow.write().await.insert(
             "expired-device".to_string(),
             PendingDevice {
+                client_key: "fixture-other".to_string(),
                 user_code: "EXPIRED1".to_string(),
                 expires_at: std::time::Instant::now() - std::time::Duration::from_secs(1),
                 approved_token: None,
@@ -4344,6 +4457,61 @@ credential_method = "ssh"
         assert_eq!(body["error"], "expired_token");
     }
 
+    #[test]
+    fn auth_rate_limit_key_masks_ipv6_to_slash_64() {
+        use std::net::IpAddr;
+        let key = |s: &str| auth_peer_key(s.parse::<IpAddr>().unwrap());
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2::ffff"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:1.2.3.4"), key("1.2.3.4"));
+        assert_eq!(key("1.2.3.4"), "ip:1.2.3.4");
+        let limiter = AuthRateLimiter::new(60, 4096);
+        for n in 0..5000u32 {
+            let addr = std::net::Ipv6Addr::from(
+                (u128::from(0x2001_0db8_0001_0002u64) << 64) | u128::from(n),
+            );
+            limiter.check(&auth_peer_key(addr.into()));
+        }
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 1);
+        assert!(limiter.check(&key("2001:db8:1:3::1")));
+    }
+
+    #[tokio::test]
+    async fn pending_grant_cap_spans_listeners_and_preserves_other_clients() {
+        let state = test_admin_state();
+        let first = device_router(state.clone());
+        let second = device_router(state.clone());
+        for index in 0..100 {
+            let app = if index % 2 == 0 { &first } else { &second };
+            let (status, _) = post_json(app, "/auth/device", None, "{}").await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert_eq!(state.device_flow.read().await.len(), MAX_PENDING_PER_CLIENT);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/auth/device")
+            .header("x-forwarded-for", "192.0.2.99")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            second.oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let map = state.device_flow.read().await;
+        assert_eq!(
+            map.values()
+                .filter(|grant| grant.client_key == "global")
+                .count(),
+            MAX_PENDING_PER_CLIENT
+        );
+        assert_eq!(
+            map.values()
+                .filter(|grant| grant.client_key == "xff:192.0.2.99")
+                .count(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn device_authorize_rejects_past_capacity() {
         let state = test_admin_state();
@@ -4354,6 +4522,7 @@ credential_method = "ssh"
                 map.insert(
                     format!("code-{i}"),
                     PendingDevice {
+                        client_key: format!("fixture-{i}"),
                         user_code: format!("USERCODE{i}"),
                         expires_at: std::time::Instant::now()
                             + std::time::Duration::from_secs(DEVICE_CODE_TTL_SECS),
@@ -4379,6 +4548,7 @@ credential_method = "ssh"
             map.insert(
                 "dev-code".to_string(),
                 PendingDevice {
+                    client_key: "fixture-other".to_string(),
                     user_code: "ABCD2345".to_string(),
                     expires_at: std::time::Instant::now()
                         + std::time::Duration::from_secs(DEVICE_CODE_TTL_SECS),
@@ -4410,6 +4580,7 @@ credential_method = "ssh"
             map.insert(
                 "dev-code".to_string(),
                 PendingDevice {
+                    client_key: "fixture-other".to_string(),
                     user_code: "ABCD2345".to_string(),
                     expires_at: std::time::Instant::now()
                         + std::time::Duration::from_secs(DEVICE_CODE_TTL_SECS),
@@ -4461,6 +4632,7 @@ credential_method = "ssh"
             map.insert(
                 format!("device-{i}"),
                 PendingDevice {
+                    client_key: "fixture-other".to_string(),
                     user_code: code,
                     expires_at: std::time::Instant::now()
                         + std::time::Duration::from_secs(DEVICE_CODE_TTL_SECS),
@@ -4486,6 +4658,7 @@ credential_method = "ssh"
                 map.insert(
                     code.to_string(),
                     PendingDevice {
+                        client_key: format!("fixture-{code}"),
                         user_code: "DUPCODE9".to_string(),
                         expires_at: std::time::Instant::now()
                             + std::time::Duration::from_secs(DEVICE_CODE_TTL_SECS),
