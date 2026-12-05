@@ -174,6 +174,7 @@ fn daemon_pidfile_reap_root_requires_private_matching_registered_tmp() {
         .prefix("nwf-test-")
         .tempdir_in("/tmp")
         .unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let base = root.path().as_os_str();
     assert_eq!(
         registered_pidfile_reap_root(Some(base), Some(base)),
