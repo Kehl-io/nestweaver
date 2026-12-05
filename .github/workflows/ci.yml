@@ -20,6 +20,10 @@ on:
   # enforced approval rule. Dispatch additionally requires repository write access.
   workflow_dispatch:
     inputs:
+      macos_witness_probe:
+        description: Probe the hosted macOS witness runner and GUI domain
+        type: boolean
+        default: false
       performance_validation:
         description: Run the scoped backlog benchmarks on an isolated runner
         type: boolean
@@ -61,6 +65,26 @@ env:
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 
 jobs:
+  macos-witness-probe:
+    name: macOS witness runner probe
+    if: github.event_name == 'workflow_dispatch' && inputs.macos_witness_probe
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Probe runner and launchd GUI domain
+        run: scripts/macos-witness/probe.sh
+      - name: Preserve probe evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-witness-probe-${{ github.sha }}
+          path: ${{ runner.temp }}/witness/probe/
+          if-no-files-found: warn
+
   backlog-performance:
     name: Scoped backlog performance evidence
     if: github.event_name == 'workflow_dispatch' && inputs.performance_validation

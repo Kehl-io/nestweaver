@@ -136,6 +136,16 @@ class MutationScope(unittest.TestCase):
         self.assertIn('checkout does not match', result.stderr)
 
 
+class MacosWitnessContracts(unittest.TestCase):
+    def test_witness_is_dispatch_only_and_not_required(self):
+        witness = (ROOT / '.github/workflows/macos-witness.yml').read_text()
+        self.assertRegex(witness, r'(?m)^on: workflow_dispatch$')
+        self.assertEqual(re.findall(r'(?m)^on:', witness), ['on:'])
+        self.assertRegex(witness, r'(?m)^permissions:\n  contents: read\n\njobs:$')
+        self.assertIn('runs-on: xcode-27', witness)
+        self.assertNotIn('macos-witness', job(CI, 'required-ci'))
+
+
 class RuntimeContracts(unittest.TestCase):
     def test_canary_helper_changes_supply_runtime_prerequisites(self):
         rust = CI.split('            rust:\n', 1)[1].split('            metal:', 1)[0]
