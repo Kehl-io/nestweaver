@@ -923,6 +923,8 @@ jobs:
           mkdir -p staged/ci-direct
           cp target/debug/nestweaver staged/ci-direct/nestweaver
           chmod a-w staged/ci-direct/nestweaver
+          nw_fixture_scratch=$(mktemp -d /tmp/nwf-XXXXXXXX)
+          export TMPDIR="$nw_fixture_scratch" NW_FIXTURE_SCRATCH_ROOT="$nw_fixture_scratch"
           cargo test --locked --workspace --features ci-direct-tests --no-fail-fast -- --skip daemon_
         env:
           # Explicit, because this PR stops `CI`/`GITHUB_ACTIONS` from conferring
@@ -1135,7 +1137,10 @@ jobs:
         # parallel run; they run here instead so daemon integration coverage
         # (authz boundary, migration self-heal, daemon proxy, …) is not lost.
         # The `daemon_` filter is the exact complement of the main job's skip.
-        run: cargo test --locked --workspace --features ci-direct-tests --no-fail-fast -- daemon_
+        run: |
+          nw_fixture_scratch=$(mktemp -d /tmp/nwf-XXXXXXXX)
+          export TMPDIR="$nw_fixture_scratch" NW_FIXTURE_SCRATCH_ROOT="$nw_fixture_scratch"
+          cargo test --locked --workspace --features ci-direct-tests --no-fail-fast -- daemon_
       - name: MCP daemon-feature tests
         # Check the standalone daemon-feature configuration separately from
         # workspace feature unification (which also enables embedding support).

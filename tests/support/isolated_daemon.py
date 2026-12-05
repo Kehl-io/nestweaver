@@ -78,11 +78,34 @@ def resolve_scratch_root(scratch_root=None):
     return base
 
 
+def registered_shared_fixture_root(scratch, environment=None):
+    """Only a deliberately shared, private TMPDIR may exempt sibling fixtures."""
+    environment = os.environ if environment is None else environment
+    configured = environment.get(SCRATCH_ENV)
+    tmpdir = environment.get("TMPDIR")
+    if not configured or not tmpdir:
+        return None
+    try:
+        root = Path(configured).resolve(strict=True)
+        if root != Path(tmpdir).resolve(strict=True) or root != Path(scratch).resolve(strict=True):
+            return None
+        system_tmp = Path("/tmp").resolve(strict=True)
+        if root == system_tmp or not root.is_relative_to(system_tmp):
+            return None
+        info = root.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        return root, (info.st_dev, info.st_ino)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 class IsolatedDaemon:
     def __init__(self, binary, timeout=120, scratch_root=None):
         # Validate everything before the first filesystem effect.
         self.binary = resolve_native_executable(binary)
         self.scratch = resolve_scratch_root(scratch_root)
+        self.shared_fixture_root = registered_shared_fixture_root(self.scratch)
         self.timeout = timeout
         self.root = Path(tempfile.mkdtemp(prefix="nw-release-", dir=self.scratch)).resolve()
         self.db = self.root / "fixture.lbug"
@@ -481,15 +504,15 @@ class IsolatedDaemon:
         if self.log:
             self.log.close()
         after = self.daemons()
-        # Only daemons that could be someone's production service count. The
-        # daemon_test suite runs its cases in parallel, and every sibling case
-        # starts and stops its own throwaway daemon under the system temp dir;
-        # those come and go during this fixture and are not evidence that we
-        # touched anything. A daemon on a real database path that vanished or
-        # changed identity still fails the guard.
+        # The current fixture is always known. A sibling root counts only if
+        # both explicit env bindings still identify the same private inode.
+        roots = [self.root]
+        if (self.shared_fixture_root is not None
+                and registered_shared_fixture_root(self.scratch) == self.shared_fixture_root):
+            roots.append(self.shared_fixture_root[0])
         changed = {pid: command for pid, command in self.initial_daemons.items()
                    if after.get(pid) != command
-                   and not self.is_temp_rooted(command, (self.root,))}
+                   and not self.is_temp_rooted(command, roots)}
         self.record(kind="production_daemon_check", unchanged=not changed, changed=changed)
         if changed:
             raise AssertionError(f"pre-existing daemon identity changed: {changed}")
