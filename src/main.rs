@@ -30960,6 +30960,34 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         }
                         return Ok((EXIT_DAEMON_UNHEALTHY, None));
                     }
+                    // A directory cannot hold the file-based database. Diagnose
+                    // it after checking verified live endpoints and runtime
+                    // owners, without reading its unsupported native file lock.
+                    if reachable.is_none()
+                        && endpoint_error.is_none()
+                        && !pidfile_flock_held(&pidfile)
+                        && db_path.is_dir()
+                        && let Some((_, problem)) = daemon_status_db_problem(&db_path)
+                    {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "state": "unhealthy", "evidence": "database_path_shape",
+                                    "db_path": std::path::absolute(&db_path)?, "socket": socket,
+                                    "next_action": problem,
+                                })
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                format_daemon_not_running_status(&format!(
+                                    "Daemon is not running. {problem}"
+                                ))
+                            );
+                        }
+                        return Ok((EXIT_ERROR, None));
+                    }
                     if json {
                         let owner = if reachable.is_none() {
                             unreachable_daemon_owner(&db_path, &pidfile)

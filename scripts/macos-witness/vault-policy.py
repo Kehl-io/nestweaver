@@ -71,7 +71,7 @@ def poll(phase, expected, daemon_pid, watcher_pid, keep_uid=None, drop_uid=None)
             context = call('brain_context', {'seeds':['Keep000']}, deadline)
             status = call('brain_status', {}, deadline)
             search = call('brain_search', {'query':'Drop000', 'no_cache':True}, deadline)
-            regex = call('regex_search', {'pattern':'dropmarkerxyz', 'no_cache':True}, deadline)
+            regex = call('regex_search', {'pattern':'dropmarkerxyz000', 'no_cache':True}, deadline)
             backlinks = call('backlinks', {'uid': keep_uid, 'limit':1000}, deadline) if keep_uid else None
             count = status.get('notes')
             current = status.get('index_compatibility',{}).get('vault_refresh_required') == []
@@ -79,7 +79,7 @@ def poll(phase, expected, daemon_pid, watcher_pid, keep_uid=None, drop_uid=None)
             regex_rows = regex.get('results')
             assert isinstance(search_rows, list) and isinstance(regex_rows, list)
             search_present = any(r.get('uid') == drop_uid for r in search_rows) if drop_uid else any(r.get('title') == 'Drop000' for r in search_rows)
-            regex_present = any(r.get('matched') == 'dropmarkerxyz' and r.get('title') == 'Drop000' for r in regex_rows)
+            regex_present = any(r.get('matched') == 'dropmarkerxyz000' and r.get('title') == 'Drop000' for r in regex_rows)
             links_present = any(r.get('source_note_uid') == drop_uid for r in backlinks.get('backlinks', [])) if backlinks else regex_present
             if count == expected and current and search_present == (expected == 200) and regex_present == (expected == 200) and links_present == (expected == 200):
                 assert pid(daemon_label) == daemon_pid and pid(watch_label) == watcher_pid
@@ -97,9 +97,17 @@ try:
         (vault/group).mkdir(parents=True)
         for i in range(100):
             title = group.capitalize()+f'{i:03}'
-            text = f'# {title}\n' + ('dropmarkerxyz\n[[Keep000]]\n' if group == 'drop' else 'keepmarkerxyz\n')
+            text = f'# {title}\n' + (f'dropmarkerxyz{i:03}\n' + ('[[Keep000]]\n' if i == 0 else '') if group == 'drop' else 'keepmarkerxyz\n')
             (vault/group/(title+'.md')).write_text(text)
-    config.write_text('instance_id = "nw1028"\n[[repos]]\ntype = "vault"\nurl = ' + json.dumps(vault.as_uri()) + '\n')
+    config.write_text(
+        'instance_id = "default"\n'
+        '[snapshot_storage]\nbackend = "local"\npath = ' + json.dumps(str(root / 'snapshots')) + '\n'
+        '[workspace]\nbackend = "local"\npath = ' + json.dumps(str(root / 'workspace')) + '\n'
+        '[inference]\nendpoint = "http://127.0.0.1:1"\nembedding_model = "unused"\nsummary_model = "unused"\n'
+        '[git]\ncredential_method = "gh"\n'
+        '[embedding]\nauto_repair_cache = false\ncache_dir = ' + json.dumps(str(root / 'models')) + '\n'
+        '[[repos]]\ntype = "vault"\nurl = ' + json.dumps(vault.as_uri()) + '\n'
+    )
     run([binpath,'brain','add',vault,'--name','nw1028','--db',db,'--config',config])
     daemon_pid = None
     for _ in range(30):
@@ -120,7 +128,7 @@ try:
     keep_uid = call('note_get', {'title':'Keep000'})['uid']
     drop_uid = call('note_get', {'title':'Drop000'})['uid']
     poll('initial-backlink',200,daemon_pid,watcher_pid,keep_uid,drop_uid)
-    (vault/'.brainignore').write_text('drop/\n')
+    (vault/'.brainignore').write_text('drop/**\n')
     poll('exclude',100,daemon_pid,watcher_pid,keep_uid,drop_uid)
     with (vault/'drop/Drop000.md').open('a') as f: f.write('\nstalewatchermarkerxyz\n')
     time.sleep(10)

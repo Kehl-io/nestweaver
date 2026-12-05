@@ -17509,7 +17509,7 @@ pub async fn run_server(
     // LadybugDB 0.23 reports automatic checkpoint failures to stderr and
     // still acknowledges the committed write. Detect a persistent frozen WAL,
     // or a growing WAL, on the recovery tick.
-    if !read_only {
+    let store_reopen_handle = (!read_only).then(|| {
         let store = state.store.clone();
         let write_gate = state.write_gate.clone();
         let authority = write_authority.clone();
@@ -17617,8 +17617,8 @@ pub async fn run_server(
                     Err(_) => {}
                 }
             }
-        });
-    }
+        })
+    });
 
     // The embedding model is loaded on the MAIN thread near the end of run_server — AFTER the
     // UDS server is spawned and the socket is bound + serving. candle needs the main thread to
@@ -17664,7 +17664,7 @@ pub async fn run_server(
     );
 
     // Idle timeout: signal shutdown instead of process::exit.
-    if let Some(timeout) = idle_timeout {
+    let idle_handle = idle_timeout.map(|timeout| {
         let notify = idle_notify.clone();
         let active = state.clone();
         tokio::spawn(async move {
@@ -17698,18 +17698,18 @@ pub async fn run_server(
                     }
                 }
             }
-        });
-    }
+        })
+    });
 
     // Catch SIGTERM for graceful shutdown (sent by `daemon stop`).
-    tokio::spawn(watch_sigterm(Arc::clone(&state)));
+    let signal_handle = tokio::spawn(watch_sigterm(Arc::clone(&state)));
 
     let manifest_handle = tokio::spawn(manifest_recovery::run(Arc::clone(&state)));
     *state
         .manifest_recovery_handle
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(manifest_handle);
-    tokio::spawn(vault_derivation::run(Arc::clone(&state)));
+    let vault_derivation_handle = tokio::spawn(vault_derivation::run(Arc::clone(&state)));
 
     // The trigram reconcile loop. Spawned in EVERY writable daemon mode, not
     // just server mode: the local daemon is exactly where the vault refresh and
@@ -19064,7 +19064,7 @@ pub async fn run_server(
     // Spawn a periodic metrics refresh task that updates gauge-type metrics
     // (queue depth, repo count, MCP sessions) from live state. Counter-type
     // metrics (gRPC requests, webhooks, jobs) are incremented at their call sites.
-    {
+    let metrics_handle = {
         let metrics_store = Arc::clone(&state.store);
         let metrics_queue_depth = Arc::clone(&state.indexing_queue_depth);
         let metrics_active_reads = Arc::clone(&state.active_reads);
@@ -19138,8 +19138,8 @@ pub async fn run_server(
                     _ = metrics_shutdown.changed() => break,
                 }
             }
-        });
-    }
+        })
+    };
 
     // Set process title for easier identification via pgrep.
     set_process_title(&format!("nestweaver-daemon-{instance_id}"));
@@ -19376,6 +19376,14 @@ pub async fn run_server(
     }
     // Nothing below waits on connections; release the bound's timer task.
     bound_task.abort();
+    // Both signal and idle handlers retain daemon state while they wait for
+    // another trigger. All remaining shutdown work has already been admitted.
+    signal_handle.abort();
+    let _ = signal_handle.await;
+    if let Some(handle) = idle_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
 
     // Cleanup — runs on graceful shutdown (not skipped like process::exit would).
     tracing::info!("daemon shutting down, cleaning up");
@@ -19452,6 +19460,14 @@ pub async fn run_server(
 
     if let Some(handle) = publication_recovery_handle {
         let _ = handle.await;
+    }
+    let _ = vault_derivation_handle.await;
+    let _ = metrics_handle.await;
+
+    if let Some(handle) = store_reopen_handle
+        && let Err(error) = handle.await
+    {
+        tracing::error!(%error, "store checkpoint/reopen task failed while draining");
     }
 
     // This retained task can own a blocking status read admitted before a
@@ -41282,6 +41298,7 @@ mod boot_reconciliation_tests {
             .shutdown(nestweaver_proto::ShutdownRequest {})
             .await
             .expect("shutdown RPC");
+        drop(client);
         let finished = tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .expect("daemon must exit promptly");
