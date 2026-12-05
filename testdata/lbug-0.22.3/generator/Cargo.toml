@@ -1,0 +1,10 @@
+[package]
+name = "nestweaver-lbug-022-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+lbug = "=0.22.3"
+
+[workspace]
