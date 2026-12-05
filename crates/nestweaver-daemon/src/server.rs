@@ -12554,6 +12554,7 @@ impl NestWeaverDaemon for DaemonService {
         r: Request<JsonRequest>,
     ) -> Result<Response<JsonResponse>, Status> {
         let _guard = ConnectionGuard::read(&self.state);
+        let visible = self.state.visible_repos_for(r.extensions())?;
         let state = self.state.clone();
         let args: serde_json::Value = serde_json::from_str(&r.into_inner().args_json)
             .map_err(|e| Status::invalid_argument(format!("invalid args JSON: {e}")))?;
@@ -12568,7 +12569,7 @@ impl NestWeaverDaemon for DaemonService {
             let lookup = nestweaver_engine::lookup_symbol(&state.store, name_or_uid, instance)
                 .map_err(|e| Status::internal(format!("lookup_symbol failed: {e:#}")))?;
             // Serialize the LookupResult as a tagged JSON value.
-            let value = match lookup {
+            let mut value = match lookup {
                 nestweaver_engine::LookupResult::Found(detail) => {
                     serde_json::json!({ "status": "found", "detail": *detail })
                 }
@@ -12587,6 +12588,17 @@ impl NestWeaverDaemon for DaemonService {
                     serde_json::json!({ "status": "ambiguous", "candidates": candidates })
                 }
             };
+            // This is supplementary disclosure. A missing resolver sidecar is
+            // handled by the compatibility reader as legacy generation 0;
+            // unrelated disclosure failures must not make symbol resolution
+            // fail for an otherwise readable graph.
+            if let Ok(compatibility) =
+                nestweaver_mcp::tools::index_compatibility_json(&state.store, Some(&visible))
+            {
+                value["_meta"] = serde_json::json!({
+                    "index_compatibility": compatibility
+                });
+            }
             serde_json::to_string(&value)
                 .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))
         })
@@ -42246,5 +42258,72 @@ mod deferred_checkpoint_reopen_tests {
         assert_eq!(outcome, nestweaver_store::ReopenOutcome::Reopened);
         assert!(!store.reopen_required());
         store.checkpoint().expect("checkpoint after the reopen");
+    }
+}
+
+#[cfg(test)]
+mod symbol_lookup_compatibility_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn symbol_lookup_rpc_includes_visible_resolver_compatibility() {
+        let state = test_state_with_writer();
+        let repo_uid = "repo:symbol-lookup-stale";
+        state
+            .store
+            .insert_repo(&test_repo(
+                repo_uid,
+                "https://example.test/symbol-lookup-stale",
+                None,
+            ))
+            .unwrap();
+        state
+            .store
+            .insert_symbol(&nestweaver_schema::Symbol {
+                uid: "sym:symbol-lookup-stale:alpha".to_string(),
+                name: "alpha".to_string(),
+                kind: nestweaver_schema::SymbolKind::Function,
+                repo_uid: repo_uid.to_string(),
+                file_path: "src/lib.rs".to_string(),
+                start_line: 1,
+                end_line: 1,
+                signature: "fn alpha()".to_string(),
+                summary: None,
+                content_hash: "alpha-hash".to_string(),
+                embedding: None,
+                pagerank_score: None,
+                is_entry_point: false,
+                entry_point_kind: None,
+                visibility: nestweaver_schema::Visibility::Public,
+                type_info: None,
+                framework_hint: None,
+                canonical_id: None,
+            })
+            .unwrap();
+        assert!(
+            !nestweaver_engine::sidecar_path(
+                &state.db_path,
+                nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+            )
+            .exists(),
+            "the fixture exercises an old graph with no resolver sidecar"
+        );
+
+        let service = DaemonService::new(state);
+        let response = service
+            .symbol_lookup(Request::new(JsonRequest {
+                args_json: r#"{"name_or_uid":"alpha"}"#.to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let value: serde_json::Value = serde_json::from_str(&response.result_json).unwrap();
+
+        assert_eq!(value["status"], "found");
+        assert_eq!(value["detail"]["symbol"]["name"], "alpha");
+        assert_eq!(
+            value["_meta"]["index_compatibility"]["resolver_incompatible_repos"],
+            serde_json::json!([repo_uid])
+        );
     }
 }

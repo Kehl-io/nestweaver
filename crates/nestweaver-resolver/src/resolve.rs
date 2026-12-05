@@ -269,11 +269,21 @@ pub fn resolve_references_with_file_languages(
         {
             for reference in references {
                 if reference.kind == ReferenceKind::Extends
-                    && let Some(sym) = find_enclosing_symbol_for(
-                        sorted_syms,
-                        reference.start_line,
-                        language_for(file),
-                    )
+                    && let Some(sym) = if matches!(
+                        language_for(file), Language::JavaScript | Language::TypeScript
+                    ) {
+                        // The class header can share a line with its methods.
+                        // Attribute `extends` at its byte position, before a
+                        // later method on that line, rather than to that method.
+                        find_enclosing_symbol_at(
+                            sorted_syms,
+                            reference.start_line,
+                            reference.start_byte,
+                            language_for(file),
+                        )
+                    } else {
+                        find_enclosing_symbol_for(sorted_syms, reference.start_line, language_for(file))
+                    }
                     .symbol()
                     // nw-330: `Extension` belongs here. A Rust `impl Trait
                     // for Type` block IS the symbol that encloses the `Extends`

@@ -1706,18 +1706,22 @@ mod tests {
         let a1 = uid("a1");
         let b1 = uid("b1");
         let a2 = uid("a2");
-        let first_two_cost = [a1.as_str(), b1.as_str()]
+        let first_two_cost = [(&a1, &repo_a), (&b1, &repo_b)]
             .iter()
-            .map(|spec| {
-                let symbol = store.lookup_symbol(spec).unwrap();
-                let reader = FilesystemReader::new(Path::new(&symbol.file_path).parent().unwrap());
-                let result = read_symbols(&store, &[(*spec).to_owned()], &reader, 0, None);
+            .map(|(spec, root)| {
+                let reader = FilesystemReader::new(root);
+                let result = read_symbols(&store, &[(*spec).clone()], &reader, 0, None);
+                assert!(
+                    result.symbols[0].body_available,
+                    "fixture must price a real body"
+                );
+                assert!(!result.symbols[0].body.is_empty());
                 window_cost(&result.symbols[0].body)
             })
             .sum();
         let result = read_symbols_from_repo_roots(
             &store,
-            &[a1, b1, a2],
+            &[a1, b1, a2.clone()],
             0,
             Some(first_two_cost),
             dir.path(),
@@ -1731,6 +1735,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a1", "b1"]
         );
+        assert_eq!(result.dropped, vec![a2]);
+        assert!(result.truncated);
+        assert_eq!(
+            result
+                .symbols
+                .iter()
+                .map(|s| window_cost(&s.body))
+                .sum::<usize>(),
+            first_two_cost
+        );
+        assert!(result.symbols.iter().all(|s| s.body_available));
     }
 
     /// Write `rel` (with `src`) under a fresh tempdir and index it.

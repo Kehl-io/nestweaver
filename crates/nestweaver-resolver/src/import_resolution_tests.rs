@@ -242,11 +242,9 @@ fn go_package_variable_reads_respect_a_shadowing_local() {
 #[test]
 fn go_generic_type_parameters_do_not_bind_to_same_named_package_type() {
     let source = "package main\ntype Stringer interface { M() }\ntype T struct{}\nfunc (t T) M() {}\nfunc Apply[T Stringer](items []T) { var first T; first.M(); items[0].M(); for _, it := range items { it.M() } }\nfunc Wrap[T Stringer](x T) { x.M() }\ntype Box[T Stringer] struct { v T }\nfunc (b Box[T]) Show() { b.v.M() }\nfunc Plain(x T) { x.M() }\n";
-    let (files, edges) = resolve(
-        &[("main.go", source)],
-        Language::Go,
-        &WorkspaceContext::default(),
-    );
+    // Typed receiver resolution requires the per-file environments supplied
+    // by the indexer. Without them even the non-generic control is unresolved.
+    let (files, edges) = resolve_typed(&[("main.go", source)], Language::Go);
     let actual = calls(&files, &edges);
     assert!(
         actual.contains("main.go::Plain -> main.go::M"),
