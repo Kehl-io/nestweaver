@@ -1691,9 +1691,50 @@ mod tests {
         }
     }
 
-    // A concurrent fork can inherit the other test's lock descriptors too.
+    // Fork only after exec has closed unrelated tests' CLOEXEC lock files.
+    // The exact filter and guard run this fixture alone in the child process.
     #[cfg(unix)]
-    static FLOCK_FORK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn run_fork_fixture_in_subprocess(name: &str) -> bool {
+        const GUARD: &str = "NESTWEAVER_WRITE_LEASE_FORK_FIXTURE";
+        if std::env::var_os(GUARD).as_deref() == Some(std::ffi::OsStr::new(name)) {
+            return false;
+        }
+        let exact = format!("write_lease::tests::{name}");
+        let output = tempfile::tempfile().expect("create fork fixture output");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output.try_clone().unwrap())
+            .arg("--exact")
+            .arg(&exact)
+            .arg("--nocapture")
+            .env(GUARD, name)
+            .spawn()
+            .expect("spawn isolated fork fixture");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().expect("wait for isolated fork fixture") {
+                use std::io::{Read, Seek};
+                let mut output = output;
+                output.rewind().unwrap();
+                let mut text = String::new();
+                output.read_to_string(&mut text).unwrap();
+                let ran_one_test = text
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed;"));
+                assert!(
+                    status.success() && ran_one_test,
+                    "isolated fork fixture {exact} failed or did not run: {status}\n{text}"
+                );
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("isolated fork fixture {exact} timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 
     // Forked children inherit flock descriptions. Coordinate their exit with a
     // pipe, and reap them before asserting reacquisition: scheduling a child
@@ -1735,9 +1776,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_forked_child_releases_inherited_writer_locks_after_owner_drop() {
-        let _serial = FLOCK_FORK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        if run_fork_fixture_in_subprocess(
+            "a_forked_child_releases_inherited_writer_locks_after_owner_drop",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("fork-inheritance.lbug");
         let authority = acquire_db_write_lease(&db).unwrap();
@@ -1755,9 +1798,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_forked_child_releases_inherited_namespace_locks_after_owner_drop() {
-        let _serial = FLOCK_FORK_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        if run_fork_fixture_in_subprocess(
+            "a_forked_child_releases_inherited_namespace_locks_after_owner_drop",
+        ) {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let data_dir = root.path().join("data");
         std::fs::create_dir(&data_dir).unwrap();
