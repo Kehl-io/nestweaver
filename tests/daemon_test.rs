@@ -125,11 +125,71 @@ fn isolate_nestweaver_cmd(cmd: &mut Command, home: &Path) {
         .env("NESTWEAVER_EPHEMERAL_IDLE_TIMEOUT_SECS", "5");
 }
 
+/// Share only the explicitly registered, private Linux CI fixture root.
+/// An arbitrary TMPDIR or HOME must never exempt unrelated daemon identities.
+#[cfg(unix)]
+fn registered_pidfile_reap_root(
+    scratch: Option<&std::ffi::OsStr>,
+    tmpdir: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = std::fs::canonicalize(scratch?).ok()?;
+    let tmpdir = std::fs::canonicalize(tmpdir?).ok()?;
+    let system_tmp = std::fs::canonicalize("/tmp").ok()?;
+    if scratch != tmpdir || scratch == system_tmp || !scratch.starts_with(&system_tmp) {
+        return None;
+    }
+    let meta = std::fs::metadata(&scratch).ok()?;
+    // SAFETY: getuid reads the real UID and takes no arguments.
+    let uid = unsafe { libc::getuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    Some(scratch)
+}
+
 fn pidfile_reap_scratch() -> tempfile::TempDir {
+    #[cfg(unix)]
+    if let Some(base) = registered_pidfile_reap_root(
+        std::env::var_os("NW_FIXTURE_SCRATCH_ROOT").as_deref(),
+        std::env::var_os("TMPDIR").as_deref(),
+    ) {
+        // Keep the socket path below sockaddr_un's limit under the CI root.
+        return tempfile::Builder::new()
+            .prefix("nw-pr-")
+            .tempdir_in(base)
+            .expect("create registered pidfile-reap scratch");
+    }
     tempfile::Builder::new()
         .prefix("nw-pidfile-reap-")
         .tempdir_in("/tmp")
         .expect("create /tmp/nw-pidfile-reap-* scratch")
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_pidfile_reap_root_requires_private_matching_registered_tmp() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::Builder::new()
+        .prefix("nwf-test-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = root.path().as_os_str();
+    assert_eq!(
+        registered_pidfile_reap_root(Some(base), Some(base)),
+        Some(root.path().canonicalize().unwrap())
+    );
+    assert!(registered_pidfile_reap_root(Some(base), None).is_none());
+    assert!(registered_pidfile_reap_root(Some(base), Some(std::ffi::OsStr::new("/tmp"))).is_none());
+    assert!(
+        registered_pidfile_reap_root(
+            Some(std::ffi::OsStr::new("/tmp")),
+            Some(std::ffi::OsStr::new("/tmp"))
+        )
+        .is_none()
+    );
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(registered_pidfile_reap_root(Some(base), Some(base)).is_none());
 }
 
 fn copy_graph_into(src_db: &Path, dest_dir: &Path) -> std::path::PathBuf {

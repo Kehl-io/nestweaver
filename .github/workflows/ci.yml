@@ -359,6 +359,8 @@ jobs:
         run: |
           unset NESTWEAVER_NO_DAEMON NESTWEAVER_ALLOW_NO_DAEMON
           python3 tests/support/isolated_daemon.py --binary "$PWD/staged/standard/nestweaver" --ci-policy-test
+      - name: Linked-vault context budget on the standard release artifact
+        run: python3 tests/support/release_context_http_budget.py --binary "$PWD/staged/standard/nestweaver"
       - name: Retain standard Metal daemon evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -367,6 +369,7 @@ jobs:
           path: |
             /tmp/nw-release-*/evidence.jsonl
             /tmp/nw-release-*/daemon.log
+            /tmp/nw-release-*/ui.log
           if-no-files-found: error
       - name: Record real model cache baseline (nw-483)
         # nw-483: distinct from this job's own $MODEL_CACHE (set up below by

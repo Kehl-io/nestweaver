@@ -5951,7 +5951,7 @@ enum ResolveOutcome {
 /// Resolve `.`/`..` segments in a vault-relative link against the folder the
 /// link was written in. Returns `None` if the path escapes the vault root
 /// (nw-165).
-fn normalize_relative(source_folder: &str, key: &str) -> Option<String> {
+pub(crate) fn normalize_relative(source_folder: &str, key: &str) -> Option<String> {
     let mut parts: Vec<&str> = if source_folder.is_empty() {
         Vec::new()
     } else {
@@ -6441,12 +6441,16 @@ impl<'a> WikilinkLookup<'a> {
                 if (key.starts_with("..") || key.contains("/../") || key.contains("./"))
                     && let Some(normalized) =
                         normalize_relative(&wikilink_lookup_key(source_folder), &key)
-                    && let Some(&uid) = self.by_path.get(&normalized)
                 {
-                    return ResolveOutcome::Resolved(vec![ResolveCandidate {
-                        note_uid: uid.to_string(),
-                        confidence: 1.0,
-                    }]);
+                    if self.ambiguous_paths.contains(&normalized) {
+                        return ResolveOutcome::Unresolved;
+                    }
+                    if let Some(&uid) = self.by_path.get(&normalized) {
+                        return ResolveOutcome::Resolved(vec![ResolveCandidate {
+                            note_uid: uid.to_string(),
+                            confidence: 1.0,
+                        }]);
+                    }
                 }
             }
         }
@@ -7619,6 +7623,10 @@ mod tests {
             lookup.resolve("Café", ""),
             ResolveOutcome::Unresolved
         ));
+        assert!(
+            matches!(lookup.resolve("../Café", "sub"), ResolveOutcome::Unresolved),
+            "normalizing a dot path must not select one colliding target"
+        );
 
         // The incremental watcher must revisit a source that uses a
         // different normalization form when its target is renamed.

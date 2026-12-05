@@ -128,15 +128,29 @@ fn context_read_checkpoint() -> Result<(), ApiError> {
 fn context_read_boundary<T>(
     store: &nestweaver_store::GraphStore,
     deadline: Instant,
+    seed_count: usize,
     read: impl FnOnce() -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
-    store.with_read_deadline(deadline, || {
+    let result = store.with_read_deadline(deadline, || {
         context_read_checkpoint()?;
         let result = read();
         // Check even after an error: actual deadline evidence classifies native
         // expiry without guessing from an unrelated Query error's message.
         context_read_checkpoint()?;
         result
+    });
+    result.map_err(|mut error| {
+        // The 504 is produced only after an actual scoped deadline expires.
+        // Add request context at this boundary, where the seed count is known;
+        // leave ordinary errors and their wire shape untouched.
+        if error.status == axum::http::StatusCode::GATEWAY_TIMEOUT
+            && let Some(body) = error.body.as_mut().and_then(|value| value.as_object_mut())
+            && body.get("error").and_then(serde_json::Value::as_str) == Some("context_timeout")
+        {
+            body.insert("reason".into(), serde_json::json!("budget"));
+            body.insert("seed_count".into(), serde_json::json!(seed_count));
+        }
+        error
     })
 }
 
@@ -150,18 +164,23 @@ pub async fn code_context(
         let state = read_state;
         // Admission can write; never interrupt it with the read deadline.
         state.admit_vault_derivation()?;
-        context_read_boundary(&state.store, Instant::now() + CONTEXT_READ_BUDGET, || {
-            reject_unresolved_http_seeds(&state.store, &body.seeds)?;
-            context_read_checkpoint()?;
-            let result = nestweaver_engine::build_context(&state.store, &body.seeds)
-                .map_err(map_context_engine_error)?;
-            context_read_checkpoint()?;
-            let mut json = serde_json::to_value(&result)?;
-            crate::bridge::annotate_context_payload(&state, &mut json);
-            context_read_checkpoint()?;
-            stamp_http_watcher_batch_disclosure(&state, &mut json);
-            Ok(Json(json).into_response())
-        })
+        context_read_boundary(
+            &state.store,
+            Instant::now() + CONTEXT_READ_BUDGET,
+            body.seeds.len(),
+            || {
+                reject_unresolved_http_seeds(&state.store, &body.seeds)?;
+                context_read_checkpoint()?;
+                let result = nestweaver_engine::build_context(&state.store, &body.seeds)
+                    .map_err(map_context_engine_error)?;
+                context_read_checkpoint()?;
+                let mut json = serde_json::to_value(&result)?;
+                crate::bridge::annotate_context_payload(&state, &mut json);
+                context_read_checkpoint()?;
+                stamp_http_watcher_batch_disclosure(&state, &mut json);
+                Ok(Json(json).into_response())
+            },
+        )
     })
     .await
 }
@@ -187,7 +206,11 @@ pub async fn brain_context(
         let state = read_state;
         // Complete any derivation publication before starting cancellable reads.
         state.admit_vault_derivation()?;
-        context_read_boundary(&state.store, Instant::now() + CONTEXT_READ_BUDGET, || {
+        context_read_boundary(
+            &state.store,
+            Instant::now() + CONTEXT_READ_BUDGET,
+            body.seeds.len(),
+            || {
             let generation = state.store.graph_generation();
             nestweaver_engine::context_graph::ensure_context_generation(&state.store, generation)
                 .map_err(ApiError::from_context_read)?;
@@ -278,7 +301,8 @@ pub async fn brain_context(
                 .map_err(ApiError::from_context_read)?;
             stamp_http_watcher_batch_disclosure(&state, &mut json);
             Ok(Json(json).into_response())
-        })
+            },
+        )
     })
     .await
 }
@@ -570,7 +594,7 @@ mod timeout_tests {
         }
     }
 
-    async fn assert_context_timeout(error: ApiError) {
+    async fn assert_context_timeout(error: ApiError, seed_count: usize) {
         let response = error.into_response();
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(response.headers().get("retry-after").unwrap(), "1");
@@ -580,6 +604,8 @@ mod timeout_tests {
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["error"], "context_timeout");
         assert_eq!(payload["retryable"], true);
+        assert_eq!(payload["reason"], "budget");
+        assert_eq!(payload["seed_count"], seed_count);
     }
 
     #[tokio::test]
@@ -588,7 +614,7 @@ mod timeout_tests {
         let mut workspace_reads = 0;
         let mut edge_reads = 0;
         let result =
-            context_read_boundary(&store, Instant::now() + Duration::from_millis(1), || {
+            context_read_boundary(&store, Instant::now() + Duration::from_millis(1), 1, || {
                 // Inject actual elapsed work before any edge query, with a finite
                 // short test budget. No fabricated native timeout string is used.
                 std::thread::sleep(Duration::from_millis(5));
@@ -604,6 +630,7 @@ mod timeout_tests {
         assert_eq!(edge_reads, 0);
         assert_context_timeout(
             result.expect_err("pre-edge workspace work must share the deadline"),
+            1,
         )
         .await;
         assert!(
@@ -622,7 +649,7 @@ mod timeout_tests {
         for fail in [false, true] {
             let mut serialized = false;
             let result =
-                context_read_boundary(&store, Instant::now() + Duration::from_millis(1), || {
+                context_read_boundary(&store, Instant::now() + Duration::from_millis(1), 1, || {
                     let response =
                         Json(serde_json::json!({"seeds": [], "connected": [], "edges": []}))
                             .into_response();
@@ -639,21 +666,37 @@ mod timeout_tests {
             assert!(serialized);
             assert_context_timeout(
                 result.expect_err("expired render cannot publish a successful response"),
+                1,
             )
             .await;
         }
     }
 
     #[tokio::test]
+    async fn context_read_budget_timeout_reports_requested_seed_count() {
+        let store = nestweaver_store::GraphStore::in_memory().unwrap();
+        let result =
+            context_read_boundary(&store, Instant::now() + Duration::from_millis(1), 3, || {
+                // Exercise the same scoped deadline boundary used by POST
+                // /brain/context without incurring the production 5s wait.
+                std::thread::sleep(Duration::from_millis(5));
+                Ok(Json(serde_json::json!({"connected": []})).into_response())
+            });
+        let error = result.expect_err("expired context budget must return a timeout");
+        assert_context_timeout(error, 3).await;
+    }
+
+    #[tokio::test]
     async fn context_read_boundary_returns_actual_response_within_budget_and_keeps_unrelated_errors()
      {
         let store = nestweaver_store::GraphStore::in_memory().unwrap();
-        let response = context_read_boundary(&store, Instant::now() + CONTEXT_READ_BUDGET, || {
-            resolve_context_workspace(&store, None)?;
-            Ok(Json(serde_json::json!({"read": "within-budget"})).into_response())
-        })
-        .ok()
-        .expect("a small real workspace read fits the read budget");
+        let response =
+            context_read_boundary(&store, Instant::now() + CONTEXT_READ_BUDGET, 1, || {
+                resolve_context_workspace(&store, None)?;
+                Ok(Json(serde_json::json!({"read": "within-budget"})).into_response())
+            })
+            .ok()
+            .expect("a small real workspace read fits the read budget");
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -663,7 +706,7 @@ mod timeout_tests {
             "within-budget"
         );
         let result: Result<(), ApiError> =
-            context_read_boundary(&store, Instant::now() + CONTEXT_READ_BUDGET, || {
+            context_read_boundary(&store, Instant::now() + CONTEXT_READ_BUDGET, 1, || {
                 Err(ApiError::from_context_read(
                     nestweaver_store::StoreError::Query(
                         "context edges: Runtime exception: Query interrupted.".into(),
@@ -671,9 +714,15 @@ mod timeout_tests {
                     .into(),
                 ))
             });
-        assert_eq!(
-            result.err().unwrap().status,
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
+        let error = result.expect_err("unrelated query interruption remains an internal error");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(payload["error"].is_string());
+        assert!(payload.get("reason").is_none());
+        assert!(payload.get("seed_count").is_none());
     }
 }

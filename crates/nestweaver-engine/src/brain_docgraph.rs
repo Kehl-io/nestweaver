@@ -64,8 +64,7 @@ pub struct BrokenLink {
     /// population count, rather than a confident wrong one.
     #[serde(default)]
     pub suggested_total: usize,
-    /// The note this link actually points at, when it resolved. `None` means
-    /// no target exists.
+    /// The note this link actually points at, when it resolved.
     pub resolved_target_uid: Option<String>,
     /// How many notes the link resolved to: 0 when unresolved, 1 for a
     /// single lower-confidence target, more than 1 when ambiguous.
@@ -87,7 +86,7 @@ pub struct BrokenLink {
 impl BrokenLink {
     /// True when the link points at no note at all.
     pub fn is_unresolved(&self) -> bool {
-        self.resolved_target_uid.is_none()
+        self.resolved_target_uid.is_none() && !self.is_ambiguous()
     }
 
     /// True when the link names several notes and none was chosen.
@@ -171,10 +170,20 @@ pub fn broken_links(store: &GraphStore, max_suggestions: usize) -> Result<Vec<Br
         // Never suggest the note the link is written in. A date-stamped log
         // linking to a date-stamped note matched itself on substring, so the
         // advice read "fix this broken link by linking to itself" (nw-100).
-        let (suggestions, suggested_total) =
-            suggest_targets(&r.wikilink_text, &notes, max_suggestions, &r.source_uid);
+        let collision = if r.current_target_uid.is_empty() && r.candidate_count == 0 {
+            normalization_collision_candidates(&r.wikilink_text, &r.source_uid, &notes)
+        } else {
+            Vec::new()
+        };
+        let (suggestions, suggested_total) = if collision.is_empty() {
+            suggest_targets(&r.wikilink_text, &notes, max_suggestions, &r.source_uid)
+        } else {
+            let candidates = collision.iter().filter(|uid| uid.as_str() != r.source_uid);
+            let total = candidates.clone().count();
+            (candidates.take(max_suggestions).cloned().collect(), total)
+        };
         // Computed before the literal moves `wikilink_text` out of `r`.
-        let anchor = if r.current_target_uid.is_empty() {
+        let anchor = if r.current_target_uid.is_empty() && collision.is_empty() {
             missing_anchor(&r.wikilink_text, &notes)
         } else {
             None
@@ -192,10 +201,116 @@ pub fn broken_links(store: &GraphStore, max_suggestions: usize) -> Result<Vec<Br
             } else {
                 Some(r.current_target_uid)
             },
-            candidate_count: r.candidate_count,
+            candidate_count: if collision.is_empty() {
+                r.candidate_count
+            } else {
+                collision.len()
+            },
         });
     }
     Ok(out)
+}
+
+/// An unresolved target whose distinct on-disk spellings differ only by
+/// Unicode normalization is a collision, not evidence that no note exists.
+/// Limit this diagnostic to the source vault and actual filename identities;
+/// never turn it into a resolved graph edge.
+fn normalization_collision_candidates(
+    target: &str,
+    source_uid: &str,
+    notes: &[NoteLite],
+) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let Some(source) = notes.iter().find(|note| note.uid == source_uid) else {
+        return Vec::new();
+    };
+    let target = target.split('#').next().unwrap_or("").trim();
+    if target.is_empty() || std::path::Path::new(target).is_absolute() {
+        return Vec::new();
+    }
+    let target_key = crate::index_md::wikilink_lookup_key(target);
+    let target_key = target_key
+        .strip_suffix(".md")
+        .or_else(|| target_key.strip_suffix(".markdown"))
+        .unwrap_or(&target_key);
+    let qualified = target_key.contains('/');
+    let source_folder = std::path::Path::new(&source.file_path)
+        .parent()
+        .and_then(|path| path.to_str())
+        .unwrap_or("");
+    let scoped_key = if source_folder.is_empty() {
+        target_key.to_owned()
+    } else {
+        format!(
+            "{}/{}",
+            crate::index_md::wikilink_lookup_key(source_folder),
+            target_key
+        )
+    };
+    // Match the resolver's ordered exact-path tiers; do not union a
+    // vault-relative match with a different source-relative path.
+    let normalized = crate::index_md::normalize_relative(
+        &crate::index_md::wikilink_lookup_key(source_folder),
+        target_key,
+    );
+    let candidates: Vec<_> = notes
+        .iter()
+        .filter(|note| note.vault_uid == source.vault_uid)
+        .filter_map(|note| {
+            let stem = std::path::Path::new(&note.file_path)
+                .file_stem()?
+                .to_str()?;
+            let key = crate::index_md::wikilink_lookup_key(&note.file_path);
+            let key = key
+                .strip_suffix(".md")
+                .or_else(|| key.strip_suffix(".markdown"))
+                .unwrap_or(&key)
+                .to_owned();
+            Some((note, stem, key))
+        })
+        .collect();
+    let selected_path = if qualified {
+        [
+            Some(target_key),
+            Some(scoped_key.as_str()),
+            normalized.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|key| candidates.iter().any(|(_, _, path)| path.as_str() == *key))
+    } else {
+        None
+    };
+    let mut original_spellings = HashMap::new();
+    let mut has_normalization_variants = false;
+    let mut uids = Vec::new();
+    for (note, stem, path) in candidates {
+        let matched = match selected_path {
+            Some(selected) => path == selected,
+            None if qualified => false,
+            None => crate::index_md::wikilink_lookup_key(stem) == target_key,
+        };
+        if matched {
+            uids.push(note.uid.clone());
+            let spelling = if qualified {
+                note.file_path
+                    .rsplit_once('.')
+                    .map_or(note.file_path.as_str(), |(path, _)| path)
+            } else {
+                stem
+            };
+            let normalized: String = spelling.nfc().collect();
+            let original = original_spellings.entry(normalized).or_insert(spelling);
+            has_normalization_variants |= *original != spelling;
+        }
+    }
+    // Ordinary duplicate names still use the resolver's proximity rules.
+    if !has_normalization_variants {
+        return Vec::new();
+    }
+    uids.sort();
+    uids.dedup();
+    uids
 }
 
 /// The anchor of an unresolved `[[Note#anchor]]` link whose note part names
@@ -2015,6 +2130,62 @@ mod tests {
             lint.broken_wikilinks
         );
         assert!(lint.low_confidence_wikilinks.is_empty());
+    }
+
+    #[test]
+    fn normalization_collision_counts_source_but_never_suggests_it() {
+        let (_dir, root) = make_vault(&[
+            ("Man\u{303}ana.md", "# Origin\n\n[[Mañana]]\n"),
+            ("Mañana.markdown", "# Second\n"),
+        ]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let links = broken_links(&store, 5).unwrap();
+        let link = links
+            .iter()
+            .find(|link| link.wikilink_text == "Mañana")
+            .unwrap();
+        assert!(link.is_ambiguous(), "{link:?}");
+        assert_eq!(link.candidate_count, 2);
+        assert_eq!(link.suggested_target_uids.len(), 1);
+        assert_ne!(link.suggested_target_uids[0], link.source_uid);
+        assert_eq!(store.count_wikilink_edges().unwrap(), 0);
+    }
+
+    #[test]
+    fn normalization_collision_is_reported_as_ambiguous_without_an_edge() {
+        let (_dir, root) = make_vault(&[
+            ("a/Man\u{303}ana.md", "# First\n"),
+            ("b/Mañana.md", "# Second\n"),
+            ("source.md", "# Source\n\n[[Mañana]]\n"),
+        ]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let links = broken_links(&store, 5).unwrap();
+        let link = links
+            .iter()
+            .find(|link| link.wikilink_text == "Mañana")
+            .unwrap();
+        assert!(link.is_ambiguous() && !link.is_unresolved(), "{link:?}");
+        assert_eq!(link.candidate_count, 2);
+        assert_eq!(link.suggested_target_uids.len(), 2);
+        assert!(link.resolved_target_uid.is_none());
+        let paths: std::collections::HashSet<_> = store
+            .list_notes(None)
+            .unwrap()
+            .into_iter()
+            .filter(|note| link.suggested_target_uids.contains(&note.uid))
+            .map(|note| note.file_path)
+            .collect();
+        assert_eq!(
+            paths,
+            std::collections::HashSet::from([
+                "a/Man\u{303}ana.md".to_string(),
+                "b/Mañana.md".to_string(),
+            ])
+        );
+        assert_eq!(store.count_wikilink_edges().unwrap(), 0);
+        let stats = doc_stats(&store, 0).unwrap();
+        assert_eq!(stats.ambiguous_link_targets, 1);
+        assert_eq!(stats.unresolved_link_targets, 0);
     }
 
     /// Ambiguous links (several candidates) are broken; a proximity-narrowed

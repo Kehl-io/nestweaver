@@ -1623,8 +1623,46 @@ fn acquire_search_mutation_gate_cancellable(
     else {
         return Err(nestweaver_engine::index_md::VaultIndexCancelled.into());
     };
+    recover_vault_publication_under_gate(state)?;
     *admission = establish_search_reconciliation_debt_after(state, operation, Some(*admission))?;
     Ok(guard)
+}
+
+/// Try abandoned-publication recovery while holding the vault write gate.
+/// A live publisher must retain the existing engine yield/rescan path: never
+/// wait for its publication lease while holding this gate.
+fn recover_vault_publication_under_gate(state: &DaemonState) -> anyhow::Result<()> {
+    let Some(weak) = &state.vault_recovery_authority else {
+        // Read-only replicas and low-level test states have no writer authority.
+        return Ok(());
+    };
+    let authority = weak.upgrade().ok_or_else(|| {
+        anyhow::anyhow!("vault publication recovery lost the daemon writer authority")
+    })?;
+    let path = state.store.db_path().ok_or_else(|| {
+        anyhow::anyhow!("vault publication recovery requires a file-backed store")
+    })?;
+    state.store.verify_backing_file()?;
+    anyhow::ensure!(
+        authority.authorizes(path),
+        "vault publication recovery authority does not match the selected database"
+    );
+    use nestweaver_engine::index::IndexPublicationRecovery;
+    let outcome =
+        nestweaver_engine::index::recover_abandoned_index_publication(&state.store, &authority)?;
+    match outcome {
+        IndexPublicationRecovery::Clean | IndexPublicationRecovery::LeaseHeld => Ok(()),
+        IndexPublicationRecovery::Recovered { .. } => {
+            // Log rather than blocking the client progress stream while holding
+            // the gate. describe() preserves cancellation/incomplete guidance.
+            tracing::warn!("{}", outcome.describe());
+            Ok(())
+        }
+        other => Err(anyhow::anyhow!(
+            "vault publication recovery refused: {}",
+            other.describe()
+        )),
+    }
 }
 
 /// A registration refusal happens before any graph write. Recording it as
@@ -3174,8 +3212,20 @@ fn compute_repo_states(state: &DaemonState, light: bool) -> Result<Vec<RepoState
         .collect()
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct VaultSearchInterleaveTestHook {
+    reached: std::sync::atomic::AtomicBool,
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+    successful_rebuilds: std::sync::atomic::AtomicUsize,
+}
+
 pub struct DaemonState {
     pub store: Arc<GraphStore>,
+    #[cfg(test)]
+    vault_search_interleave_test_hook: std::sync::Mutex<Option<Arc<VaultSearchInterleaveTestHook>>>,
+    // The server owns the strong lease; state must not extend its lifetime.
+    vault_recovery_authority: Option<std::sync::Weak<nestweaver_store::DbWriteLease>>,
     // Full and light requests have separate single flights. Results are global;
     // caller visibility is applied only after joining the shared computation.
     repo_states_flights: std::sync::Mutex<[Option<Arc<RepoStatesFlight>>; 2]>,
@@ -5249,6 +5299,24 @@ impl DaemonService {
                 }));
                 return;
             }
+            #[cfg(test)]
+            let interleave_hook = state
+                .vault_search_interleave_test_hook
+                .lock()
+                .unwrap()
+                .clone();
+            #[cfg(test)]
+            if index_result.is_ok()
+                && let Some(hook) = interleave_hook
+            {
+                hook.reached.store(true, Ordering::SeqCst);
+                let released = hook.release.0.lock().unwrap();
+                let _ = hook
+                    .release
+                    .1
+                    .wait_timeout_while(released, Duration::from_secs(20), |released| !*released)
+                    .unwrap();
+            }
             let _postflight_gate = write_lock.blocking_lock("index_vault_postflight");
 
             match index_result {
@@ -7075,6 +7143,17 @@ fn finish_search_reconciliation_with_proof(
         .then(|| state.store.graph_generation());
     match reconcile_search_index(&reconciliation, &state.store, mutation, operation) {
         Ok(()) => {
+            #[cfg(test)]
+            if mutation != IndexedSearchMutation::Unchanged
+                && matches!(&reconciliation, SearchIndexReconciliation::Available(_))
+                && let Some(hook) = state
+                    .vault_search_interleave_test_hook
+                    .lock()
+                    .unwrap()
+                    .clone()
+            {
+                hook.successful_rebuilds.fetch_add(1, Ordering::SeqCst);
+            }
             clear_owned_search_debt(&state.db_path, admission.owner)?;
             if proof_generation
                 .is_some_and(|generation| generation == state.store.graph_generation())
@@ -17255,6 +17334,9 @@ pub async fn run_server(
         tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
     let state = Arc::new(DaemonState {
         store,
+        #[cfg(test)]
+        vault_search_interleave_test_hook: Default::default(),
+        vault_recovery_authority: write_authority.as_ref().map(Arc::downgrade),
         repo_states_flights: Default::default(),
         #[cfg(test)]
         repo_states_test_gate: Default::default(),
@@ -17408,7 +17490,7 @@ pub async fn run_server(
                 if !state.store.is_index_publication_dirty() {
                     continue;
                 }
-                let Ok(guard) = ConnectionGuard::write(&state) else {
+                let Ok(guard) = ConnectionGuard::background_write(&state) else {
                     break;
                 };
                 let lease = tokio::select! {
@@ -21020,7 +21102,10 @@ credential_method = "gh"
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn index_vault_rpc_yields_to_a_paused_batch_using_daemon_gate_factory() {
-        let state = test_state_with_writer();
+        let mut state = test_state_with_writer();
+        let authority = Arc::new(nestweaver_store::acquire_db_write_lease(&state.db_path).unwrap());
+        Arc::get_mut(&mut state).unwrap().vault_recovery_authority =
+            Some(Arc::downgrade(&authority));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vault");
         std::fs::create_dir_all(&root).unwrap();
@@ -21056,6 +21141,74 @@ credential_method = "gh"
             load_search_reconciliation_debt(&state.db_path)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_vault_immediately_recovers_abandoned_publication_before_retry() {
+        let mut state = test_state_with_writer();
+        let authority = Arc::new(nestweaver_store::acquire_db_write_lease(&state.db_path).unwrap());
+        Arc::get_mut(&mut state).unwrap().vault_recovery_authority =
+            Some(Arc::downgrade(&authority));
+        let marker = nestweaver_engine::sidecar_path(&state.db_path, ".index-dirty");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::fs::write(
+            &marker,
+            nestweaver_store::index_publication::format_marker_payload(
+                // A marker from this daemon can outlive its cancelled job.
+                std::process::id(),
+                nanos,
+                Some(nestweaver_store::index_publication::MARKER_REASON_CANCELLED),
+            ),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.md"), "# Retry witness\n").unwrap();
+        let events = tokio::time::timeout(
+            Duration::from_secs(20),
+            index_vault_via_rpc(&state, dir.path()),
+        )
+        .await
+        .expect("retry must not wait for the idle sweeper");
+        assert!(
+            events.iter().any(|e| e.phase == Phase::Done as i32),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e.phase == Phase::Error as i32),
+            "{events:?}"
+        );
+        assert!(
+            state
+                .store
+                .list_notes(None)
+                .unwrap()
+                .iter()
+                .any(|n| n.title == "Retry witness")
+        );
+        assert!(!marker.exists());
+        assert!(
+            load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vault_recovery_refuses_expired_authority_before_mutation() {
+        let mut state = test_state_with_writer();
+        let authority = Arc::new(nestweaver_store::acquire_db_write_lease(&state.db_path).unwrap());
+        Arc::get_mut(&mut state).unwrap().vault_recovery_authority =
+            Some(Arc::downgrade(&authority));
+        drop(authority);
+        assert!(
+            recover_vault_publication_under_gate(&state)
+                .unwrap_err()
+                .to_string()
+                .contains("lost the daemon writer authority")
         );
     }
 
@@ -27113,6 +27266,94 @@ repos = ["alpha"]
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vault_postflight_skips_duplicate_rebuild_after_competing_gated_publication() {
+        let state = test_state_with_writer();
+        let hook = Arc::new(VaultSearchInterleaveTestHook::default());
+        *state.vault_search_interleave_test_hook.lock().unwrap() = Some(Arc::clone(&hook));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("note.md"),
+            "# InterleaveWitness\n\nsearch fixture\n",
+        )
+        .unwrap();
+        let worker_state = Arc::clone(&state);
+        let root = dir.path().to_path_buf();
+        let task = tokio::spawn(async move { index_vault_via_rpc(&worker_state, &root).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !hook.reached.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("vault must reach its post-commit test barrier");
+        assert_eq!(state.store.list_notes(None).unwrap().len(), 1);
+        let competing_state = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || {
+            let _gate = competing_state
+                .write_gate
+                .blocking_lock("competing_publication");
+            let admission =
+                establish_search_reconciliation_debt(&competing_state, "competing_publication")
+                    .unwrap();
+            competing_state
+                .store
+                .insert_repo(&test_repo("repo:interleave", "file:///interleave", None))
+                .unwrap();
+            competing_state.store.bump_graph_generation();
+            finish_search_reconciliation_with_proof(
+                &competing_state,
+                IndexedSearchMutation::Changed,
+                "competing_publication",
+                admission,
+                true,
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(hook.successful_rebuilds.load(Ordering::SeqCst), 1);
+        *hook.release.0.lock().unwrap() = true;
+        hook.release.1.notify_all();
+        let events = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            events.iter().any(|e| e.phase == Phase::Done as i32),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e.phase == Phase::Error as i32),
+            "{events:?}"
+        );
+        assert_eq!(
+            hook.successful_rebuilds.load(Ordering::SeqCst),
+            1,
+            "vault postflight must not rebuild a second time"
+        );
+        assert!(
+            state
+                .store
+                .lookup_repo("repo:interleave")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !state
+                .tantivy()
+                .unwrap()
+                .search("InterleaveWitness", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn later_search_rebuild_proof_requires_fresh_owner_generation_and_no_debt() {
         let state = test_state_with_writer();
@@ -31475,6 +31716,8 @@ repos = ["alpha"]
             tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
         let state = Arc::new(DaemonState {
             store,
+            vault_search_interleave_test_hook: Default::default(),
+            vault_recovery_authority: None,
             repo_states_flights: Default::default(),
             repo_states_test_gate: Default::default(),
             search: Arc::new(SearchRuntime::from_parts(
@@ -32805,6 +33048,8 @@ credential_method = "gh"
             tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
         Arc::new(DaemonState {
             store,
+            vault_search_interleave_test_hook: Default::default(),
+            vault_recovery_authority: None,
             repo_states_flights: Default::default(),
             repo_states_test_gate: Default::default(),
             search: Arc::new(SearchRuntime::from_parts(
