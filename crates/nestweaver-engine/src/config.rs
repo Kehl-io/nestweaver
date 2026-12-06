@@ -1238,8 +1238,34 @@ pub fn validate_instance_id(instance_id: &str) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// TOML errors can carry the input, offending values, and map keys. Config
+/// map keys include bearer tokens, so only return a location and a fixed reason.
+fn parse_config_toml<T: serde::de::DeserializeOwned>(input: &str) -> anyhow::Result<T> {
+    toml::from_str(input).map_err(|error| {
+        let reason = [
+            ("unknown field", "unknown field"),
+            ("missing field", "missing required field"),
+            ("invalid type", "invalid value type"),
+            ("unknown variant", "unsupported value"),
+            ("duplicate key", "duplicate key"),
+        ]
+        .into_iter()
+        .find_map(|(prefix, reason)| error.message().starts_with(prefix).then_some(reason))
+        .unwrap_or("invalid syntax or value");
+
+        if let Some(span) = error.span() {
+            let before = &input[..input.floor_char_boundary(span.start.min(input.len()))];
+            let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            anyhow::anyhow!("TOML parse error at line {line}, column {column}: {reason}")
+        } else {
+            anyhow::anyhow!("TOML parse error: {reason}")
+        }
+    })
+}
+
 fn reject_obsolete_instance_shape(s: &str) -> Result<(), anyhow::Error> {
-    let document: toml::Value = toml::from_str(s)?;
+    let document: toml::Value = parse_config_toml(s)?;
     let Some(table) = document.as_table() else {
         return Ok(());
     };
@@ -1383,7 +1409,7 @@ impl InstanceConfig {
     /// Parse an `InstanceConfig` from a TOML string.
     pub fn from_toml_str(s: &str) -> Result<Self, anyhow::Error> {
         reject_obsolete_instance_shape(s)?;
-        let mut config: Self = toml::from_str(s)?;
+        let mut config: Self = parse_config_toml(s)?;
         // nw-052: reject an instance_id containing a colon (or other uid
         // delimiters) up front — it flows into `repo:<instance>:<hash>` /
         // `sym:repo:<instance>:<hash>:…` uids where a colon is ambiguous for
@@ -2044,7 +2070,7 @@ pub fn remove_repo_from_config_file(
 }
 
 fn repo_block_matches_url(block: &str, target: &str) -> Result<bool, anyhow::Error> {
-    let value: toml::Value = toml::from_str(block)?;
+    let value: toml::Value = parse_config_toml(block)?;
     let Some(repos) = value.get("repos").and_then(|v| v.as_array()) else {
         return Ok(false);
     };
@@ -2523,7 +2549,9 @@ url = "https://github.com/example/repo"
         let err = InstanceConfig::from_toml_str(&toml)
             .expect_err("unsupported accelerator must be rejected");
 
-        assert!(err.to_string().contains("accelerator"));
+        let message = err.to_string();
+        assert!(message.contains("unsupported value"), "{message}");
+        assert!(message.contains("line"), "{message}");
     }
 
     #[test]
@@ -4359,6 +4387,28 @@ credential_method = "gh"
                 !error.contains("project-fixture-token"),
                 "{invalid_uid}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn config_toml_diagnostics_omit_source_keys_and_values() {
+        const KEY: &str = "synthetic-config-key-marker";
+        const VALUE: &str = "synthetic-config-value-marker";
+        let rules = [
+            format!("[authz.project_rules]\n\"{KEY}\" = \"{VALUE}\"\n"),
+            format!("[authz.rules]\n\"{KEY}\" = \"{VALUE}\"\n"),
+            format!("[authz.project_rules]\n\"{KEY}\" = [\"{VALUE}\"\n"),
+            format!("[authz.rules]\n\"{KEY}\" = []\n\"{KEY}\" = [\"{VALUE}\"]\n"),
+        ];
+        for rule in rules {
+            let input =
+                format!("instance_id = \"advisory\"\nrepos = []\n{ADVISORY_SECTIONS}\n{rule}");
+            let error = InstanceConfig::from_toml_str(&input).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("TOML parse error at line"), "{message}");
+            assert!(message.contains("column"), "{message}");
+            assert!(!message.contains(KEY) && !message.contains(VALUE));
+            assert_eq!(error.chain().count(), 1);
         }
     }
 
