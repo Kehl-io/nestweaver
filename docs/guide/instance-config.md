@@ -518,8 +518,11 @@ config at `<repo>/.nestweaver/instance.toml`.
 Optional scoping for MCP tools and daemon RPCs on MCP-HTTP and daemon gRPC.
 `[authz.rules]` grants repositories by glob matched against each repo's
 `url`/`uid`. `[authz.project_rules]` grants project metadata by exact,
-instance-qualified project UID. Project grants do not imply repository access,
-and repository grants do not imply project metadata access. **Absent or empty
+instance-qualified project UID. Use `proj:<instance>:<hash>` with a 12-character
+lowercase hexadecimal hash. Config loading rejects malformed UIDs. A
+well-formed UID can be granted before the project is created. Project grants do
+not imply repository access, and repository grants do not imply project
+metadata access. **Absent or empty
 policy ⇒ disabled ⇒ every caller sees all repos and projects — zero behavior
 change.** Either kind of rule enables fail-closed policy; unknown/unlisted
 tokens see no repos or project metadata.

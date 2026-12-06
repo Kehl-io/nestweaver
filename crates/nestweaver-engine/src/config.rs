@@ -645,6 +645,31 @@ pub struct AuthzConfig {
 }
 
 impl AuthzConfig {
+    fn validate_project_rules(&self) -> anyhow::Result<()> {
+        for grants in self.project_rules.values() {
+            for (index, uid) in grants.iter().enumerate() {
+                let valid = uid
+                    .strip_prefix("proj:")
+                    .and_then(|uid| uid.split_once(':'))
+                    .is_some_and(|(instance, hash)| {
+                        validate_instance_id(instance).is_ok()
+                            && hash.len() == 12
+                            && hash
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    });
+                if !valid {
+                    // Rule keys are bearer tokens and must stay out of diagnostics.
+                    anyhow::bail!(
+                        "[authz.project_rules] has an invalid project UID at item {} of a grant list. Expected `proj:<instance>:<hash>` with a 12-character lowercase hexadecimal hash. Copy the UID from `nestweaver list-projects --json` as an admin.",
+                        index + 1
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Build a [`StaticConfigPermissionSource`](crate::authz::StaticConfigPermissionSource)
     /// from this config. Empty repo and project rule maps yield a disabled
     /// source (everyone sees [`VisibleRepos::All`](crate::authz::VisibleRepos::All)).
@@ -1364,6 +1389,9 @@ impl InstanceConfig {
         // `sym:repo:<instance>:<hash>:…` uids where a colon is ambiguous for
         // any split-on-colon consumer.
         validate_instance_id(&config.instance_id)?;
+        if let Some(authz) = &config.authz {
+            authz.validate_project_rules()?;
+        }
         if let Some(expected) = config.expected_brain_uuid.as_deref() {
             let parsed = uuid::Uuid::parse_str(expected).map_err(|error| {
                 anyhow::anyhow!("invalid expected_brain_uuid '{expected}': {error}")
@@ -4290,16 +4318,48 @@ credential_method = "gh"
     fn project_only_authz_config_enables_policy_and_parses_exact_uid_grants() {
         use crate::authz::PermissionSource;
 
-        let config = advisory_config(
-            "[authz.project_rules]\n\"project-fixture-token\" = [\"proj:default:alpha\"]\n",
-        );
+        let uid = nestweaver_schema::project_uid("other-instance", "unmaterialized-project");
+        let config = advisory_config(&format!(
+            "[authz.project_rules]\n\"project-fixture-token\" = [\"{uid}\"]\n",
+        ));
         let authz = config.authz.as_ref().unwrap();
         assert!(authz.rules.is_empty());
-        assert_eq!(
-            authz.project_rules["project-fixture-token"],
-            ["proj:default:alpha"]
-        );
+        assert_eq!(authz.project_rules["project-fixture-token"], [uid]);
         assert!(authz.build_permission_source().is_enabled());
+    }
+
+    #[test]
+    fn project_rules_refuse_malformed_uids_without_exposing_rule_keys() {
+        for invalid_uid in [
+            "visible-project",
+            "proj:default:*",
+            "proj::0123456789ab",
+            "proj:other/instance:0123456789ab",
+            "proj:default:0123456789AB",
+            "proj:default:0123456789a",
+            "proj:default:0123456789ab:extra",
+        ] {
+            let config = format!(
+                "instance_id = \"advisory\"\nrepos = []\n{ADVISORY_SECTIONS}\n\
+                 [authz.project_rules]\n\"project-fixture-token\" = [\"proj:default:0123456789ab\", \"{invalid_uid}\"]\n"
+            );
+            let error = InstanceConfig::from_toml_str(&config)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("[authz.project_rules]"),
+                "{invalid_uid}: {error}"
+            );
+            assert!(error.contains("item 2"), "{invalid_uid}: {error}");
+            assert!(
+                error.contains("proj:<instance>:<hash>"),
+                "{invalid_uid}: {error}"
+            );
+            assert!(
+                !error.contains("project-fixture-token"),
+                "{invalid_uid}: {error}"
+            );
+        }
     }
 
     #[test]

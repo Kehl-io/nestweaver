@@ -3442,7 +3442,7 @@ url = "https://example.com/org/kept"
         std::fs::write(
             &config_path,
             format!(
-                "{CONFIG_HEAD}\n[authz.project_rules]\ntest_token = [\"proj:default:allowed\"]\n[[repos]]\nurl = \"{url}\"\nexclude = [\"private/**\"]\n"
+                "{CONFIG_HEAD}\n[authz.project_rules]\ntest_token = [\"proj:default:0123456789ab\"]\n[[repos]]\nurl = \"{url}\"\nexclude = [\"private/**\"]\n"
             ),
         )
         .unwrap();
