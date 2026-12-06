@@ -30416,6 +30416,7 @@ repos = ["alpha"]
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             startup_authz_rules: Default::default(),
+            startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: None,
             device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -41035,7 +41036,7 @@ external_model = "unavailable-test-model"
 
     #[tokio::test]
     async fn project_listing_requires_explicit_uid_grant_and_filters_member_repos() {
-        use nestweaver_engine::authz::StaticConfigPermissionSource;
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
         let json = || JsonRequest {
             args_json: "{}".into(),
         };
@@ -41076,7 +41077,7 @@ external_model = "unavailable-test-model"
 
     #[tokio::test]
     async fn repo_listing_is_visible_only_and_withholds_local_paths_and_url_credentials() {
-        use nestweaver_engine::authz::StaticConfigPermissionSource;
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
         let store = Arc::new(GraphStore::in_memory().unwrap());
         let granted = test_repo(
             "repo:nw1096-granted",
