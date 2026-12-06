@@ -2556,7 +2556,7 @@ url = "https://github.com/example/repo"
 
     #[test]
     fn configured_result_limits_match_all_consumers() {
-        for limit in [0, 1001, usize::MAX] {
+        for limit in [0, 1001] {
             let text = format!("{MINIMAL_TOML}\n[limits]\ndefault_result_limit = {limit}\n");
             let error = InstanceConfig::from_toml_str(&text).unwrap_err();
             assert!(
@@ -2564,6 +2564,13 @@ url = "https://github.com/example/repo"
                 "{error}"
             );
         }
+        let overflow = u64::MAX;
+        let text = format!("{MINIMAL_TOML}\n[limits]\ndefault_result_limit = {overflow}\n");
+        let error = InstanceConfig::from_toml_str(&text).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("TOML parse error at line"), "{message}");
+        assert!(!message.contains(&overflow.to_string()), "{message}");
+
         for limit in [1, 1000] {
             let text = format!("{MINIMAL_TOML}\n[limits]\ndefault_result_limit = {limit}\n");
             assert_eq!(
