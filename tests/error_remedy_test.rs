@@ -846,21 +846,35 @@ fn repair_json_on_a_healthy_database_is_still_clean() {
 /// sentence" passes.
 #[test]
 fn repair_still_names_a_lock_that_is_genuinely_held() {
-    let (dir, db) = indexed_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("code.lbug");
+    let _holder =
+        nestweaver_store::GraphStore::open(&db).expect("a healthy fixture must open read-write");
     let marker = std::path::PathBuf::from(format!("{}.index-dirty", db.display()));
     std::fs::write(&marker, r#"{"writer_pid":999999,"reason":"index"}"#).unwrap();
 
-    let _holder =
-        nestweaver_store::GraphStore::open(&db).expect("a healthy fixture must open read-write");
-
-    let output = direct().args(["repair", "--db"]).arg(&db).output().unwrap();
+    let output = direct()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .args(["repair", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let border_free = stderr.replace('│', " ");
     let normalized = border_free.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(!output.status.success(), "a held writer must refuse repair");
     assert!(
-        normalized.contains("holds the write lease for"),
+        normalized.contains("writer holds the database lease"),
         "a genuinely held writer authority must still be reported: {stderr}"
+    );
+    assert!(
+        normalized.contains("stop the daemon") && normalized.contains("and retry"),
+        "the held lease must name a usable recovery route: {stderr}"
+    );
+    assert!(
+        !normalized.contains("--no-daemon"),
+        "repair has no --no-daemon route: {stderr}"
     );
     drop(dir);
 }

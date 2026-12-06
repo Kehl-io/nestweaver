@@ -3690,6 +3690,19 @@ fn warn_stale_resolver_rankings_no_store(staleness: &ResolverStaleness) {
     }
 }
 
+/// File summaries derive imports from resolver edges, without using rankings.
+fn warn_stale_file_summary_imports(staleness: &ResolverStaleness) {
+    if let Some(error) = &staleness.verification_error {
+        eprintln!(
+            "warning: could not verify resolver generation metadata for file summary imports. {error}. Repair the metadata and retry."
+        );
+    } else if staleness.rankings_stale {
+        eprintln!(
+            "warning: file summaries may omit or misattribute imports because resolver generation metadata is missing or incompatible. Re-index each affected repository with `nestweaver index --repo <path> --force`."
+        );
+    }
+}
+
 /// The ranking-staleness disclosure, as fields on a `--json` payload.
 ///
 /// [`warn_stale_resolver_rankings`] carries exactly these facts, but
@@ -23267,9 +23280,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     .and_then(|v| v.as_str())
                     .or_else(|| value.get("summaries").and_then(|v| v.as_str()))
                 {
-                    warn_stale_resolver_rankings_no_store(
-                        &ResolverStaleness::from_daemon_response(&value, &db_path),
-                    );
+                    let staleness = ResolverStaleness::from_daemon_response(&value, &db_path);
+                    if parsed_level == SummaryLevel::File {
+                        warn_stale_file_summary_imports(&staleness);
+                    } else {
+                        warn_stale_resolver_rankings_no_store(&staleness);
+                    }
                     // 12.1.1 (B9): a `--target` that matched nothing is a
                     // miss (exit 2), not "the graph may be empty".
                     if let Some(target) = target.as_deref()
@@ -23492,7 +23508,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             let hub_staleness =
                 (parsed_level == SummaryLevel::Hub).then(|| ResolverStaleness::from_store(&store));
             if !json {
-                warn_stale_resolver_rankings(&store);
+                if parsed_level == SummaryLevel::File {
+                    warn_stale_file_summary_imports(&ResolverStaleness::from_store(&store));
+                } else {
+                    warn_stale_resolver_rankings(&store);
+                }
             }
 
             if json {

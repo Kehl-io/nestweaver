@@ -1811,10 +1811,9 @@ fn stamp_engine_format_sidecar(path: &Path) {
 
 /// Read the engine-format `Meta` row through a READ-ONLY open, by a full scan
 /// (never a primary-key lookup, see [`GraphStore::meta_value_by_scan`]).
-/// Called only when no sidecar exists and no crash debris is present, so the
-/// read-only open replays nothing. Refuses when the marker is absent; when it
-/// is found, rewrites the sidecar if `stamp_sidecar` (writable opens only).
-fn probe_engine_format_marker(path: &Path, stamp_sidecar: bool) -> Result<(), StoreError> {
+/// Called only when no crash debris is present, so the open replays nothing.
+/// Refuses when the marker is absent or incompatible.
+fn probe_engine_format_marker(path: &Path) -> Result<(), StoreError> {
     use crate::engine_format::{ENGINE_FORMAT_META_KEY, ENGINE_FORMAT_VALUE};
     let db = lbug::Database::new(path, bounded_system_config().read_only(true))
         .map_err(|error| open_failure(path, error.to_string(), false))?;
@@ -1839,12 +1838,7 @@ fn probe_engine_format_marker(path: &Path, stamp_sidecar: bool) -> Result<(), St
     };
     drop(db);
     match marker {
-        Some(value) if value == ENGINE_FORMAT_VALUE => {
-            if stamp_sidecar {
-                stamp_engine_format_sidecar(path);
-            }
-            Ok(())
-        }
+        Some(value) if value == ENGINE_FORMAT_VALUE => Ok(()),
         Some(value) => Err(crate::engine_format::rebuild_required(
             path,
             format!("records an engine format this build does not recognise ({value:?})"),
@@ -1893,6 +1887,28 @@ fn open_lbug_with_recovery(
     // Refuse a database an older storage engine built BEFORE the engine sees
     // it: a writable open replays the log and checkpoints it into the file.
     let precheck = crate::engine_format::check(path)?;
+    let needs_marker = precheck == crate::engine_format::Precheck::NeedsProbe;
+    // A clean database must prove its marker before a writable open or the
+    // creation of a rollback snapshot. When crash debris prevents a clean
+    // probe, a current sidecar allows the existing snapshot and recovery path.
+    let verify_sidecar = read_write
+        && precheck == crate::engine_format::Precheck::Current
+        && crate::engine_format::debris_present(path).is_none();
+    if needs_marker || verify_sidecar {
+        let probe = probe_engine_format_marker(path);
+        // Closing the probe's descriptor releases process-scoped POSIX
+        // locks. Restore writer exclusion before any write or return.
+        GraphStore::rearm_borrowed_authority(path, recovery_authority)?;
+        match probe {
+            Err(StoreError::RebuildRequired { .. }) if verify_sidecar => {
+                return Err(crate::engine_format::rebuild_required(
+                    path,
+                    disagreeing_marker_reason(path),
+                ));
+            }
+            result => result?,
+        }
+    }
     if let (Some(lease), Some(upgrade_skip)) = (recovery_authority, upgrade_skip) {
         use crate::storage_upgrade::SnapshotOutcome;
 
@@ -1913,37 +1929,14 @@ fn open_lbug_with_recovery(
             SnapshotOutcome::NotNeeded | SnapshotOutcome::Existing { .. } => {}
         }
     }
-    if precheck == crate::engine_format::Precheck::NeedsProbe {
-        // Only a writable open rewrites the sidecar: a read-only open (a
-        // sealed snapshot, a restore being validated) must not add a file to
-        // a directory whose inventory was just checked.
-        probe_engine_format_marker(path, read_write)?;
+    if read_write && needs_marker {
+        // Keep the rollback copy faithful to the state before the probe.
+        stamp_engine_format_sidecar(path);
     }
     // A fresh file is claimed for this engine BEFORE the engine writes to it,
     // and a failure to record that is an error. If the create then fails the
     // claim is withdrawn, so a stray sidecar can never vouch for a file that
     // appears at this path later.
-    // A WRITABLE open of an unverified file can already change it (the engine
-    // rewrites header pages), so when only the sidecar vouches for the file,
-    // confirm the in-database marker read-only FIRST. Only when crash debris
-    // makes a read-only open impossible is the sidecar trusted up to the
-    // post-open check below: that is the ordinary crash-recovery case of a
-    // database this engine created.
-    if read_write
-        && precheck == crate::engine_format::Precheck::Current
-        && crate::engine_format::debris_present(path).is_none()
-    {
-        match probe_engine_format_marker(path, false) {
-            Ok(()) => {}
-            Err(StoreError::RebuildRequired { .. }) => {
-                return Err(crate::engine_format::rebuild_required(
-                    path,
-                    disagreeing_marker_reason(path),
-                ));
-            }
-            Err(error) => return Err(error),
-        }
-    }
     let fresh = read_write && precheck == crate::engine_format::Precheck::Fresh;
     if fresh {
         crate::engine_format::write_sidecar(path).map_err(|error| {
@@ -2718,10 +2711,10 @@ impl GraphStore {
     /// `Err(StoreError::RebuildRequired)` for a database an older storage
     /// engine built. The same check every constructor runs first, exposed for
     /// preflights that must refuse BEFORE spawning a process that would open
-    /// it. Never mutates the database; may rewrite the engine-format sidecar.
+    /// it. Leaves the database and its sidecars untouched.
     pub fn check_engine_format(path: &Path) -> Result<(), StoreError> {
         if crate::engine_format::check(path)? == crate::engine_format::Precheck::NeedsProbe {
-            probe_engine_format_marker(path, false)?;
+            probe_engine_format_marker(path)?;
         }
         Ok(())
     }
