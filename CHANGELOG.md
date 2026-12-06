@@ -1,5 +1,24 @@
 # Changelog
 
+## [12.4.0](https://github.com/Kehl-io/nestweaver/compare/v12.3.1...v12.4.0) (2026-12-06)
+
+
+### Features
+
+* integrate the high and medium NestWeaver backlog candidate ([396272b](https://github.com/Kehl-io/nestweaver/commit/396272b00cd2a435dddad512d753ff9824abf22e))
+
+
+### Bug Fixes
+
+* avoid redundant vault scans and explain inactive publications ([974bd71](https://github.com/Kehl-io/nestweaver/commit/974bd7182832f343d82a06ade9caef2415c29e5a))
+* close resolver disclosure and shared validation gaps ([8227557](https://github.com/Kehl-io/nestweaver/commit/8227557f35be2ae03247774159c681958b41e77d))
+* **deps:** remove the vulnerable optional rkyv dependency ([567d0c4](https://github.com/Kehl-io/nestweaver/commit/567d0c471a0022f6d63ca054afbe8bb3703e5e10))
+* drain daemon tasks and qualify vault and UI witnesses ([41c69d2](https://github.com/Kehl-io/nestweaver/commit/41c69d2b723a26da995d768997d0583d4fe69b77))
+* preserve refused databases and accurate CLI disclosures ([0389f29](https://github.com/Kehl-io/nestweaver/commit/0389f2965103ad6fbc249114b475c5fa628e5be1))
+* qualify backlog compatibility and publication follow-ups ([d72149e](https://github.com/Kehl-io/nestweaver/commit/d72149efd483c1d90736a7f65dd101eb1c88cd17))
+* qualify vault publication, Unicode links and context budgets ([d5ba795](https://github.com/Kehl-io/nestweaver/commit/d5ba79525802cb5fb73085d0036d938650a7c403))
+* scope project inventory and pin guarded SSH transport ([f2ec70f](https://github.com/Kehl-io/nestweaver/commit/f2ec70fd3cc051e161cd9a6e8ef32496e56d5657))
+
 ## [12.3.1](https://github.com/Kehl-io/nestweaver/compare/v12.3.0...v12.3.1) (2026-12-04)
 
 
