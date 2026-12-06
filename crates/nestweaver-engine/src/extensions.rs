@@ -2189,6 +2189,16 @@ pub fn remove_extension_uid_durable(db_path: &Path, uid: &str) -> Result<bool, a
 ///
 /// Strict on malformed input for the same reason as its sibling: a cleanup must
 /// never overwrite unrelated metadata with an empty map.
+fn extension_replacement_error(context: String, error: std::io::Error) -> anyhow::Error {
+    if nestweaver_store::durable_sidecar::is_post_replace_sync_failure(&error) {
+        anyhow::anyhow!(
+            "{context}: {error}; the change may already have been applied; re-read with query_extensions before retrying"
+        )
+    } else {
+        anyhow::anyhow!("{context}: {error}")
+    }
+}
+
 pub fn remove_extension_key_durable(
     db_path: &Path,
     uid: &str,
@@ -2222,9 +2232,12 @@ pub fn remove_extension_key_durable(
     let json = serialize_extension_store(&store)?;
     nestweaver_store::durable_sidecar::atomic_replace_file(&path, |file| file.write_all(&json))
         .map_err(|error| {
-            anyhow::anyhow!(
-                "durably remove extension key {key} for {uid} from {}: {error}",
-                path.display()
+            extension_replacement_error(
+                format!(
+                    "durably remove extension key {key} for {uid} from {}",
+                    path.display()
+                ),
+                error,
             )
         })?;
     Ok(true)
@@ -2309,9 +2322,12 @@ pub fn remove_extension_key_by_uid_digest_durable(
     let json = serialize_extension_store(&store)?;
     nestweaver_store::durable_sidecar::atomic_replace_file(&path, |file| file.write_all(&json))
         .map_err(|error| {
-            anyhow::anyhow!(
-                "durably remove extension key {key} for uid digest {digest} from {}: {error}",
-                path.display()
+            extension_replacement_error(
+                format!(
+                    "durably remove extension key {key} for uid digest {digest} from {}",
+                    path.display()
+                ),
+                error,
             )
         })?;
     Ok(UidDigestRemoval::Removed)
@@ -2645,9 +2661,9 @@ pub fn write_extensions_serialized(db_path: &Path, bytes: &[u8]) -> Result<(), a
     let path = sidecar_path(db_path);
     nestweaver_store::durable_sidecar::atomic_replace_file(&path, |file| file.write_all(bytes))
         .map_err(|error| {
-            anyhow::anyhow!(
-                "durably replace extension sidecar {}: {error}",
-                path.display()
+            extension_replacement_error(
+                format!("durably replace extension sidecar {}", path.display()),
+                error,
             )
         })
 }

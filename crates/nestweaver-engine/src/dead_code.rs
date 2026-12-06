@@ -3547,6 +3547,97 @@ mod tests {
     }
 
     #[test]
+    fn package_module_and_node_script_entries_root_files_but_imports_targets_stay_dead() {
+        use crate::content_reader::FilesystemReader;
+        use crate::manifest::parse_manifest;
+
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "src/index.js",
+            "src/esm.js",
+            "scripts/build.js",
+            "src/utils/text.js",
+        ] {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        std::fs::write(
+            dir.path().join("package.json"),
+            r##"{"name":"entries","main":"src/index.js","module":"src/esm.js","scripts":{"build":"node scripts/build.js"},"imports":{"#utils/*":"./src/utils/*.js"}}"##,
+        ).unwrap();
+        let manifest = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert!(manifest.entry_files.contains(&"src/esm.js".to_string()));
+        assert!(
+            manifest
+                .entry_files
+                .contains(&"scripts/build.js".to_string())
+        );
+        assert!(
+            !manifest
+                .entry_files
+                .contains(&"src/utils/text.js".to_string())
+        );
+
+        let store = GraphStore::in_memory().unwrap();
+        for (uid, name, path) in [
+            ("main", "main", "src/index.js"),
+            ("esm", "esmMain", "src/esm.js"),
+            ("script", "buildMain", "scripts/build.js"),
+            ("internal", "slugify", "src/utils/text.js"),
+            ("missing", "missingModule", "src/missing.js"),
+        ] {
+            store
+                .insert_symbol(&symbol_in_repo(uid, name, path, "repo-1"))
+                .unwrap();
+        }
+        let mut manifests = HashMap::new();
+        manifests.insert("repo-1".to_string(), manifest);
+        let result = detect_dead_code_with_manifests(&store, &manifests).unwrap();
+        assert_eq!(unreachable_names(&result), vec!["missingModule", "slugify"]);
+    }
+
+    #[test]
+    fn dead_code_follows_a_resolved_package_subpath_import_call_chain() {
+        let store = GraphStore::in_memory().unwrap();
+        for (uid, name, path) in [
+            ("entry", "title", "src/index.js"),
+            ("slugify", "slugify", "src/utils/text.js"),
+            ("helper", "helper", "src/utils/text.js"),
+        ] {
+            store
+                .insert_symbol(&symbol_in_repo(uid, name, path, "repo-1"))
+                .unwrap();
+        }
+        for (source_uid, target_uid) in [("entry", "slugify"), ("slugify", "helper")] {
+            store
+                .insert_edge(&ResolvedEdge {
+                    source_uid: source_uid.to_string(),
+                    target_uid: target_uid.to_string(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: vec![],
+                })
+                .unwrap();
+        }
+        let mut manifests = HashMap::new();
+        manifests.insert(
+            "repo-1".to_string(),
+            ManifestInfo {
+                entry_files: vec!["src/index.js".to_string()],
+                ..Default::default()
+            },
+        );
+        let result = detect_dead_code_with_manifests(&store, &manifests).unwrap();
+        assert!(
+            result.unreachable_symbols.is_empty(),
+            "{:?}",
+            unreachable_names(&result)
+        );
+    }
+
+    #[test]
     fn manifest_entry_file_without_leading_dot_slash() {
         let store = GraphStore::in_memory().unwrap();
 

@@ -469,6 +469,22 @@ fn try_acquire_pidfile_lock(file: &fs::File) -> Result<bool> {
     }
 }
 
+#[derive(Debug)]
+struct RestartConfigInvalid {
+    path: PathBuf,
+}
+
+impl std::fmt::Display for RestartConfigInvalid {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            output,
+            "restart configuration is invalid; the daemon has not been shut down. \
+             Fix {} and check it with `nestweaver config validate <path>` before retrying",
+            self.path.display()
+        )
+    }
+}
+
 fn validate_restart_config(path: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(path)
         .with_context(|| format!("failed to canonicalize --config {}", path.display()))?;
@@ -478,7 +494,10 @@ fn validate_restart_config(path: &Path) -> Result<PathBuf> {
         canonical.display()
     );
     nestweaver_engine::InstanceConfig::from_file(&canonical)
-        .with_context(|| format!("invalid --config {}", canonical.display()))?;
+        .with_context(|| format!("invalid --config {}", canonical.display()))
+        .with_context(|| RestartConfigInvalid {
+            path: canonical.clone(),
+        })?;
     Ok(canonical)
 }
 
@@ -487,7 +506,8 @@ fn validate_restart_config(path: &Path) -> Result<PathBuf> {
 fn ensure_config_can_start(config: &RestartConfig) -> Result<()> {
     if let RestartConfig::Configured(path) = config {
         nestweaver_engine::InstanceConfig::from_file_validated(path)
-            .with_context(|| format!("invalid --config {}", path.display()))?;
+            .with_context(|| format!("invalid --config {}", path.display()))
+            .with_context(|| RestartConfigInvalid { path: path.clone() })?;
     }
     Ok(())
 }
@@ -896,6 +916,12 @@ fn prepare_restart_for(
 }
 
 fn restart_prepare_result<T>(db_path: &Path, prepared: Result<T>) -> Result<T> {
+    if prepared
+        .as_ref()
+        .is_err_and(|error| error.is::<RestartConfigInvalid>())
+    {
+        return prepared;
+    }
     prepared.with_context(|| {
         format!(
             "refusing automatic daemon restart because its live configuration and ownership could not be verified. \
@@ -1469,6 +1495,7 @@ impl DaemonClient {
         config_path: Option<&Path>,
         usage: autostart::DaemonUsage,
     ) -> Result<Self> {
+        nestweaver_engine::publication::refuse_special_database_anchor(db_path)?;
         nestweaver_daemon::lifecycle::watch_daemon_exit_as_client(db_path);
         // A daemon that was just killed can still be tearing down: its socket
         // accepts and then resets, or refuses, for a moment. Clients that
@@ -2504,6 +2531,14 @@ credential_method = "gh"
         assert_eq!(shutdown_calls, 0, "PREPARE failure must precede shutdown");
         assert!(message.contains("invalid --config"), "{message}");
         assert!(message.contains("non-negative"), "{message}");
+        assert!(
+            message.starts_with("restart configuration is invalid"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("ownership") && !message.contains("supervisor"),
+            "{message}"
+        );
         assert!(
             message.contains("daemon has not been shut down"),
             "{message}"

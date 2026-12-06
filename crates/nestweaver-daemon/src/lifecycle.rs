@@ -983,9 +983,17 @@ fn fcntl_write_lock_state(path: &Path) -> DbWriteLock {
     if !path.exists() {
         return DbWriteLock::Free;
     }
-    let Ok(file) = std::fs::File::open(path) else {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
         return DbWriteLock::Unknown;
     };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return DbWriteLock::Unknown;
+    }
     let mut probe: libc::flock = unsafe { std::mem::zeroed() };
     probe.l_type = libc::F_WRLCK as libc::c_short;
     probe.l_whence = libc::SEEK_SET as libc::c_short;
@@ -2529,7 +2537,7 @@ fn state_dir_ownership(pidfile: &Path, db_path: &Path) -> StateDirOwnership {
 /// Corroborating evidence only — see [`state_dir_ownership`] for why this can never
 /// be the sole ownership test.
 #[cfg(unix)]
-fn pidfile_lock_held_at(pidfile: &Path) -> bool {
+pub(crate) fn pidfile_lock_held_at(pidfile: &Path) -> bool {
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2542,7 +2550,7 @@ fn pidfile_lock_held_at(pidfile: &Path) -> bool {
     use std::os::unix::io::AsRawFd;
     let fd = file.as_raw_fd();
     if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+        return true;
     }
     unsafe {
         libc::flock(fd, libc::LOCK_UN);
@@ -3657,7 +3665,13 @@ pub fn plan_orphaned_daemon_dirs(
                 .iter()
                 .map(|(_, path)| directory_size_bytes(path))
                 .sum();
-            let pidfile_path = runtime.join("daemon.pid");
+            let primary_pidfile = runtime.join("daemon.pid");
+            let state_pidfile = roots.state.join(&name).join("daemon.pid");
+            let pidfile_path = if primary_pidfile.exists() {
+                primary_pidfile
+            } else {
+                state_pidfile
+            };
             pidfile = match std::fs::symlink_metadata(&pidfile_path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     reason.push_str("; no pidfile");
@@ -3773,7 +3787,13 @@ pub fn apply_daemon_gc_plan(plan: &DaemonGcPlan) -> std::io::Result<DaemonGcRepo
                 continue;
             }
         };
-        let ownership = state_dir_ownership(&runtime.join("daemon.pid"), db_path);
+        let mut ownership = state_dir_ownership(&runtime.join("daemon.pid"), db_path);
+        ownership.pidfile_lock_held |=
+            pidfile_lock_held_at(&plan.roots.state.join(name).join("daemon.pid"));
+        if let Some(base) = nestweaver_schema::runtime_paths::default_user_runtime_base() {
+            ownership.pidfile_lock_held |=
+                pidfile_lock_held_at(&base.join("nestweaver").join(name).join("daemon.pid"));
+        }
         match decide_identified_instance(db_path, ownership).0 {
             DaemonGcDisposition::Spare => {
                 record_daemon_gc_spare(&mut report, name, db_path, ownership);
@@ -6545,6 +6565,52 @@ mod tests {
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
             seed_state_dir("eeeeeeee", "/nonexistent-root-24680/brain.lbug");
             let pidfile = pidfile_path("eeeeeeee");
+            std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
+            std::fs::write(&pidfile, "12345\n").unwrap();
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pidfile)
+                .unwrap();
+            // A separate file description, so the sweep's LOCK_NB attempt
+            // genuinely contends the way another process would.
+            assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+            let report = gc_orphaned_daemon_dirs_in(&scratch_gc_roots(
+                state.path(),
+                runtime.path(),
+                fallback.path(),
+            ))
+            .unwrap();
+
+            assert_eq!(report.spared, vec!["eeeeeeee".to_string()]);
+            assert_eq!(report.spared_pidfile_lock, vec!["eeeeeeee".to_string()]);
+            assert!(
+                report.spared_database_write_lock.is_empty(),
+                "the database path is gone, so the database probe must claim nothing"
+            );
+            assert!(report.spared_database_unreadable.is_empty());
+            assert!(report.removed.is_empty());
+            assert!(log_dir("eeeeeeee").exists());
+
+            unsafe {
+                libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+            }
+        });
+    }
+
+    /// Never reap a live daemon's directory, even when its database path is
+    /// gone — an unmounted volume must not cost a healthy daemon its logs.
+    #[cfg(unix)]
+    #[test]
+    fn gc_state_dirs_spares_state_pidfile_when_runtime_differs() {
+        use std::os::unix::io::AsRawFd;
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            seed_state_dir("eeeeeeee", "/nonexistent-root-24680/brain.lbug");
+            let pidfile = log_dir("eeeeeeee").join("daemon.pid");
             std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
             std::fs::write(&pidfile, "12345\n").unwrap();
             let held = std::fs::OpenOptions::new()

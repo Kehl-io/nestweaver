@@ -3518,7 +3518,10 @@ impl CodeWatcher {
         let reader = self.reader_for(repo_url).ok();
         let disclosable: Vec<(PathBuf, String)> = dirs
             .iter()
-            .filter(|(dir, _)| {
+            .filter(|(dir, detail)| {
+                if detail == crate::watch_tree::WATCH_LIMIT_DETAIL {
+                    return true;
+                }
                 let Ok(rel) = dir.strip_prefix(&self.repo_root) else {
                     return true;
                 };
@@ -11364,6 +11367,33 @@ mod tests {
     /// instead of failing `watch`. It must be disclosed at start (an ignored
     /// one stays silent), edits elsewhere must still land, and making the
     /// directory readable again must start watching it without a restart.
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn code_watch_limit_is_disclosed_even_under_ignored_directory_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("node_modules/new")).unwrap();
+        let db = dir.path().join("brain.lbug");
+        let mut watcher = CodeWatcher::new(&db, &root, "test");
+        let failed = root.join("node_modules/new");
+        watcher.sync_unwatched_dirs(
+            "test",
+            &[(failed, crate::watch_tree::WATCH_LIMIT_DETAIL.to_string())],
+            false,
+        );
+        assert!(
+            code_debt(&db)
+                .iter()
+                .any(|(_, reason)| reason.contains("fs.inotify.max_user_watches"))
+        );
+        watcher.sync_unwatched_dirs("test", &[], false);
+        assert!(
+            !code_debt(&db)
+                .iter()
+                .any(|(_, reason)| reason.contains("fs.inotify.max_user_watches"))
+        );
+    }
+
     #[cfg(all(unix, target_os = "linux"))]
     #[test]
     fn code_watcher_recovers_a_reported_unwatchable_directory_after_chmod() {

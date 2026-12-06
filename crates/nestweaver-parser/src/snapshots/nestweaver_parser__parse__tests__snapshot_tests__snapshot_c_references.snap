@@ -1,30 +1,34 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6309
 expression: "parsed_references(\"simple.c\", &source)"
 ---
 - name: sensor.h
   kind: Includes
   start_line: 1
+  start_byte: 0
   context: "#include \"sensor.h\""
   receiver: ~
 - name: stdio.h
   kind: Includes
   start_line: 2
+  start_byte: 20
   context: "#include <stdio.h>"
   receiver: ~
 - name: initialize
   kind: Call
   start_line: 30
+  start_byte: 446
   context: initialize(&mgr);
   receiver: ~
 - name: calibrate
   kind: Call
   start_line: 31
+  start_byte: 478
   context: val = calibrate(1)
   receiver: ~
 - name: printf
   kind: Call
   start_line: 32
+  start_byte: 496
   context: "printf(\"Calibrated: %d\\n\", val);"
   receiver: ~

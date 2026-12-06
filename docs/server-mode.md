@@ -39,7 +39,7 @@ nestweaver daemon --db ./brain.lbug run \
 | `--acme-production` | Use the Let's Encrypt **production** directory. The default is **staging** (untrusted certs, high rate limits), so issuance can be debugged without a rate-limit ban. Pass this only once the staging flow works end to end |
 | `--port-file <path>` | Write the actual bound port to this file — the way to read an ephemeral `--bind …:0` port programmatically |
 
-A replica refuses every UI write (saved perspectives, canvases and presentations) with HTTP 403 and a JSON body whose `error` is `read_only_replica` (a `message` field explains it), refuses `ServeUi` with `watch`, does not list the mutating tools in HTTP MCP `tools/list` (a stdio MCP proxy to a replica still lists them, and the daemon refuses the calls), and answers read tools without writing the clusters, summary and PageRank cache files.
+A replica refuses every UI write (saved perspectives, canvases and presentations) with HTTP 403 and a JSON body whose `error` is `read_only_replica` (a `message` field explains it), refuses `ServeUi` with `watch`, does not list the mutating tools in HTTP MCP `tools/list` (the replica also refuses mutation calls), and answers read tools without writing the clusters, summary and PageRank cache files.
 
 For a snapshot replica, keep using the original `--db` path for `daemon status`,
 `daemon stop` and `ui`. The daemon manages its private materialized copy; its
@@ -48,6 +48,11 @@ Reads such as `brain status` and `brain search` can use that anchor while the
 verified replica is running. With no live local endpoint, an absent anchor
 uses configured upstreams or reports a missing database; it never starts a
 daemon that creates an empty store.
+
+Snapshot replicas require a resolver generation record. Rebuild an older
+snapshot on its origin with `nestweaver snapshot build` before serving it.
+Re-index stale repositories on the origin before building a replacement
+snapshot for edge-dependent tools.
 
 Snapshots can include verified Markdown derivation proof and its captured
 graph generation when all vaults have complete current filesystem coverage.
@@ -710,7 +715,7 @@ type = "vault"           # index as markdown vault, not code
 ### How config changes are applied
 
 - **Persistence.** Admin add/remove rewrite the instance config atomically (temp file, fsync, rename) under an in-process lock and a cross-process sidecar lock, so concurrent admin calls all persist and readers never see a partial file. A symlinked config is followed and stays a symlink. Because the write is a rename, the config's directory must be writable, and a single-file bind mount of the config cannot be updated (mount the directory instead). Only the file mode is preserved (not owner, ACLs or xattrs). Cooperating CLI and daemon writers also use a stable `<config>.lock` beside the canonical target; a competing process is refused with “config is being edited by another process” and can retry, rather than overwriting an acknowledged edit. External editors that ignore this lock are not serialized.
-- **Reload and restart.** Newly declared repos are queued; a changed `branch` re-queues the repo; jobs (including dead letters) for repos no longer declared are cancelled, at reload and at startup. A dead-lettered repo stays quarantined across reload and restart until retried via `/admin/api/dead-letter/{id}/retry`; a corrected `branch` is recorded for that retry. A changed `type`, `exclude` or `unskip` policy takes effect on reload and queues a full repair even when the indexed Git SHA is unchanged; the reload reply says `N repos re-queued (branch or settings changed)`, or `N repos could NOT be queued` when the job queue was unavailable, and a settings change whose queueing failed is retried by the next reload even if the config file has not changed since (that owed retry is held in memory and does not survive a daemon restart). Code/vault strategy transitions replace the old graph and publish the new repo SHA/policy in one transaction; failed replacement preserves the prior graph. Other boot settings, such as worker count, credentials and workspace root, still need a restart.
+- **Reload and restart.** Newly declared repos are queued; a changed `branch` re-queues the repo; jobs (including dead letters) for repos no longer declared are cancelled, at reload and at startup. A dead-lettered repo stays quarantined across reload and restart until retried via `/admin/api/dead-letter/{id}/retry`; a corrected `branch` is recorded for that retry. A changed `type`, `exclude` or `unskip` policy takes effect on reload and queues a full repair even when the indexed Git SHA is unchanged; the reload reply says `N repos re-queued (branch or settings changed)`, or `N repos could NOT be queued` when the job queue was unavailable, and a settings change whose queueing failed is retried by the next reload even if the config file has not changed since (startup also compares the recorded eligibility policy and queues a repair if it differs). Code/vault strategy transitions replace the old graph and publish the new repo SHA/policy in one transaction; failed replacement preserves the prior graph. Authorization rule changes require a restart; reload refuses the entire configuration when the rules differ from those in force. Other boot settings, such as worker count, credentials and workspace root, still need a restart.
 
 ### Vault repos
 
@@ -744,6 +749,17 @@ credential_method = "gh"    # use `gh auth git-credential` (GitHub CLI)
 # credential_method = "env" # use GIT_ASKPASS, or GH_TOKEN for github.com / $GH_HOST only
 # credential_method = "ssh" # use SSH keys (ssh:// repo URLs)
 ```
+
+Guarded SSH remotes use direct `/usr/bin/ssh` with a validated, pinned public
+address and the original host and port for host-key verification. Effective
+`ProxyJump`, `ProxyCommand`, custom Git SSH wrappers, hostname rewrites,
+`Match exec`, `KnownHostsCommand`, connection multiplexing, forwarding, local
+commands, different host-key aliases, and disabled host-key checking are
+rejected. Configure a direct SSH connection and unambiguous known-hosts and
+identity paths for the server process. Existing `ask`, `yes`, and `accept-new`
+host-key policies are preserved. If Git rewrites a managed clone's SSH origin,
+correct that origin to match the declared repository URL before retrying.
+
 
 The method applies to the bare clone, fetch and the poll `ls-remote`, and is read at
 startup (restart to change it). `credential-helper` means ambient git config, which
@@ -915,7 +931,7 @@ itself serves on. The client opens the URL in your browser only when it is
 `http(s)` and its host is the server you connected to; otherwise it just prints
 it.
 
-This runs the OAuth 2.0 Device Authorization Grant (RFC 8628): the client prints a short user code, opens your browser to the verification page, and waits while an admin approves the request. On approval the issued token is written to your client config automatically — no token needs to be shared out-of-band. `--device` is implied when you omit `--token`, so `nestweaver connect <url>` alone triggers the same flow.
+This runs the OAuth 2.0 Device Authorization Grant (RFC 8628): the client prints a short user code and waits while an administrator approves it using `POST /auth/device/approve` with the admin token and JSON body `{"user_code":"<code>"}`. The MCP/admin listener, including the Docker deployment, does not host a browser approval page. On approval the issued token is written to your client config automatically — no token needs to be shared out-of-band. `--device` is implied when you omit `--token`, so `nestweaver connect <url>` alone triggers the same flow.
 
 **Alternative — explicit token:**
 
@@ -1439,6 +1455,23 @@ and not representative of deployed behavior.
 
 ## Backup and Restore
 
+### WAL corruption recovery
+
+When an unreadable WAL prevents the database from opening, first stop the
+daemon, watcher, UI, and anything else opening that database. Client commands
+will auto-start a daemon and log another failed start until recovery proceeds.
+Copy `<db>.wal` if present and keep the copy. Move aside, without deleting, each
+of these files that exists: `<db>.wal`, `<db>.wal.checkpoint`, `<db>.shadow`,
+`<db>.checkpoint.apply.lock`, and `<db>.checkpoint.intent.lock`. Moving only
+some may leave the same failure.
+
+Reopen the database. Moving the WAL aside loses every commit since the last
+checkpoint, including acknowledged writes. Graph-only state may not be
+recoverable. Re-index every repository with `nestweaver index --repo <path>
+--force` and refresh every vault with `nestweaver brain refresh <vault>`; status
+may not reveal partial loss. `nestweaver brain status --db <db>` can identify an
+entirely missing vault registration and provide its `brain add` command.
+
 ### Create a backup
 
 ```bash
@@ -1459,6 +1492,12 @@ link to one of them) is refused, even with `--force`. An archive named after
 the database beside it, such as `brain.lbug.2026-10-21.nwsnap.zst`, is fine.
 A save that was killed leaves `<archive>.partial.<pid>.<n>`; the next save into
 the same directory removes those whose process is gone.
+
+The archive includes the `instance.toml` beside the database, when present;
+that file can contain credentials. Treat the archive like the configuration when
+storing or transferring it. On Unix, both the temporary archive and the
+published archive are created with mode 0600 (or more restrictive under the
+writer's umask).
 
 The backup process:
 1. Quiesces graph publication (blocks new write transactions) and refuses to
@@ -1483,6 +1522,9 @@ nestweaver backup restore /backups/brain-2026-06-25T10-30-00.nwsnap.zst \
 nestweaver backup restore /backups/brain-2026-06-25T10-30-00.nwsnap.zst \
   --data-dir ./restored-brain --force
 ```
+
+Restore leaves the namespace lock files `.<dir>.nestweaver-write-namespace.lock`
+and `.<dir>.restoring.nestweaver-write-namespace.lock` beside the target.
 
 `--data-dir` must be the real directory, not a symlink to one (a trailing `/`
 does not change that): restore replaces the directory itself, so a symlinked
@@ -1579,7 +1621,10 @@ on the same listener. Route these four if NestWeaver is behind a reverse proxy:
 "Per-IP" for `/auth/device`, `/auth/token` and unauthenticated MCP requests means
 the direct TCP peer address, for both the plaintext listener and daemon-terminated
 TLS (`--tls-cert`/ACME). `X-Forwarded-For` and `X-Real-IP` are ignored, so a client
-cannot pick its own rate-limit bucket. Behind a reverse proxy, all of the proxy's
+cannot pick its own rate-limit bucket. IPv6 peers share a rate-limit bucket per
+/64; IPv4-mapped IPv6 addresses use their IPv4 bucket. Each client key may hold
+at most 16 pending device grants across listeners; creating another replaces
+that key's oldest grant. Behind a reverse proxy, all of the proxy's
 clients share the proxy's IP bucket (60 requests a minute for `/auth`, 120 for
 unauthenticated MCP). Authenticated MCP
 requests are still limited per bearer token, not per IP.

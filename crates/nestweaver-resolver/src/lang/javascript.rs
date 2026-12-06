@@ -28,6 +28,10 @@ pub fn resolve_import(
         return resolve_relative(from_file, specifier, known_files);
     }
 
+    if specifier.starts_with('#') {
+        return resolve_package_import(from_file, specifier, known_files, workspace_ctx);
+    }
+
     // Non-relative: try tsconfig path aliases first
     if let Some(resolved) = resolve_tsconfig_alias(specifier, known_files, &workspace_ctx.aliases) {
         return Some(resolved);
@@ -42,6 +46,62 @@ pub fn resolve_import(
 
     // External package — cannot resolve
     None
+}
+
+fn resolve_package_import(
+    from_file: &str,
+    specifier: &str,
+    known_files: &HashSet<&str>,
+    workspace_ctx: &WorkspaceContext,
+) -> Option<String> {
+    let package = workspace_ctx
+        .package_imports
+        .iter()
+        .filter(|package| {
+            package.directory.is_empty()
+                || from_file.starts_with(&format!("{}/", package.directory))
+        })
+        .max_by_key(|package| package.directory.len())?;
+    let exact = package.entries.iter().find(|(key, _)| key == specifier);
+    let target = if let Some((_, value)) = exact {
+        package_import_target(value)?
+    } else {
+        package
+            .entries
+            .iter()
+            .filter_map(|(key, value)| {
+                let (prefix, suffix) = key.split_once('*')?;
+                if key.matches('*').count() != 1 {
+                    return None;
+                }
+                let rest = specifier.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                Some((
+                    (prefix.len(), suffix.len()),
+                    package_import_target(value)?.replace('*', rest),
+                ))
+            })
+            .max_by_key(|(specificity, _)| *specificity)
+            .map(|(_, value)| value)?
+    };
+    if !target.starts_with("./") || target.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let path = if package.directory.is_empty() {
+        target.trim_start_matches("./").to_string()
+    } else {
+        format!("{}/{}", package.directory, target.trim_start_matches("./"))
+    };
+    try_resolve_with_extensions(&path, known_files)
+}
+
+fn package_import_target(value: &serde_json::Value) -> Option<String> {
+    if let Some(target) = value.as_str() {
+        return Some(target.to_string());
+    }
+    let object = value.as_object()?;
+    ["node", "import", "default"]
+        .iter()
+        .find_map(|condition| object.get(*condition).and_then(package_import_target))
 }
 
 /// Resolve a relative import specifier.
@@ -250,6 +310,90 @@ mod tests {
         let known = set(&["node_modules/lodash/index.js"]);
         let result = resolve_import("src/main.js", "lodash", &known, &empty_ctx());
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn resolves_package_json_imports_exact_patterns_and_conditions() {
+        let known = set(&[
+            "src/index.js",
+            "src/utils/text.js",
+            "src/node/other.js",
+            "src/special/bar.js",
+        ]);
+        let ctx = WorkspaceContext {
+            package_imports: vec![crate::workspace::PackageImports {
+                directory: String::new(),
+                entries: vec![
+                    ("#exact".into(), serde_json::json!("./src/index.js")),
+                    (
+                        "#utils/*".into(),
+                        serde_json::json!({"node": "./src/utils/*.js", "default": "./missing/*.js"}),
+                    ),
+                    (
+                        "#utils/foo*".into(),
+                        serde_json::json!("./src/special/*.js"),
+                    ),
+                    (
+                        "#other/*".into(),
+                        serde_json::json!({"default": "./src/node/*.js"}),
+                    ),
+                ],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_import("src/index.js", "#exact", &known, &ctx),
+            Some("src/index.js".into())
+        );
+        assert_eq!(
+            resolve_import("src/index.js", "#utils/text", &known, &ctx),
+            Some("src/utils/text.js".into())
+        );
+        assert_eq!(
+            resolve_import("src/index.js", "#utils/foobar", &known, &ctx),
+            Some("src/special/bar.js".into())
+        );
+        assert_eq!(
+            resolve_import("src/index.js", "#other/other", &known, &ctx),
+            Some("src/node/other.js".into())
+        );
+        assert_eq!(
+            resolve_import("src/index.js", "#utils/missing", &known, &ctx),
+            None
+        );
+    }
+
+    #[test]
+    fn package_import_exact_null_and_nearest_empty_scope_block_fallbacks() {
+        let known = set(&["src/utils/foo.js", "packages/inner/src/utils/foo.js"]);
+        let ctx = WorkspaceContext {
+            aliases: vec![TsconfigAlias {
+                prefix: "#utils/".into(),
+                target: "src/utils/".into(),
+            }],
+            package_imports: vec![
+                crate::workspace::PackageImports {
+                    directory: String::new(),
+                    entries: vec![
+                        ("#utils/*".into(), serde_json::json!("./src/utils/*.js")),
+                        ("#utils/foo".into(), serde_json::Value::Null),
+                    ],
+                },
+                crate::workspace::PackageImports {
+                    directory: "packages/inner".into(),
+                    entries: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_import("src/index.js", "#utils/foo", &known, &ctx),
+            None
+        );
+        assert_eq!(
+            resolve_import("packages/inner/src/index.js", "#utils/foo", &known, &ctx),
+            None
+        );
     }
 
     #[test]

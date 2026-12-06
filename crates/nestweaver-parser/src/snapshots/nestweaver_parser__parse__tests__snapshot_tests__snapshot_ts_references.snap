@@ -27,6 +27,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: events
   kind: Import
   start_line: 1
+  start_byte: 0
   context: "import { EventEmitter } from 'events';"
   receiver: ~
 - scope:
@@ -38,6 +39,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: Greeter
   kind: Implements
   start_line: 12
+  start_byte: 207
   context: "implements Greeter, Logger"
   receiver: ~
 - scope:
@@ -49,6 +51,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: Logger
   kind: Implements
   start_line: 12
+  start_byte: 207
   context: "implements Greeter, Logger"
   receiver: ~
 - scope:
@@ -60,6 +63,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: log
   kind: Call
   start_line: 22
+  start_byte: 432
   context: console.log(message);
   receiver: console
 - scope:
@@ -71,6 +75,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: log
   kind: ReadAccess
   start_line: 22
+  start_byte: 432
   context: console.log(message)
   receiver: console
 - scope:
@@ -82,6 +87,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: ConsoleGreeter
   kind: Extends
   start_line: 26
+  start_byte: 484
   context: "class VerboseGreeter extends ConsoleGreeter {"
   receiver: ~
 - scope:
@@ -93,6 +99,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: log
   kind: Call
   start_line: 28
+  start_byte: 551
   context: "this.log(`Greeting ${name}`);"
   receiver: this
 - scope:
@@ -104,6 +111,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: log
   kind: ReadAccess
   start_line: 28
+  start_byte: 551
   context: "this.log(`Greeting ${name}`)"
   receiver: this
 - scope:
@@ -115,6 +123,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: greet
   kind: Call
   start_line: 29
+  start_byte: 596
   context: return super.greet(name);
   receiver: super
 - scope:
@@ -126,6 +135,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: greet
   kind: ReadAccess
   start_line: 29
+  start_byte: 596
   context: super.greet(name)
   receiver: super
 - scope:
@@ -137,6 +147,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: Greeter
   kind: TypeRef
   start_line: 33
+  start_byte: 624
   context: "function createGreeter(): Greeter {"
   receiver: ~
 - scope:
@@ -148,6 +159,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: ConsoleGreeter
   kind: Call
   start_line: 34
+  start_byte: 671
   context: return new ConsoleGreeter();
   receiver: ~
 - scope:
@@ -159,6 +171,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: createGreeter
   kind: Call
   start_line: 37
+  start_byte: 712
   context: greeter = createGreeter()
   receiver: ~
 - scope:
@@ -170,6 +183,7 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: greet
   kind: Call
   start_line: 38
+  start_byte: 729
   context: "greeter.greet('world');"
   receiver: greeter
 - scope:
@@ -181,5 +195,6 @@ expression: "parsed_references(\"simple.ts\", &source)"
   name: greet
   kind: ReadAccess
   start_line: 38
+  start_byte: 729
   context: "greeter.greet('world')"
   receiver: greeter

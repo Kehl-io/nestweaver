@@ -1618,8 +1618,8 @@ fn parity_read_symbols_direct_vs_daemon() {
     let direct = run_direct(&fixture.db_path, &args);
     let stdout = String::from_utf8_lossy(&direct.stdout);
     assert!(
-        stdout.contains("export function mainA"),
-        "read-symbols must emit the symbol's SOURCE, not just its header: {stdout:?}"
+        stdout.contains("function mainA(x) { return helperB(x) + helperC(x); }"),
+        "read-symbols must emit the full function declaration and body, not just its header: {stdout:?}"
     );
     assert!(
         !stdout.contains("source unavailable"),
@@ -1660,8 +1660,8 @@ fn parity_read_symbols_omitted_root_reads_repo_local_root() {
     );
     let direct_out = String::from_utf8_lossy(&direct.stdout);
     assert!(
-        direct_out.contains("export function mainA"),
-        "direct route must read the span from repo local_root when cwd is not the repo: {direct_out:?}"
+        direct_out.contains("function mainA(x) { return helperB(x) + helperC(x); }"),
+        "direct route must read the full function declaration and body from repo local_root when cwd is not the repo: {direct_out:?}"
     );
 
     let _guard = DaemonGuard::new(&fixture.db_path);
@@ -4836,10 +4836,8 @@ fn stale_check_detects_a_generation_stale_graph_on_every_route() {
 /// authoritative, with no caveat at all; the second SELECTS which thirty
 /// symbols to describe using the same degree/PageRank.
 ///
-/// `summary --level file` is asserted to stay SILENT. Gating matters as much as
-/// disclosing: a flag that appears on every level distinguishes nothing, and
-/// `file` level is not ranking-derived, so claiming its output is stale would
-/// be a new false statement rather than a fixed omission.
+/// `summary --level file` uses resolver edges to infer imports, independently
+/// of rankings. It should describe the import risk and omit ranking metadata.
 ///
 /// The daemon leg is not decoration. Writing this test found a REAL second
 /// defect: `attach_ranking_staleness` resolves the db path through the
@@ -4982,21 +4980,32 @@ fn repo_map_and_ranking_rank_disclose_stale_rankings_on_every_route() {
         );
     }
 
-    // ── The GATE. `file` level is not ranking-derived, so it must stay silent
-    // on the same stale database that made every leg above fire. Without this,
-    // the assertions above are satisfied by a disclosure attached to
-    // everything, which is indistinguishable from no detection at all.
+    // `file` summaries disclose edge compatibility separately from ranking
+    // accuracy, even on the same resolver-stale graph.
     assert!(
         file_json.get("rankings_stale").is_none(),
         "summary --level file is not ranking-derived; claiming its output is \
          stale is a new false statement, not a fixed omission: {file_json}"
+    );
+    assert!(
+        file_json
+            .pointer("/_meta/index_compatibility/resolver_incompatible_repos")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|repos| !repos.is_empty()),
+        "file summary JSON must disclose incompatible resolver edges: {file_json}"
     );
     for (label, output) in [
         ("summary --level file direct text", &file_text),
         ("summary --level file DAEMON text", &daemon_file_text),
     ] {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stderr.contains("older resolver"), "{label}: {stderr}");
+        assert!(output.status.success(), "{label}: {stderr}");
+        assert!(
+            stderr.contains("file summaries may omit or misattribute imports")
+                && stderr.contains("nestweaver index --repo <path> --force"),
+            "{label}: {stderr}"
+        );
+        assert!(!stderr.contains("rankings"), "{label}: {stderr}");
     }
 }
 

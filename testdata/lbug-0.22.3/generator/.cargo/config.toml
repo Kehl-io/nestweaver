@@ -1,0 +1,3 @@
+[env]
+LBUG_VERSION = { value = "0.22.3", force = true }
+LBUG_BUILD_FROM_SOURCE = { value = "1", force = true }

@@ -1,6 +1,5 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6309
 expression: parsed
 ---
 path: src/lib.rs
@@ -9,6 +8,8 @@ symbols:
     kind: Class
     start_line: 1
     end_line: 1
+    start_byte: 0
+    end_byte: 12
     signature: struct Unit;
     content_hash: 926c27e7bf217f24de9e2c4fcf5f38c42013abfe58543ae2fa578521eb86e3ca
     is_entry_point: false
@@ -21,6 +22,8 @@ symbols:
     kind: Function
     start_line: 2
     end_line: 2
+    start_byte: 13
+    end_byte: 45
     signature: "fn make() -> (Unit,) { (Unit,) }"
     content_hash: f2d0b941f3fcd0f98a4d4362d02c2c571e4b9f177c40fb7a19aea03650d4fb07
     is_entry_point: false
@@ -36,6 +39,8 @@ symbols:
     kind: Function
     start_line: 3
     end_line: 3
+    start_byte: 46
+    end_byte: 101
     signature: "fn caller() { let unit = Unit; let (tuple,) = make(); }"
     content_hash: f2e5ea5fc7c590c839a4a7872623140855af3c47a1aaf1a22254aa075859a77b
     is_entry_point: false
@@ -54,6 +59,7 @@ references:
     name: make
     kind: Call
     start_line: 3
+    start_byte: 92
     context: "let (tuple,) = make();"
     receiver: ~
   - scope:

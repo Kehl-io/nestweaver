@@ -18,6 +18,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Interface
   start_line: 3
   end_line: 6
+  start_byte: 40
+  end_byte: 130
   signature: "interface Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +32,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Method
   start_line: 4
   end_line: 4
+  start_byte: 64
+  end_byte: 91
   signature: "greet(name: string): string"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -45,6 +49,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Method
   start_line: 5
   end_line: 5
+  start_byte: 97
+  end_byte: 127
   signature: "farewell(name: string): string"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -60,6 +66,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Interface
   start_line: 8
   end_line: 10
+  start_byte: 132
+  end_byte: 184
   signature: "interface Logger {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -72,6 +80,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Method
   start_line: 9
   end_line: 9
+  start_byte: 155
+  end_byte: 181
   signature: "log(message: string): void"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -87,6 +97,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Class
   start_line: 12
   end_line: 24
+  start_byte: 186
+  end_byte: 461
   signature: "class ConsoleGreeter implements Greeter, Logger {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -99,6 +111,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Method
   start_line: 13
   end_line: 15
+  start_byte: 240
+  end_byte: 309
   signature: "greet(name: string): string {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -114,6 +128,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Method
   start_line: 17
   end_line: 19
+  start_byte: 315
+  end_byte: 389
   signature: "farewell(name: string): string {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -129,6 +145,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Method
   start_line: 21
   end_line: 23
+  start_byte: 395
+  end_byte: 459
   signature: "log(message: string): void {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -144,6 +162,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Class
   start_line: 26
   end_line: 31
+  start_byte: 463
+  end_byte: 622
   signature: "class VerboseGreeter extends ConsoleGreeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -156,6 +176,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Method
   start_line: 27
   end_line: 30
+  start_byte: 513
+  end_byte: 620
   signature: "greet(name: string): string {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -171,6 +193,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Function
   start_line: 33
   end_line: 35
+  start_byte: 624
+  end_byte: 694
   signature: "function createGreeter(): Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -186,6 +210,8 @@ expression: "parsed_symbols(\"simple.ts\", &source)"
   kind: Constant
   start_line: 37
   end_line: 37
+  start_byte: 696
+  end_byte: 728
   signature: const greeter = createGreeter();
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

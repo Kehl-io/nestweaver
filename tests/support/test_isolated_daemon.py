@@ -11,7 +11,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from isolated_daemon import IsolatedDaemon, github_runner_context, resolve_native_executable
+from isolated_daemon import (IsolatedDaemon, github_runner_context,
+                             registered_shared_fixture_root, resolve_native_executable)
 
 
 class FixtureSafetyTests(unittest.TestCase):
@@ -200,6 +201,84 @@ class FixtureSafetyTests(unittest.TestCase):
                 f"x --db {fixture.scratch}/a/b run", (fixture.scratch,)))
             self.assertFalse(IsolatedDaemon.is_temp_rooted("x --db /srv/prod/a run", (fixture.scratch,)))
 
+    def test_temp_rooted_requires_an_exact_unambiguous_database_option(self):
+        classify = IsolatedDaemon.is_temp_rooted
+        self.assertTrue(classify("nestweaver daemon --db /var/tmp/fixture/db run", ("/var/tmp/fixture",)))
+        self.assertTrue(classify("nestweaver daemon --db=/tmp/fixture/db run", ("/tmp/fixture",)))
+        self.assertFalse(classify("nestweaver daemon --config /tmp/config --db /srv/prod/db run"))
+        self.assertFalse(classify("nestweaver daemon --db /srv/prod/db --db /tmp/a run"))
+        self.assertFalse(classify("nestweaver daemon --db relative run"))
+        self.assertFalse(classify("nestweaver daemon --config /tmp/config run"))
+        self.assertFalse(classify("nestweaver daemon --db '/tmp/unclosed run"))
+
+    def test_exact_daemon_process_classification(self):
+        classify = IsolatedDaemon.daemon_argv
+        self.assertTrue(classify('/usr/bin/nestweaver', ['nestweaver', 'daemon', '--db', '/srv/x', 'run']))
+        self.assertTrue(classify('/usr/bin/node', ['node', '/usr/bin/nestweaver', 'daemon', '--db=/srv/x', 'run']))
+        self.assertTrue(classify('/usr/bin/nestweaver', ['nestweaver', 'daemon', 'start']))
+        self.assertFalse(classify('/bin/bash', ['bash', '-c', 'nestweaver daemon run']))
+        self.assertFalse(classify('/usr/bin/python', ['python', 'nestweaver', 'daemon', 'run']))
+        self.assertFalse(classify('/usr/bin/nestweaver', ['nestweaver', 'daemon', 'status']))
+        self.assertFalse(classify('/usr/bin/nestweaver', ['nestweaver', '--config', 'daemon', 'run']))
+        self.assertFalse(IsolatedDaemon.is_temp_rooted('nestweaver daemon --db /tmp/not-registered run'))
+
+    def test_inventory_detects_pid_reuse_by_birth(self):
+        fixture = self.make_fixture()
+        fixture.initial_daemons = {'42': {'exe':'/usr/bin/nestweaver', 'argv':['nestweaver','daemon','run','--db','/srv/prod'], 'birth':'100'}}
+        after = {'42': dict(fixture.initial_daemons['42'], birth='101')}
+        with patch.object(fixture, 'daemons', return_value=after):
+            with self.assertRaisesRegex(AssertionError, 'identity changed'):
+                fixture.close()
+
+    def test_shared_fixture_root_requires_explicit_matching_private_bindings(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            root = Path(temp).resolve()
+            bindings = {"NW_FIXTURE_SCRATCH_ROOT": str(root), "TMPDIR": str(root)}
+            self.assertEqual(registered_shared_fixture_root(root, bindings)[0], root)
+            self.assertIsNone(registered_shared_fixture_root(root, {"TMPDIR": str(root)}))
+            self.assertIsNone(registered_shared_fixture_root(root, {"NW_FIXTURE_SCRATCH_ROOT": str(root)}))
+            self.assertIsNone(registered_shared_fixture_root(root, dict(bindings, TMPDIR="/tmp")))
+            self.assertIsNone(registered_shared_fixture_root(Path("/tmp"),
+                {"NW_FIXTURE_SCRATCH_ROOT": "/tmp", "TMPDIR": "/tmp"}))
+            with tempfile.TemporaryDirectory(dir=Path.home()) as elsewhere:
+                self.assertIsNone(registered_shared_fixture_root(Path(elsewhere),
+                    {"NW_FIXTURE_SCRATCH_ROOT": elsewhere, "TMPDIR": elsewhere}))
+            root.chmod(0o750)
+            try:
+                self.assertIsNone(registered_shared_fixture_root(root, bindings))
+            finally:
+                root.chmod(0o700)
+
+    def test_shared_private_root_exempts_sibling_only_while_still_private(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            root = Path(temp).resolve()
+            with patch.dict(os.environ, {"NW_FIXTURE_SCRATCH_ROOT": str(root), "TMPDIR": str(root)}):
+                fixture = IsolatedDaemon(sys.executable)
+                sibling = {"exe": "/usr/bin/nestweaver", "birth": "42", "argv":
+                           ["nestweaver", "daemon", "--db", str(root / "sibling/brain.lbug"), "run"]}
+                outside = dict(sibling, argv=["nestweaver", "daemon", "--db", "/srv/user/brain.lbug", "run"])
+                fixture.initial_daemons = {"42": sibling}
+                with patch.object(fixture, "daemons", return_value={}):
+                    fixture.close()
+                self.assertTrue(next(e for e in fixture.events if e["kind"] == "production_daemon_check")["unchanged"])
+                shutil.rmtree(fixture.root)
+                fixture = IsolatedDaemon(sys.executable)
+                fixture.initial_daemons = {"43": outside}
+                with patch.object(fixture, "daemons", return_value={}):
+                    with self.assertRaisesRegex(AssertionError, "identity changed"):
+                        fixture.close()
+                shutil.rmtree(fixture.root)
+                fixture = IsolatedDaemon(sys.executable)
+                fixture.initial_daemons = {"42": sibling}
+                root.chmod(0o755)
+                try:
+                    with patch.object(fixture, "daemons", return_value={}):
+                        with self.assertRaisesRegex(AssertionError, "identity changed"):
+                            fixture.close()
+                finally:
+                    root.chmod(0o700)
+                    shutil.rmtree(fixture.root)
+
     def test_overlong_scratch_root_is_refused(self):
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch) / ("long" * 25)
@@ -315,7 +394,8 @@ def interrupted(sig, frame):
     sys.exit(90)
 signal.signal(signal.SIGTERM, drain)
 signal.signal(signal.SIGINT, interrupted)
-(out / 'child-ready').write_text(str(os.getpid()))
+(out / 'child-ready.tmp').write_text(str(os.getpid()))
+(out / 'child-ready.tmp').replace(out / 'child-ready')
 while True: time.sleep(0.01)
 """, str(out)])
         self.runtime.mkdir(parents=True)

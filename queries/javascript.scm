@@ -72,6 +72,9 @@
 (method_definition
   name: (property_identifier) @name) @definition.method
 
+(method_definition
+  name: (private_property_identifier) @name) @definition.method
+
 ; Class properties (field definitions)
 (field_definition
   property: (property_identifier) @name) @definition.property

@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Class
   start_line: 5
   end_line: 7
+  start_byte: 54
+  end_byte: 111
   signature: "interface Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Method
   start_line: 6
   end_line: 6
+  start_byte: 78
+  end_byte: 109
   signature: "fun greet(name: String): String"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -33,6 +37,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Class
   start_line: 9
   end_line: 17
+  start_byte: 113
+  end_byte: 309
   signature: "class SimpleGreeter : Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -45,6 +51,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Method
   start_line: 10
   end_line: 12
+  start_byte: 149
+  end_byte: 228
   signature: "override fun greet(name: String): String {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -60,6 +68,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Method
   start_line: 14
   end_line: 16
+  start_byte: 234
+  end_byte: 307
   signature: "private fun logGreeting(message: String) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -72,6 +82,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Module
   start_line: 19
   end_line: 21
+  start_byte: 311
+  end_byte: 361
   signature: "object AppConfig {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -84,6 +96,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Property
   start_line: 20
   end_line: 20
+  start_byte: 334
+  end_byte: 359
   signature: "val defaultName = \"World\""
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -96,6 +110,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Function
   start_line: 23
   end_line: 28
+  start_byte: 363
+  end_byte: 505
   signature: "fun main() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: true
@@ -108,6 +124,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Property
   start_line: 24
   end_line: 24
+  start_byte: 380
+  end_byte: 409
   signature: val greeter = SimpleGreeter()
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -120,6 +138,8 @@ expression: "parsed_symbols(\"Simple.kt\", &source)"
   kind: Property
   start_line: 25
   end_line: 25
+  start_byte: 414
+  end_byte: 463
   signature: val result = greeter.greet(AppConfig.defaultName)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

@@ -397,6 +397,8 @@ pub async fn compute_stale_repos_with_checkout_paths(
         }
         let mut client = p.client.clone();
         let mut req = tonic::Request::new(nestweaver_proto::RepoStatesRequest {});
+        req.metadata_mut()
+            .insert("x-nestweaver-repo-states-light", "1".parse().unwrap());
         if let Some(ref t) = p.token
             && let Ok(val) = format!("Bearer {t}").parse::<MetadataValue<_>>()
         {

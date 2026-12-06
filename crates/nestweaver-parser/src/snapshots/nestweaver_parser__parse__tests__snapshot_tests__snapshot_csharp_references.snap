@@ -1,40 +1,46 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 11713
 expression: "parsed_references(\"Simple.cs\", &source)"
 ---
 - name: System
   kind: Uses
   start_line: 1
+  start_byte: 0
   context: using System;
   receiver: ~
 - name: System.Collections.Generic
   kind: Uses
   start_line: 2
+  start_byte: 14
   context: using System.Collections.Generic;
   receiver: ~
 - name: IGreeter
   kind: Extends
   start_line: 18
+  start_byte: 263
   context: "public class SimpleGreeter : IGreeter"
   receiver: ~
 - name: WriteLine
   kind: Call
   start_line: 27
+  start_byte: 451
   context: Console.WriteLine(message);
   receiver: Console
 - name: SimpleGreeter
   kind: Call
   start_line: 35
+  start_byte: 617
   context: greeter = new SimpleGreeter()
   receiver: ~
 - name: Greet
   kind: Call
   start_line: 36
+  start_byte: 663
   context: "result = greeter.Greet(\"World\")"
   receiver: greeter
 - name: WriteLine
   kind: Call
   start_line: 37
+  start_byte: 699
   context: Console.WriteLine(result);
   receiver: Console

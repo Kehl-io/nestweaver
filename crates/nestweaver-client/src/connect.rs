@@ -33,6 +33,13 @@ struct DeviceAuthResponse {
     interval: u64,
 }
 
+fn bounded_device_error_body(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&bytes[..bytes.len().min(512)])
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect()
+}
+
 /// Derive the HTTP(S) base URL for the device-flow auth endpoints from a gRPC
 /// connect URL.
 ///
@@ -153,37 +160,51 @@ pub async fn device_flow_authenticate(
         .await
         .context("failed to reach the device authorization endpoint")?;
     if !resp.status().is_success() {
-        anyhow::bail!(
-            "device authorization endpoint returned HTTP {}",
-            resp.status()
-        );
+        let status = resp.status();
+        let mut resp = resp;
+        // Bound untrusted server text and strip control characters before
+        // presenting it in a terminal.
+        let detail = resp
+            .chunk()
+            .await
+            .ok()
+            .flatten()
+            .map(|bytes| bounded_device_error_body(&bytes))
+            .unwrap_or_default();
+        if detail.is_empty() {
+            anyhow::bail!("device authorization endpoint returned HTTP {status}");
+        }
+        anyhow::bail!("device authorization endpoint returned HTTP {status}: {detail}");
     }
     let auth: DeviceAuthResponse = resp
         .json()
         .await
         .context("invalid device authorization response")?;
 
-    // 2. Prompt the developer and open the verification page.
+    // Some servers do not host an approval page; their administrator uses
+    // the authenticated approval endpoint instead.
     eprintln!();
-    eprintln!("To authenticate, open this URL in your browser:");
-    eprintln!("  {}", auth.verification_uri);
-    eprintln!();
-    eprintln!("And enter the code:  {}", auth.user_code);
-    eprintln!();
-    // nw-884: the URI comes from the (possibly untrusted) server. Only open an
-    // http(s) URL whose host is the server we connected to; otherwise just
-    // print it (already shown above) and let the user decide.
-    let complete = auth.verification_uri_complete.trim();
-    if should_auto_open(complete, &base) {
-        if open::that(complete).is_ok() {
-            eprintln!("(opened your browser to {complete})");
-        }
-    } else {
+    if auth.verification_uri.trim().is_empty() {
         eprintln!(
-            "(not opening the browser automatically: the verification URL is not an \
-             http(s) URL on the server you connected to)"
+            "Ask an administrator to approve this code with POST {base}/auth/device/approve:"
         );
+        eprintln!("  {}", auth.user_code);
+    } else {
+        eprintln!("To authenticate, open this URL in your browser:");
+        eprintln!("  {}", auth.verification_uri);
+        eprintln!("And enter the code:  {}", auth.user_code);
+        let complete = auth.verification_uri_complete.trim();
+        if should_auto_open(complete, &base) {
+            if open::that(complete).is_ok() {
+                eprintln!("(opened your browser to {complete})");
+            }
+        } else {
+            eprintln!(
+                "(not opening the browser automatically: the verification URL is not an http(s) URL on the server you connected to)"
+            );
+        }
     }
+    eprintln!();
     eprintln!("Waiting for approval...");
 
     // 3. Poll the token endpoint until approved, expired, or timed out.
@@ -331,6 +352,15 @@ fn should_auto_open(verification_uri: &str, connected_base: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn device_error_body_is_bounded_and_terminal_safe() {
+        let body = b"device authorization capacity reached; retry later\x1b[31m";
+        let text = super::bounded_device_error_body(body);
+        assert!(text.contains("capacity reached; retry later"));
+        assert!(!text.contains('\x1b'));
+        assert!(super::bounded_device_error_body(&vec![b'x'; 600]).len() <= 512);
+    }
+
     use super::*;
 
     #[test]

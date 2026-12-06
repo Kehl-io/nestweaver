@@ -623,28 +623,59 @@ impl Default for CacheConfig {
     }
 }
 
-/// `[authz]` — per-repo authorization policy (Blast Radius R9/R9b).
+/// `[authz]` — per-repo and explicit project-metadata authorization policy.
 ///
-/// Maps a query bearer token to a list of repo glob patterns (matched against
-/// each repo's `url` or `uid`). An empty map (or an absent `[authz]` section)
+/// Maps a query bearer token to repo glob patterns and exact project UID
+/// grants. An empty pair of maps (or an absent `[authz]` section)
 /// leaves the policy *disabled*: every caller resolves to
-/// [`VisibleRepos::All`](crate::authz::VisibleRepos::All) and blast-radius
-/// redaction is a no-op — the historical single-trust-domain behavior. Add any
-/// rule and the policy is *enabled*: it fails closed for unknown tokens.
+/// [`VisibleRepos::All`](crate::authz::VisibleRepos::All) and unrestricted
+/// project metadata — the historical single-trust-domain behavior. Add either
+/// kind of rule and the policy is *enabled*: it fails closed for unknown tokens.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthzConfig {
     /// token -> repo glob patterns (matched against `Repo.url` and `Repo.uid`).
     #[serde(default)]
     pub rules: HashMap<String, Vec<String>>,
+    /// token -> exact, instance-qualified project UIDs. These grants control
+    /// project metadata listing only; repository access still requires a
+    /// separate entry in `rules`.
+    #[serde(default)]
+    pub project_rules: HashMap<String, Vec<String>>,
 }
 
 impl AuthzConfig {
+    fn validate_project_rules(&self) -> anyhow::Result<()> {
+        for grants in self.project_rules.values() {
+            for (index, uid) in grants.iter().enumerate() {
+                let valid = uid
+                    .strip_prefix("proj:")
+                    .and_then(|uid| uid.split_once(':'))
+                    .is_some_and(|(instance, hash)| {
+                        validate_instance_id(instance).is_ok()
+                            && hash.len() == 12
+                            && hash
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    });
+                if !valid {
+                    // Rule keys are bearer tokens and must stay out of diagnostics.
+                    anyhow::bail!(
+                        "[authz.project_rules] has an invalid project UID at item {} of a grant list. Expected `proj:<instance>:<hash>` with a 12-character lowercase hexadecimal hash. Copy the UID from `nestweaver list-projects --json` as an admin.",
+                        index + 1
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Build a [`StaticConfigPermissionSource`](crate::authz::StaticConfigPermissionSource)
-    /// from this config. An empty rule map yields a disabled source (everyone
-    /// sees [`VisibleRepos::All`](crate::authz::VisibleRepos::All)).
+    /// from this config. Empty repo and project rule maps yield a disabled
+    /// source (everyone sees [`VisibleRepos::All`](crate::authz::VisibleRepos::All)).
     pub fn build_permission_source(&self) -> crate::authz::StaticConfigPermissionSource {
         crate::authz::StaticConfigPermissionSource::new(self.rules.clone())
+            .with_project_rules(self.project_rules.clone())
     }
 }
 
@@ -659,7 +690,11 @@ impl InstanceConfig {
     /// the policy has no rule. Never contains a token: only patterns, never
     /// rule keys, are read.
     pub fn authz_advisories(&self) -> Vec<String> {
-        let Some(authz) = self.authz.as_ref().filter(|authz| !authz.rules.is_empty()) else {
+        let Some(authz) = self
+            .authz
+            .as_ref()
+            .filter(|authz| !authz.rules.is_empty() || !authz.project_rules.is_empty())
+        else {
             return Vec::new();
         };
         let vaults: Vec<&RepoConfig> = self
@@ -1203,8 +1238,34 @@ pub fn validate_instance_id(instance_id: &str) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// TOML errors can carry the input, offending values, and map keys. Config
+/// map keys include bearer tokens, so only return a location and a fixed reason.
+fn parse_config_toml<T: serde::de::DeserializeOwned>(input: &str) -> anyhow::Result<T> {
+    toml::from_str(input).map_err(|error| {
+        let reason = [
+            ("unknown field", "unknown field"),
+            ("missing field", "missing required field"),
+            ("invalid type", "invalid value type"),
+            ("unknown variant", "unsupported value"),
+            ("duplicate key", "duplicate key"),
+        ]
+        .into_iter()
+        .find_map(|(prefix, reason)| error.message().starts_with(prefix).then_some(reason))
+        .unwrap_or("invalid syntax or value");
+
+        if let Some(span) = error.span() {
+            let before = &input[..input.floor_char_boundary(span.start.min(input.len()))];
+            let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            anyhow::anyhow!("TOML parse error at line {line}, column {column}: {reason}")
+        } else {
+            anyhow::anyhow!("TOML parse error: {reason}")
+        }
+    })
+}
+
 fn reject_obsolete_instance_shape(s: &str) -> Result<(), anyhow::Error> {
-    let document: toml::Value = toml::from_str(s)?;
+    let document: toml::Value = parse_config_toml(s)?;
     let Some(table) = document.as_table() else {
         return Ok(());
     };
@@ -1348,12 +1409,15 @@ impl InstanceConfig {
     /// Parse an `InstanceConfig` from a TOML string.
     pub fn from_toml_str(s: &str) -> Result<Self, anyhow::Error> {
         reject_obsolete_instance_shape(s)?;
-        let mut config: Self = toml::from_str(s)?;
+        let mut config: Self = parse_config_toml(s)?;
         // nw-052: reject an instance_id containing a colon (or other uid
         // delimiters) up front — it flows into `repo:<instance>:<hash>` /
         // `sym:repo:<instance>:<hash>:…` uids where a colon is ambiguous for
         // any split-on-colon consumer.
         validate_instance_id(&config.instance_id)?;
+        if let Some(authz) = &config.authz {
+            authz.validate_project_rules()?;
+        }
         if let Some(expected) = config.expected_brain_uuid.as_deref() {
             let parsed = uuid::Uuid::parse_str(expected).map_err(|error| {
                 anyhow::anyhow!("invalid expected_brain_uuid '{expected}': {error}")
@@ -1668,6 +1732,14 @@ fn read_bounded_config(path: &std::path::Path) -> Result<String, anyhow::Error> 
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
+    }
+    if let Ok(metadata) = std::fs::metadata(path)
+        && !metadata.is_file()
+    {
+        anyhow::bail!(
+            "{} is not a regular file (FIFO, socket, device or directory); refusing to read it",
+            path.display()
+        );
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
@@ -1998,7 +2070,7 @@ pub fn remove_repo_from_config_file(
 }
 
 fn repo_block_matches_url(block: &str, target: &str) -> Result<bool, anyhow::Error> {
-    let value: toml::Value = toml::from_str(block)?;
+    let value: toml::Value = parse_config_toml(block)?;
     let Some(repos) = value.get("repos").and_then(|v| v.as_array()) else {
         return Ok(false);
     };
@@ -2477,12 +2549,14 @@ url = "https://github.com/example/repo"
         let err = InstanceConfig::from_toml_str(&toml)
             .expect_err("unsupported accelerator must be rejected");
 
-        assert!(err.to_string().contains("accelerator"));
+        let message = err.to_string();
+        assert!(message.contains("unsupported value"), "{message}");
+        assert!(message.contains("line"), "{message}");
     }
 
     #[test]
     fn configured_result_limits_match_all_consumers() {
-        for limit in [0, 1001, usize::MAX] {
+        for limit in [0, 1001] {
             let text = format!("{MINIMAL_TOML}\n[limits]\ndefault_result_limit = {limit}\n");
             let error = InstanceConfig::from_toml_str(&text).unwrap_err();
             assert!(
@@ -2490,6 +2564,13 @@ url = "https://github.com/example/repo"
                 "{error}"
             );
         }
+        let overflow = u64::MAX;
+        let text = format!("{MINIMAL_TOML}\n[limits]\ndefault_result_limit = {overflow}\n");
+        let error = InstanceConfig::from_toml_str(&text).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("TOML parse error at line"), "{message}");
+        assert!(!message.contains(&overflow.to_string()), "{message}");
+
         for limit in [1, 1000] {
             let text = format!("{MINIMAL_TOML}\n[limits]\ndefault_result_limit = {limit}\n");
             assert_eq!(
@@ -3448,6 +3529,16 @@ path_deboost = []
 
     #[cfg(unix)]
     #[test]
+    fn socket_config_is_refused_as_non_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let error = InstanceConfig::from_file(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn directory_config_is_refused_and_symlink_to_regular_file_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let error = InstanceConfig::from_file(dir.path()).unwrap_err();
@@ -4256,6 +4347,76 @@ credential_method = "gh"
                 .authz_advisories()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn project_only_authz_config_enables_policy_and_parses_exact_uid_grants() {
+        use crate::authz::PermissionSource;
+
+        let uid = nestweaver_schema::project_uid("other-instance", "unmaterialized-project");
+        let config = advisory_config(&format!(
+            "[authz.project_rules]\n\"project-fixture-token\" = [\"{uid}\"]\n",
+        ));
+        let authz = config.authz.as_ref().unwrap();
+        assert!(authz.rules.is_empty());
+        assert_eq!(authz.project_rules["project-fixture-token"], [uid]);
+        assert!(authz.build_permission_source().is_enabled());
+    }
+
+    #[test]
+    fn project_rules_refuse_malformed_uids_without_exposing_rule_keys() {
+        for invalid_uid in [
+            "visible-project",
+            "proj:default:*",
+            "proj::0123456789ab",
+            "proj:other/instance:0123456789ab",
+            "proj:default:0123456789AB",
+            "proj:default:0123456789a",
+            "proj:default:0123456789ab:extra",
+        ] {
+            let config = format!(
+                "instance_id = \"advisory\"\nrepos = []\n{ADVISORY_SECTIONS}\n\
+                 [authz.project_rules]\n\"project-fixture-token\" = [\"proj:default:0123456789ab\", \"{invalid_uid}\"]\n"
+            );
+            let error = InstanceConfig::from_toml_str(&config)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("[authz.project_rules]"),
+                "{invalid_uid}: {error}"
+            );
+            assert!(error.contains("item 2"), "{invalid_uid}: {error}");
+            assert!(
+                error.contains("proj:<instance>:<hash>"),
+                "{invalid_uid}: {error}"
+            );
+            assert!(
+                !error.contains("project-fixture-token"),
+                "{invalid_uid}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_toml_diagnostics_omit_source_keys_and_values() {
+        const KEY: &str = "synthetic-config-key-marker";
+        const VALUE: &str = "synthetic-config-value-marker";
+        let rules = [
+            format!("[authz.project_rules]\n\"{KEY}\" = \"{VALUE}\"\n"),
+            format!("[authz.rules]\n\"{KEY}\" = \"{VALUE}\"\n"),
+            format!("[authz.project_rules]\n\"{KEY}\" = [\"{VALUE}\"\n"),
+            format!("[authz.rules]\n\"{KEY}\" = []\n\"{KEY}\" = [\"{VALUE}\"]\n"),
+        ];
+        for rule in rules {
+            let input =
+                format!("instance_id = \"advisory\"\nrepos = []\n{ADVISORY_SECTIONS}\n{rule}");
+            let error = InstanceConfig::from_toml_str(&input).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("TOML parse error at line"), "{message}");
+            assert!(message.contains("column"), "{message}");
+            assert!(!message.contains(KEY) && !message.contains(VALUE));
+            assert_eq!(error.chain().count(), 1);
+        }
     }
 
     #[test]

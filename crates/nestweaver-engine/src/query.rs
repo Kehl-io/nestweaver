@@ -1,6 +1,7 @@
 use nestweaver_schema::{Repo, Service, Symbol};
 use nestweaver_store::{GraphScope, GraphStore, QueryIntent, TantivyIndex, detect_intent};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use anyhow::Context;
 
@@ -3410,6 +3411,7 @@ pub(crate) fn build_brain_context_hybrid_with_aliases_capped(
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     render_cap: Option<RenderCap<'_>>,
 ) -> Result<BrainContextResult, anyhow::Error> {
+    let profile_start = std::time::Instant::now();
     // Build a reverse lookup: alias (lowercase) → canonical name.
     // A single alias may appear under multiple canonicals — we collect all.
     let alias_to_canonical: std::collections::HashMap<String, Vec<String>> = {
@@ -3876,6 +3878,10 @@ pub(crate) fn build_brain_context_hybrid_with_aliases_capped(
     // nw-181: this path already carries the daemon's disconnect/timeout flag,
     // so hand it to PPR — the most expensive stage — instead of letting a
     // 193k-node push loop run for a client that is already gone.
+    tracing::debug!(
+        elapsed_ms = profile_start.elapsed().as_millis() as u64,
+        "brain context seed resolution complete"
+    );
     let walk = store
         .personalized_pagerank_with_floor(
             &seed_uids,
@@ -3895,6 +3901,10 @@ pub(crate) fn build_brain_context_hybrid_with_aliases_capped(
             nestweaver_store::PPR_BELOW_FLOOR_KEEP,
         )
         .map_err(|e| anyhow::anyhow!(e))?;
+    tracing::debug!(
+        elapsed_ms = profile_start.elapsed().as_millis() as u64,
+        "brain context PageRank complete"
+    );
     let SplitWalk {
         ranked: mut ppr,
         pool: refill_pool,
@@ -3982,7 +3992,20 @@ pub(crate) fn build_brain_context_hybrid_with_aliases_capped(
     // number the moment the cap truncated anything.
     let mut admitted_before_cap: usize = 0;
 
-    for (uid, score) in &fused {
+    tracing::debug!(
+        elapsed_ms = profile_start.elapsed().as_millis() as u64,
+        candidates = fused.len(),
+        "brain context hydration starting"
+    );
+    let mut hydrated_batch = HashMap::new();
+    for (index, (uid, score)) in fused.iter().enumerate() {
+        if index > 0 && index % 50 == 0 {
+            tracing::debug!(
+                elapsed_ms = profile_start.elapsed().as_millis() as u64,
+                processed = index,
+                "brain context hydration progress"
+            );
+        }
         // Reviewed regression fix: `admit` runs BEFORE either partition's cap
         // counter, on the bare UID, so a scope-agnostic global score cannot
         // let an out-of-scope candidate consume a slot a lower-ranked
@@ -4020,7 +4043,17 @@ pub(crate) fn build_brain_context_hybrid_with_aliases_capped(
                 continue;
             }
         }
-        let Some(node) = render_brain_node(store, uid, *score)? else {
+        if render_cap.is_none() && index % 128 == 0 {
+            ensure_brain_context_not_cancelled(cancel)?;
+            let end = (index + 128).min(fused.len());
+            hydrated_batch = render_brain_nodes_batch(store, &fused[index..end])?;
+        }
+        let node = if render_cap.is_none() {
+            hydrated_batch.remove(uid).flatten()
+        } else {
+            render_brain_node(store, uid, *score)?
+        };
+        let Some(node) = node else {
             continue;
         };
         if is_seed {
@@ -4033,6 +4066,12 @@ pub(crate) fn build_brain_context_hybrid_with_aliases_capped(
     // nw-113: owners rank after every other connected node and only
     // `CONTEXT_MODULE_OWNER_CAP` are listed, as in code context. Applied
     // before pinning so a seed the caller named keeps its pinned place.
+    tracing::debug!(
+        elapsed_ms = profile_start.elapsed().as_millis() as u64,
+        seeds = seeds.len(),
+        connected = connected.len(),
+        "brain context hydration complete"
+    );
     let module_owners_omitted = rank_module_owners_last(&mut connected, |node| {
         nestweaver_schema::uid::is_module_owner_uid(&node.uid)
     });
@@ -4832,6 +4871,153 @@ fn brain_seed_query_text(store: &GraphStore, uid: &str) -> Result<Option<String>
         Ok(t) => Ok(t.filter(|t: &String| !t.trim().is_empty())),
         Err(nestweaver_store::StoreError::NotFound) => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Hydrate a bounded chunk with primary-key batch reads. If any batch cannot
+/// be decoded, the original per-node path preserves its precise error and
+/// missing-node behavior. This changes neither ranking nor the result cap.
+fn render_brain_nodes_batch(
+    store: &GraphStore,
+    inputs: &[(String, f64)],
+) -> Result<HashMap<String, Option<BrainNode>>, anyhow::Error> {
+    let attempt = || -> Result<HashMap<String, Option<BrainNode>>, anyhow::Error> {
+        let ids = |prefix: &str| -> Vec<String> {
+            inputs
+                .iter()
+                .filter(|(uid, _)| uid.starts_with(prefix))
+                .map(|(uid, _)| uid.clone())
+                .collect()
+        };
+        let symbols: HashMap<_, _> = store
+            .lookup_symbols_by_uids(&ids("sym:"))?
+            .into_iter()
+            .map(|symbol| (symbol.uid.clone(), symbol))
+            .collect();
+        let sections: HashMap<_, _> = store
+            .lookup_sections_by_uids(&ids("sec:"))?
+            .into_iter()
+            .map(|section| (section.uid.clone(), section))
+            .collect();
+        let mut heading_ids = ids("head:");
+        heading_ids.extend(
+            sections
+                .values()
+                .filter_map(|section| section.heading_uid.clone()),
+        );
+        heading_ids.sort();
+        heading_ids.dedup();
+        let (headings, integrity) = store.lookup_headings_by_uids_with_integrity(&heading_ids)?;
+        if !integrity.is_complete() {
+            anyhow::bail!("heading batch has corrupt rows");
+        }
+        let headings: HashMap<_, _> = headings
+            .into_iter()
+            .map(|heading| (heading.uid.clone(), heading))
+            .collect();
+        let mut note_ids = ids("note:");
+        note_ids.extend(sections.values().map(|section| section.note_uid.clone()));
+        note_ids.extend(headings.values().map(|heading| heading.note_uid.clone()));
+        note_ids.sort();
+        note_ids.dedup();
+        let notes: HashMap<_, _> = store
+            .lookup_notes_by_uids(&note_ids)?
+            .into_iter()
+            .map(|note| (note.uid.clone(), note))
+            .collect();
+        let mut out = HashMap::with_capacity(inputs.len());
+        for (uid, score) in inputs {
+            let node = if uid.starts_with("sym:") {
+                symbols.get(uid).map(|symbol| BrainNode {
+                    uid: symbol.uid.clone(),
+                    kind: format!("Symbol/{}", symbol.kind),
+                    title: symbol.display_name().into_owned(),
+                    location: format!("{}:{}", symbol.file_path, symbol.start_line),
+                    relevance: *score,
+                    inline_body: None,
+                    body_complete: true,
+                })
+            } else if uid.starts_with("note:") {
+                notes.get(uid).map(|note| BrainNode {
+                    uid: note.uid.clone(),
+                    kind: format!("Note/{}", note.note_kind),
+                    title: note.title.clone(),
+                    location: note.file_path.clone(),
+                    relevance: *score,
+                    inline_body: None,
+                    body_complete: true,
+                })
+            } else if uid.starts_with("head:") {
+                let heading = headings.get(uid);
+                Some(BrainNode {
+                    uid: uid.clone(),
+                    kind: "Heading".to_string(),
+                    title: heading.map_or_else(|| uid.clone(), |heading| heading.text.clone()),
+                    location: heading
+                        .and_then(|heading| notes.get(&heading.note_uid))
+                        .map_or_else(String::new, |note| note.file_path.clone()),
+                    relevance: *score,
+                    inline_body: None,
+                    body_complete: true,
+                })
+            } else if uid.starts_with("sec:") {
+                let section = sections.get(uid);
+                let title = match section {
+                    Some(section) => {
+                        let note = notes.get(&section.note_uid);
+                        section
+                            .heading_uid
+                            .as_ref()
+                            .and_then(|id| headings.get(id))
+                            .map(|heading| heading.text.clone())
+                            .unwrap_or_else(|| {
+                                let preview = section
+                                    .text_content
+                                    .chars()
+                                    .take(60)
+                                    .collect::<String>()
+                                    .replace('\n', " ");
+                                let ellipsis = if section.text_content.len() > 60 {
+                                    "..."
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "{} \u{2014} {preview}{ellipsis}",
+                                    note.map_or("Untitled", |note| note.title.as_str())
+                                )
+                            })
+                    }
+                    None => uid.clone(),
+                };
+                Some(BrainNode {
+                    uid: uid.clone(),
+                    kind: "Section".to_string(),
+                    title,
+                    location: section
+                        .and_then(|section| notes.get(&section.note_uid))
+                        .map_or_else(String::new, |note| note.file_path.clone()),
+                    relevance: *score,
+                    inline_body: None,
+                    body_complete: true,
+                })
+            } else {
+                render_brain_node(store, uid, *score)?
+            };
+            out.insert(uid.clone(), node);
+        }
+        Ok(out)
+    };
+    match attempt() {
+        Ok(nodes) => Ok(nodes),
+        Err(error) => {
+            GraphStore::check_read_deadline()?;
+            tracing::debug!(%error, "brain context batch hydration fell back to individual reads");
+            inputs
+                .iter()
+                .map(|(uid, score)| Ok((uid.clone(), render_brain_node(store, uid, *score)?)))
+                .collect()
+        }
     }
 }
 
@@ -5997,7 +6183,62 @@ mod render_brain_node_tests {
     use nestweaver_schema::{Note, NoteKind, Section};
     use nestweaver_store::GraphStore;
 
-    use super::render_brain_node;
+    use super::{render_brain_node, render_brain_nodes_batch};
+
+    #[test]
+    fn batched_context_hydration_matches_single_node_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.md"), "# Heading\n\nText #topic\n").unwrap();
+        let (_, store) =
+            crate::index_md::index_markdown_directory_in_memory(dir.path(), "default", "v")
+                .unwrap();
+        let mut ids: Vec<String> = store
+            .list_notes(None)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.uid)
+            .collect();
+        ids.extend(
+            store
+                .list_all_headings()
+                .unwrap()
+                .into_iter()
+                .map(|h| h.uid),
+        );
+        ids.extend(
+            store
+                .list_all_sections()
+                .unwrap()
+                .into_iter()
+                .map(|s| s.uid),
+        );
+        ids.extend(
+            store
+                .list_tags(None)
+                .unwrap()
+                .into_iter()
+                .map(|tag| tag.uid),
+        );
+        ids.extend([
+            "note:missing".to_string(),
+            "head:missing".to_string(),
+            "sec:missing".to_string(),
+        ]);
+        let inputs: Vec<_> = ids
+            .into_iter()
+            .enumerate()
+            .map(|(index, uid)| (uid, index as f64 / 10.0))
+            .collect();
+        let mut batched = render_brain_nodes_batch(&store, &inputs).unwrap();
+        for (uid, score) in inputs {
+            let expected = render_brain_node(&store, &uid, score).unwrap();
+            assert_eq!(
+                serde_json::to_value(batched.remove(&uid).unwrap()).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{uid}"
+            );
+        }
+    }
 
     #[test]
     fn section_with_heading_uses_heading_text() {

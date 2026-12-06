@@ -1,35 +1,40 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 9041
 expression: "parsed_references(\"simple.swift\", &source)"
 ---
 - name: Foundation
   kind: Import
   start_line: 1
+  start_byte: 0
   context: import Foundation
   receiver: ~
 - name: Greeter
   kind: Extends
   start_line: 7
+  start_byte: 101
   context: "class SimpleGreeter: Greeter {"
   receiver: ~
 - name: SimpleGreeter
   kind: Call
   start_line: 28
+  start_byte: 443
   context: let greeter = SimpleGreeter()
   receiver: ~
 - name: AppConfig
   kind: Call
   start_line: 29
+  start_byte: 476
   context: let config = AppConfig()
   receiver: ~
 - name: greet
   kind: Call
   start_line: 30
+  start_byte: 505
   context: "let result = greeter.greet(name: config.defaultName)"
   receiver: greeter
 - name: print
   kind: Call
   start_line: 31
+  start_byte: 549
   context: print(result)
   receiver: ~

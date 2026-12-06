@@ -268,30 +268,9 @@ fn agent_daemon_is_live(label: &str) -> bool {
     let Some(instance_id) = label.strip_prefix("io.kehl.nestweaver.") else {
         return false;
     };
-    let pidfile = lifecycle::pidfile_path(instance_id);
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&pidfile)
-    {
-        Ok(f) => f,
-        // No pidfile → no daemon holds a lock → not live.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
-        // Any other error (permissions, etc.) → can't tell → fail SPARE.
-        Err(_) => return true,
-    };
-    use std::os::unix::io::AsRawFd;
-    let fd = file.as_raw_fd();
-    let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if ret != 0 {
-        // Could not acquire → a live daemon holds it.
-        return std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
-    }
-    // We acquired it → no live daemon. Release immediately.
-    unsafe {
-        libc::flock(fd, libc::LOCK_UN);
-    }
-    false
+    lifecycle::pidfile_candidates(instance_id)
+        .iter()
+        .any(|pidfile| lifecycle::pidfile_lock_held_at(pidfile))
 }
 
 /// The instance id in a per-instance daemon agent label, or `None` when
@@ -536,11 +515,12 @@ pub fn plan_orphaned_agents_in(
 /// database instance.
 pub fn plan_orphaned_agents_for(only_db: Option<&Path>) -> AgentGcPlan {
     let only_instance = only_db.map(lifecycle::instance_id_from_db_path);
-    plan_orphaned_agents_in(
-        &launchd_agents_dir(),
-        only_instance.as_deref(),
-        lifecycle::pidfile_path,
-    )
+    plan_orphaned_agents_in(&launchd_agents_dir(), only_instance.as_deref(), |id| {
+        lifecycle::pidfile_candidates(id)
+            .into_iter()
+            .find(|path| path.exists())
+            .unwrap_or_else(|| lifecycle::pidfile_path(id))
+    })
 }
 
 /// Execute `plan`. Every agent the plan would reap is judged again from a

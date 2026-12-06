@@ -81,7 +81,9 @@ use serde::{Deserialize, Serialize};
 /// 19 — nw-798/nw-964/nw-965: TS constructor parameter properties as class
 ///      fields, Rust format-string captures, and trimmed end lines with Scala
 ///      local and C/C++ object-like #define symbol repairs; discard earlier facts.
-const CACHE_VERSION: u32 = 19;
+/// 20 — TS export-clause visibility, C/C++ and Go value reads, C/C++
+///      macro aliases, and Go/C# explicit generic calls change parser facts.
+const CACHE_VERSION: u32 = 20;
 
 /// A log larger than this (and than the base) is folded into the base.
 const LOG_COMPACT_MIN_BYTES: u64 = 64 * 1024 * 1024;
@@ -485,6 +487,8 @@ mod tests {
                 kind: SymbolKind::Function,
                 start_line: 1,
                 end_line: 3,
+                start_byte: None,
+                end_byte: None,
                 signature: "fn hello()".into(),
                 content_hash: "abc123".into(),
                 is_entry_point: false,
@@ -499,6 +503,7 @@ mod tests {
                 name: "world".into(),
                 kind: nestweaver_parser::ReferenceKind::Call,
                 start_line: 2,
+                start_byte: None,
                 context: String::new(),
                 receiver: None,
             }],

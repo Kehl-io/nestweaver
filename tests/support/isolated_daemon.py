@@ -19,9 +19,11 @@ import os
 from pathlib import Path
 import signal
 import shutil
+import shlex
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -76,11 +78,34 @@ def resolve_scratch_root(scratch_root=None):
     return base
 
 
+def registered_shared_fixture_root(scratch, environment=None):
+    """Only a deliberately shared, private TMPDIR may exempt sibling fixtures."""
+    environment = os.environ if environment is None else environment
+    configured = environment.get(SCRATCH_ENV)
+    tmpdir = environment.get("TMPDIR")
+    if not configured or not tmpdir:
+        return None
+    try:
+        root = Path(configured).resolve(strict=True)
+        if root != Path(tmpdir).resolve(strict=True) or root != Path(scratch).resolve(strict=True):
+            return None
+        system_tmp = Path("/tmp").resolve(strict=True)
+        if root == system_tmp or not root.is_relative_to(system_tmp):
+            return None
+        info = root.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        return root, (info.st_dev, info.st_ino)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 class IsolatedDaemon:
     def __init__(self, binary, timeout=120, scratch_root=None):
         # Validate everything before the first filesystem effect.
         self.binary = resolve_native_executable(binary)
         self.scratch = resolve_scratch_root(scratch_root)
+        self.shared_fixture_root = registered_shared_fixture_root(self.scratch)
         self.timeout = timeout
         self.root = Path(tempfile.mkdtemp(prefix="nw-release-", dir=self.scratch)).resolve()
         self.db = self.root / "fixture.lbug"
@@ -138,7 +163,64 @@ class IsolatedDaemon:
         return digest.hexdigest()
 
     @staticmethod
+    def daemon_argv(executable, argv):
+        """Classify native or Node launcher daemon roles from exact argv tokens."""
+        if not argv:
+            return False
+        exe = Path(executable).name
+        if exe in ("node", "nodejs"):
+            if len(argv) < 2 or Path(argv[1]).name not in ("nestweaver", "nestweaver.js"):
+                return False
+            args = argv[2:]
+        elif exe == "nestweaver" or exe.startswith("nestweaver-"):
+            args = argv[1:]
+        else:
+            return False
+        # Option values cannot double as commands.
+        positional = []
+        i = 0
+        options_with_value = {"--db", "--config", "--instance", "--socket", "--idle-timeout"}
+        while i < len(args):
+            arg = args[i]
+            if arg in options_with_value:
+                i += 2
+                continue
+            if arg.startswith("-"):
+                i += 1
+                continue
+            positional.append(arg)
+            i += 1
+        return len(positional) >= 2 and positional[:2] in (["daemon", "run"], ["daemon", "start"])
+
+    @staticmethod
     def daemons():
+        if sys.platform.startswith("linux"):
+            found = {}
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdecimal():
+                    continue
+                argv = []
+                try:
+                    # stat comm is parenthesized and can itself contain spaces and ')'.
+                    stat_fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                    birth = stat_fields[19]  # field 22, after pid and comm
+                    raw = (entry / "cmdline").read_bytes()
+                    argv = [os.fsdecode(x) for x in raw.split(b"\0") if x]
+                    executable = os.readlink(entry / "exe")
+                    again = (entry / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                    if birth != again:
+                        raise RuntimeError(f"process {entry.name} changed during inventory")
+                except (OSError, IndexError):
+                    # A process may exit during enumeration. If argv identifies a
+                    # candidate but metadata is unavailable while it still exists,
+                    # fail closed instead of silently forgetting a protected daemon.
+                    if entry.exists() and 'argv' in locals() and argv and IsolatedDaemon.daemon_argv(argv[0], argv):
+                        raise RuntimeError(f"cannot identify daemon process {entry.name}")
+                    continue
+                if IsolatedDaemon.daemon_argv(executable, argv):
+                    found[entry.name] = {"exe": executable, "argv": argv, "birth": birth}
+            return found
+        # macOS remains the existing conservative ps provider until qualified.
         result = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
                                 text=True, check=True, timeout=10)
         return {parts[0]: parts[1] for line in result.stdout.splitlines()
@@ -150,9 +232,25 @@ class IsolatedDaemon:
     def is_temp_rooted(command, extra_roots=()):
         """True when a daemon command line serves a database under a temp dir
         or a selected fixture scratch base (extra_roots)."""
-        roots = {tempfile.gettempdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders",
-                 *map(str, extra_roots)}
-        return any(f" {root}/" in command or f"={root}/" in command for root in roots)
+        try:
+            argv = command.get("argv", []) if isinstance(command, dict) else shlex.split(command)
+        except ValueError:
+            return False
+        databases = []
+        for index, arg in enumerate(argv):
+            if arg == "--db" and index + 1 < len(argv):
+                databases.append(argv[index + 1])
+            elif arg.startswith("--db="):
+                databases.append(arg[len("--db="):])
+        # Ambiguous, missing or relative database options never exempt a process.
+        if len(databases) != 1 or not Path(databases[0]).is_absolute():
+            return False
+        try:
+            database = Path(databases[0]).resolve()
+            roots = {Path(root).resolve() for root in extra_roots}
+            return any(database != root and database.is_relative_to(root) for root in roots)
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def record(self, **event):
         event["time"] = time.time()
@@ -406,15 +504,15 @@ class IsolatedDaemon:
         if self.log:
             self.log.close()
         after = self.daemons()
-        # Only daemons that could be someone's production service count. The
-        # daemon_test suite runs its cases in parallel, and every sibling case
-        # starts and stops its own throwaway daemon under the system temp dir;
-        # those come and go during this fixture and are not evidence that we
-        # touched anything. A daemon on a real database path that vanished or
-        # changed identity still fails the guard.
+        # The current fixture is always known. A sibling root counts only if
+        # both explicit env bindings still identify the same private inode.
+        roots = [self.root]
+        if (self.shared_fixture_root is not None
+                and registered_shared_fixture_root(self.scratch) == self.shared_fixture_root):
+            roots.append(self.shared_fixture_root[0])
         changed = {pid: command for pid, command in self.initial_daemons.items()
                    if after.get(pid) != command
-                   and not self.is_temp_rooted(command, (self.scratch,))}
+                   and not self.is_temp_rooted(command, roots)}
         self.record(kind="production_daemon_check", unchanged=not changed, changed=changed)
         if changed:
             raise AssertionError(f"pre-existing daemon identity changed: {changed}")

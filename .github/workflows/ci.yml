@@ -20,6 +20,14 @@ on:
   # enforced approval rule. Dispatch additionally requires repository write access.
   workflow_dispatch:
     inputs:
+      macos_vault_policy:
+        description: Run the isolated macOS launchd and MCP vault policy witness
+        type: boolean
+        default: false
+      macos_witness_probe:
+        description: Probe the hosted macOS witness runner and GUI domain
+        type: boolean
+        default: false
       performance_validation:
         description: Run the scoped backlog benchmarks on an isolated runner
         type: boolean
@@ -61,6 +69,58 @@ env:
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
 
 jobs:
+  macos-witness-probe:
+    name: macOS witness runner probe
+    if: github.event_name == 'workflow_dispatch' && inputs.macos_witness_probe
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Probe runner and launchd GUI domain
+        run: scripts/macos-witness/probe.sh
+      - name: Preserve probe evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-witness-probe-${{ github.sha }}
+          path: ${{ runner.temp }}/witness/probe/
+          if-no-files-found: warn
+
+  macos-vault-policy:
+    name: macOS launchd and MCP vault policy witness
+    needs: metal-smoke
+    # The signed artifact is uploaded before the rest of Metal smoke. Check
+    # its own observer even if another test in the producer job fails.
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.macos_vault_policy &&
+      (needs.metal-smoke.result == 'success' || needs.metal-smoke.result == 'failure')
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-witness-binary-${{ github.sha }}
+          path: witness-bin
+      - name: Exercise launchd and MCP policy reconciliation
+        run: |
+          chmod u+x witness-bin/nestweaver
+          codesign --verify witness-bin/nestweaver
+          python3 scripts/macos-witness/vault-policy.py "$PWD/witness-bin/nestweaver"
+      - name: Preserve witness evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-vault-policy-${{ github.sha }}
+          path: ${{ runner.temp }}/witness/vault-policy/
+          if-no-files-found: warn
+
   backlog-performance:
     name: Scoped backlog performance evidence
     if: github.event_name == 'workflow_dispatch' && inputs.performance_validation
@@ -288,10 +348,19 @@ jobs:
           cp target/release/nestweaver staged/standard/nestweaver
           codesign --force --sign - staged/standard/nestweaver
           chmod a-w staged/standard/nestweaver
+      - name: Share the exact standard binary with the hosted macOS witness
+        if: github.event_name == 'workflow_dispatch' && inputs.macos_vault_policy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-witness-binary-${{ github.sha }}
+          path: staged/standard/nestweaver
+          if-no-files-found: error
       - name: Standard Metal artifact daemon acceptance
         run: |
           unset NESTWEAVER_NO_DAEMON NESTWEAVER_ALLOW_NO_DAEMON
           python3 tests/support/isolated_daemon.py --binary "$PWD/staged/standard/nestweaver" --ci-policy-test
+      - name: Linked-vault context budget on the standard release artifact
+        run: python3 tests/support/release_context_http_budget.py --binary "$PWD/staged/standard/nestweaver"
       - name: Retain standard Metal daemon evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -300,6 +369,7 @@ jobs:
           path: |
             /tmp/nw-release-*/evidence.jsonl
             /tmp/nw-release-*/daemon.log
+            /tmp/nw-release-*/ui.log
           if-no-files-found: error
       - name: Record real model cache baseline (nw-483)
         # nw-483: distinct from this job's own $MODEL_CACHE (set up below by
@@ -354,7 +424,11 @@ jobs:
           codesign --force --sign - target/release/nestweaver
           codesign --verify --strict --verbose=2 target/release/nestweaver
           codesign --display --verbose=2 target/release/nestweaver
-          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test
+          # The macOS ps inventory lacks a portable birth/DB identity. Run the
+          # status witness alone so concurrent fixture daemons cannot appear as
+          # unidentifiable protected-process drift. Keep all other tests parallel.
+          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test -- --skip daemon_brain_status_text_with_user_upstream_has_a_live_reactor
+          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test daemon_brain_status_text_with_user_upstream_has_a_live_reactor -- --exact
           mkdir -p staged/ci-direct
           cp target/release/nestweaver staged/ci-direct/nestweaver
           chmod a-w staged/ci-direct/nestweaver
@@ -856,6 +930,8 @@ jobs:
           mkdir -p staged/ci-direct
           cp target/debug/nestweaver staged/ci-direct/nestweaver
           chmod a-w staged/ci-direct/nestweaver
+          nw_fixture_scratch=$(mktemp -d /tmp/nwf-XXXXXXXX)
+          export TMPDIR="$nw_fixture_scratch" NW_FIXTURE_SCRATCH_ROOT="$nw_fixture_scratch"
           cargo test --locked --workspace --features ci-direct-tests --no-fail-fast -- --skip daemon_
         env:
           # Explicit, because this PR stops `CI`/`GITHUB_ACTIONS` from conferring
@@ -1068,7 +1144,10 @@ jobs:
         # parallel run; they run here instead so daemon integration coverage
         # (authz boundary, migration self-heal, daemon proxy, …) is not lost.
         # The `daemon_` filter is the exact complement of the main job's skip.
-        run: cargo test --locked --workspace --features ci-direct-tests --no-fail-fast -- daemon_
+        run: |
+          nw_fixture_scratch=$(mktemp -d /tmp/nwf-XXXXXXXX)
+          export TMPDIR="$nw_fixture_scratch" NW_FIXTURE_SCRATCH_ROOT="$nw_fixture_scratch"
+          cargo test --locked --workspace --features ci-direct-tests --no-fail-fast -- daemon_
       - name: MCP daemon-feature tests
         # Check the standalone daemon-feature configuration separately from
         # workspace feature unification (which also enables embedding support).

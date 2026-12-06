@@ -365,6 +365,21 @@ impl DbWriteLease {
             && self.db_path == canonical_db_path(db_path)
     }
 
+    /// Borrow the already-open locked graph descriptor. Never clone or close a
+    /// second descriptor for this inode: POSIX would release this process's
+    /// record locks even if the original descriptor remains open.
+    pub(crate) fn checked_database_file(&self, db_path: &Path) -> std::io::Result<&std::fs::File> {
+        let canonical = canonical_db_path(db_path);
+        if !self.authorizes(db_path)
+            || !crate::stable_anchor::descriptor_matches_path(&self._db_file, &canonical)
+        {
+            return Err(std::io::Error::other(
+                "write lease no longer identifies the database file",
+            ));
+        }
+        Ok(&self._db_file)
+    }
+
     /// Whether this exact authority atomically created `db_path` while taking
     /// the canonical lease.
     pub fn authorizes_fresh_creation(&self, db_path: &Path) -> bool {
@@ -1676,29 +1691,82 @@ mod tests {
         }
     }
 
+    // Fork only after exec has closed unrelated tests' CLOEXEC lock files.
+    // The exact filter and guard run this fixture alone in the child process.
     #[cfg(unix)]
-    #[test]
-    fn a_forked_child_cannot_create_false_writer_contention_after_owner_drop() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("fork-inheritance.lbug");
-        let authority = acquire_db_write_lease(&db).unwrap();
+    fn run_fork_fixture_in_subprocess(name: &str) -> bool {
+        const GUARD: &str = "NESTWEAVER_WRITE_LEASE_FORK_FIXTURE";
+        if std::env::var_os(GUARD).as_deref() == Some(std::ffi::OsStr::new(name)) {
+            return false;
+        }
+        let exact = format!("write_lease::tests::{name}");
+        let output = tempfile::tempfile().expect("create fork fixture output");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output.try_clone().unwrap())
+            .arg("--exact")
+            .arg(&exact)
+            .arg("--nocapture")
+            .env(GUARD, name)
+            .spawn()
+            .expect("spawn isolated fork fixture");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().expect("wait for isolated fork fixture") {
+                use std::io::{Read, Seek};
+                let mut output = output;
+                output.rewind().unwrap();
+                let mut text = String::new();
+                output.read_to_string(&mut text).unwrap();
+                let ran_one_test = text
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed;"));
+                assert!(
+                    status.success() && ran_one_test,
+                    "isolated fork fixture {exact} failed or did not run: {status}\n{text}"
+                );
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("isolated fork fixture {exact} timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 
+    // Forked children inherit flock descriptions. Coordinate their exit with a
+    // pipe, and reap them before asserting reacquisition: scheduling a child
+    // within the production retry's 500ms window is not guaranteed under a
+    // parallel test load. This tests release, not the duration of the retry.
+    #[cfg(unix)]
+    fn inherited_flock_child() -> (libc::pid_t, libc::c_int) {
+        let mut pipe = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork fixture failed");
         if child == 0 {
-            // Keep every inherited flock description alive long enough for
-            // the parent to drop and reacquire its authority.
             unsafe {
-                libc::usleep(50_000);
-                libc::_exit(0);
+                libc::close(pipe[1]);
+                let mut byte = 0_u8;
+                // Only async-signal-safe operations occur in the forked child.
+                let n = libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(if n == 1 { 0 } else { 1 });
             }
         }
+        unsafe { libc::close(pipe[0]) };
+        (child, pipe[1])
+    }
 
-        drop(authority);
-        let replacement = acquire_db_write_lease(&db).unwrap();
-        assert!(replacement.authorizes(&db));
-        drop(replacement);
-
+    #[cfg(unix)]
+    fn release_inherited_flock_child(child: libc::pid_t, signal_fd: libc::c_int) {
+        let byte = 1_u8;
+        assert_eq!(
+            unsafe { libc::write(signal_fd, (&byte as *const u8).cast(), 1) },
+            1
+        );
+        assert_eq!(unsafe { libc::close(signal_fd) }, 0);
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(libc::WIFEXITED(status));
@@ -1707,30 +1775,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_forked_child_cannot_create_false_namespace_contention_after_owner_drop() {
+    fn a_forked_child_releases_inherited_writer_locks_after_owner_drop() {
+        if run_fork_fixture_in_subprocess(
+            "a_forked_child_releases_inherited_writer_locks_after_owner_drop",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fork-inheritance.lbug");
+        let authority = acquire_db_write_lease(&db).unwrap();
+        let (child, signal_fd) = inherited_flock_child();
+        let live_owner_blocked = matches!(acquire_db_write_lease(&db), Err(WriteLeaseError::Held));
+        drop(authority);
+        let inherited_owner_blocked =
+            matches!(acquire_db_write_lease(&db), Err(WriteLeaseError::Held));
+        release_inherited_flock_child(child, signal_fd);
+        assert!(live_owner_blocked && inherited_owner_blocked);
+        let replacement = acquire_db_write_lease(&db).unwrap();
+        assert!(replacement.authorizes(&db));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_releases_inherited_namespace_locks_after_owner_drop() {
+        if run_fork_fixture_in_subprocess(
+            "a_forked_child_releases_inherited_namespace_locks_after_owner_drop",
+        ) {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let data_dir = root.path().join("data");
         std::fs::create_dir(&data_dir).unwrap();
         let namespace = acquire_db_namespace_lease(&data_dir).unwrap();
-
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork fixture failed");
-        if child == 0 {
-            unsafe {
-                libc::usleep(50_000);
-                libc::_exit(0);
-            }
-        }
-
+        let (child, signal_fd) = inherited_flock_child();
+        let live_owner_blocked = matches!(
+            acquire_db_namespace_lease(&data_dir),
+            Err(WriteLeaseError::Held)
+        );
         drop(namespace);
+        let inherited_owner_blocked = matches!(
+            acquire_db_namespace_lease(&data_dir),
+            Err(WriteLeaseError::Held)
+        );
+        release_inherited_flock_child(child, signal_fd);
+        assert!(live_owner_blocked && inherited_owner_blocked);
         let replacement = acquire_db_namespace_lease(&data_dir).unwrap();
         assert!(replacement.authorizes(&data_dir.join("brain.lbug")));
-        drop(replacement);
-
-        let mut status = 0;
-        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
-        assert!(libc::WIFEXITED(status));
-        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 
     #[cfg(unix)]

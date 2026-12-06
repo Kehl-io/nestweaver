@@ -102,11 +102,50 @@ struct Sidecar {
 }
 
 fn read_sidecar(db_path: &Path) -> std::io::Result<Option<Sidecar>> {
-    let content = match std::fs::read_to_string(sidecar_path(db_path)) {
-        Ok(content) => content,
+    use std::io::Read;
+
+    let path = sidecar_path(db_path);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(
+            "engine-format sidecar must be a regular file",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if file_identity(db_path) == Some((metadata.dev(), metadata.ino())) {
+            return Err(std::io::Error::other(
+                "engine-format sidecar aliases the database file",
+            ));
+        }
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path)?;
+    let current = file.metadata()?;
+    if !current.is_file() || current.len() > 4096 {
+        return Err(std::io::Error::other("engine-format sidecar is invalid"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(std::io::Error::other(
+                "engine-format sidecar changed while opening",
+            ));
+        }
+    }
+    let mut content = String::new();
+    file.take(4097).read_to_string(&mut content)?;
+    if content.len() > 4096 {
+        return Err(std::io::Error::other("engine-format sidecar is too large"));
+    }
     let mut lines = content.lines();
     let format = lines.next().unwrap_or_default().trim().to_string();
     let file = lines.find_map(|line| {
@@ -171,6 +210,11 @@ pub(crate) fn check(db_path: &Path) -> Result<Precheck, crate::StoreError> {
         Err(_) => return Ok(Precheck::NotAFile),
     };
     if !metadata.is_file() {
+        if !metadata.is_dir() {
+            return Err(crate::StoreError::SpecialDatabaseAnchor {
+                path: db_path.to_path_buf(),
+            });
+        }
         return Ok(Precheck::NotAFile);
     }
     if metadata.len() == 0 {
@@ -250,6 +294,20 @@ pub(crate) const NO_MARKER_REASON: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_database_is_refused_before_engine_open() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.fifo");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            crate::GraphStore::open(&path),
+            Err(crate::StoreError::SpecialDatabaseAnchor { .. })
+        ));
+    }
 
     #[test]
     fn missing_and_empty_files_are_fresh() {

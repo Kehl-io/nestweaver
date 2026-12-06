@@ -1,12 +1,13 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6436
 expression: "parsed_symbols(\"simple.cpp\", &source)"
 ---
 - name: SensorManager
   kind: Class
   start_line: 4
   end_line: 10
+  start_byte: 41
+  end_byte: 152
   signature: "class SensorManager {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -19,6 +20,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Method
   start_line: 6
   end_line: 6
+  start_byte: 75
+  end_byte: 93
   signature: void initialize();
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -31,6 +34,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Method
   start_line: 7
   end_line: 7
+  start_byte: 98
+  end_byte: 123
   signature: double readTemperature();
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -43,6 +48,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Property
   start_line: 9
   end_line: 9
+  start_byte: 137
+  end_byte: 150
   signature: int sensorId;
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -55,6 +62,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Method
   start_line: 12
   end_line: 14
+  start_byte: 155
+  end_byte: 208
   signature: "void SensorManager::initialize() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -67,6 +76,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Method
   start_line: 16
   end_line: 18
+  start_byte: 210
+  end_byte: 286
   signature: "double SensorManager::readTemperature() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -79,6 +90,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Class
   start_line: 20
   end_line: 23
+  start_byte: 288
+  end_byte: 346
   signature: "struct SensorConfig {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -91,6 +104,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Property
   start_line: 21
   end_line: 21
+  start_byte: 314
+  end_byte: 322
   signature: int pin;
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -103,6 +118,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Property
   start_line: 22
   end_line: 22
+  start_byte: 327
+  end_byte: 344
   signature: double threshold;
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -115,6 +132,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Enum
   start_line: 25
   end_line: 29
+  start_byte: 349
+  end_byte: 412
   signature: "enum SensorType {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -127,6 +146,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Constant
   start_line: 26
   end_line: 26
+  start_byte: 371
+  end_byte: 382
   signature: TEMPERATURE
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -139,6 +160,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Constant
   start_line: 27
   end_line: 27
+  start_byte: 388
+  end_byte: 396
   signature: HUMIDITY
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -151,6 +174,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Constant
   start_line: 28
   end_line: 28
+  start_byte: 402
+  end_byte: 410
   signature: PRESSURE
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -163,6 +188,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Function
   start_line: 31
   end_line: 45
+  start_byte: 415
+  end_byte: 1184
   signature: "void setup() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -175,6 +202,8 @@ expression: "parsed_symbols(\"simple.cpp\", &source)"
   kind: Variable
   start_line: 34
   end_line: 34
+  start_byte: 479
+  end_byte: 515
   signature: double temp = mgr.readTemperature();
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

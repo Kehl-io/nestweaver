@@ -86,6 +86,10 @@ pub struct MarkdownRefreshResult {
     pub notes_deleted: usize,
     pub publication: crate::manifest::GraphMutationPublicationOutcome,
     pub notes_near_size_limit: Vec<NearLimitNote>,
+    /// Vault-relative paths actually read with invalid UTF-8 in this run.
+    pub invalid_utf8_notes: Vec<String>,
+    /// False when a reader could not determine quality for a note it read.
+    pub utf8_quality_complete: bool,
 }
 
 /// The reason a `.brainignore` exclusion carries on a skip row.
@@ -1237,21 +1241,80 @@ pub(crate) fn disclose_unwatchable_vault_dirs(
     let rows: Vec<SkippedFile> = dirs
         .iter()
         .filter_map(|(dir, detail)| {
+            if detail == crate::watch_tree::WATCH_LIMIT_DETAIL {
+                return Some(SkippedFile::new(
+                    ".".to_string(), SkipReasonCode::ReadError,
+                    format!("vault watcher: {detail}"),
+                ));
+            }
             let rel = dir
                 .strip_prefix(vault_root)
                 .ok()?
                 .to_string_lossy()
                 .into_owned();
-            if rel.is_empty() || brainignore_covers_dir(&rel, ignore_set) {
+            if !rel.is_empty() && brainignore_covers_dir(&rel, ignore_set) {
                 return None;
             }
+            let rel = if rel.is_empty() { ".".to_string() } else { rel };
+            let remedy = if detail.to_lowercase().contains("permission denied") {
+                format!("check permissions (e.g. chmod -R u+rX {rel})")
+            } else {
+                "resolve the reported operating system error".to_string()
+            };
+            Some(SkippedFile::new(rel, SkipReasonCode::ReadError,
+                format!("vault watcher could not watch directory ({detail}); edits beneath it are not seen live; {remedy} and restart the watcher")))
+        })
+        .collect();
+    let key = vault_sidecar_key(vault_root);
+    update_skipped_notes_sidecar(db_path, |mut sidecar| {
+        {
+            let entry = sidecar.skipped.entry(key).or_default();
+            entry.retain(|file| {
+                !file
+                    .reason
+                    .starts_with("vault watcher: inotify watch limit reached")
+                    && !rows.iter().any(|row| row.path == file.path)
+            });
+            entry.extend(rows.iter().cloned());
+            entry.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        Some(build_skipped_notes_sidecar(
+            sidecar.skipped,
+            sidecar.notes_near_size_limit,
+            sidecar.unindexable_mtimes,
+            sidecar.reconciliation_pending,
+            sidecar.frontmatter_unparsed,
+            sidecar.skipped_truncated,
+            sidecar.near_limit_truncated,
+            None,
+        ))
+    });
+}
+
+/// Find the first link below the vault root without following it, including
+/// when the event names a file beneath a linked directory.
+pub(crate) fn watched_symlink(root: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return None;
+        }
+        current.push(component);
+        if crate::content_reader::path_is_unfollowed_symlink(&current) {
+            return Some(current);
+        }
+    }
+    None
+}
+
+pub(crate) fn disclose_watched_symlinks(db_path: &Path, root: &Path, links: &[PathBuf]) {
+    let rows: Vec<_> = links
+        .iter()
+        .filter_map(|link| {
+            let relative = link.strip_prefix(root).ok()?;
             crate::index::disclose_pruned_dir(
-                crate::content_reader::SkippedDir {
-                    path: rel,
-                    reason: crate::content_reader::UNREADABLE_DIR_REASON.to_string(),
-                    matched_pattern: None,
-                    detail: Some(detail.clone()),
-                },
+                crate::content_reader::symlink_row(link, relative),
                 crate::index::SkipDirCaller::Vault,
             )
         })
@@ -1259,14 +1322,12 @@ pub(crate) fn disclose_unwatchable_vault_dirs(
     if rows.is_empty() {
         return;
     }
-    let key = vault_sidecar_key(vault_root);
+    let key = vault_sidecar_key(root);
     update_skipped_notes_sidecar(db_path, |mut sidecar| {
-        {
-            let entry = sidecar.skipped.entry(key).or_default();
-            entry.retain(|file| !rows.iter().any(|row| row.path == file.path));
-            entry.extend(rows.iter().cloned());
-            entry.sort_by(|a, b| a.path.cmp(&b.path));
-        }
+        let entry = sidecar.skipped.entry(key).or_default();
+        entry.retain(|file| !rows.iter().any(|row| row.path == file.path));
+        entry.extend(rows.iter().cloned());
+        entry.sort_by(|a, b| a.path.cmp(&b.path));
         Some(build_skipped_notes_sidecar(
             sidecar.skipped,
             sidecar.notes_near_size_limit,
@@ -1753,6 +1814,9 @@ pub(crate) fn record_code_unindexable_stamps(
 /// entries are untouched. Called by the daemon's `remove_vault` and
 /// `prune_stale`.
 pub fn forget_vault_skipped_notes(db_path: &Path, vault_root: &Path) {
+    if let Err(error) = crate::lossy_notes::forget_vault(db_path, vault_root) {
+        tracing::warn!(%error, vault = %vault_root.display(), "failed to remove vault decode-quality observations");
+    }
     update_skipped_notes_sidecar(db_path, |mut sidecar| {
         let before = (
             sidecar.reconciliation_pending.len(),
@@ -1876,6 +1940,32 @@ pub fn skipped_notes_status_json(db_path: Option<&Path>) -> (serde_json::Value, 
         .take(RECONCILIATION_PENDING_STATUS_NOTES)
         .map(|(path, reason)| serde_json::json!({ "path": path, "reason": reason }))
         .collect();
+    let lossy = db_path
+        .map(crate::lossy_notes::load_if_present)
+        .transpose()
+        .map(Option::flatten);
+    let (lossy_count, lossy_notes, lossy_error) = match lossy {
+        Ok(Some(records)) => {
+            let count = records
+                .vaults
+                .values()
+                .map(|paths| paths.len())
+                .sum::<usize>();
+            let rows: Vec<_> = records
+                .vaults
+                .iter()
+                .flat_map(|(root, paths)| {
+                    paths.iter().map(move |(path, generation)| {
+                        serde_json::json!({"vault_root": root, "path": path, "reason": "invalid_utf8", "observed_generation": generation})
+            })
+                })
+                .take(RECONCILIATION_PENDING_STATUS_NOTES)
+                .collect();
+            (Some(count), rows, None)
+        }
+        Ok(None) => (None, Vec::new(), None),
+        Err(error) => (None, Vec::new(), Some(error.to_string())),
+    };
     let skipped = serde_json::json!({
         "count": skipped_rows.len(),
         "paths": skipped_rows.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
@@ -1888,12 +1978,66 @@ pub fn skipped_notes_status_json(db_path: Option<&Path>) -> (serde_json::Value, 
         "reconciliation_pending_notes": pending_notes,
         "frontmatter_unparsed": sidecar.frontmatter_unparsed.len(),
         "frontmatter_unparsed_notes": frontmatter_notes,
+        "invalid_utf8": lossy_count,
+        "invalid_utf8_notes": lossy_notes,
+        "invalid_utf8_error": lossy_error,
+        "invalid_utf8_scope": "generation_tagged_observations",
     });
     let near = serde_json::json!({
         "count": near_rows.len(),
         "notes": near_rows,
         "truncated": any_truncation_bit(&sidecar.near_limit_truncated),
     });
+    (skipped, near)
+}
+
+/// Status with graph identity validation. A copied or stale sidecar from a
+/// different publication is unknown, even if its numeric generation matches.
+pub fn skipped_notes_status_json_for_store(
+    store: &GraphStore,
+    db_path: Option<&Path>,
+) -> (serde_json::Value, serde_json::Value) {
+    let (mut skipped, near) = skipped_notes_status_json(db_path);
+    if let Some(path) = db_path {
+        match crate::lossy_notes::load_if_present(path) {
+            Ok(Some(records)) if !records.matches_store(store) => {
+                skipped["invalid_utf8"] = serde_json::Value::Null;
+                skipped["invalid_utf8_notes"] = serde_json::json!([]);
+                skipped["invalid_utf8_error"] = serde_json::json!(
+                    "decode-quality evidence does not have a verified match to this graph publication"
+                );
+            }
+            Ok(Some(records)) => {
+                let generation = store.graph_generation();
+                let mut current = Vec::new();
+                let mut stale = 0usize;
+                for (root, paths) in &records.vaults {
+                    for (path, observed_generation) in paths {
+                        if *observed_generation == generation {
+                            current.push(serde_json::json!({"vault_root": root, "path": path, "reason": "invalid_utf8", "observed_generation": observed_generation}));
+                        } else {
+                            stale += 1;
+                        }
+                    }
+                }
+                skipped["invalid_utf8"] = serde_json::json!(current.len());
+                current.truncate(RECONCILIATION_PENDING_STATUS_NOTES);
+                skipped["invalid_utf8_notes"] = serde_json::json!(current);
+                skipped["invalid_utf8_stale_observations"] = serde_json::json!(stale);
+                skipped["invalid_utf8_scope"] =
+                    serde_json::json!("current_generation_observations_only");
+                skipped["invalid_utf8_count_relation"] = serde_json::json!("gte");
+                if store.graph_generation() != generation || store.is_index_publication_dirty() {
+                    skipped["invalid_utf8"] = serde_json::Value::Null;
+                    skipped["invalid_utf8_notes"] = serde_json::json!([]);
+                    skipped["invalid_utf8_error"] = serde_json::json!(
+                        "graph publication changed while reading decode-quality evidence"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     (skipped, near)
 }
 
@@ -2457,6 +2601,9 @@ pub struct MarkdownSinceResult {
     /// nw-585: re-parsed notes indexed without their unparsable frontmatter
     /// (vault-relative). Not in `skipped`: they were indexed.
     pub frontmatter_unparsed: Vec<SkippedFile>,
+    /// Vault-relative paths decoded lossily among notes re-read in this run.
+    pub invalid_utf8_notes: Vec<String>,
+    pub utf8_quality_complete: bool,
 }
 
 /// Incrementally refresh only the files in `vault_root` whose filesystem
@@ -2673,14 +2820,21 @@ impl ContentReader for WatchedNoteReader {
         Ok(self.files.clone())
     }
     fn read_file(&self, path: &Path) -> Result<String, anyhow::Error> {
-        let source = self.filesystem.read_file(path)?;
+        self.read_file_with_utf8_quality(path)
+            .map(|(source, _)| source)
+    }
+    fn read_file_with_utf8_quality(
+        &self,
+        path: &Path,
+    ) -> Result<(String, Option<bool>), anyhow::Error> {
+        let (source, quality) = self.filesystem.read_file_with_utf8_quality(path)?;
         if self.changed.contains(path) {
             self.captured
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(path.to_path_buf(), source.clone());
         }
-        Ok(source)
+        Ok((source, quality))
     }
     fn file_meta_nanos(&self, path: &Path) -> Result<Option<(u64, u64)>, anyhow::Error> {
         if self.changed.contains(path) {
@@ -2812,6 +2966,14 @@ pub(crate) fn refresh_watched_paths(
             .strip_prefix(vault_root)
             .context("watched path outside vault")?
             .to_path_buf();
+        // Inspect links first: a dangling link (or a missing descendant of
+        // a linked directory) is not an ordinary absent note.
+        if let Some(link) = watched_symlink(vault_root, path) {
+            files.remove(&relative);
+            let link_relative = link.strip_prefix(vault_root)?;
+            symlinks.push(crate::content_reader::symlink_row(&link, link_relative));
+            continue;
+        }
         // Case-insensitive volumes report the other spelling as present.
         // A rename is a deletion of the stored spelling, not an update of it.
         if exact_paths.state(vault_root, &relative) == ExactPathState::Absent {
@@ -2820,19 +2982,14 @@ pub(crate) fn refresh_watched_paths(
             not_symlinks.push(relative.to_string_lossy().into_owned());
             continue;
         }
-        // Not followed, as the full walk does not follow it: a note that was
-        // at this path is gone from the graph, and the link is disclosed.
-        if crate::content_reader::path_is_unfollowed_symlink(path) {
-            files.remove(&relative);
-            symlinks.push(crate::content_reader::symlink_row(path, &relative));
-            continue;
-        }
         not_symlinks.push(relative.to_string_lossy().into_owned());
         match std::fs::metadata(path) {
             Ok(metadata) if metadata.is_file() => {
                 let canonical = std::fs::canonicalize(path)?;
                 if !canonical.starts_with(vault_root) {
-                    anyhow::bail!("watched note escapes vault: {}", path.display());
+                    tracing::warn!(path = %path.display(), "skipping watched note outside vault");
+                    files.remove(&relative);
+                    continue;
                 }
                 files.insert(relative.clone());
                 changed.insert(relative);
@@ -3113,7 +3270,7 @@ fn index_markdown_since_with_reader_mode(
             }
             continue;
         }
-        let source = match reader.read_file(&rel_path) {
+        let (source, utf8_lossy) = match reader.read_file_with_utf8_quality(&rel_path) {
             Ok(s) => s,
             Err(err) => {
                 if existing_note_uids.contains(&n_uid) {
@@ -3152,6 +3309,7 @@ fn index_markdown_since_with_reader_mode(
             note_uid: n_uid,
             parsed,
             changed,
+            utf8_lossy,
         });
     }
 
@@ -3260,6 +3418,8 @@ fn index_markdown_since_with_reader_mode(
             skipped,
             notes_near_size_limit,
             frontmatter_unparsed,
+            invalid_utf8_notes: Vec::new(),
+            utf8_quality_complete: true,
         });
     }
 
@@ -3366,7 +3526,7 @@ fn index_markdown_since_with_reader_mode(
             .into_iter()
             .flat_map(|key| frontmatter_list(&context.frontmatter, key))
             .any(|reference| {
-                let normalized = reference.trim().replace('\\', "/").to_lowercase();
+                let normalized = wikilink_lookup_key(&reference);
                 affected_names.contains(&normalized)
                     || affected_names
                         .iter()
@@ -3414,6 +3574,7 @@ fn index_markdown_since_with_reader_mode(
             note_uid: source_uid.clone(),
             parsed,
             changed: false,
+            utf8_lossy: None,
         });
     }
     delete_note_uids.sort();
@@ -3670,6 +3831,30 @@ fn index_markdown_since_with_reader_mode(
         plan.commit(store, true, "atomic incremental vault refresh")?;
         publication.finish(true)?
     };
+    let quality: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| candidate.changed)
+        .map(|candidate| (candidate.rel_path.clone(), candidate.utf8_lossy))
+        .collect();
+    let mut invalid_utf8_notes: Vec<_> = quality
+        .iter()
+        .filter_map(|(path, quality)| (*quality == Some(true)).then_some(path.clone()))
+        .collect();
+    invalid_utf8_notes.sort();
+    let removed: Vec<_> = existing_notes
+        .iter()
+        .filter(|note| removed_uids.contains(&note.uid))
+        .map(|note| note.file_path.clone())
+        .collect();
+    crate::lossy_notes::update(
+        store,
+        vault_root,
+        &quality,
+        &removed,
+        false,
+        publication.generation_after,
+    )
+    .context("vault graph committed but decode-quality disclosure could not be persisted")?;
     // nw-587: the refresh route registers too (as does its no-change early
     // return above), so a vault first added by an older binary is recorded on
     // its next refresh.
@@ -3694,6 +3879,8 @@ fn index_markdown_since_with_reader_mode(
         skipped,
         notes_near_size_limit,
         frontmatter_unparsed,
+        invalid_utf8_notes,
+        utf8_quality_complete: quality.iter().all(|(_, quality)| quality.is_some()),
     })
 }
 
@@ -4126,6 +4313,7 @@ struct ParsedCandidate {
     note_uid: String,
     parsed: ParsedNote,
     changed: bool,
+    utf8_lossy: Option<bool>,
 }
 
 fn add_note_identity(
@@ -4134,8 +4322,8 @@ fn add_note_identity(
     path: &str,
     aliases: &[String],
 ) {
-    identities.insert(title.to_lowercase());
-    let normalized = path.replace('\\', "/").to_lowercase();
+    identities.insert(wikilink_lookup_key(title));
+    let normalized = wikilink_lookup_key(path);
     identities.insert(normalized.clone());
     if let Some(without_extension) = normalized
         .strip_suffix(".md")
@@ -4144,9 +4332,9 @@ fn add_note_identity(
         identities.insert(without_extension.to_string());
     }
     if let Some(stem) = Path::new(path).file_stem().and_then(|stem| stem.to_str()) {
-        identities.insert(stem.to_lowercase());
+        identities.insert(wikilink_lookup_key(stem));
     }
-    identities.extend(aliases.iter().map(|alias| alias.to_lowercase()));
+    identities.extend(aliases.iter().map(|alias| wikilink_lookup_key(alias)));
 }
 
 fn note_context_from_candidate(candidate: &ParsedCandidate) -> NoteContext {
@@ -4738,6 +4926,8 @@ where
             notes_deleted: since.notes_removed,
             publication: since.publication,
             notes_near_size_limit: since.notes_near_size_limit,
+            invalid_utf8_notes: since.invalid_utf8_notes,
+            utf8_quality_complete: since.utf8_quality_complete,
         });
     }
 
@@ -4804,6 +4994,7 @@ where
         note_context: NoteContext,
         /// nw-585: indexed, but without its unparsable frontmatter.
         frontmatter_unparsed: Option<SkippedFile>,
+        utf8_lossy: Option<bool>,
     }
 
     #[allow(clippy::large_enum_variant)]
@@ -4838,7 +5029,7 @@ where
         }
 
         // Read via ContentReader.
-        let source = match reader.read_file(&scanned.rel_path) {
+        let (source, utf8_lossy) = match reader.read_file_with_utf8_quality(&scanned.rel_path) {
             Ok(s) => s,
             Err(err) => {
                 parse_pb.inc(1);
@@ -5028,6 +5219,7 @@ where
             heading_parent_edges: h_parent_edges,
             note_context,
             frontmatter_unparsed,
+            utf8_lossy,
         })
     };
 
@@ -5052,6 +5244,7 @@ where
     let mut heading_parent_edges: Vec<(String, String)> = Vec::new();
     let mut note_contexts: Vec<NoteContext> = Vec::new();
     let mut frontmatter_unparsed: Vec<SkippedFile> = Vec::new();
+    let mut utf8_quality = Vec::new();
 
     for outcome in outcomes {
         match outcome {
@@ -5059,6 +5252,7 @@ where
                 skipped.push(sf);
             }
             NoteOutcome::Parsed(p) => {
+                utf8_quality.push((p.note.file_path.clone(), p.utf8_lossy));
                 all_notes.push(p.note);
                 all_headings.extend(p.headings);
                 all_sections.extend(p.sections);
@@ -5506,7 +5700,21 @@ where
         &notes_near_size_limit,
         &frontmatter_unparsed,
     );
+    crate::lossy_notes::update(
+        store,
+        vault_root,
+        &utf8_quality,
+        &[],
+        true,
+        publication.generation_after,
+    )
+    .context("vault graph committed but decode-quality disclosure could not be persisted")?;
 
+    let mut invalid_utf8_notes: Vec<_> = utf8_quality
+        .iter()
+        .filter_map(|(path, quality)| (*quality == Some(true)).then_some(path.clone()))
+        .collect();
+    invalid_utf8_notes.sort();
     Ok(MarkdownRefreshResult {
         index: MarkdownIndexResult {
             vault_uid: v_uid,
@@ -5525,6 +5733,8 @@ where
         notes_deleted,
         publication,
         notes_near_size_limit,
+        invalid_utf8_notes,
+        utf8_quality_complete: utf8_quality.iter().all(|(_, quality)| quality.is_some()),
     })
 }
 
@@ -5741,7 +5951,7 @@ enum ResolveOutcome {
 /// Resolve `.`/`..` segments in a vault-relative link against the folder the
 /// link was written in. Returns `None` if the path escapes the vault root
 /// (nw-165).
-fn normalize_relative(source_folder: &str, key: &str) -> Option<String> {
+pub(crate) fn normalize_relative(source_folder: &str, key: &str) -> Option<String> {
     let mut parts: Vec<&str> = if source_folder.is_empty() {
         Vec::new()
     } else {
@@ -5855,6 +6065,17 @@ fn markdown_target_paths(
     }
 }
 
+/// Canonical comparison key; stored paths and titles retain their original spelling.
+pub fn wikilink_lookup_key(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    value
+        .trim()
+        .replace('\\', "/")
+        .to_lowercase()
+        .nfc()
+        .collect()
+}
+
 /// Split a vault-relative folder into lowercased path components.
 ///
 /// Empty components are dropped so `""`, `"/"` and `"a//b"` normalise the way
@@ -5865,7 +6086,7 @@ fn folder_components(folder: &str) -> Vec<String> {
         .replace('\\', "/")
         .split('/')
         .filter(|segment| !segment.is_empty())
-        .map(|segment| segment.to_lowercase())
+        .map(wikilink_lookup_key)
         .collect()
 }
 
@@ -5907,11 +6128,8 @@ fn wikilink_target_affected(
     affected_names: &HashSet<String>,
     vault_root: Option<&Path>,
 ) -> bool {
-    let target = wikilink_note_target(raw_target)
-        .trim()
-        .replace('\\', "/")
-        .to_lowercase();
-    let source = source_path.replace('\\', "/").to_lowercase();
+    let target = wikilink_lookup_key(wikilink_note_target(raw_target));
+    let source = wikilink_lookup_key(source_path);
     let folder = source.rsplit_once('/').map_or("", |(folder, _)| folder);
     // Join is insufficient for ../target: identities contain target, not
     // sub/../target. Use the same lexical normalization as note resolution.
@@ -5924,7 +6142,7 @@ fn wikilink_target_affected(
         || url_targets
             .iter()
             .flatten()
-            .any(|path| affected_names.contains(&path.to_lowercase()))
+            .any(|path| affected_names.contains(&wikilink_lookup_key(path)))
         || relative
             .as_ref()
             .is_some_and(|path| affected_names.contains(path))
@@ -6005,7 +6223,7 @@ impl<'a> WikilinkLookup<'a> {
         for note in notes {
             known_uids.insert(note.note_uid.as_str());
             // Path forms: "folder/note", "folder/note.md", normalised lowercase.
-            let path_lc = note.rel_path.replace('\\', "/").to_lowercase();
+            let path_lc = wikilink_lookup_key(&note.rel_path);
             let mut insert_path = |key: String| {
                 if by_path
                     .insert(key.clone(), note.note_uid.as_str())
@@ -6022,13 +6240,13 @@ impl<'a> WikilinkLookup<'a> {
             }
 
             by_title
-                .entry(note.title.to_lowercase())
+                .entry(wikilink_lookup_key(&note.title))
                 .or_default()
                 .push(note.note_uid.as_str());
 
             for alias in &note.aliases {
                 by_alias
-                    .entry(alias.to_lowercase())
+                    .entry(wikilink_lookup_key(alias))
                     .or_default()
                     .push(note.note_uid.as_str());
             }
@@ -6038,12 +6256,12 @@ impl<'a> WikilinkLookup<'a> {
             // Index per-folder lookup keys: lowercased title AND lowercased
             // filename stem. Lets `[[my-note]]` resolve to `folder/my-note.md`
             // even when no other note shares that title globally.
-            let folder = note.folder.to_string();
+            let folder = wikilink_lookup_key(&note.folder);
             if let Some(stem) = std::path::Path::new(&note.rel_path)
                 .file_stem()
                 .and_then(|s| s.to_str())
             {
-                let stem_lc = stem.to_lowercase();
+                let stem_lc = wikilink_lookup_key(stem);
                 by_folder_stem
                     .entry((folder, stem_lc.clone()))
                     .or_default()
@@ -6163,7 +6381,7 @@ impl<'a> WikilinkLookup<'a> {
     /// the global-stem tier required vault-wide uniqueness among 21 files named
     /// `_Overview.md`. 38 real hub links were reported broken.
     fn resolve(&self, target: &str, source_folder: &str) -> ResolveOutcome {
-        let key = target.trim().replace('\\', "/").to_lowercase();
+        let key = wikilink_lookup_key(target);
         if Path::new(target).is_absolute() {
             return self.resolve_exact_path(normalize_absolute_target(
                 target,
@@ -6176,6 +6394,15 @@ impl<'a> WikilinkLookup<'a> {
         // resolved to nothing and was reported as a broken link.
         let key = key.strip_suffix(".md").unwrap_or(&key).to_string();
         if key.is_empty() {
+            return ResolveOutcome::Unresolved;
+        }
+        let source_folder_key = wikilink_lookup_key(source_folder);
+        let scoped_key = if source_folder_key.is_empty() {
+            key.clone()
+        } else {
+            format!("{source_folder_key}/{key}")
+        };
+        if self.ambiguous_paths.contains(&key) || self.ambiguous_paths.contains(&scoped_key) {
             return ResolveOutcome::Unresolved;
         }
 
@@ -6200,7 +6427,7 @@ impl<'a> WikilinkLookup<'a> {
             }
             if !source_folder.is_empty() {
                 // `by_path` keys are lowercased; `folder` is stored raw.
-                let scoped = format!("{}/{key}", source_folder.replace('\\', "/").to_lowercase());
+                let scoped = format!("{}/{key}", wikilink_lookup_key(source_folder));
                 if let Some(&uid) = self.by_path.get(&scoped) {
                     return ResolveOutcome::Resolved(vec![ResolveCandidate {
                         note_uid: uid.to_string(),
@@ -6213,13 +6440,17 @@ impl<'a> WikilinkLookup<'a> {
                 // target existed.
                 if (key.starts_with("..") || key.contains("/../") || key.contains("./"))
                     && let Some(normalized) =
-                        normalize_relative(&source_folder.replace('\\', "/").to_lowercase(), &key)
-                    && let Some(&uid) = self.by_path.get(&normalized)
+                        normalize_relative(&wikilink_lookup_key(source_folder), &key)
                 {
-                    return ResolveOutcome::Resolved(vec![ResolveCandidate {
-                        note_uid: uid.to_string(),
-                        confidence: 1.0,
-                    }]);
+                    if self.ambiguous_paths.contains(&normalized) {
+                        return ResolveOutcome::Unresolved;
+                    }
+                    if let Some(&uid) = self.by_path.get(&normalized) {
+                        return ResolveOutcome::Resolved(vec![ResolveCandidate {
+                            note_uid: uid.to_string(),
+                            confidence: 1.0,
+                        }]);
+                    }
                 }
             }
         }
@@ -6387,7 +6618,7 @@ impl<'a> WikilinkLookup<'a> {
         // Priority 2: same-folder filename stem.
         if let Some(uids) = self
             .by_folder_stem
-            .get(&(source_folder.to_string(), key.to_string()))
+            .get(&(wikilink_lookup_key(source_folder), key.to_string()))
             && uids.len() == 1
         {
             return Some(ResolveCandidate {
@@ -6463,7 +6694,7 @@ impl<'a> WikilinkLookup<'a> {
         let Some(path) = path else {
             return ResolveOutcome::Unresolved;
         };
-        let key = path.to_lowercase();
+        let key = wikilink_lookup_key(&path);
         if self.ambiguous_paths.contains(&key) {
             return ResolveOutcome::Unresolved;
         }
@@ -6485,7 +6716,7 @@ impl<'a> WikilinkLookup<'a> {
                 markdown_target_paths(&link.target, folder, self.vault_root.as_deref());
             if first
                 .as_ref()
-                .is_some_and(|path| self.ambiguous_paths.contains(&path.to_lowercase()))
+                .is_some_and(|path| self.ambiguous_paths.contains(&wikilink_lookup_key(path)))
             {
                 ResolveOutcome::Unresolved
             } else {
@@ -6637,7 +6868,10 @@ impl<'a> WikilinkLookup<'a> {
         if self.known_uids.contains(raw) {
             return Some(raw.to_string());
         }
-        let key = raw.replace('\\', "/").to_lowercase();
+        let key = wikilink_lookup_key(raw);
+        if self.ambiguous_paths.contains(&key) {
+            return None;
+        }
         // 2. Path match (with/without extension).
         if let Some(&uid) = self.by_path.get(&key) {
             return Some(uid.to_string());
@@ -7359,6 +7593,51 @@ mod tests {
         for target in invalid {
             assert!(targets.contains(&target), "missing diagnostic {target}");
         }
+    }
+
+    #[test]
+    fn wikilinks_normalize_unicode_and_refuse_colliding_names() {
+        let (_dir, root) = make_vault(&[
+            ("Cafe\u{301}.md", "# First\n"),
+            ("Übung.md", "# Second\n"),
+            (
+                "source.md",
+                "# Source\n\n[[Café]] [[café]] [[U\u{308}bung]]\n",
+            ),
+        ]);
+        let (result, _) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        assert!(result.resolved_link_edges >= 2);
+        assert_eq!(result.unresolved_link_occurrences, 0);
+
+        // Simulate both spellings in memory, including on filesystems that
+        // cannot create the two names independently.
+        let (_, store) = index_markdown_directory_in_memory(&root, "other", "v").unwrap();
+        let notes = store.list_notes(None).unwrap();
+        let mut first = note_context_from_stored(&notes[0], Vec::new());
+        let mut second = note_context_from_stored(&notes[1], Vec::new());
+        first.rel_path = "Café.md".into();
+        second.rel_path = "Cafe\u{301}.md".into();
+        let contexts = [first, second];
+        let lookup = WikilinkLookup::build(&contexts, Some(&root));
+        assert!(matches!(
+            lookup.resolve("Café", ""),
+            ResolveOutcome::Unresolved
+        ));
+        assert!(
+            matches!(lookup.resolve("../Café", "sub"), ResolveOutcome::Unresolved),
+            "normalizing a dot path must not select one colliding target"
+        );
+
+        // The incremental watcher must revisit a source that uses a
+        // different normalization form when its target is renamed.
+        let mut affected = HashSet::new();
+        add_note_identity(&mut affected, "First", "Cafe\u{301}.md", &[]);
+        assert!(wikilink_target_affected(
+            "Café",
+            "source.md",
+            &affected,
+            Some(&root)
+        ));
     }
 
     #[test]
@@ -10484,7 +10763,7 @@ sub b body
     /// listed as skipped with a `symlink` reason, on the full and `--since`
     /// routes alike. It is a policy skip (`unsupported`), so it neither
     /// degrades coverage nor blocks the vault's link derivation. A symlink
-    /// that could hold no note (a non-Markdown file, a dangling link) and one
+    /// that could hold no note (a non-Markdown file or unresolved non-Markdown link) and one
     /// `.brainignore` excludes are not listed.
     #[cfg(unix)]
     #[test]
@@ -10502,6 +10781,9 @@ sub b body
         symlink(root.join("sub"), root.join("linked-dir")).unwrap();
         symlink(root.join("image.png"), root.join("image-link.png")).unwrap();
         symlink(root.join("missing.md"), root.join("dangling.md")).unwrap();
+        symlink(root.join("missing.txt"), root.join("dangling.txt")).unwrap();
+        symlink(root.join("loop2.md"), root.join("loop1.md")).unwrap();
+        symlink(root.join("loop1.md"), root.join("loop2.md")).unwrap();
         symlink(root.join("real.md"), root.join("ignored-link.md")).unwrap();
         std::fs::write(root.join(".brainignore"), "ignored-link.md\n").unwrap();
 
@@ -10518,7 +10800,14 @@ sub b body
             symlinks.sort();
             assert_eq!(
                 symlinks,
-                vec!["alias.md", "escape.md", "linked-dir"],
+                vec![
+                    "alias.md",
+                    "dangling.md",
+                    "escape.md",
+                    "linked-dir",
+                    "loop1.md",
+                    "loop2.md"
+                ],
                 "{route}: {skipped:?}"
             );
             for row in skipped.iter().filter(|row| row.reason.contains("symlink")) {
@@ -10548,6 +10837,91 @@ sub b body
                 .any(|row| row.path == "linked-dir"),
             "the sidecar carries the disclosure: {sidecar:?}"
         );
+    }
+
+    #[test]
+    fn watch_limit_disclosure_bypasses_ignore_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        let db = dir.path().join("brain.lbug");
+        let mut builder = globset::GlobSetBuilder::new();
+        builder.add(globset::Glob::new("node_modules/**").unwrap());
+        let ignore = builder.build().unwrap();
+        let dirs = vec![(
+            root.join("node_modules/new"),
+            crate::watch_tree::WATCH_LIMIT_DETAIL.to_string(),
+        )];
+        disclose_unwatchable_vault_dirs(Some(&db), &root, &ignore, &dirs);
+        let rows = load_skipped_notes_sidecar(&db).merged_skipped();
+        assert!(
+            rows.iter()
+                .any(|row| row.reason_code == SkipReasonCode::ReadError
+                    && row.reason.contains("fs.inotify.max_user_watches"))
+        );
+        disclose_unwatchable_vault_dirs(Some(&db), &root, &ignore, &[]);
+        assert!(
+            !load_skipped_notes_sidecar(&db)
+                .merged_skipped()
+                .iter()
+                .any(|row| row.reason.contains("fs.inotify.max_user_watches"))
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_disclosed_then_cleared_after_incremental_repair() {
+        let (_dir, root) =
+            make_vault(&[("bad.md", "# Bad\n"), ("valid.md", "# Valid\n\n\u{fffd}\n")]);
+        std::fs::write(root.join("bad.md"), b"# Bad\n\ninvalid \xff\n").unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = db_dir.path().join("brain.lbug");
+        let full = index_markdown_directory_with_store_and_write_gate_cancellable(
+            &GraphStore::open_or_create(&db).unwrap(),
+            &root,
+            &db,
+            "default",
+            "v",
+            &[],
+            crate::index_limits::NoteLimits::default(),
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(full.index.notes_count, 2);
+        assert_eq!(full.invalid_utf8_notes, vec!["bad.md"]);
+        assert!(full.utf8_quality_complete);
+        assert!(!vault_coverage_degraded(&full.index.skipped));
+        let root = root.canonicalize().unwrap();
+        let record = crate::lossy_notes::load(&db).unwrap();
+        let check_store = GraphStore::open_or_create(&db).unwrap();
+        assert!(record.matches_store(&check_store));
+        let mut foreign = record.clone();
+        foreign.publication_uuid = "different-publication".to_string();
+        assert!(!foreign.matches_store(&check_store));
+        drop(check_store);
+        let paths = record.vaults.get(root.to_str().unwrap()).unwrap();
+        assert!(paths.contains_key("bad.md"));
+        assert!(
+            !paths.contains_key("valid.md"),
+            "a valid replacement character is not a decode error"
+        );
+        let status = skipped_notes_status_json(Some(&db)).0;
+        assert_eq!(status["invalid_utf8"], 1);
+        std::fs::write(root.join("bad.md"), "# Bad\n\nfixed\n").unwrap();
+        let repaired =
+            index_markdown_directory_since(&root, &db, "default", "v", std::time::UNIX_EPOCH)
+                .unwrap();
+        assert!(repaired.invalid_utf8_notes.is_empty());
+        assert!(repaired.utf8_quality_complete);
+        assert!(
+            crate::lossy_notes::load(&db)
+                .unwrap()
+                .vaults
+                .get(root.to_str().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(skipped_notes_status_json(Some(&db)).0["invalid_utf8"], 0);
     }
 
     #[test]

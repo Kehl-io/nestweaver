@@ -414,7 +414,9 @@ test.describe("Graph Explorer", () => {
     await openOverview(page);
 
     const startHere = page.getByRole("region", { name: "Start Here" });
-    await expect(startHere.getByText("No indexed content")).toBeVisible();
+    await expect(
+      startHere.getByText("No locally indexed content", { exact: true }),
+    ).toBeVisible();
     await expect(
       startHere.getByText("Index a project or add a vault"),
     ).toBeVisible();

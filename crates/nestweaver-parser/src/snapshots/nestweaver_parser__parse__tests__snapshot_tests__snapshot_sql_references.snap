@@ -5,5 +5,6 @@ expression: "parsed_references(\"simple.sql\", &source)"
 - name: SUM
   kind: Call
   start_line: 23
+  start_byte: 560
   context: SUM(total)
   receiver: ~

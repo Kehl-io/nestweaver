@@ -21,8 +21,8 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
 class RouteDaemon(IsolatedDaemon):
-    def __init__(self, binary, timeout=120):
-        super().__init__(binary, timeout)
+    def __init__(self, binary, timeout=120, scratch_root=None):
+        super().__init__(binary, timeout, scratch_root=scratch_root)
         self.repo = self.root / "visible_repo"
         self.hidden_repo = self.root / "hidden_repo"
         self.tokens = {name: secrets.token_urlsafe(36) for name in ("query", "admin")}

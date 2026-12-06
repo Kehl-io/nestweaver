@@ -22,6 +22,36 @@ fn sidecar_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+#[derive(Debug)]
+struct PostReplaceSyncFailure {
+    path: std::path::PathBuf,
+    source: io::Error,
+}
+
+impl std::fmt::Display for PostReplaceSyncFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "sync parent after replacing {}: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for PostReplaceSyncFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// The replacement was published, but syncing the containing directory failed.
+pub fn is_post_replace_sync_failure(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<PostReplaceSyncFailure>())
+}
+
 fn at_stage(stage: &str, path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{stage} {}: {error}", path.display()))
 }
@@ -178,8 +208,15 @@ fn atomic_replace_file_with_ops(
         drop(failure.temp);
         return Err(error);
     }
-    ops.sync_parent(path)
-        .map_err(|error| at_stage("sync parent after replacing", path, error))
+    ops.sync_parent(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            PostReplaceSyncFailure {
+                path: path.to_path_buf(),
+                source: error,
+            },
+        )
+    })
 }
 
 fn remove_file_durable_with_ops(
@@ -340,8 +377,8 @@ mod tests {
 
     use super::{
         FileSystemOps, TestFault, WindowsDirectoryOpenSpec, atomic_replace_file,
-        atomic_replace_file_with_ops, remove_file_durable, remove_file_durable_if_exists,
-        windows_directory_open_spec, with_test_fault,
+        atomic_replace_file_with_ops, is_post_replace_sync_failure, remove_file_durable,
+        remove_file_durable_if_exists, windows_directory_open_spec, with_test_fault,
     };
     use crate::GraphStore;
 
@@ -417,6 +454,7 @@ mod tests {
             .unwrap_err();
 
             assert!(error.to_string().contains("injected"));
+            assert!(!is_post_replace_sync_failure(&error));
             assert_eq!(std::fs::read(&path).unwrap(), b"41", "{fault:?}");
             assert_eq!(only_entry_count(dir.path()), 1, "{fault:?}");
         }
@@ -453,6 +491,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("sync parent after replacing"));
+        assert!(is_post_replace_sync_failure(&error));
         assert_eq!(std::fs::read(&path).unwrap(), b"42");
         assert_eq!(only_entry_count(dir.path()), 1);
     }

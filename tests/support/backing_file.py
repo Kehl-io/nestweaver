@@ -54,7 +54,7 @@ def assert_incumbent(fixture, original_pid):
     if str(original_pid) not in current:
         raise AssertionError("the owned daemon disappeared from the process inventory")
     for pid, command in current.items():
-        if pid != str(original_pid) and str(fixture.db) in command:
+        if pid != str(original_pid) and ((isinstance(command, dict) and str(fixture.db) in command.get("argv", [])) or (isinstance(command, str) and str(fixture.db) in command)):
             raise AssertionError(f"a second writer was started: {pid}: {command}")
 
 

@@ -2260,6 +2260,7 @@ mod tests {
             "the lazy compute must persist its sidecar"
         );
 
+        drop(store);
         let reopened = GraphStore::open(&db).unwrap();
         reopened.load_pagerank_cache(&sidecar).unwrap();
         assert_eq!(reopened.pagerank_scores().unwrap(), scores);

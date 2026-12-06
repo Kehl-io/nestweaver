@@ -1,8 +1,7 @@
 //! Daemon-owned Markdown link derivation records and admission.
 use super::{
-    ConnectionGuard, DaemonState, IndexedSearchMutationScope, establish_search_reconciliation_debt,
-    finish_search_reconciliation, indexed_search_mutation, indexed_search_rows_before,
-    run_full_vault_refresh_with_bridge_debt,
+    ConnectionGuard, DaemonState, IndexedSearchMutation, establish_search_reconciliation_debt,
+    finish_search_reconciliation_with_proof, run_full_vault_refresh_with_bridge_debt,
 };
 use nestweaver_engine::index_limits::NoteLimits;
 use nestweaver_engine::index_md::MarkdownRefreshResult;
@@ -436,6 +435,7 @@ fn migrate_vault(
     extra: &[String],
     max_note_bytes: u64,
     default_scope: CoverageScope,
+    gate_held: bool,
 ) -> anyhow::Result<()> {
     if cancelled(state) {
         anyhow::bail!("vault derivation cancelled");
@@ -478,7 +478,6 @@ fn migrate_vault(
 
     progress.phase("refreshing notes");
     let admission = establish_search_reconciliation_debt(state, "vault_derivation")?;
-    let indexed_before = indexed_search_rows_before(state);
     let reader = nestweaver_engine::index_md::filesystem_vault_reader(
         Path::new(&source.canonical_root),
         note_limits(state),
@@ -511,12 +510,14 @@ fn migrate_vault(
         }
     };
     progress.phase("reconciling search");
-    let mutation = indexed_search_mutation(
-        indexed_before,
-        &state.store,
-        IndexedSearchMutationScope::MayIncludeVaultFiles,
-    );
-    finish_search_reconciliation(state, mutation, "vault_derivation", admission)?;
+    let mutation = IndexedSearchMutation::Unknown;
+    finish_search_reconciliation_with_proof(
+        state,
+        mutation,
+        "vault_derivation",
+        admission,
+        gate_held,
+    )?;
     progress.phase("stamping");
     if let Err(error) = stamp_from_refresh(
         state,
@@ -558,7 +559,7 @@ fn policy_reconciliation_needed(
 }
 
 fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Result<()> {
-    let (vault, coverage, admission, indexed_before) = {
+    let (vault, coverage, admission) = {
         let _gate = state.write_gate.blocking_lock("vault_policy_prepare");
         anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
         let vault = state.store.lookup_vault(vault_uid)?;
@@ -606,12 +607,7 @@ fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Resul
         records.vaults.insert(vault.uid.clone(), record);
         persist(state, &identity, &records)?;
         let admission = establish_search_reconciliation_debt(state, "vault_policy")?;
-        (
-            vault,
-            coverage,
-            admission,
-            indexed_search_rows_before(state),
-        )
+        (vault, coverage, admission)
     };
     let progress = InProgressGuard::begin(state, &vault);
     progress.phase("reconciling ignore policy");
@@ -654,12 +650,12 @@ fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Resul
                 )?,
             "vault ignore policy changed before derivation stamping"
         );
-        let mutation = indexed_search_mutation(
-            indexed_before,
-            &state.store,
-            IndexedSearchMutationScope::MayIncludeVaultFiles,
-        );
-        finish_search_reconciliation(state, mutation, "vault_policy", admission)?;
+        let mutation = IndexedSearchMutation::Unknown;
+        anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
+        // This postflight owns the write gate for the complete rebuild. The
+        // proof helper also requires a clean, unchanged graph generation and
+        // a successfully cleared debt before another vault postflight can reuse it.
+        finish_search_reconciliation_with_proof(state, mutation, "vault_policy", admission, true)?;
         stamp_from_refresh(
             state,
             &vault,
@@ -736,6 +732,7 @@ pub(super) fn ensure_current(
                 extra,
                 max_note_bytes,
                 CoverageScope::FullRegisteredPolicy,
+                false,
             )
         }
         Err(error) => {
@@ -932,7 +929,7 @@ pub(super) async fn run(state: Arc<DaemonState>) {
             delay = 2;
             continue;
         };
-        let guard = match ConnectionGuard::write(&state) {
+        let guard = match ConnectionGuard::background_write(&state) {
             Ok(guard) => guard,
             Err(_) => break,
         };
@@ -1041,10 +1038,19 @@ pub(super) fn migrate_background(state: &DaemonState, vault_uid: &str) -> anyhow
         drop(gate);
         return reconcile_policy_named(state, vault_uid);
     }
-    migrate_named(state, vault_uid)
+    migrate_named_with_gate(state, vault_uid, true)
 }
 
+#[cfg(test)]
 pub(super) fn migrate_named(state: &DaemonState, vault_uid: &str) -> anyhow::Result<()> {
+    migrate_named_with_gate(state, vault_uid, false)
+}
+
+fn migrate_named_with_gate(
+    state: &DaemonState,
+    vault_uid: &str,
+    gate_held: bool,
+) -> anyhow::Result<()> {
     let vault = state
         .store
         .list_vaults(None)?
@@ -1084,6 +1090,7 @@ pub(super) fn migrate_named(state: &DaemonState, vault_uid: &str) -> anyhow::Res
                 &extra,
                 max_note_bytes,
                 CoverageScope::LegacyIndexedInventory,
+                gate_held,
             )
         }
         Err(error) => Err(error.into()),

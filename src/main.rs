@@ -1035,6 +1035,22 @@ fn drop_engine_retry_advice(message: &str) -> String {
     for guess in GUESSES {
         out = out.replace(guess, "");
     }
+    let field = |name: &str| -> Option<i64> {
+        message
+            .split_once(name)?
+            .1
+            .split_whitespace()
+            .next()?
+            .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '-')
+            .parse()
+            .ok()
+    };
+    if let (Some(expected), Some(written)) = (field("numBytesToWrite:"), field("numBytesWritten:"))
+        && written >= 0
+        && written < expected
+    {
+        out.push_str("\nThe write was short; the disk may be full or a size limit may apply. The reported OS error may be stale.");
+    }
     out.trim_end().to_string()
 }
 
@@ -1296,7 +1312,7 @@ mod query_database_diagnostic_tests {
                 tonic::Status::internal(
                     "database at /server/private/frozen.lbug: the frozen WAL of an earlier checkpoint is still pending",
                 ),
-                "committed write with a deferred checkpoint",
+                "pending frozen WAL",
             ),
             (
                 tonic::Status::internal(
@@ -1365,19 +1381,24 @@ mod query_database_diagnostic_tests {
 fn wal_corruption_runbook(db: &str) -> String {
     format!(
         "Recover it in this order:\n  \
-         1. Stop everything that opens this database (daemon, watcher, UI).\n  \
-         2. MOVE ASIDE — do not delete — all five of these that exist:\n       \
+         1. Stop everything that opens this database (daemon, watcher, UI). \
+         Client commands auto-start a daemon and will fail and log another \
+         failed start until the damaged files are moved aside.\n  \
+         2. Copy {db}.wal if present and keep that copy. MOVE ASIDE — do not \
+         delete — all five of these that exist:\n       \
          {db}.wal\n       {db}.wal.checkpoint\n       {db}.shadow\n       \
          {db}.checkpoint.apply.lock\n       {db}.checkpoint.intent.lock\n  \
-         3. Reopen the database. If it opens, the un-checkpointed tail of the \
-         log is lost; the graph already committed is not. That tail can hold \
-         a whole vault publication while the code repos survive.\n  \
-         4. Run a full re-index. REQUIRED, not optional: derived edges for \
-         unchanged files are not rebuilt by the watcher, and nothing in \
-         `brain status` discloses the deficit.\n  \
-         5. Run `nestweaver brain status --db {quoted}`: it names every vault \
-         the recovery dropped, with the `brain add` command that restores it.\n\
-         Moving only some of the five fails identically to moving none.",
+         3. Reopen the database. Moving the WAL aside loses every commit since \
+         the last checkpoint, including acknowledged writes and possibly a \
+         whole vault publication. Graph-only state may not be recoverable.\n  \
+         4. Run a full re-index: `nestweaver index --repo <path> --force` for \
+         each repository and `nestweaver brain refresh <vault>` for every \
+         vault. This is required even when status does not report missing data.\n  \
+         5. Run `nestweaver brain status --db {quoted}`. For an entirely lost \
+         vault registration it gives the `brain add` command; a surviving vault \
+         can still have lost notes, so refresh every vault.\n\
+         Moving only some of the five fails identically to moving none. See \
+         docs/server-mode.md, WAL corruption recovery.",
         quoted = shell_quote(db),
     )
 }
@@ -1580,6 +1601,15 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
             {
                 Some(nestweaver_store::CheckpointFailure::CommittedCheckpointDeferred) => {
                     "a committed write with a deferred checkpoint"
+                }
+                Some(nestweaver_store::CheckpointFailure::FrozenWalPending) => {
+                    "a pending frozen WAL"
+                }
+                Some(nestweaver_store::CheckpointFailure::ForcedCheckpointFailed) => {
+                    "a failed required checkpoint"
+                }
+                Some(nestweaver_store::CheckpointFailure::WalPoisoned) => {
+                    "a poisoned write-ahead log"
                 }
                 Some(nestweaver_store::CheckpointFailure::RecoveryCheckpointInterrupted) => {
                     "an interrupted recovery checkpoint"
@@ -2430,6 +2460,10 @@ const ENV_REGISTRY: &[EnvVar] = &[
         name: "NESTWEAVER_870_CLI_PATH",
         role: EnvRole::Internal,
     },
+    EnvVar {
+        name: "NESTWEAVER_UPGRADE_SNAPSHOT",
+        role: EnvRole::Configures,
+    },
     // Measurement switch: turns off the primary-key display repair in impact
     // traversal, to A/B whether the storage engine still needs it.
     EnvVar {
@@ -2473,6 +2507,11 @@ const ENV_REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "NESTWEAVER_WEBHOOK_SECRET_OLD",
         role: EnvRole::Configures,
+    },
+    // Store tests use this to identify the isolated fork fixture subprocess.
+    EnvVar {
+        name: "NESTWEAVER_WRITE_LEASE_FORK_FIXTURE",
+        role: EnvRole::Internal,
     },
     EnvVar {
         name: "NESTWEAVER_XDG_DEFAULT_CHILD_OK",
@@ -3651,6 +3690,19 @@ fn warn_stale_resolver_rankings_no_store(staleness: &ResolverStaleness) {
     }
 }
 
+/// File summaries derive imports from resolver edges, without using rankings.
+fn warn_stale_file_summary_imports(staleness: &ResolverStaleness) {
+    if let Some(error) = &staleness.verification_error {
+        eprintln!(
+            "warning: could not verify resolver generation metadata for file summary imports. {error}. Repair the metadata and retry."
+        );
+    } else if staleness.rankings_stale {
+        eprintln!(
+            "warning: file summaries may omit or misattribute imports because resolver generation metadata is missing or incompatible. Re-index each affected repository with `nestweaver index --repo <path> --force`."
+        );
+    }
+}
+
 /// The ranking-staleness disclosure, as fields on a `--json` payload.
 ///
 /// [`warn_stale_resolver_rankings`] carries exactly these facts, but
@@ -3750,11 +3802,11 @@ impl ResolverStaleness {
     /// older than `attach_ranking_staleness` — an under-approximation, but
     /// never a false alarm, and strictly better than claiming nothing.
     fn from_daemon_response(value: &serde_json::Value, db_path: &std::path::Path) -> Self {
-        match (
+        if let (Some(rankings_stale), Some(repos)) = (
             value.get("rankings_stale").and_then(|v| v.as_bool()),
             value.get("stale_repos").and_then(|v| v.as_array()),
         ) {
-            (Some(rankings_stale), Some(repos)) => Self {
+            return Self {
                 rankings_stale,
                 stale_repos: repos
                     .iter()
@@ -3764,9 +3816,27 @@ impl ResolverStaleness {
                     .get("resolver_generation_error")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string),
-            },
-            _ => Self::from_sidecar(db_path),
+            };
         }
+        if let Some(compatibility) = value.pointer("/_meta/index_compatibility")
+            && let Some(repos) = compatibility
+                .get("resolver_incompatible_repos")
+                .and_then(serde_json::Value::as_array)
+        {
+            let verification_error = compatibility
+                .get("resolver_verification_error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            return Self {
+                rankings_stale: !repos.is_empty() || verification_error.is_some(),
+                stale_repos: repos
+                    .iter()
+                    .filter_map(|repo| repo.as_str().map(str::to_owned))
+                    .collect(),
+                verification_error,
+            };
+        }
+        Self::from_sidecar(db_path)
     }
 
     /// Sidecar-only answer. The FALLBACK for a daemon that did not send its
@@ -6770,7 +6840,13 @@ fn format_brain_status_warnings(warnings: &[serde_json::Value]) -> String {
     let mut out = String::new();
     for w in warnings {
         let kind = w["kind"].as_str().unwrap_or("");
-        if kind == "duplicate_vault_root" {
+        if kind == "storage_upgrade_snapshot"
+            && let (Some(path), Some(bytes)) = (w["path"].as_str(), w["bytes"].as_u64())
+        {
+            out.push_str(&format!(
+                "Storage upgrade rollback copy: {path} ({bytes} bytes)\n"
+            ));
+        } else if kind == "duplicate_vault_root" {
             let root = w["root_path"].as_str().unwrap_or("?");
             let entries = w["entries"].as_array().cloned().unwrap_or_default();
             out.push_str(&format!(
@@ -6840,17 +6916,20 @@ fn format_brain_status_warnings(warnings: &[serde_json::Value]) -> String {
 
 /// The one-line index-publication state for the `brain status` text body.
 ///
-/// The "(see warning)" pointer is printed ONLY when a warning actually
-/// follows: `brain_status_warnings` pushes the `index_publication_wedged`
-/// entry only for a wedged publication, so a dirty-but-not-wedged state —
-/// routine during active indexing, when the writer is still alive — gets an
-/// informational line with no pointer and no overstatement.
-fn format_index_publication_line(dirty: bool, wedged: bool) -> Option<&'static str> {
+/// An inactive owner is reported only when the writer process confirmed that
+/// its own publication lease was available when it observed the dirty marker.
+fn format_index_publication_line(
+    dirty: bool,
+    wedged: bool,
+    owner_inactive: bool,
+) -> Option<&'static str> {
     if !dirty {
         return None;
     }
     if wedged {
         Some("  Index publication: wedged — ranked queries fail closed (see warning)")
+    } else if owner_inactive {
+        Some("  Index publication: awaiting recovery — ranked queries fail closed (see warning)")
     } else {
         Some("  Index publication: in flight — ranked queries fail closed until the writer commits")
     }
@@ -6927,7 +7006,14 @@ mod brain_status_warning_tests {
 
     #[test]
     fn clean_publication_prints_no_status_line() {
-        assert_eq!(format_index_publication_line(false, false), None);
+        assert_eq!(format_index_publication_line(false, false, false), None);
+    }
+
+    #[test]
+    fn inactive_publication_line_says_awaiting_recovery() {
+        let line = format_index_publication_line(true, false, true).unwrap();
+        assert!(line.contains("awaiting recovery"), "{line}");
+        assert!(!line.contains("in flight"), "{line}");
     }
 
     #[test]
@@ -6935,7 +7021,7 @@ mod brain_status_warning_tests {
         // Dirty-but-not-wedged is the ROUTINE state during active indexing
         // (live writer). The warnings builder pushes nothing for it, so the
         // line must not promise a "(see warning)" that never follows.
-        let line = format_index_publication_line(true, false)
+        let line = format_index_publication_line(true, false, false)
             .expect("a dirty publication gets a status line");
         assert!(
             !line.contains("(see warning)"),
@@ -6952,7 +7038,7 @@ mod brain_status_warning_tests {
         // The wedged one-liner promises a warning — pin that the warning
         // renderer really does emit the matching entry with its repair
         // command, so the pointer can never dangle.
-        let line = format_index_publication_line(true, true)
+        let line = format_index_publication_line(true, true, false)
             .expect("a wedged publication gets a status line");
         assert!(line.contains("wedged"), "{line:?}");
         assert!(line.contains("(see warning)"), "{line:?}");
@@ -7076,6 +7162,14 @@ fn format_daemon_status_response(
                 ));
                 for note in &skipped.frontmatter_unparsed_notes {
                     lines.push(format!("  - {}: {}", note.path, note.reason));
+                }
+            }
+            if let Some(skipped) = status.skipped_notes.as_ref()
+                && let Some(count) = skipped.invalid_utf8.filter(|count| *count > 0)
+            {
+                lines.push(format!("Notes observed with invalid UTF-8: {count}"));
+                for note in &skipped.invalid_utf8_notes {
+                    lines.push(format!("  - {}", note.path));
                 }
             }
             if let Some(near) = status.notes_near_size_limit.as_ref()
@@ -7440,6 +7534,8 @@ mod daemon_status_renderer_tests {
                     path: "owed.md".to_string(),
                     reason: "not yet reconciled".to_string(),
                 }],
+                invalid_utf8: None,
+                invalid_utf8_notes: Vec::new(),
                 frontmatter_unparsed: 1,
                 frontmatter_unparsed_notes: vec![nestweaver_proto::PendingReconciliationNote {
                     path: "/v/Broken.md".to_string(),
@@ -14764,10 +14860,54 @@ fn wait_for_daemon_watcher(
                         }
                     }
                 };
-                anyhow::ensure!(
-                    health.watcher.as_ref().is_some_and(|w| w.id == watcher_id),
-                    "watcher session {watcher_id} was displaced or stopped; this controller has terminated"
-                );
+                if !health.watcher.as_ref().is_some_and(|w| w.id == watcher_id) {
+                    // Only attach a live warning when no successor is active:
+                    // the daemon's diagnostic is global, not keyed by session.
+                    let warning = if health.watcher.is_none() {
+                        rt.block_on(async {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                client.inner_mut().brain_status_json(
+                                    nestweaver_proto::JsonRequest {
+                                        args_json: "{}".to_string(),
+                                    },
+                                ),
+                            )
+                            .await
+                        })
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|response| {
+                            serde_json::from_str::<serde_json::Value>(
+                                &response.into_inner().result_json,
+                            )
+                            .ok()
+                        })
+                        .and_then(|value| {
+                            value
+                                .get("warnings")?
+                                .as_array()?
+                                .iter()
+                                .find_map(|warning| {
+                                    if warning.get("kind")?.as_str()? == "watcher_exited" {
+                                        warning.get("warning")?.as_str().map(str::to_owned)
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(warning) = warning {
+                        anyhow::bail!(
+                            "watcher session {watcher_id} was displaced or stopped; daemon reports: {warning}"
+                        );
+                    }
+                    anyhow::bail!(
+                        "watcher session {watcher_id} was displaced or stopped; this controller has terminated"
+                    );
+                }
             }
         }
     }
@@ -16647,6 +16787,7 @@ fn require_existing_db(db_path: &std::path::Path) -> anyhow::Result<()> {
 /// A `CURRENT` that cannot be resolved is an ERROR, not `None`. "Your brain's
 /// selector is broken" and "you mistyped --db" need different remedies.
 fn selected_existing_database(db_path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    nestweaver_engine::publication::refuse_special_database_anchor(db_path)?;
     if db_path.exists() {
         return Ok(Some(db_path.to_path_buf()));
     }
@@ -17742,6 +17883,32 @@ fn repair_cluster_sidecars(
     Ok(report)
 }
 
+#[cfg(test)]
+mod repair_publication_message_tests {
+    #[test]
+    fn held_writer_names_stop_remedy_without_a_nonexistent_daemon_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("brain.lbug");
+        drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+        let _authority = nestweaver_store::acquire_db_write_lease(&db).unwrap();
+        let marker =
+            nestweaver_store::index_publication::format_marker_payload(std::process::id(), 1, None);
+        std::fs::write(
+            nestweaver_store::index_publication::marker_path(&db),
+            marker,
+        )
+        .unwrap();
+        let error = super::run_repair_index_publication(&db, false, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("daemon --db") && error.contains("stop"),
+            "{error}"
+        );
+        assert!(!error.contains("--no-daemon"), "{error}");
+    }
+}
+
 fn run_repair_index_publication(
     db_path: &std::path::Path,
     json: bool,
@@ -17755,7 +17922,18 @@ fn run_repair_index_publication(
     let mut open_error: Option<anyhow::Error> = None;
 
     if status.dirty && !dry_run {
-        let authority = require_exclusive_store_access(db_path, "repair index publication")?;
+        let authority = match nestweaver_daemon::lifecycle::acquire_db_write_lease(db_path) {
+            Ok(authority) => authority,
+            Err(nestweaver_daemon::lifecycle::WriteLeaseError::Held) => anyhow::bail!(
+                "cannot repair index publication while a writer holds the database lease; stop the daemon with `nestweaver daemon --db {} stop` and retry",
+                db_path.display()
+            ),
+            Err(nestweaver_daemon::lifecycle::WriteLeaseError::Unavailable(error)) => {
+                anyhow::bail!(
+                    "cannot repair index publication: database writer exclusivity could not be established ({error})"
+                )
+            }
+        };
         match nestweaver_store::GraphStore::open_with_authority(db_path, &authority) {
             Ok(store) => {
                 outcome = Some(if force {
@@ -20604,7 +20782,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     );
                 }
                 Err(e) => {
-                    eprintln!("Error: failed to remove repo '{}': {e}.", repo.uid);
+                    eprintln!("Error: failed to remove repo '{}': {e:#}.", repo.uid);
                     return Ok((EXIT_ERROR, None));
                 }
             }
@@ -20800,7 +20978,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("Error: prune failed: {e}");
+                    eprintln!("Error: prune failed: {e:#}");
                     return Ok((EXIT_ERROR, None));
                 }
             }
@@ -21919,6 +22097,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // Both routes now produce a `ContextResult` and render through the
             // same code below, so the transport cannot change the answer.
             let mut routed_via_daemon = false;
+            let mut context_meta = None;
             let mut context_result: Option<nestweaver_engine::ContextResult> = None;
             if use_daemon {
                 let mut code_args = serde_json::json!({ "seeds": seeds.clone() });
@@ -21947,6 +22126,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     code_args,
                 ) {
                     Ok(Some(result_json)) => {
+                        if json {
+                            context_meta = result_json.get("_meta").cloned();
+                        } else {
+                            warn_stale_resolver_rankings_no_store(
+                                &ResolverStaleness::from_daemon_response(&result_json, &db_path),
+                            );
+                        }
                         context_result = Some(serde_json::from_value(result_json)?);
                         routed_via_daemon = true;
                     }
@@ -21964,6 +22150,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 Some(result) => Ok(result),
                 None => {
                     let store = open_store(Some(&db_path))?;
+                    if json {
+                        context_meta = Some(local_query_meta(&store)?);
+                    } else {
+                        warn_stale_resolver_rankings(&store);
+                    }
                     // The SAME default the `code_context` tool applies. A cap on
                     // one route only is how these two drifted apart before.
                     let effective = limit.unwrap_or(nestweaver_engine::CODE_CONTEXT_DEFAULT_LIMIT);
@@ -22055,7 +22246,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         truncation
                     );
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&result)?);
+                        let mut payload = serde_json::to_value(&result)?;
+                        if let Some(meta) = context_meta {
+                            payload["_meta"] = meta;
+                        }
+                        print_json_payload(&payload)?;
                     } else {
                         print_context_text(&result);
                     }
@@ -23085,17 +23280,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     .and_then(|v| v.as_str())
                     .or_else(|| value.get("summaries").and_then(|v| v.as_str()))
                 {
-                    // nw-370: `get_summary` attaches the verdict on hub level,
-                    // so this route reads the daemon's own answer rather than
-                    // deriving a weaker one. On any other level the keys are
-                    // absent and `from_daemon_response` would fall back to the
-                    // sidecar — which would disclose on `--level file`, where
-                    // the claim is not true — so the gate is here as well as
-                    // there.
-                    if parsed_level == SummaryLevel::Hub {
-                        warn_stale_resolver_rankings_no_store(
-                            &ResolverStaleness::from_daemon_response(&value, &db_path),
-                        );
+                    let staleness = ResolverStaleness::from_daemon_response(&value, &db_path);
+                    if parsed_level == SummaryLevel::File {
+                        warn_stale_file_summary_imports(&staleness);
+                    } else {
+                        warn_stale_resolver_rankings_no_store(&staleness);
                     }
                     // 12.1.1 (B9): a `--target` that matched nothing is a
                     // miss (exit 2), not "the graph may be empty".
@@ -23318,10 +23507,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // level distinguishes nothing.
             let hub_staleness =
                 (parsed_level == SummaryLevel::Hub).then(|| ResolverStaleness::from_store(&store));
-            if hub_staleness.is_some() {
-                // The store-holding variant, so this route prints the exact
-                // `N of M` denominator rather than the daemon route's floor.
-                warn_stale_resolver_rankings(&store);
+            if !json {
+                if parsed_level == SummaryLevel::File {
+                    warn_stale_file_summary_imports(&ResolverStaleness::from_store(&store));
+                } else {
+                    warn_stale_resolver_rankings(&store);
+                }
             }
 
             if json {
@@ -23350,7 +23541,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         obj.insert("resolver_generation_error".into(), error.clone().into());
                     }
                 }
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                print_json_payload_for_store(&store, &payload)?;
             } else if display.is_empty() {
                 println!("No summaries generated (graph may be empty).");
             } else {
@@ -23423,19 +23614,17 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             "clusters",
                             args.clone(),
                         )? {
-                            return Ok(Some(strip_hybrid_meta(value)));
+                            return Ok(Some(value));
                         }
                         if direct_store.is_none() {
                             direct_store = Some(open_store(Some(&db_path))?);
                         }
                         nestweaver_mcp::tools::set_current_db_path(db_path.clone());
-                        Ok(Some(nestweaver_mcp::tools::dispatch_cli(
-                            direct_store.as_ref().unwrap(),
-                            None,
-                            "clusters",
-                            args,
-                            None,
-                        )?))
+                        let store = direct_store.as_ref().unwrap();
+                        let value = nestweaver_mcp::tools::dispatch_cli(
+                            store, None, "clusters", args, None,
+                        )?;
+                        Ok(Some(json_payload_with_store_compatibility(store, value)?))
                     };
                 let payload = match collect_cluster_tool_pages(args, &mut fetch, true) {
                     Err(error) if error_is_unresolved_repo_filter(&error) => {
@@ -23448,6 +23637,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 if json {
                     print_json_payload(&payload)?;
                 } else {
+                    warn_stale_resolver_rankings_no_store(
+                        &ResolverStaleness::from_daemon_response(&payload, &db_path),
+                    );
                     print!("{}", render_scoped_clusters_text(&payload));
                 }
                 return Ok((EXIT_SUCCESS, None));
@@ -23481,14 +23673,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 if let Some(value) = collect_cluster_tool_pages(
                     args,
                     |args| {
-                        Ok(try_hybrid_json_rpc_checked(
+                        try_hybrid_json_rpc_checked(
                             true,
                             &db_path,
                             config_opt.as_deref(),
                             "clusters",
                             args,
-                        )?
-                        .map(strip_hybrid_meta))
+                        )
                     },
                     false,
                 )? {
@@ -23496,7 +23687,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // the direct path's ClusteringOutput uses `communities` and
                     // `member_count`. Rebuild the real structs so both modes
                     // match direct output byte-for-byte.
-                    let value = strip_hybrid_meta(value);
+                    warn_stale_resolver_rankings_no_store(
+                        &ResolverStaleness::from_daemon_response(&value, &db_path),
+                    );
                     let communities: Vec<nestweaver_engine::CommunityInfo> = value
                         .get("clusters")
                         .and_then(|v| v.as_array())
@@ -23564,6 +23757,10 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // treated as stale rather than crashing or silently trusting it.
             let store = std::mem::ManuallyDrop::new(open_store(Some(&db_path))?);
             let current_generation = store.graph_generation();
+            let staleness = ResolverStaleness::from_store(&store);
+            if !json {
+                warn_stale_resolver_rankings_no_store(&staleness);
+            }
             // F-DC-7: ONE rule, shared with the `clusters` tool and
             // `generate_cluster_summaries`. Community IDs are
             // ASSIGNMENT-dependent, so two runs at different
@@ -23577,16 +23774,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 resolution.unwrap_or_else(|| nestweaver_engine::default_cluster_resolution(&store));
 
             let cached = load_clusters_with_generation(&db_path).ok().flatten();
-            let cache_is_fresh = cached.as_ref().is_some_and(|(cached_output, generation)| {
-                (cached_output.resolution - effective_resolution).abs() < f64::EPSILON
-                    && *generation == Some(current_generation)
-            });
+            let cache_is_fresh = !staleness.rankings_stale
+                && cached.as_ref().is_some_and(|(cached_output, generation)| {
+                    (cached_output.resolution - effective_resolution).abs() < f64::EPSILON
+                        && *generation == Some(current_generation)
+                });
 
             if cache_is_fresh && let Some((cached_output, _)) = cached {
                 out.status(&format!(
                     "Using cached clusters (resolution={effective_resolution}, generation={current_generation}) from sidecar."
                 ));
                 print_clusters_output(
+                    &store,
                     &cached_output,
                     json,
                     limit,
@@ -23605,9 +23804,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 "Computing clusters (resolution={effective_resolution}, symbols={sym_count})..."
             ));
             let output = compute_clusters(&store, effective_resolution)?;
-            save_clusters(&db_path, &output, current_generation)?;
+            if !staleness.rankings_stale {
+                save_clusters(&db_path, &output, current_generation)?;
+            }
             out.status(&format!(
-                "Found {} community(ies), modularity={:.4}. Saved to sidecar.",
+                "Found {} community(ies), modularity={:.4}.",
                 output.communities.len(),
                 output.modularity
             ));
@@ -23617,7 +23818,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // main) terminates without running destructors, so this
             // is safe.
 
-            print_clusters_output(&output, json, limit, members, current_generation, false)?;
+            print_clusters_output(
+                &store,
+                &output,
+                json,
+                limit,
+                members,
+                current_generation,
+                false,
+            )?;
             Ok((EXIT_SUCCESS, None))
         }
 
@@ -23653,9 +23862,21 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // exists to resolve. The store is opened only to compute a
             // missing sidecar.
             let current_generation = read_current_graph_generation(&db_path);
-            let (output, cluster_stale) =
+            let (output, cluster_stale, resolver, metadata) =
                 match read_cluster_sidecar(&db_path, resolution, current_generation)? {
-                    Some(found) => found,
+                    Some((output, stale)) => {
+                        let resolver = ResolverStaleness::from_sidecar(&db_path);
+                        let metadata = json.then(|| {
+                            serde_json::json!({
+                                "index_compatibility": {
+                                    "scope": "resolver_sidecar",
+                                    "resolver_incompatible_repos": resolver.stale_repos,
+                                    "resolver_verification_error": resolver.verification_error,
+                                }
+                            })
+                        });
+                        (output, stale, resolver, metadata)
+                    }
                     None => {
                         let store = open_store(Some(&db_path))?;
                         let store = &store;
@@ -23675,8 +23896,16 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             let default_res = nestweaver_engine::default_cluster_resolution(store);
                             compute_clusters(store, default_res)?
                         };
-                        save_clusters(&db_path, &computed, store.graph_generation())?;
-                        (computed, None)
+                        let resolver = ResolverStaleness::from_store(store);
+                        if !resolver.rankings_stale {
+                            save_clusters(&db_path, &computed, store.graph_generation())?;
+                        }
+                        let metadata = if json {
+                            Some(local_query_meta(store)?)
+                        } else {
+                            None
+                        };
+                        (computed, None, resolver, metadata)
                     }
                 };
 
@@ -23695,13 +23924,17 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 Some(c) => {
                     if json {
                         // nw-401: name the resolution this answer came from.
-                        let payload = single_cluster_payload(
+                        let mut payload = single_cluster_payload(
                             &serde_json::to_value(c)?,
                             output.resolution,
                             cluster_stale.as_ref(),
                         );
-                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                        if let Some(meta) = metadata {
+                            payload["_meta"] = meta;
+                        }
+                        print_json_payload(&payload)?;
                     } else {
+                        warn_stale_resolver_rankings_no_store(&resolver);
                         println!("Cluster [{}]: {}", c.id, c.name);
                         println!("  Members: {}  Cohesion: {:.4}", c.member_count, c.cohesion);
                         // Cluster IDs are not stable across resolutions, so the
@@ -24171,6 +24404,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     let store = open_store(Some(&db_path))?;
                     nestweaver_mcp::tools::set_current_db_path(db_path.clone());
                     nestweaver_mcp::tools::dispatch_cli(&store, None, "flow_trace", args, None)
+                        .and_then(|value| json_payload_with_store_compatibility(&store, value))
                         .map(Some)
                 }
                 Err(error) => Err(error),
@@ -24233,6 +24467,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             if json {
                 print_json_payload(&payload)?;
             } else {
+                warn_stale_resolver_rankings_no_store(&ResolverStaleness::from_daemon_response(
+                    &payload, &db_path,
+                ));
                 render_flow_trace_text(&payload);
             }
             Ok((EXIT_SUCCESS, None))
@@ -26398,9 +26635,16 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         "found" => {
                             if json {
                                 if let Some(detail) = value.get("detail") {
-                                    println!("{}", serde_json::to_string_pretty(detail)?);
+                                    let mut detail = detail.clone();
+                                    if let Some(meta) = value.get("_meta") {
+                                        detail["_meta"] = meta.clone();
+                                    }
+                                    print_json_payload(&detail)?;
                                 }
                             } else if let Some(detail) = value.get("detail") {
+                                warn_stale_resolver_rankings_no_store(
+                                    &ResolverStaleness::from_daemon_response(&value, &db_path),
+                                );
                                 let d: nestweaver_engine::SymbolDetail =
                                     serde_json::from_value(detail.clone())
                                         .map_err(|e| anyhow::anyhow!("deserialize: {e}"))?;
@@ -26512,8 +26756,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             match result {
                 LookupResult::Found(detail) => {
                     if json {
-                        println!("{}", serde_json::to_string_pretty(&*detail)?);
+                        print_json_payload_for_store(&store, &serde_json::to_value(&*detail)?)?;
                     } else {
+                        warn_stale_resolver_rankings(&store);
                         let s = &detail.symbol;
                         if out.verbose {
                             println!("Symbol: {} [{}]", s.display_name(), s.uid);
@@ -27297,6 +27542,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             }
 
             let store = open_store(Some(&db_path))?;
+            if !json {
+                warn_stale_resolver_rankings(&store);
+            }
 
             // Resolve the symbol UID first (may be a name).
             let resolved =
@@ -29012,6 +29260,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     "No database path provided. Use --db, --config with db, or set NESTWEAVER_DB."
                 );
             }
+            nestweaver_engine::publication::refuse_special_database_anchor(&db_path)?;
             let db_path = daemon_lifecycle_db_path(&db_path);
             let selected_slot_legacy_id =
                 nestweaver_daemon::lifecycle::selected_slot_identity_instance_id(&db_path);
@@ -30735,6 +30984,35 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             );
                         }
                         return Ok((EXIT_DAEMON_UNHEALTHY, None));
+                    }
+                    // A directory cannot hold the file-based database. Diagnose
+                    // it after checking verified live endpoints and runtime
+                    // owners, without reading its unsupported native file lock.
+                    if reachable.is_none()
+                        && endpoint_error.is_none()
+                        && !pidfile_flock_held(&pidfile)
+                        && db_path.is_dir()
+                        && let Some((_, problem)) = daemon_status_db_problem(&db_path)
+                    {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "state": "unhealthy", "evidence": "database_path_shape",
+                                    "pid": null, "instance_id": instance_id,
+                                    "db_path": std::path::absolute(&db_path)?, "socket": socket,
+                                    "next_action": problem,
+                                })
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                format_daemon_not_running_status(&format!(
+                                    "Daemon is not running. {problem}"
+                                ))
+                            );
+                        }
+                        return Ok((EXIT_ERROR, None));
                     }
                     if json {
                         let owner = if reachable.is_none() {
@@ -34051,9 +34329,25 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
     fn wal_runbook_names_vault_loss_and_the_status_that_discloses_it() {
         let runbook = wal_corruption_runbook("/tmp/my brain.lbug");
         assert!(runbook.contains("vault publication"), "{runbook}");
+        assert!(runbook.contains("every commit since the last checkpoint"));
+        assert!(runbook.contains("brain refresh"));
+        assert!(runbook.contains("index --repo"));
+        assert!(!runbook.contains("the graph already committed is not"));
         assert!(
             runbook.contains("nestweaver brain status --db '/tmp/my brain.lbug'"),
             "the pasted command must be quoted: {runbook}"
+        );
+    }
+
+    #[test]
+    fn short_write_explains_possible_disk_limit() {
+        assert!(
+            drop_engine_retry_advice("numBytesToWrite: 4096 numBytesWritten: 3640")
+                .contains("disk may be full")
+        );
+        assert!(
+            !drop_engine_retry_advice("numBytesToWrite: 4096 numBytesWritten: -1")
+                .contains("disk may be full")
         );
     }
 
@@ -34377,17 +34671,17 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
     /// before failing — the exact cost nw-309 was written to eliminate — and
     /// registered a launchd instance directory for `/dev/null` on the way.
     ///
-    /// It is refused by shape now, before any dial. `/dev/null` is not a
-    /// regular file, so it earns the "point --db somewhere else" sentence
-    /// rather than an `index` invocation that could never help it.
+    /// The database selector refuses the device before any header read or
+    /// daemon dial, with the typed error used by the JSON database envelope.
     #[cfg(unix)]
     #[test]
     fn a_character_device_db_is_refused_by_shape_rather_than_by_daemon_timeout() {
-        let error = require_openable_db(std::path::Path::new("/dev/null"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("not a NestWeaver database"), "{error}");
-        assert!(error.contains("not a regular file"), "{error}");
+        let error = require_openable_db(std::path::Path::new("/dev/null")).unwrap_err();
+        assert!(
+            error.is::<nestweaver_engine::publication::SpecialDatabaseAnchor>(),
+            "{error:#}"
+        );
+        assert!(error.to_string().contains("not a regular file"), "{error}");
     }
 
     /// nw-980: the character-device refusal is the typed admission refusal, so
@@ -47590,6 +47884,21 @@ mod nw674_repo_issue_render_tests {
         .unwrap();
         assert!(!text.contains("Warning"), "{text}");
         assert!(text.starts_with("wavelength-wireless\n  UID:      proj:wavelength-wireless\n"));
+    }
+
+    #[test]
+    fn empty_project_listing_explains_explicit_grants_and_repo_list() {
+        let output = render_list_projects(
+            &[],
+            &[],
+            &ProjectRepoIssues::new(),
+            &ProjectMemberRepos::new(),
+            false,
+        )
+        .unwrap();
+        assert!(output.contains("No projects found or visible to this caller"));
+        assert!(output.contains("nestweaver list-repos"));
+        assert!(output.contains("explicit project UID grant"));
     }
 
     #[test]

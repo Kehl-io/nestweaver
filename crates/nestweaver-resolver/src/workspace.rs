@@ -28,6 +28,13 @@ pub struct TsconfigAlias {
     pub target: String,
 }
 
+/// A package.json private-import map, scoped to its package directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageImports {
+    pub directory: String,
+    pub entries: Vec<(String, serde_json::Value)>,
+}
+
 /// A Go module rooted inside the repository.
 ///
 /// Go import paths name a module path followed by a package directory
@@ -48,6 +55,7 @@ pub struct GoModule {
 pub struct WorkspaceContext {
     pub packages: Vec<WorkspacePackage>,
     pub aliases: Vec<TsconfigAlias>,
+    pub package_imports: Vec<PackageImports>,
     /// Go modules declared by the root `go.mod`, the `go.work` `use` list and
     /// local `replace` directives.
     pub go_modules: Vec<GoModule>,
@@ -60,6 +68,7 @@ impl WorkspaceContext {
     pub fn is_empty(&self) -> bool {
         self.packages.is_empty()
             && self.aliases.is_empty()
+            && self.package_imports.is_empty()
             && self.go_modules.is_empty()
             && self.rust_root_library.is_none()
     }
@@ -72,17 +81,52 @@ impl WorkspaceContext {
 pub fn discover_workspace_context(repo_path: &Path) -> WorkspaceContext {
     let packages = discover_workspace_packages(repo_path);
     let aliases = load_tsconfig_aliases(repo_path);
+    let mut manifests = Vec::new();
+    collect_package_json_paths(repo_path, repo_path, &mut manifests, 0);
     let go_modules = discover_go_modules_with(
         &|rel: &Path| std::fs::read_to_string(repo_path.join(rel)),
         &[],
     );
+    let package_imports = load_package_imports(&manifests, &|rel| {
+        std::fs::read_to_string(repo_path.join(rel))
+    });
     WorkspaceContext {
         packages,
         aliases,
+        package_imports,
         go_modules,
         rust_root_library: std::fs::read_to_string(repo_path.join("Cargo.toml"))
             .ok()
             .and_then(|s| root_cargo_library_name(&s)),
+    }
+}
+
+fn collect_package_json_paths(
+    repo_path: &Path,
+    directory: &Path,
+    manifests: &mut Vec<std::path::PathBuf>,
+    depth: usize,
+) {
+    if depth > MAX_PACKAGE_RECURSION_DEPTH {
+        return;
+    }
+    let manifest = directory.join("package.json");
+    if manifest.is_file()
+        && let Ok(relative) = manifest.strip_prefix(repo_path)
+    {
+        manifests.push(relative.to_path_buf());
+    }
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| SKIP_DIRS.contains(&name))
+            {
+                collect_package_json_paths(repo_path, &entry.path(), manifests, depth + 1);
+            }
+        }
     }
 }
 
@@ -137,6 +181,22 @@ where
     } else {
         Vec::new()
     };
+    let package_imports = if include_standard {
+        let mut manifests: Vec<_> = files
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|name| name == "package.json"))
+            .cloned()
+            .collect();
+        if !manifests
+            .iter()
+            .any(|path| path == Path::new("package.json"))
+        {
+            manifests.push(Path::new("package.json").to_path_buf());
+        }
+        load_package_imports(&manifests, &read_file)
+    } else {
+        Vec::new()
+    };
     let go_modules = if include_standard {
         discover_go_modules_with(&read_file, files)
     } else {
@@ -145,12 +205,43 @@ where
     WorkspaceContext {
         packages,
         aliases,
+        package_imports,
         go_modules,
         rust_root_library: include_rust
             .then(|| read_file(Path::new("Cargo.toml")).ok())
             .flatten()
             .and_then(|s| root_cargo_library_name(&s)),
     }
+}
+
+fn load_package_imports<F>(paths: &[std::path::PathBuf], read_file: &F) -> Vec<PackageImports>
+where
+    F: Fn(&Path) -> Result<String, std::io::Error>,
+{
+    paths
+        .iter()
+        .filter_map(|path| {
+            let contents = read_file(path).ok()?;
+            let json: serde_json::Value = serde_json::from_str(&contents).ok()?;
+            let entries = json
+                .get("imports")
+                .and_then(serde_json::Value::as_object)
+                .map(|object| {
+                    object
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let directory = path
+                .parent()
+                .unwrap_or(Path::new(""))
+                .to_string_lossy()
+                .trim_matches('/')
+                .to_string();
+            Some(PackageImports { directory, entries })
+        })
+        .collect()
 }
 
 fn root_cargo_library_name(source: &str) -> Option<String> {

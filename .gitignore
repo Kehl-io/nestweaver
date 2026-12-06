@@ -43,6 +43,13 @@ id_ed25519
 # storage-engine cutover tests (see testdata/lbug-0.20.4/generator).
 !testdata/lbug-0.20.4/*.lbug.zst
 !testdata/lbug-0.20.4/*.lbug.wal.zst
+# Pre-migration 0.22.3 samples, including their portable format markers.
+!testdata/lbug-0.22.3/upgrade-clean.lbug.zst
+!testdata/lbug-0.22.3/upgrade-clean.lbug.engine-format
+!testdata/lbug-0.22.3/upgrade-wal.lbug.zst
+!testdata/lbug-0.22.3/upgrade-wal.lbug.wal.zst
+!testdata/lbug-0.22.3/upgrade-wal.lbug.engine-format
+!testdata/lbug-0.22.3/upgrade-torn.lbug.wal.zst
 
 # The shared write-namespace lock does NOT live beside the database: it is
 # created in the STABLE PARENT of the data directory, keyed by that directory's

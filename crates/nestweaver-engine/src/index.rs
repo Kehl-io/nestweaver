@@ -2933,30 +2933,37 @@ pub(crate) const CONFIGURED_FILE_EXCLUDE_ROW_PREFIX: &str =
 
 /// A symlink the walk did not follow. Only a VAULT discloses it, and only
 /// when it could hold a note: a link to a directory, or a Markdown-named link
-/// to a file. A code repo keeps its long-standing silent skip (links there are
-/// routine: toolchain shims, vendored aliases), and a dangling or
-/// non-Markdown link could never have been a note. `Unsupported` is a policy
+/// to a file or unresolved target. A code repo keeps its long-standing silent
+/// skip (links there are routine: toolchain shims, vendored aliases).
+/// `Unsupported` is a policy
 /// code, so it neither degrades coverage nor blocks link derivation.
 fn disclose_symlink(
     pruned: &crate::content_reader::SkippedDir,
     caller: SkipDirCaller,
 ) -> Option<SkippedFile> {
-    use crate::content_reader::{SYMLINK_TARGET_DIR, SYMLINK_TARGET_FILE};
+    use crate::content_reader::{
+        SYMLINK_TARGET_DIR, SYMLINK_TARGET_FILE, SYMLINK_TARGET_UNRESOLVED,
+    };
     if matches!(caller, SkipDirCaller::Repo) {
         return None;
     }
     let target = pruned.detail.as_deref()?;
     let could_hold_a_note = target == SYMLINK_TARGET_DIR
-        || (target == SYMLINK_TARGET_FILE
+        || ((target == SYMLINK_TARGET_FILE || target == SYMLINK_TARGET_UNRESOLVED)
             && nestweaver_parser::is_markdown(Path::new(&pruned.path)));
     could_hold_a_note.then(|| {
+        let detail = if target == SYMLINK_TARGET_UNRESOLVED {
+            " The target may be missing or form a loop."
+        } else {
+            ""
+        };
         SkippedFile::new(
             pruned.path.clone(),
             SkipReasonCode::Unsupported,
             format!(
                 "{SYMLINK_ROW_PREFIX}{target} is not followed, so nothing through it is indexed; \
                  symlinks can point outside the vault or duplicate notes under a second \
-                 path. Move or copy the {target} into the vault to index it"
+                 path.{detail} Move or copy the target into the vault to index it"
             ),
         )
     })
@@ -11274,6 +11281,8 @@ pub(crate) fn prepare_watcher_batch_resolution(
                     kind: symbol.kind,
                     start_line: symbol.start_line,
                     end_line: symbol.end_line,
+                    start_byte: None,
+                    end_byte: None,
                     signature: symbol.signature,
                     content_hash: symbol.content_hash,
                     is_entry_point: symbol.is_entry_point,
@@ -11560,6 +11569,8 @@ fn build_reresolve_edges_unlogged(
                 kind: sym.kind,
                 start_line: sym.start_line,
                 end_line: sym.end_line,
+                start_byte: None,
+                end_byte: None,
                 signature: sym.signature.clone(),
                 content_hash: sym.content_hash.clone(),
                 is_entry_point: sym.is_entry_point,
@@ -12134,6 +12145,8 @@ mod tests {
             kind,
             start_line,
             end_line,
+            start_byte: None,
+            end_byte: None,
             signature: String::new(),
             content_hash: String::new(),
             is_entry_point: entry.is_some(),
@@ -12184,7 +12197,10 @@ mod tests {
         assert!(disclosed.reason.contains("symlink"), "{}", disclosed.reason);
         assert!(vault("a.md", SYMLINK_TARGET_FILE).is_some());
         assert!(vault("a.png", SYMLINK_TARGET_FILE).is_none());
-        assert!(vault("a.md", SYMLINK_TARGET_UNRESOLVED).is_none());
+        let unresolved = vault("a.md", SYMLINK_TARGET_UNRESOLVED).unwrap();
+        assert_eq!(unresolved.reason_code, SkipReasonCode::Unsupported);
+        assert!(unresolved.reason.contains("missing or form a loop"));
+        assert!(vault("a.txt", SYMLINK_TARGET_UNRESOLVED).is_none());
         assert!(
             disclose_pruned_dir(row("notes", SYMLINK_TARGET_DIR), SkipDirCaller::Repo).is_none(),
             "code repos keep the silent skip"
@@ -20602,6 +20618,7 @@ module.exports = { check, plain };\n";
         assert!(!store.has_embedding(&removed_symbol_uid));
         assert!(store.has_embedding(&survivor_symbol_uid));
 
+        drop(store);
         let reopened = GraphStore::open_or_create(&db_path).unwrap();
         let persisted_results = reopened.try_vector_search(&[1.0, 0.0], 1).unwrap();
         assert_eq!(persisted_results[0].0, survivor_symbol_uid);
@@ -21755,6 +21772,7 @@ module.exports = { check, plain };\n";
             !persisted.contains_key(&removed_uid),
             "a daemon restart must not reload the deleted symbol from the PageRank sidecar"
         );
+        drop(store);
         let reopened = GraphStore::open_or_create(&db_path).unwrap();
         reopened.load_pagerank_cache(&pagerank_path).unwrap();
         assert!(

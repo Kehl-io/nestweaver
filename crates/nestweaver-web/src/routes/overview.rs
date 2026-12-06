@@ -82,6 +82,8 @@ struct OverviewResponse {
     landmarks: Vec<OverviewLandmark>,
     start_here: Vec<OverviewLandmark>,
     gaps: Vec<OverviewGap>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    upstream_repositories: Vec<crate::federation::OverviewSource>,
     #[serde(rename = "_meta")]
     meta: P1Meta,
 }
@@ -100,11 +102,26 @@ pub async fn overview(
     // The overview aggregates `symbols_by_pagerank`, which triggers the lazy
     // PageRank compute on a cold cache. Run the store work off the async
     // runtime and emit `pagerank:recomputed` if a (re)compute fired.
+    let all_workspaces =
+        workspaces::workspace_param(params.workspace.as_deref(), params.scope.as_deref())
+            .is_none_or(|workspace| matches!(workspace.trim(), "" | "all"));
+    let upstream_repositories = if all_workspaces && let Some(federation) = state.federation.get() {
+        federation.overview_sources().await
+    } else {
+        Vec::new()
+    };
     let state2 = state.clone();
-    with_rank_event(&state, move || overview_response(&state2, &params)).await
+    with_rank_event(&state, move || {
+        overview_response(&state2, &params, upstream_repositories)
+    })
+    .await
 }
 
-fn overview_response(state: &Arc<AppState>, params: &OverviewParams) -> Result<Response, ApiError> {
+fn overview_response(
+    state: &Arc<AppState>,
+    params: &OverviewParams,
+    upstream_repositories: Vec<crate::federation::OverviewSource>,
+) -> Result<Response, ApiError> {
     let limit = params.limit.unwrap_or(24).clamp(6, 100);
     let only = parse_landmark_kind(params.kind.as_deref())?;
     let wants = |kind: LandmarkKind| only.is_none_or(|only| only == kind);
@@ -242,6 +259,7 @@ fn overview_response(state: &Arc<AppState>, params: &OverviewParams) -> Result<R
         landmarks,
         start_here,
         gaps,
+        upstream_repositories,
         meta,
     };
 

@@ -21,9 +21,9 @@ Communities, sizes, ids and `cross_repo_edges_excluded` come from the visible
 repositories alone, so an edge to a hidden repository is not counted, and a
 hidden repository is reported exactly like one that is not indexed. These calls
 never read or write the shared `<db>.clusters.json`. `graph_generation`,
-`page_token` and the watcher notice stay store-wide, and a scoped call loads the
-whole graph before it drops hidden repositories, so its cost depends on the
-whole store: a small visible scope can still be slow.
+`page_token` and the watcher notice stay store-wide. Scoped calls load only
+the selected repositories' symbols and internal edges; cut-edge counts omit
+hidden repositories.
 
 Hybrid fusion orders by descending floating-point score, then canonical UID
 ascending. Candidate normalization also uses UID order. Unequal scores are

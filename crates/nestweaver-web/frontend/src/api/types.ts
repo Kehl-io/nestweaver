@@ -121,6 +121,11 @@ export interface OverviewGap {
 }
 
 export interface OverviewResponse {
+  upstream_repositories?: Array<{
+    source: string;
+    status: string;
+    indexed_repositories: number | null;
+  }>;
   counts: OverviewCounts;
   landmarks: OverviewLandmark[];
   start_here: OverviewLandmark[];

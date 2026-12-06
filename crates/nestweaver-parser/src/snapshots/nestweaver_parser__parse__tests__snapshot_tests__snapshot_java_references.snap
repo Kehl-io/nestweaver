@@ -1,115 +1,136 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 11741
 expression: "parsed_references(\"Simple.java\", &source)"
 ---
 - name: java.util.List
   kind: Import
   start_line: 1
+  start_byte: 0
   context: import java.util.List;
   receiver: ~
 - name: java.util.ArrayList
   kind: Import
   start_line: 2
+  start_byte: 23
   context: import java.util.ArrayList;
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 5
+  start_byte: 83
   context: String greet(String name);
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 5
+  start_byte: 96
   context: (String name)
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 6
+  start_byte: 114
   context: String farewell(String name);
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 6
+  start_byte: 130
   context: (String name)
   receiver: ~
 - name: Greeter
   kind: Implements
   start_line: 9
+  start_byte: 174
   context: "public class SimpleGreeter implements Greeter {"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 10
+  start_byte: 199
   context: private String prefix;
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 12
+  start_byte: 248
   context: (String prefix)
   receiver: ~
 - name: prefix
   kind: ReadAccess
   start_line: 13
+  start_byte: 273
   context: this.prefix = prefix
   receiver: this
 - name: Override
   kind: Call
   start_line: 16
+  start_byte: 306
   context: "@Override"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 16
+  start_byte: 306
   context: "@Override"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 17
+  start_byte: 340
   context: (String name)
   receiver: ~
 - name: Override
   kind: Call
   start_line: 21
+  start_byte: 415
   context: "@Override"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 21
+  start_byte: 415
   context: "@Override"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 22
+  start_byte: 452
   context: (String name)
   receiver: ~
 - name: SimpleGreeter
   kind: TypeRef
   start_line: 27
+  start_byte: 578
   context: "SimpleGreeter greeter = new SimpleGreeter(\">>>\");"
   receiver: ~
 - name: SimpleGreeter
   kind: Call
   start_line: 27
+  start_byte: 602
   context: "greeter = new SimpleGreeter(\">>>\")"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 28
+  start_byte: 636
   context: "String result = greeter.greet(\"world\");"
   receiver: ~
 - name: greet
   kind: Call
   start_line: 28
+  start_byte: 652
   context: "result = greeter.greet(\"world\")"
   receiver: greeter
 - name: out
   kind: ReadAccess
   start_line: 29
+  start_byte: 684
   context: System.out.println(result)
   receiver: System
 - name: println
   kind: Call
   start_line: 29
+  start_byte: 684
   context: System.out.println(result);
   receiver: System.out

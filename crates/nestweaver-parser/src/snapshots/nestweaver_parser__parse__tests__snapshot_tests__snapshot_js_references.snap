@@ -11,6 +11,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: fs
   kind: Import
   start_line: 1
+  start_byte: 11
   context: "fs = require('fs')"
   receiver: ~
 - scope:
@@ -38,6 +39,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: require
   kind: Call
   start_line: 1
+  start_byte: 11
   context: "fs = require('fs')"
   receiver: ~
 - scope:
@@ -65,6 +67,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: events
   kind: Import
   start_line: 3
+  start_byte: 27
   context: "import { EventEmitter } from 'events';"
   receiver: ~
 - scope:
@@ -76,6 +79,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: name
   kind: ReadAccess
   start_line: 13
+  start_byte: 199
   context: this.name = name
   receiver: this
 - scope:
@@ -87,6 +91,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: name
   kind: ReadAccess
   start_line: 17
+  start_byte: 253
   context: "this.name + ' makes a noise.'"
   receiver: this
 - scope:
@@ -98,6 +103,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: name
   kind: ReadAccess
   start_line: 23
+  start_byte: 349
   context: "this.name + ' barks.'"
   receiver: this
 - scope:
@@ -109,6 +115,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: Dog
   kind: Call
   start_line: 27
+  start_byte: 393
   context: "dog = new Dog('Rex')"
   receiver: ~
 - scope:
@@ -120,6 +127,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: greet
   kind: Call
   start_line: 28
+  start_byte: 409
   context: "greet('world');"
   receiver: ~
 - scope:
@@ -131,6 +139,7 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: speak
   kind: Call
   start_line: 29
+  start_byte: 425
   context: dog.speak();
   receiver: dog
 - scope:
@@ -142,5 +151,6 @@ expression: "parsed_references(\"simple.js\", &source)"
   name: speak
   kind: ReadAccess
   start_line: 29
+  start_byte: 425
   context: dog.speak()
   receiver: dog

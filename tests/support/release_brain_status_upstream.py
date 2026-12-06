@@ -14,6 +14,38 @@ from isolated_daemon import IsolatedDaemon
 TOKEN = "status-upstream-test-token-0123456789abcdef"
 
 
+def cleanup_drift_summary(node):
+    """Report useful identity evidence without printing process arguments or tokens."""
+    checks = [event for event in node.events if event.get("kind") == "production_daemon_check"]
+    if not checks:
+        return {"inventory_check_recorded": False}
+    result = []
+    for pid, process in checks[-1].get("changed", {}).items():
+        argv = process.get("argv", []) if isinstance(process, dict) else []
+        databases = []
+        for i, arg in enumerate(argv):
+            if arg == "--db" and i + 1 < len(argv):
+                databases.append(argv[i + 1])
+            elif arg.startswith("--db="):
+                databases.append(arg[5:])
+        row = {"pid": pid, "birth": process.get("birth") if isinstance(process, dict) else None,
+               "database_class": "unknown"}
+        if len(databases) == 1 and Path(databases[0]).is_absolute():
+            path = Path(databases[0]).resolve()
+            row["database_sha256"] = hashlib.sha256(os.fsencode(path)).hexdigest()
+            if path.is_relative_to(node.scratch):
+                row["database_class"] = "shared_scratch"
+            elif path.is_relative_to(Path("/tmp").resolve()):
+                row["database_class"] = "outside_scratch_under_tmp"
+                if any(part.startswith("nw-pidfile-reap-") for part in path.parts):
+                    row["known_fixture_class"] = "pidfile_reap"
+            else:
+                row["database_class"] = "outside_tmp"
+        result.append(row)
+    return {"inventory_check_recorded": True, "changed": result,
+            "registered_shared_root": node.shared_fixture_root is not None}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
@@ -102,7 +134,8 @@ def main():
                 cleanup.append({"root": str(node.root), "exit": node.child.returncode if node.child else None})
             except BaseException as error:
                 report["outcome"] = "FAIL"
-                cleanup.append({"root": str(node.root), "error_type": type(error).__name__})
+                cleanup.append({"root": str(node.root), "error_type": type(error).__name__,
+                                "inventory": cleanup_drift_summary(node)})
         report["cleanup"] = cleanup
         report["roots"] = [str(node.root) for node in nodes]
         if interrupted is not None:

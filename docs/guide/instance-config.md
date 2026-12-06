@@ -16,7 +16,7 @@ nestweaver config validate nestweaver-instance.toml
 
 The daemon applies the same rules when it starts, when `daemon restart` or the automatic restart after an upgrade prepares a replacement, and when the admin API reloads the config. A negative or non-finite weight, or a duplicate `url`, stops it. The daemon refuses to start. A restart is refused before the running daemon is stopped. A reload leaves the running config in place. Weights that do not sum to 1.0, and a duplicate `name`, only print a warning at daemon start, because the daemon ranks by the weights' proportions; `config validate` still rejects them. While a daemon runs, an edit that adds a duplicate `url` makes `index` and `watch` refuse until the file is fixed.
 
-A config file larger than 4 MiB, or one that is not a regular file (a FIFO, socket, device or directory), is refused on every route, including process substitution (`--config <(…)`) and `/dev/stdin`: write the config to a file. A FIFO, socket or device given as `--db` is refused the same way, before any database or lock file is created.
+A config file larger than 4 MiB, or one that is not a regular file (a FIFO, socket, device or directory), is refused on every route, including process substitution (`--config <(…)`) and `/dev/stdin`: write the config to a file. Use a regular database file or a new database path for `--db`; special files are not supported.
 
 It contains every required setting and no repository declarations:
 
@@ -460,8 +460,9 @@ Notes:
   are not retroactively removed by editing the config alone.
 - **Server mode honours `exclude` and `unskip` too.** Repos the server clones and
   indexes (blobless bare clones) apply them exactly as a local index does. A
-  change takes effect at that repo's next indexed commit, or immediately if you
-  force a re-index; the next index after the change is a full one. Source files
+  change queues a full re-index on reload and, if needed, on the next server
+  start. Dead-lettered repositories stay quarantined until explicitly retried.
+  Source files
   that are not valid UTF-8 are indexed with the invalid bytes replaced, as they
   are locally, rather than failing the repo.
 
@@ -512,13 +513,19 @@ A degraded/incomplete run is never blocked on risk regardless of these settings
 switches `false`, `--strict` is advisory (exit 0). `pr-impact` discovers this
 config at `<repo>/.nestweaver/instance.toml`.
 
-#### `[authz]` — Per-repository and vault authorization
+#### `[authz]` — Repository, project metadata, and vault authorization
 
-Optional scoping for every MCP tool and daemon RPC on the MCP-HTTP and daemon
-gRPC surfaces (host-agnostic — matched against each repo's `url`/`uid`). **Absent
-or empty ⇒ disabled ⇒ every caller sees all repos (`VisibleRepos::All`) — zero
-behavior change.** Add any rule and the policy is enabled and **fail-closed**: an
-unknown/unlisted token sees nothing.
+Optional scoping for MCP tools and daemon RPCs on MCP-HTTP and daemon gRPC.
+`[authz.rules]` grants repositories by glob matched against each repo's
+`url`/`uid`. `[authz.project_rules]` grants project metadata by exact,
+instance-qualified project UID. Use `proj:<instance>:<hash>` with a 12-character
+lowercase hexadecimal hash. Config loading rejects malformed UIDs. A
+well-formed UID can be granted before the project is created. Project grants do
+not imply repository access, and repository grants do not imply project
+metadata access. **Absent or empty
+policy ⇒ disabled ⇒ every caller sees all repos and projects — zero behavior
+change.** Either kind of rule enables fail-closed policy; unknown/unlisted
+tokens see no repos or project metadata.
 
 Rules grant repositories, not vaults. Under an enabled policy every vault is
 visible to the admin token only: the query token and unauthenticated callers
@@ -526,7 +533,11 @@ read no vault note, tag, link or statistic, even when a rule pattern happens to
 match a vault's path. They are refused by `note_get`, `backlinks`,
 `brain_broken_links`, `brain_orphan_documents`, `brain_topic_clusters`,
 `brain_tag_graph`, `brain_doc_stats` and the `brain_memory_*` tools, and by the
-matching gRPC RPCs, `ListVaultsJson` and `ListProjectsJson`. `brain_search`
+matching gRPC RPCs and `ListVaultsJson`. `ListProjectsJson` returns only
+explicitly granted project rows and filters their member repos to the caller's
+repo visibility; with no project grant it returns `[]`. `ListReposJson`
+returns only visible repositories and withholds local paths and URL credentials.
+`brain_search`
 still answers, with code symbols only: no note or tag rows, no taxonomy alias
 expansion and no note totals. `HealthCheck` returns no watcher detail to these
 callers (no kind, target, start time, age or owner), only a `withheld` marker
@@ -547,13 +558,18 @@ with the same `--config`.
 
 The loopback web UI (`nestweaver ui`) is outside this boundary: it binds
 `127.0.0.1`, is started by the administrator and carries no principal identity,
-for repositories as much as for vaults.
+for repositories, projects, and vaults.
 
 ```toml
 [authz.rules]
 # query token -> list of repo globs it may see (matched against Repo.url / uid)
 "team-frontend-token" = ["github.com/acme/frontend*", "github.com/acme/design-*"]
 "team-backend-token"  = ["github.com/acme/backend*"]
+
+[authz.project_rules]
+# query token -> exact project UIDs; format: proj:{instance}:{name_hash}
+# obtain the actual UID with admin `nestweaver list-projects --json`
+"team-frontend-token" = ["proj:default:0123456789ab"]
 ```
 
 Each tool declares whether it can enforce repository visibility or must refuse

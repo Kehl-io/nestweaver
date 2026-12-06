@@ -1,0 +1,26 @@
+name: macOS witness probe
+
+# Dispatch only: establish the runner and GUI domain before adding the
+# longer app-build and vault-policy witnesses. This is not a required check.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Record runner and launchd GUI domain
+        run: scripts/macos-witness/probe.sh
+      - name: Upload witness evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-witness-probe
+          path: ${{ runner.temp }}/witness/probe/
+          if-no-files-found: warn

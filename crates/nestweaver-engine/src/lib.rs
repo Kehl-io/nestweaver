@@ -590,6 +590,7 @@ pub mod instance_remedy;
 pub mod interactions;
 pub mod investigate;
 pub mod jobs;
+pub mod lossy_notes;
 pub mod manifest;
 pub mod markdown_derivation;
 pub mod mcp_client;

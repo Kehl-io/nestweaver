@@ -1,105 +1,124 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 11909
 expression: "parsed_references(\"simple.groovy\", &source)"
 ---
 - name: groovy.transform.CompileStatic
   kind: Import
   start_line: 1
+  start_byte: 0
   context: import groovy.transform.CompileStatic
   receiver: ~
 - name: java.util.logging.Logger
   kind: Import
   start_line: 2
+  start_byte: 38
   context: import java.util.logging.Logger
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 5
+  start_byte: 95
   context: String greet(String name)
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 5
+  start_byte: 108
   context: (String name)
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 9
+  start_byte: 154
   context: (String message)
   receiver: ~
 - name: println
   kind: Call
   start_line: 10
+  start_byte: 180
   context: println(message)
   receiver: ~
 - name: Greeter
   kind: Implements
   start_line: 14
+  start_byte: 226
   context: "class SimpleGreeter implements Greeter {"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 15
+  start_byte: 251
   context: String prefix
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 17
+  start_byte: 284
   context: (String prefix)
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 21
+  start_byte: 341
   context: "String greet(String name) {"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 21
+  start_byte: 354
   context: (String name)
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 22
+  start_byte: 377
   context: String formatted = formatName(name)
   receiver: ~
 - name: formatName
   kind: Call
   start_line: 22
+  start_byte: 396
   context: formatted = formatName(name)
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 26
+  start_byte: 465
   context: "private String formatName(String name) {"
   receiver: ~
 - name: String
   kind: TypeRef
   start_line: 26
+  start_byte: 491
   context: (String name)
   receiver: ~
 - name: capitalize
   kind: Call
   start_line: 27
+  start_byte: 521
   context: return name.capitalize()
   receiver: name
 - name: SimpleGreeter
   kind: Extends
   start_line: 31
+  start_byte: 568
   context: "class FormalGreeter extends SimpleGreeter {"
   receiver: ~
 - name: SimpleGreeter
   kind: Call
   start_line: 42
+  start_byte: 730
   context: "greeter = new SimpleGreeter(\"Hello\")"
   receiver: ~
 - name: greet
   kind: Call
   start_line: 43
+  start_byte: 769
   context: "(greeter.greet(\"world\"))"
   receiver: greeter
 - name: println
   kind: Call
   start_line: 43
+  start_byte: 761
   context: "println(greeter.greet(\"world\"))"
   receiver: ~

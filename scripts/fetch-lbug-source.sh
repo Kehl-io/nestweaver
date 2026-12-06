@@ -18,8 +18,8 @@
 # Cargo.lock that pins a different lbug version, fails the script.
 set -euo pipefail
 
-LBUG_TAG="v0.22.3"
-LBUG_COMMIT="6a3e04a8f28474a258f68fe5030dfd88df26eff6"
+LBUG_TAG="v0.23.1"
+LBUG_COMMIT="ea5848c65e85c5fc5c746154dafdfec2945fc266"
 LBUG_REPOSITORY="https://github.com/LadybugDB/ladybug.git"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

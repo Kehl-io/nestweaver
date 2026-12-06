@@ -1590,6 +1590,8 @@ mod tests {
                 kind: SymbolKind::Function,
                 start_line: 1,
                 end_line: 2,
+                start_byte: None,
+                end_byte: None,
                 signature: sig.to_string(),
                 content_hash: String::new(),
                 is_entry_point: false,

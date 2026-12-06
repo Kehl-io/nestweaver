@@ -1,12 +1,13 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 5836
 expression: "parsed_symbols(\"simple.dart\", &source)"
 ---
 - name: Greeter
   kind: Class
   start_line: 4
   end_line: 6
+  start_byte: 63
+  end_byte: 118
   signature: "abstract class Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -19,6 +20,8 @@ expression: "parsed_symbols(\"simple.dart\", &source)"
   kind: Method
   start_line: 5
   end_line: 5
+  start_byte: 90
+  end_byte: 115
   signature: String greet(String name)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -31,6 +34,8 @@ expression: "parsed_symbols(\"simple.dart\", &source)"
   kind: Trait
   start_line: 8
   end_line: 12
+  start_byte: 120
+  end_byte: 191
   signature: "mixin Loggable {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -43,6 +48,8 @@ expression: "parsed_symbols(\"simple.dart\", &source)"
   kind: Method
   start_line: 9
   end_line: 11
+  start_byte: 139
+  end_byte: 189
   signature: "void log(String message) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -55,6 +62,8 @@ expression: "parsed_symbols(\"simple.dart\", &source)"
   kind: Class
   start_line: 14
   end_line: 24
+  start_byte: 193
+  end_byte: 419
   signature: "class SimpleGreeter extends Greeter with Loggable {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -67,6 +76,8 @@ expression: "parsed_symbols(\"simple.dart\", &source)"
   kind: Method
   start_line: 15
   end_line: 19
+  start_byte: 247
+  end_byte: 345
   signature: "@override String greet(String name) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -79,6 +90,8 @@ expression: "parsed_symbols(\"simple.dart\", &source)"
   kind: Method
   start_line: 21
   end_line: 23
+  start_byte: 349
+  end_byte: 417
   signature: "String _formatName(String name) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -91,6 +104,8 @@ expression: "parsed_symbols(\"simple.dart\", &source)"
   kind: Enum
   start_line: 26
   end_line: 26
+  start_byte: 421
+  end_byte: 456
   signature: "enum Priority { low, medium, high }"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -103,6 +118,8 @@ expression: "parsed_symbols(\"simple.dart\", &source)"
   kind: Function
   start_line: 28
   end_line: 33
+  start_byte: 458
+  end_byte: 578
   signature: "void main() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: true

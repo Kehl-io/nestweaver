@@ -400,7 +400,9 @@ use std::path::Path;
 ///      no cross-language same-directory CALLS edges or one-line-function
 ///      call ownership. Cache 19 reparses; force reindex once to replace
 ///      persisted symbols and resolver edges.
-pub const RESOLVER_GENERATION: u32 = 25;
+/// 26 — JS package imports and entry points, TS export-clause visibility,
+///      C/C++ and Go value reads, C/C++ macro aliases, and Go/C# generic calls.
+pub const RESOLVER_GENERATION: u32 = 26;
 
 /// An unrecorded repo reads as generation 0, so the current generation must
 /// stay above it — otherwise the pre-fix data this module exists to flag would
@@ -519,7 +521,11 @@ where
 /// evaluated by the caller, not permission to migrate it.
 pub fn load_strict(db_path: &Path) -> anyhow::Result<Option<ResolverGenerations>> {
     let path = crate::sidecar_path(db_path, RESOLVER_GENERATION_SIDECAR);
-    let metadata = match std::fs::symlink_metadata(&path) {
+    load_strict_path(&path)
+}
+
+pub(crate) fn load_strict_path(path: &Path) -> anyhow::Result<Option<ResolverGenerations>> {
+    let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("inspect resolver generation sidecar"),
@@ -532,7 +538,7 @@ pub fn load_strict(db_path: &Path) -> anyhow::Result<Option<ResolverGenerations>
         metadata.len() <= MAX_RESOLVER_GENERATION_BYTES as u64,
         "resolver generation sidecar exceeds byte limit"
     );
-    let file = std::fs::File::open(&path).context("open resolver generation sidecar")?;
+    let file = std::fs::File::open(path).context("open resolver generation sidecar")?;
     let mut bytes = Vec::new();
     file.take(MAX_RESOLVER_GENERATION_BYTES as u64 + 1)
         .read_to_end(&mut bytes)

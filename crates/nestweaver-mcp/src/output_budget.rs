@@ -668,6 +668,12 @@ fn refusal(result: Value) -> Value {
     if let Some(removed) = original.get("removed").and_then(Value::as_bool) {
         payload["removed"] = json!(removed);
     }
+    if let Some(committed) = original.get("committed").and_then(Value::as_bool) {
+        payload["committed"] = json!(committed);
+    }
+    if let Some(partially_applied) = original.get("partially_applied").and_then(Value::as_bool) {
+        payload["partially_applied"] = json!(partially_applied);
+    }
     let mut assessment = serde_json::Map::new();
     let mut metadata_omissions = Vec::new();
     let mut budget = 3000usize;
@@ -769,11 +775,12 @@ mod tests {
     #[test]
     fn a_refused_mutation_response_still_carries_its_commit_outcome() {
         let result = finalize(json!({"content":[],"isError":false,"structuredContent":{
-            "uid":"U".repeat(200_000),"key":"team","removed":true,"status":"removed"
+            "uid":"U".repeat(200_000),"key":"team","removed":true,"committed":true,"status":"removed"
         }}));
         assert!(escaped_size(&result) <= RESULT_BYTES);
         let payload = &result["structuredContent"];
         assert_eq!(payload["removed"], true, "{payload}");
+        assert_eq!(payload["committed"], true, "{payload}");
     }
     fn quality_wrapped(payload: Value) -> Value {
         let result = crate::tools::wrap_tool_result(payload);

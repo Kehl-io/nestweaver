@@ -8,6 +8,8 @@ symbols:
     kind: Class
     start_line: 1
     end_line: 1
+    start_byte: 0
+    end_byte: 26
     signature: "class Store { query() {} }"
     content_hash: 84f045ad46b52c05130501afafdb1820eca255529d8278f7cc25b15426895e2a
     is_entry_point: true
@@ -20,6 +22,8 @@ symbols:
     kind: Method
     start_line: 1
     end_line: 1
+    start_byte: 14
+    end_byte: 24
     signature: "query() {}"
     content_hash: 40d5d34657046679e16696627659c649a48f4bbdf58eedddba8c514f05e6da24
     is_entry_point: false
@@ -32,6 +36,8 @@ symbols:
     kind: Class
     start_line: 1
     end_line: 1
+    start_byte: 27
+    end_byte: 118
     signature: "class Service { constructor() { this.store = new Store(); } run() { this.store.query(); } }"
     content_hash: 2c3298f73c03023f025d8904b0196bbced2cf4ca1d9fb4506748a2e797f593ce
     is_entry_point: true
@@ -44,6 +50,8 @@ symbols:
     kind: Method
     start_line: 1
     end_line: 1
+    start_byte: 43
+    end_byte: 86
     signature: "constructor() { this.store = new Store(); }"
     content_hash: ca8750bfcf64a6ccf932e0ba202dd96055871744c357adc60cc47b7f027825f4
     is_entry_point: false
@@ -56,6 +64,8 @@ symbols:
     kind: Property
     start_line: 1
     end_line: 1
+    start_byte: 59
+    end_byte: 83
     signature: this.store = new Store()
     content_hash: 0228f45ca13a8cf01ad8444634f309cab351cddbc9b147522f216e218f918fc5
     is_entry_point: false
@@ -71,6 +81,8 @@ symbols:
     kind: Method
     start_line: 1
     end_line: 1
+    start_byte: 87
+    end_byte: 116
     signature: "run() { this.store.query(); }"
     content_hash: 4e7a3551f0b5e1267f7678d40016296c155fadc27d5a8d5764d362c918a59ea9
     is_entry_point: false
@@ -79,10 +91,26 @@ symbols:
     type_info: ~
     parent_name: Service
     scope_chain: Service
+  - name: run
+    kind: Method
+    start_line: 1
+    end_line: 1
+    start_byte: 138
+    end_byte: 146
+    signature: "run() {}"
+    content_hash: adc43d3352bd45c8c22c060162e3032a665c1bdec92f7af15c5bdfe62727a05c
+    is_entry_point: true
+    entry_point_kind: Main
+    visibility: Public
+    type_info: ~
+    parent_name: module.exports
+    scope_chain: ~
   - name: shadow
     kind: Function
     start_line: 1
     end_line: 1
+    start_byte: 150
+    end_byte: 200
     signature: "function shadow(module) { return module.exports; }"
     content_hash: 7281439f08f91998a3588f8cdef3b8fdd4b6f1553f33d2fac3723a79dc83e779
     is_entry_point: true
@@ -101,6 +129,7 @@ references:
     name: store
     kind: ReadAccess
     start_line: 1
+    start_byte: 59
     context: this.store = new Store()
     receiver: this
   - scope:
@@ -112,6 +141,7 @@ references:
     name: Store
     kind: Call
     start_line: 1
+    start_byte: 72
     context: this.store = new Store()
     receiver: ~
   - scope:
@@ -123,6 +153,7 @@ references:
     name: store
     kind: ReadAccess
     start_line: 1
+    start_byte: 95
     context: this.store.query
     receiver: this
   - scope:
@@ -134,6 +165,7 @@ references:
     name: query
     kind: Call
     start_line: 1
+    start_byte: 95
     context: this.store.query();
     receiver: this.store
   - scope:
@@ -145,6 +177,7 @@ references:
     name: query
     kind: ReadAccess
     start_line: 1
+    start_byte: 95
     context: this.store.query()
     receiver: this.store
   - scope:
@@ -156,6 +189,7 @@ references:
     name: exports
     kind: ReadAccess
     start_line: 1
+    start_byte: 119
     context: "module.exports = { run() {} }"
     receiver: module
   - scope:
@@ -167,6 +201,7 @@ references:
     name: exports
     kind: ReadAccess
     start_line: 1
+    start_byte: 183
     context: return module.exports;
     receiver: module
   - scope:

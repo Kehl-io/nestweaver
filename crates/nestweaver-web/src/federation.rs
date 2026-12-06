@@ -51,6 +51,13 @@ impl LookupOutcome {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct OverviewSource {
+    pub source: String,
+    pub status: &'static str,
+    pub indexed_repositories: Option<usize>,
+}
+
 pub struct WebFederation {
     affinity: Mutex<HashMap<String, String>>,
     upstreams: Vec<UpstreamHandle>,
@@ -82,6 +89,34 @@ impl WebFederation {
     pub fn is_configured(&self) -> bool {
         !self.upstreams.is_empty()
     }
+    pub(crate) async fn overview_sources(&self) -> Vec<OverviewSource> {
+        futures::future::join_all(self.upstreams.iter().map(|upstream| async move {
+            let params = json!({});
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.remote(upstream, "brain_status", &params),
+            )
+            .await;
+            let (status, indexed_repositories) = match outcome {
+                Ok(Ok(value)) => match value["repo_count"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                {
+                    Some(count) => ("available", Some(count)),
+                    None => ("unsupported", None),
+                },
+                Ok(Err(status)) => (status, None),
+                Err(_) => ("timeout", None),
+            };
+            OverviewSource {
+                source: upstream.name.clone(),
+                status,
+                indexed_repositories,
+            }
+        }))
+        .await
+    }
+
     pub async fn local(&self, tool: &str, params: &Value) -> Result<Value, String> {
         (self.local)(tool.to_owned(), params.clone()).await
     }
@@ -401,7 +436,7 @@ pub async fn capabilities(State(state): State<Arc<AppState>>) -> Json<Value> {
     let read_only = state.federation.get().is_some_and(|f| f.read_only)
         || state.vault_derivation.get().is_some_and(|v| v.read_only);
     Json(
-        json!({"federated":configured,"read_only":read_only,"search":true,"impact":true,"affected_tests":true,"blast_radius":true,"freshness":"unknown","unsupported":["remote-source-file","remote-edits","workspace-membership-mapping","uncommitted-overlay","federated-overview","federated-context"]}),
+        json!({"federated":configured,"read_only":read_only,"search":true,"impact":true,"affected_tests":true,"blast_radius":true,"overview_repository_counts":configured,"freshness":"unknown","unsupported":["remote-source-file","remote-edits","workspace-membership-mapping","uncommitted-overlay","federated-overview","federated-context"]}),
     )
 }
 
@@ -413,6 +448,29 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn overview_keeps_upstream_counts_separate_and_discloses_missing_sources() {
+        let healthy = config();
+        let mut unavailable = config();
+        unavailable.name = Some("unavailable".into());
+        let mut federation = WebFederation::new(&[healthy, unavailable], local(), true).unwrap();
+        federation.remote_override = Some(Arc::new(|tool, args| {
+            Box::pin(async move {
+                assert_eq!(tool, "brain_status");
+                if args["_test_peer"] == "org" {
+                    Ok(json!({"repo_count":7}))
+                } else {
+                    Err("unavailable".into())
+                }
+            })
+        }));
+        let sources = federation.overview_sources().await;
+        assert_eq!(sources[0].source, "org");
+        assert_eq!(sources[0].indexed_repositories, Some(7));
+        assert_eq!(sources[1].status, "unavailable");
+        assert_eq!(sources[1].indexed_repositories, None);
+    }
 
     fn config() -> UpstreamConfig {
         serde_json::from_value(

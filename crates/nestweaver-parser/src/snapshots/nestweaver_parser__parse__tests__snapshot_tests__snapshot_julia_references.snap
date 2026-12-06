@@ -1,70 +1,82 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6577
 expression: "parsed_references(\"simple.jl\", &source)"
 ---
 - name: greet
   kind: Call
   start_line: 16
+  start_byte: 192
   context: "greet(name::String)::String"
   receiver: ~
 - name: process
   kind: Call
   start_line: 20
+  start_byte: 261
   context: "process(items::Vector{Int})"
   receiver: ~
 - name: println
   kind: Call
   start_line: 22
+  start_byte: 319
   context: println(item)
   receiver: ~
 - name: log_call
   kind: Call
   start_line: 26
+  start_byte: 352
   context: log_call(expr)
   receiver: ~
 - name: println
   kind: Call
   start_line: 28
+  start_byte: 385
   context: "println(\"Calling: \", $(string(expr)))"
   receiver: ~
 - name: string
   kind: Call
   start_line: 28
+  start_byte: 408
   context: (string(expr))
   receiver: ~
 - name: esc
   kind: Call
   start_line: 29
+  start_byte: 433
   context: (esc(expr))
   receiver: ~
 - name: main
   kind: Call
   start_line: 33
+  start_byte: 466
   context: main()
   receiver: ~
 - name: Animal
   kind: Call
   start_line: 34
+  start_byte: 486
   context: "animal = Animal(\"Dog\", \"Woof\")"
   receiver: ~
 - name: greet
   kind: Call
   start_line: 35
+  start_byte: 523
   context: greeting = greet(animal.name)
   receiver: ~
 - name: println
   kind: Call
   start_line: 36
+  start_byte: 546
   context: println(greeting)
   receiver: ~
 - name: process
   kind: Call
   start_line: 37
+  start_byte: 578
   context: "process([1, 2, 3])"
   receiver: ~
 - name: double
   kind: Call
   start_line: 40
+  start_byte: 602
   context: double(x) = x * 2
   receiver: ~

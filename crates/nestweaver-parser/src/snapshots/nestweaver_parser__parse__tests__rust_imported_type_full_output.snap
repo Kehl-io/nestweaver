@@ -1,6 +1,5 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 6324
 expression: parsed
 ---
 path: src/main.rs
@@ -9,6 +8,8 @@ symbols:
     kind: Function
     start_line: 2
     end_line: 2
+    start_byte: 28
+    end_byte: 74
     signature: "fn take(value: Imported) -> Imported { value }"
     content_hash: ffb469a88b9383960de6c67937947e9ba61ba96373529ad2ae0f32daa3df5761
     is_entry_point: false
@@ -41,6 +42,7 @@ references:
     name: Imported
     kind: TypeRef
     start_line: 2
+    start_byte: 36
     context: "(value: Imported)"
     receiver: ~
   - scope:
@@ -52,6 +54,7 @@ references:
     name: Imported
     kind: TypeRef
     start_line: 2
+    start_byte: 28
     context: "fn take(value: Imported) -> Imported { value }"
     receiver: ~
   - scope:

@@ -43,6 +43,7 @@ pub(crate) fn namespace_regions(root: Node<'_>, source: &[u8]) -> Vec<RawReferen
                     .to_string(),
                 kind: ReferenceKind::PhpNamespace,
                 start_line: node.start_position().row as u32 + 1,
+                start_byte: None,
                 context: String::new(),
                 receiver: None,
             }
@@ -132,6 +133,7 @@ pub(crate) fn collect_namespace_bindings(
                     name: alias.to_string(),
                     kind,
                     start_line: node.start_position().row as u32 + 1,
+                    start_byte: None,
                     context: qualified,
                     receiver: None,
                 });
@@ -248,6 +250,7 @@ pub(crate) fn collect_class_facts(
             name: qualified,
             kind: ReferenceKind::PhpClassDefinition,
             start_line: node.start_position().row as u32 + 1,
+            start_byte: None,
             context: serde_json::to_string(&facts).unwrap_or_default(),
             receiver: None,
             scope: Some(scope(node.start_byte(), node.end_byte(), node.start_byte())),

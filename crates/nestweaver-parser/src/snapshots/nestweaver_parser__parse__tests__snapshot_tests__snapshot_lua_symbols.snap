@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"simple.lua\", &source)"
   kind: Method
   start_line: 7
   end_line: 11
+  start_byte: 120
+  end_byte: 242
   signature: "function Greeter:new(name)"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"simple.lua\", &source)"
   kind: Method
   start_line: 13
   end_line: 15
+  start_byte: 244
+  end_byte: 313
   signature: "function Greeter:greet()"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +34,8 @@ expression: "parsed_symbols(\"simple.lua\", &source)"
   kind: Function
   start_line: 18
   end_line: 20
+  start_byte: 336
+  end_byte: 396
   signature: function format_name(name)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -42,6 +48,8 @@ expression: "parsed_symbols(\"simple.lua\", &source)"
   kind: Function
   start_line: 23
   end_line: 25
+  start_byte: 425
+  end_byte: 482
   signature: local function helper(input)
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false

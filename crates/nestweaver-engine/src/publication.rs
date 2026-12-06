@@ -220,6 +220,7 @@ pub enum ArtifactKind {
     CompatibilityStamp,
     InstanceConfig,
     Ranking,
+    ResolverGeneration,
     RepoManifest,
     MarkdownDerivation,
     Bm25,

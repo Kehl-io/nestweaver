@@ -42,6 +42,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 rayon = "1.10"
 globset = "0.4"
 url = "2"
+unicode-normalization = "0.1"
 html2md = "0.2"
 sha2 = { workspace = true }
 tar = "0.4"

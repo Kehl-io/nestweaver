@@ -1,35 +1,40 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 11853
 expression: "parsed_references(\"Simple.scala\", &source)"
 ---
 - name: scala
   kind: Import
   start_line: 1
+  start_byte: 0
   context: import scala.collection.mutable.ListBuffer
   receiver: ~
 - name: Greeter
   kind: Extends
   start_line: 7
+  start_byte: 97
   context: "class SimpleGreeter extends Greeter {"
   receiver: ~
 - name: SimpleGreeter
   kind: Call
   start_line: 21
+  start_byte: 385
   context: new SimpleGreeter()
   receiver: ~
 - name: createGreeter
   kind: Call
   start_line: 26
+  start_byte: 468
   context: val greeter = AppConfig.createGreeter()
   receiver: AppConfig
 - name: greet
   kind: Call
   start_line: 27
+  start_byte: 504
   context: "(greeter.greet(\"World\"))"
   receiver: greeter
 - name: println
   kind: Call
   start_line: 27
+  start_byte: 496
   context: "println(greeter.greet(\"World\"))"
   receiver: ~

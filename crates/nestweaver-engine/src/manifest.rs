@@ -1604,12 +1604,17 @@ fn collect_export_paths(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Extract the raw (as-written, not yet rebased) entry-point strings from one
-/// parsed `package.json` document: `main`, `bin` (string or object), `exports`
-/// (string or nested condition/subpath map), and `browser` only when it is a
-/// string — the object form is a bundler replacement map, not a documented
-/// npm/Node entry point.
+/// Extract raw entry-point strings from one package manifest. Existing fields
+/// are unconditional; the `module` and simple Node-script targets are
+/// inventory-checked by `discover_package_json_entry_files`.
+#[cfg(test)]
 fn collect_package_json_raw_entries(json: &serde_json::Value) -> Vec<String> {
+    let mut entries = collect_package_json_base_entries(json);
+    entries.extend(collect_package_json_extra_entries(json));
+    entries
+}
+
+fn collect_package_json_base_entries(json: &serde_json::Value) -> Vec<String> {
     let mut entries = Vec::new();
     if let Some(main) = json.get("main").and_then(|v| v.as_str()) {
         entries.push(main.to_string());
@@ -1634,6 +1639,51 @@ fn collect_package_json_raw_entries(json: &serde_json::Value) -> Vec<String> {
         entries.push(browser.to_string());
     }
     entries
+}
+
+fn collect_package_json_extra_entries(json: &serde_json::Value) -> Vec<String> {
+    let mut entries = Vec::new();
+    if let Some(module) = json.get("module").and_then(|v| v.as_str()) {
+        entries.push(module.to_string());
+    }
+    // Only accept a single executable invocation. Script strings are shell
+    // programs in general; interpreting chains or package-manager commands
+    // here would turn arbitrary text into roots.
+    if let Some(scripts) = json.get("scripts").and_then(serde_json::Value::as_object) {
+        for script in scripts.values().filter_map(serde_json::Value::as_str) {
+            if let Some(path) = package_script_target(script) {
+                entries.push(path.to_string());
+            }
+        }
+    }
+    entries
+}
+
+fn package_script_target(script: &str) -> Option<&str> {
+    if script
+        .chars()
+        .any(|ch| matches!(ch, '&' | '|' | ';' | '>' | '<' | '*'))
+    {
+        return None;
+    }
+    let mut words = script.split_whitespace();
+    let tool = words.next()?;
+    if !matches!(tool, "node" | "tsx" | "ts-node" | "bun") {
+        return None;
+    }
+    let mut target = None;
+    for word in words {
+        if target.is_some() {
+            // Permit node flags before the script path, but never arguments
+            // after it: they make the command ambiguous for this extractor.
+            return None;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        target = Some(word);
+    }
+    target.filter(|path| path.starts_with("./") || !path.starts_with('/'))
 }
 
 /// Rebase one raw `package.json` entry path onto the repo-root-relative
@@ -1718,25 +1768,37 @@ fn discover_package_json_entry_files(
             continue;
         };
         let manifest_dir = path.parent().unwrap_or(Path::new(""));
-        for raw in collect_package_json_raw_entries(&json) {
-            let resolved = match rebase_package_json_entry(manifest_dir, &raw) {
-                Some(rebased) => PackageJsonEntry::Files(vec![rebased]),
-                None => classify_package_json_entry(manifest_dir, &raw),
-            };
-            match resolved {
-                PackageJsonEntry::Files(found) => {
-                    for entry in found {
-                        if !files.contains(&entry) {
-                            files.push(entry);
+        for (entries, require_existing_file) in [
+            (collect_package_json_base_entries(&json), false),
+            (collect_package_json_extra_entries(&json), true),
+        ] {
+            for raw in entries {
+                let resolved = match rebase_package_json_entry(manifest_dir, &raw) {
+                    Some(rebased) => {
+                        if require_existing_file
+                            && !listed.iter().any(|path| path == Path::new(&rebased))
+                        {
+                            continue;
+                        }
+                        PackageJsonEntry::Files(vec![rebased])
+                    }
+                    None => classify_package_json_entry(manifest_dir, &raw),
+                };
+                match resolved {
+                    PackageJsonEntry::Files(found) => {
+                        for entry in found {
+                            if !files.contains(&entry) {
+                                files.push(entry);
+                            }
                         }
                     }
-                }
-                PackageJsonEntry::Pattern(pattern) => {
-                    if !patterns.contains(&pattern) {
-                        patterns.push(pattern);
+                    PackageJsonEntry::Pattern(pattern) => {
+                        if !patterns.contains(&pattern) {
+                            patterns.push(pattern);
+                        }
                     }
+                    PackageJsonEntry::Nothing => {}
                 }
-                PackageJsonEntry::Nothing => {}
             }
         }
     }
@@ -2896,6 +2958,72 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
         assert!(info.entry_files.contains(&"dist/esm/index.js".to_string()));
         assert!(info.entry_files.contains(&"dist/cjs/index.js".to_string()));
         assert!(info.entry_files.contains(&"dist/utils.js".to_string()));
+    }
+
+    #[test]
+    fn package_json_module_and_simple_node_scripts_are_entry_files() {
+        let json = serde_json::json!({
+            "module": "./src/esm.js",
+            "scripts": {
+                "start": "node server.js",
+                "build": "node --experimental-strip-types scripts/build.ts",
+                "dev": "tsx ./scripts/dev.ts",
+                "ignored": "npm run build",
+                "chain": "node scripts/build.js && echo done",
+                "args": "bun run.js --watch"
+            }
+        });
+        let entries = collect_package_json_raw_entries(&json);
+        assert!(entries.contains(&"./src/esm.js".to_string()));
+        assert!(entries.contains(&"server.js".to_string()));
+        assert!(entries.contains(&"scripts/build.ts".to_string()));
+        assert!(entries.contains(&"./scripts/dev.ts".to_string()));
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry == "npm" || entry == "scripts/build.js" || entry == "run.js")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "src/esm.js",
+            "server.js",
+            "scripts/build.ts",
+            "scripts/dev.ts",
+        ] {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        std::fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .unwrap();
+        let info = parse_manifest(&FilesystemReader::new(dir.path()));
+        for path in [
+            "src/esm.js",
+            "server.js",
+            "scripts/build.ts",
+            "scripts/dev.ts",
+        ] {
+            assert!(
+                info.entry_files.iter().any(|entry| entry == path),
+                "missing {path}: {:?}",
+                info.entry_files
+            );
+        }
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"module":"missing.js","scripts":{"missing":"node missing-script.js"}}"#,
+        )
+        .unwrap();
+        let missing = parse_manifest(&FilesystemReader::new(dir.path()));
+        assert!(
+            missing.entry_files.is_empty(),
+            "missing targets are not entry points: {:?}",
+            missing.entry_files
+        );
     }
 
     #[test]

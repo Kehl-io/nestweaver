@@ -144,6 +144,9 @@ pub enum CheckpointFailure {
     /// apply it twice; the fix is to reopen the database so recovery finishes
     /// the pending checkpoint.
     CommittedCheckpointDeferred,
+    FrozenWalPending,
+    ForcedCheckpointFailed,
+    WalPoisoned,
     /// Recovery replayed a frozen log and then failed to finish the checkpoint
     /// the crash interrupted. Upstream `WALReplayer::completeInterruptedCheckpoint`
     /// (`src/storage/wal/wal_replayer.cpp`) raises "Failed while completing an
@@ -159,20 +162,29 @@ const RECOVERY_CHECKPOINT_INTERRUPTED: &str =
     "failed while completing an interrupted checkpoint during recovery";
 pub(crate) const POST_COMMIT_CHECKPOINT_FAILED: &str =
     "transaction committed successfully, but the post-commit checkpoint failed";
-const FROZEN_WAL_STILL_PENDING: &str = "frozen wal of an earlier checkpoint is still pending";
+pub(crate) const FORCED_CHECKPOINT_FAILED: &str =
+    "transaction committed successfully, but the checkpoint it requires failed";
+const WAL_POISONED: &str = "refuses further writes until restart";
+pub(crate) const FROZEN_WAL_STILL_PENDING: &str =
+    "frozen wal of an earlier checkpoint is still pending";
 
-/// Classify the two LadybugDB 0.21 checkpoint failures. See
-/// [`CheckpointFailure`]. Recovery is tested first: its wrapped cause can be
-/// any engine sentence, including one that mentions the log.
+/// Recovery failures have their own remedy even when their inner cause mentions
+/// a poisoned or frozen write-ahead log. Poison takes precedence over a forced checkpoint.
 pub fn classify_checkpoint_failure(message: &str) -> Option<CheckpointFailure> {
     let lower = message.to_lowercase();
     if lower.contains(RECOVERY_CHECKPOINT_INTERRUPTED) {
-        return Some(CheckpointFailure::RecoveryCheckpointInterrupted);
+        Some(CheckpointFailure::RecoveryCheckpointInterrupted)
+    } else if lower.contains(WAL_POISONED) {
+        Some(CheckpointFailure::WalPoisoned)
+    } else if lower.contains(FORCED_CHECKPOINT_FAILED) {
+        Some(CheckpointFailure::ForcedCheckpointFailed)
+    } else if lower.contains(FROZEN_WAL_STILL_PENDING) {
+        Some(CheckpointFailure::FrozenWalPending)
+    } else if lower.contains(POST_COMMIT_CHECKPOINT_FAILED) {
+        Some(CheckpointFailure::CommittedCheckpointDeferred)
+    } else {
+        None
     }
-    if lower.contains(POST_COMMIT_CHECKPOINT_FAILED) || lower.contains(FROZEN_WAL_STILL_PENDING) {
-        return Some(CheckpointFailure::CommittedCheckpointDeferred);
-    }
-    None
 }
 
 /// True when the cause wrapped by a recovery-checkpoint failure is a resource
@@ -732,6 +744,8 @@ pub struct EngineCorruption {
 
 #[derive(Error, Debug)]
 pub enum StoreError {
+    #[error("database path {} is not a regular file or directory (FIFO, socket or device); refusing to open it", path.display())]
+    SpecialDatabaseAnchor { path: std::path::PathBuf },
     #[error("database error: {0}")]
     Database(String),
     #[error("query error: {0}")]
@@ -868,6 +882,7 @@ impl StoreError {
                     || lower.contains("constraint")
             }
             StoreError::Corruption(_)
+            | StoreError::SpecialDatabaseAnchor { .. }
             | StoreError::EmbeddingIdentityUnreadable { .. }
             | StoreError::NotFound
             | StoreError::RankingUnavailable

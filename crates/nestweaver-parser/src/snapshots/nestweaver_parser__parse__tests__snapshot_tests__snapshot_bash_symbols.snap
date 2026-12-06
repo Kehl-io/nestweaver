@@ -6,6 +6,8 @@ expression: "parsed_symbols(\"simple.sh\", &source)"
   kind: Function
   start_line: 6
   end_line: 9
+  start_byte: 54
+  end_byte: 112
   signature: "greet() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -18,6 +20,8 @@ expression: "parsed_symbols(\"simple.sh\", &source)"
   kind: Function
   start_line: 12
   end_line: 14
+  start_byte: 138
+  end_byte: 198
   signature: "format_name() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -30,6 +34,8 @@ expression: "parsed_symbols(\"simple.sh\", &source)"
   kind: Function
   start_line: 17
   end_line: 21
+  start_byte: 213
+  end_byte: 303
   signature: "main() {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: true

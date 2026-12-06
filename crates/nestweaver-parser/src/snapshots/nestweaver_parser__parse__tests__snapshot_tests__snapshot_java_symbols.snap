@@ -1,12 +1,13 @@
 ---
 source: crates/nestweaver-parser/src/parse.rs
-assertion_line: 5850
 expression: "parsed_symbols(\"Simple.java\", &source)"
 ---
 - name: Greeter
   kind: Interface
   start_line: 4
   end_line: 7
+  start_byte: 52
+  end_byte: 145
   signature: "public interface Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -19,6 +20,8 @@ expression: "parsed_symbols(\"Simple.java\", &source)"
   kind: Method
   start_line: 5
   end_line: 5
+  start_byte: 83
+  end_byte: 109
   signature: String greet(String name);
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -34,6 +37,8 @@ expression: "parsed_symbols(\"Simple.java\", &source)"
   kind: Method
   start_line: 6
   end_line: 6
+  start_byte: 114
+  end_byte: 143
   signature: String farewell(String name);
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -49,6 +54,8 @@ expression: "parsed_symbols(\"Simple.java\", &source)"
   kind: Class
   start_line: 9
   end_line: 31
+  start_byte: 147
+  end_byte: 719
   signature: "public class SimpleGreeter implements Greeter {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -61,6 +68,8 @@ expression: "parsed_symbols(\"Simple.java\", &source)"
   kind: Property
   start_line: 10
   end_line: 10
+  start_byte: 199
+  end_byte: 221
   signature: private String prefix;
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -73,6 +82,8 @@ expression: "parsed_symbols(\"Simple.java\", &source)"
   kind: Method
   start_line: 12
   end_line: 14
+  start_byte: 227
+  end_byte: 300
   signature: "public SimpleGreeter(String prefix) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -85,6 +96,8 @@ expression: "parsed_symbols(\"Simple.java\", &source)"
   kind: Method
   start_line: 16
   end_line: 19
+  start_byte: 306
+  end_byte: 409
   signature: "@Override public String greet(String name) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -100,6 +113,8 @@ expression: "parsed_symbols(\"Simple.java\", &source)"
   kind: Method
   start_line: 21
   end_line: 24
+  start_byte: 415
+  end_byte: 523
   signature: "@Override public String farewell(String name) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: false
@@ -115,6 +130,8 @@ expression: "parsed_symbols(\"Simple.java\", &source)"
   kind: Method
   start_line: 26
   end_line: 30
+  start_byte: 529
+  end_byte: 717
   signature: "public static void main(String[] args) {"
   content_hash: "0000000000000000000000000000000000000000000000000000000000000000"
   is_entry_point: true
