@@ -187,6 +187,36 @@ notes below before using an older database with a new binary.
 
 ## Upgrading — re-index before you trust a ranking
 
+**Before installing 12.4.0**, quit editors and agents that run `nestweaver mcp`,
+stop the daemon using the old binary or its service manager, and save a backup
+with that binary. Keep the archive outside the database directory.
+
+```sh
+nestweaver backup save <file> --db <db> --config <config>
+```
+
+LadybugDB 0.23.1 upgrades a format-49 database to format 53 at the first
+writable checkpoint. To roll back, stop the new daemon and use the version
+that created the backup to run
+`nestweaver backup restore <file> --data-dir <fresh-dir>`. Verify the restored
+database before pointing clients at it. See the
+[storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-023-upgrade)
+for the automatic engine recovery copy.
+
+After installing, validate the instance config with the new binary and run
+`nestweaver stale-check` with the same database and config. Force-index
+repositories marked `OLD-RESOLVER` (`outdated_resolver` in JSON) to move to
+resolver generation 26 and parsed cache 20. The daemon re-derives eligible
+vaults for Markdown derivation 6. Run `nestweaver brain refresh <vault>` for
+any vault that still reports stale derivation.
+
+Update editors or services pinned to the old binary, then restart clients
+and verify a known symbol and vault note. See the
+[12.4.0 upgrade notes](CHANGELOG.md#upgrade-notes) and the
+[install guide](INSTALL.md#upgrading-an-existing-database) for the full steps.
+
+### Historical 12.3.0 upgrade
+
 **Upgrading an existing database?** Check compatibility before querying it:
 
 Builds with LadybugDB **0.22.3** read the 0.21.2 database format, but a
@@ -260,7 +290,7 @@ the detail and the remaining items):
    daemon-backed command (for example `nestweaver stale-check`) with the new
    binary.
 
-Known gap: until a repository is re-indexed, `hubs`, `bridges`, `repo-map`,
+Known gap in 12.3.0: until a repository is re-indexed, `hubs`, `bridges`, `repo-map`,
 `ranking rank` and `summary --level hub` disclose stale rankings, but `context`,
 `symbol`, `clusters`, `cluster <id>` and the text of `flow-trace` do not.
 

@@ -1,5 +1,54 @@
 # Changelog
 
+## [12.4.0](https://github.com/Kehl-io/nestweaver/compare/v12.3.1...v12.4.0) (2026-12-06)
+
+
+### Upgrade notes
+
+1. **Before installing 12.4.0**, quit editors and agents that run
+   `nestweaver mcp`, stop the daemon with the previous binary or its service
+   manager, and save an archive outside the database directory with the old
+   binary: `nestweaver backup save <file> --db <db> --config <config>`.
+   Update any editor or service that points to a pinned binary before restarting it.
+2. **Install and validate.** Check `nestweaver --version` and run
+   `nestweaver config validate <config>`. LadybugDB 0.23.1 upgrades a format-49
+   database to format 53 at the first writable checkpoint. Older releases
+   cannot open an upgraded database. NestWeaver attempts to retain an engine
+   recovery copy and reports it as `storage_upgrade_snapshot` in `brain status`.
+   Keep the archive you created in step 1 for rollback.
+3. **Re-index and check vaults.** Run `nestweaver stale-check` with the same
+   database and config. Force-index repositories it reports as
+   `outdated_resolver` before relying on their graph edges or rankings.
+   12.4.0 uses resolver generation 26 and parsed cache 20, up from 25 and 19
+   in 12.3.1. The daemon re-derives eligible vaults for Markdown derivation 6.
+   Run `nestweaver brain refresh <vault>` if status still calls for it.
+4. **Restart agents and verify.** Confirm the daemon and client both report
+   12.4.0. Check a known repository symbol and a known vault note if you use
+   a vault.
+5. **To roll back**, stop the 12.4.0 daemon, install the version that saved the
+   archive, and use that version to run
+   `nestweaver backup restore <file> --data-dir <fresh-dir>`. Verify the restored
+   database before pointing your clients at it. The archive contains the state
+   as of the backup. See the
+   [storage and rollback guide](https://github.com/Kehl-io/nestweaver/blob/v12.4.0/docs/guide/publication-rebuild.md#ladybugdb-023-upgrade)
+   for the engine recovery copy and its limits.
+
+### Features
+
+* integrate the high and medium NestWeaver backlog candidate ([396272b](https://github.com/Kehl-io/nestweaver/commit/396272b00cd2a435dddad512d753ff9824abf22e))
+
+
+### Bug Fixes
+
+* avoid redundant vault scans and explain inactive publications ([974bd71](https://github.com/Kehl-io/nestweaver/commit/974bd7182832f343d82a06ade9caef2415c29e5a))
+* close resolver disclosure and shared validation gaps ([8227557](https://github.com/Kehl-io/nestweaver/commit/8227557f35be2ae03247774159c681958b41e77d))
+* **deps:** remove the vulnerable optional rkyv dependency ([567d0c4](https://github.com/Kehl-io/nestweaver/commit/567d0c471a0022f6d63ca054afbe8bb3703e5e10))
+* drain daemon tasks and qualify vault and UI witnesses ([41c69d2](https://github.com/Kehl-io/nestweaver/commit/41c69d2b723a26da995d768997d0583d4fe69b77))
+* preserve refused databases and accurate CLI disclosures ([0389f29](https://github.com/Kehl-io/nestweaver/commit/0389f2965103ad6fbc249114b475c5fa628e5be1))
+* qualify backlog compatibility and publication follow-ups ([d72149e](https://github.com/Kehl-io/nestweaver/commit/d72149efd483c1d90736a7f65dd101eb1c88cd17))
+* qualify vault publication, Unicode links and context budgets ([d5ba795](https://github.com/Kehl-io/nestweaver/commit/d5ba79525802cb5fb73085d0036d938650a7c403))
+* scope project inventory and pin guarded SSH transport ([f2ec70f](https://github.com/Kehl-io/nestweaver/commit/f2ec70fd3cc051e161cd9a6e8ef32496e56d5657))
+
 ## [12.3.1](https://github.com/Kehl-io/nestweaver/compare/v12.3.0...v12.3.1) (2026-12-04)
 
 
