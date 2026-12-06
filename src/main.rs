@@ -47862,6 +47862,21 @@ mod nw674_repo_issue_render_tests {
     }
 
     #[test]
+    fn empty_project_listing_explains_explicit_grants_and_repo_list() {
+        let output = render_list_projects(
+            &[],
+            &[],
+            &ProjectRepoIssues::new(),
+            &ProjectMemberRepos::new(),
+            false,
+        )
+        .unwrap();
+        assert!(output.contains("No projects found or visible to this caller"));
+        assert!(output.contains("nestweaver list-repos"));
+        assert!(output.contains("explicit project UID grant"));
+    }
+
+    #[test]
     fn project_context_text_warns_per_issue_kind() {
         let value = serde_json::json!({
             "project": "wavelength-wireless",

@@ -1,8 +1,8 @@
-//! Host-agnostic per-repo authorization core for Blast Radius (R9/R9b).
+//! Host-agnostic repository and project-metadata authorization core.
 //!
 //! This is the mechanism + enforcement primitive only — no MCP/daemon wiring.
-//! It answers one question: *given a caller's identity, which repos may they
-//! see, and how do we redact a blast-radius result down to that set?*
+//! It answers which repos and project metadata a caller may see, and how to
+//! redact repo-attributed graph results down to that set.
 //!
 //! ## Why key on `repo_uid`
 //!
@@ -93,12 +93,51 @@ pub trait PermissionSource: Send + Sync {
     /// The repos this identity may see, resolved against the known repo set.
     fn visible_repos(&self, identity: &Identity, repos: &[Repo]) -> VisibleRepos;
 
+    /// Whether resolving this identity can produce any repository visibility.
+    /// Implementations may use this to return an empty listing without
+    /// consulting the repository inventory. The conservative default keeps
+    /// custom sources functional.
+    fn has_repo_grant(&self, _identity: &Identity) -> bool {
+        true
+    }
+
+    /// Project metadata requires an explicit project UID grant whenever a
+    /// policy is enabled. Repo grants do not imply access to project names or
+    /// summaries. The default preserves legacy unrestricted behavior when no
+    /// policy exists and otherwise fails closed for implementations that have
+    /// not added project grants.
+    fn visible_projects(&self, identity: &Identity) -> VisibleProjects {
+        if !self.is_enabled() || matches!(identity, Identity::Admin) {
+            VisibleProjects::All
+        } else {
+            VisibleProjects::Only(HashSet::new())
+        }
+    }
+
     /// Whether any policy is actually configured. A disabled source resolves
     /// every identity to [`VisibleRepos::All`], letting callers skip per-request
     /// work (e.g. listing repos and running redaction) entirely. Defaults to
     /// enabled; disabled sources override.
     fn is_enabled(&self) -> bool {
         true
+    }
+}
+
+/// The projects whose metadata an identity may see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisibleProjects {
+    /// No project scoping; used by the admin and legacy unrestricted mode.
+    All,
+    /// Explicitly granted project UIDs only.
+    Only(HashSet<String>),
+}
+
+impl VisibleProjects {
+    pub fn allows(&self, project_uid: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(uids) => uids.contains(project_uid),
+        }
     }
 }
 
@@ -123,19 +162,32 @@ fn repo_matches_any(repo: &Repo, patterns: &[String]) -> bool {
 
 /// v1 permission source — static, admin-declared, host-agnostic.
 ///
-/// Rules map a query token to a list of repo glob patterns matched against each
-/// repo's `url` OR `uid`, resolved to concrete `repo_uid`s against the passed
-/// repo set. Empty rules ⇒ disabled ⇒ everyone sees [`VisibleRepos::All`]
-/// (backward-compatible single trust domain).
+/// Repo rules map a query token to repo glob patterns matched against each
+/// repo's `url` OR `uid`, resolved to concrete `repo_uid`s. Project rules map
+/// tokens to exact project UIDs. Both maps empty ⇒ disabled ⇒ historical
+/// unrestricted behavior.
 pub struct StaticConfigPermissionSource {
     /// token -> list of repo glob patterns (matched against `Repo.url` and `Repo.uid`).
     rules: HashMap<String, Vec<String>>,
+    /// token -> exact project UIDs. Project identity is instance-qualified;
+    /// patterns are intentionally unsupported so grants cannot spill to
+    /// another instance or to projects created later.
+    project_rules: HashMap<String, Vec<String>>,
 }
 
 impl StaticConfigPermissionSource {
     /// Build a source from a token → glob-patterns map.
     pub fn new(rules: HashMap<String, Vec<String>>) -> Self {
-        Self { rules }
+        Self {
+            rules,
+            project_rules: HashMap::new(),
+        }
+    }
+
+    /// Add explicit exact-UID project grants without changing repo grants.
+    pub fn with_project_rules(mut self, project_rules: HashMap<String, Vec<String>>) -> Self {
+        self.project_rules = project_rules;
+        self
     }
 
     /// Resolve a list of glob patterns to the concrete visible repo_uids.
@@ -150,9 +202,9 @@ impl StaticConfigPermissionSource {
 }
 
 impl PermissionSource for StaticConfigPermissionSource {
-    /// No rules ⇒ disabled ⇒ everyone is [`VisibleRepos::All`].
+    /// No repo or project rules ⇒ disabled ⇒ everyone is [`VisibleRepos::All`].
     fn is_enabled(&self) -> bool {
-        !self.rules.is_empty()
+        !self.rules.is_empty() || !self.project_rules.is_empty()
     }
 
     fn visible_repos(&self, identity: &Identity, repos: &[Repo]) -> VisibleRepos {
@@ -169,6 +221,30 @@ impl PermissionSource for StaticConfigPermissionSource {
             },
             Identity::Anonymous => VisibleRepos::Only(HashSet::new()),
         }
+    }
+
+    fn has_repo_grant(&self, identity: &Identity) -> bool {
+        if !self.is_enabled() || matches!(identity, Identity::Admin) {
+            return true;
+        }
+        match identity {
+            Identity::Token(token) => self
+                .rules
+                .get(token)
+                .is_some_and(|patterns| !patterns.is_empty()),
+            Identity::Admin | Identity::Anonymous => false,
+        }
+    }
+
+    fn visible_projects(&self, identity: &Identity) -> VisibleProjects {
+        if !self.is_enabled() || matches!(identity, Identity::Admin) {
+            return VisibleProjects::All;
+        }
+        let patterns = match identity {
+            Identity::Token(token) => self.project_rules.get(token),
+            Identity::Admin | Identity::Anonymous => None,
+        };
+        VisibleProjects::Only(patterns.cloned().unwrap_or_default().into_iter().collect())
     }
 }
 
@@ -420,7 +496,7 @@ pub fn vault_policy_notice<'a>(
          document statistics are now available to the admin token only. The query token and \
          unauthenticated callers are refused by note_get, backlinks, brain_broken_links, \
          brain_orphan_documents, brain_topic_clusters, brain_tag_graph, brain_doc_stats and the \
-         brain_memory_* tools (and the matching gRPC RPCs, ListVaultsJson and ListProjectsJson), \
+         brain_memory_* tools (and the matching gRPC RPCs and ListVaultsJson), \
          and brain_search returns code symbols only. [authz] rules grant repositories, not \
          vaults; per-vault grants are not available in this release. See \
          docs/guide/instance-config.md, \"[authz]\".",
@@ -533,6 +609,38 @@ mod tests {
         assert_eq!(
             src.visible_repos(&Identity::Admin, &repos),
             VisibleRepos::All
+        );
+    }
+
+    #[test]
+    fn project_metadata_requires_an_exact_grant_and_does_not_imply_repo_access() {
+        let src = StaticConfigPermissionSource::new(HashMap::new()).with_project_rules(
+            [("token".into(), vec!["proj:default:alpha".into()])]
+                .into_iter()
+                .collect(),
+        );
+        assert!(
+            src.is_enabled(),
+            "project-only rules enable fail-closed policy"
+        );
+        assert_eq!(
+            src.visible_projects(&Identity::Token("token".into())),
+            VisibleProjects::Only(["proj:default:alpha".into()].into_iter().collect())
+        );
+        assert_eq!(
+            src.visible_projects(&Identity::Anonymous),
+            VisibleProjects::Only(HashSet::new())
+        );
+        assert_eq!(
+            src.visible_repos(&Identity::Token("token".into()), &[]),
+            VisibleRepos::Only(HashSet::new()),
+            "project grants do not imply repo grants"
+        );
+        assert_eq!(src.visible_projects(&Identity::Admin), VisibleProjects::All);
+        let legacy = StaticConfigPermissionSource::new(HashMap::new());
+        assert_eq!(
+            legacy.visible_projects(&Identity::Anonymous),
+            VisibleProjects::All
         );
     }
 

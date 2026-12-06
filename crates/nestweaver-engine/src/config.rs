@@ -623,28 +623,34 @@ impl Default for CacheConfig {
     }
 }
 
-/// `[authz]` — per-repo authorization policy (Blast Radius R9/R9b).
+/// `[authz]` — per-repo and explicit project-metadata authorization policy.
 ///
-/// Maps a query bearer token to a list of repo glob patterns (matched against
-/// each repo's `url` or `uid`). An empty map (or an absent `[authz]` section)
+/// Maps a query bearer token to repo glob patterns and exact project UID
+/// grants. An empty pair of maps (or an absent `[authz]` section)
 /// leaves the policy *disabled*: every caller resolves to
-/// [`VisibleRepos::All`](crate::authz::VisibleRepos::All) and blast-radius
-/// redaction is a no-op — the historical single-trust-domain behavior. Add any
-/// rule and the policy is *enabled*: it fails closed for unknown tokens.
+/// [`VisibleRepos::All`](crate::authz::VisibleRepos::All) and unrestricted
+/// project metadata — the historical single-trust-domain behavior. Add either
+/// kind of rule and the policy is *enabled*: it fails closed for unknown tokens.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthzConfig {
     /// token -> repo glob patterns (matched against `Repo.url` and `Repo.uid`).
     #[serde(default)]
     pub rules: HashMap<String, Vec<String>>,
+    /// token -> exact, instance-qualified project UIDs. These grants control
+    /// project metadata listing only; repository access still requires a
+    /// separate entry in `rules`.
+    #[serde(default)]
+    pub project_rules: HashMap<String, Vec<String>>,
 }
 
 impl AuthzConfig {
     /// Build a [`StaticConfigPermissionSource`](crate::authz::StaticConfigPermissionSource)
-    /// from this config. An empty rule map yields a disabled source (everyone
-    /// sees [`VisibleRepos::All`](crate::authz::VisibleRepos::All)).
+    /// from this config. Empty repo and project rule maps yield a disabled
+    /// source (everyone sees [`VisibleRepos::All`](crate::authz::VisibleRepos::All)).
     pub fn build_permission_source(&self) -> crate::authz::StaticConfigPermissionSource {
         crate::authz::StaticConfigPermissionSource::new(self.rules.clone())
+            .with_project_rules(self.project_rules.clone())
     }
 }
 
@@ -659,7 +665,11 @@ impl InstanceConfig {
     /// the policy has no rule. Never contains a token: only patterns, never
     /// rule keys, are read.
     pub fn authz_advisories(&self) -> Vec<String> {
-        let Some(authz) = self.authz.as_ref().filter(|authz| !authz.rules.is_empty()) else {
+        let Some(authz) = self
+            .authz
+            .as_ref()
+            .filter(|authz| !authz.rules.is_empty() || !authz.project_rules.is_empty())
+        else {
             return Vec::new();
         };
         let vaults: Vec<&RepoConfig> = self
@@ -4274,6 +4284,22 @@ credential_method = "gh"
                 .authz_advisories()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn project_only_authz_config_enables_policy_and_parses_exact_uid_grants() {
+        use crate::authz::PermissionSource;
+
+        let config = advisory_config(
+            "[authz.project_rules]\n\"project-fixture-token\" = [\"proj:default:alpha\"]\n",
+        );
+        let authz = config.authz.as_ref().unwrap();
+        assert!(authz.rules.is_empty());
+        assert_eq!(
+            authz.project_rules["project-fixture-token"],
+            ["proj:default:alpha"]
+        );
+        assert!(authz.build_permission_source().is_enabled());
     }
 
     #[test]

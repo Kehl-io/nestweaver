@@ -513,13 +513,16 @@ A degraded/incomplete run is never blocked on risk regardless of these settings
 switches `false`, `--strict` is advisory (exit 0). `pr-impact` discovers this
 config at `<repo>/.nestweaver/instance.toml`.
 
-#### `[authz]` — Per-repository and vault authorization
+#### `[authz]` — Repository, project metadata, and vault authorization
 
-Optional scoping for every MCP tool and daemon RPC on the MCP-HTTP and daemon
-gRPC surfaces (host-agnostic — matched against each repo's `url`/`uid`). **Absent
-or empty ⇒ disabled ⇒ every caller sees all repos (`VisibleRepos::All`) — zero
-behavior change.** Add any rule and the policy is enabled and **fail-closed**: an
-unknown/unlisted token sees nothing.
+Optional scoping for MCP tools and daemon RPCs on MCP-HTTP and daemon gRPC.
+`[authz.rules]` grants repositories by glob matched against each repo's
+`url`/`uid`. `[authz.project_rules]` grants project metadata by exact,
+instance-qualified project UID. Project grants do not imply repository access,
+and repository grants do not imply project metadata access. **Absent or empty
+policy ⇒ disabled ⇒ every caller sees all repos and projects — zero behavior
+change.** Either kind of rule enables fail-closed policy; unknown/unlisted
+tokens see no repos or project metadata.
 
 Rules grant repositories, not vaults. Under an enabled policy every vault is
 visible to the admin token only: the query token and unauthenticated callers
@@ -527,7 +530,11 @@ read no vault note, tag, link or statistic, even when a rule pattern happens to
 match a vault's path. They are refused by `note_get`, `backlinks`,
 `brain_broken_links`, `brain_orphan_documents`, `brain_topic_clusters`,
 `brain_tag_graph`, `brain_doc_stats` and the `brain_memory_*` tools, and by the
-matching gRPC RPCs, `ListVaultsJson` and `ListProjectsJson`. `brain_search`
+matching gRPC RPCs and `ListVaultsJson`. `ListProjectsJson` returns only
+explicitly granted project rows and filters their member repos to the caller's
+repo visibility; with no project grant it returns `[]`. `ListReposJson`
+returns only visible repositories and withholds local paths and URL credentials.
+`brain_search`
 still answers, with code symbols only: no note or tag rows, no taxonomy alias
 expansion and no note totals. `HealthCheck` returns no watcher detail to these
 callers (no kind, target, start time, age or owner), only a `withheld` marker
@@ -548,13 +555,18 @@ with the same `--config`.
 
 The loopback web UI (`nestweaver ui`) is outside this boundary: it binds
 `127.0.0.1`, is started by the administrator and carries no principal identity,
-for repositories as much as for vaults.
+for repositories, projects, and vaults.
 
 ```toml
 [authz.rules]
 # query token -> list of repo globs it may see (matched against Repo.url / uid)
 "team-frontend-token" = ["github.com/acme/frontend*", "github.com/acme/design-*"]
 "team-backend-token"  = ["github.com/acme/backend*"]
+
+[authz.project_rules]
+# query token -> exact project UIDs; format: proj:{instance}:{name_hash}
+# obtain the actual UID with admin `nestweaver list-projects --json`
+"team-frontend-token" = ["proj:default:0123456789ab"]
 ```
 
 Each tool declares whether it can enforce repository visibility or must refuse

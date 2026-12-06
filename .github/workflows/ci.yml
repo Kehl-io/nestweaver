@@ -424,7 +424,11 @@ jobs:
           codesign --force --sign - target/release/nestweaver
           codesign --verify --strict --verbose=2 target/release/nestweaver
           codesign --display --verbose=2 target/release/nestweaver
-          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test
+          # The macOS ps inventory lacks a portable birth/DB identity. Run the
+          # status witness alone so concurrent fixture daemons cannot appear as
+          # unidentifiable protected-process drift. Keep all other tests parallel.
+          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test -- --skip daemon_brain_status_text_with_user_upstream_has_a_live_reactor
+          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test daemon_brain_status_text_with_user_upstream_has_a_live_reactor -- --exact
           mkdir -p staged/ci-direct
           cp target/release/nestweaver staged/ci-direct/nestweaver
           chmod a-w staged/ci-direct/nestweaver

@@ -388,6 +388,200 @@ impl std::error::Error for SsrfError {}
 pub struct GitNetGuard {
     /// Args to prepend before the git subcommand (e.g. `["-c", "http.curloptResolve=…"]`).
     pub config_args: Vec<String>,
+    /// Fully frozen direct OpenSSH command for a validated SSH origin.
+    pub ssh_command: Option<String>,
+}
+
+/// Quote one argument for Git's shell-parsed GIT_SSH_COMMAND.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Evaluate operator SSH configuration once and freeze its effective options.
+/// The actual connection never rereads that configuration: all effective
+/// options are supplied on the command line with `-F /dev/null`.
+fn pinned_ssh_command(parsed: &url::Url, host: &str, ip: IpAddr) -> Result<String, SsrfError> {
+    if std::env::var_os("GIT_SSH").is_some() || std::env::var_os("GIT_SSH_COMMAND").is_some() {
+        return Err(SsrfError::Rejected(
+            "guarded SSH does not support GIT_SSH or GIT_SSH_COMMAND wrappers".into(),
+        ));
+    }
+    let ssh = "/usr/bin/ssh";
+    let mut query = std::process::Command::new(ssh);
+    query.arg("-G");
+    if !parsed.username().is_empty() {
+        query.arg("-l").arg(parsed.username());
+    }
+    if let Some(port) = parsed.port() {
+        query.arg("-p").arg(port.to_string());
+    }
+    query.arg("--").arg(host);
+    let config = evaluate_ssh_config(query)?;
+    freeze_ssh_config(&config, host, ip)
+}
+
+fn evaluate_ssh_config(mut query: std::process::Command) -> Result<String, SsrfError> {
+    // OpenSSH uses $SHELL for Match exec even in configuration-query mode.
+    // A nonexecutable shell makes a matching exec directive fail before it
+    // starts any command. The actual connection uses no configuration files.
+    query.env("SHELL", "/dev/null").env("LC_ALL", "C");
+    let output = crate::git_cmd::run_git_with_timeout_and_output_limit(
+        query,
+        std::time::Duration::from_secs(10),
+        64 * 1024,
+    )
+    .map_err(|_| {
+        SsrfError::Rejected("guarded SSH requires responsive direct OpenSSH at /usr/bin/ssh".into())
+    })?;
+    if !output.status.success() {
+        if String::from_utf8_lossy(&output.stderr).contains("Shell \"/dev/null\" is not executable")
+        {
+            return Err(SsrfError::Rejected(
+                "guarded SSH does not support Match exec".into(),
+            ));
+        }
+        return Err(SsrfError::Rejected(
+            "could not evaluate OpenSSH configuration for guarded SSH".into(),
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| SsrfError::Rejected("OpenSSH configuration is not UTF-8".into()))
+}
+
+fn freeze_ssh_config(config: &str, host: &str, ip: IpAddr) -> Result<String, SsrfError> {
+    let ssh = "/usr/bin/ssh";
+    let mut options = Vec::new();
+    let mut port = None;
+    let mut alias = None;
+    for line in config.lines() {
+        let (key, value) = line.split_once(' ').ok_or_else(|| {
+            SsrfError::Rejected("unsupported OpenSSH configuration output".into())
+        })?;
+        if value.contains('\r') || value.contains('\n') || value.contains('\0') {
+            return Err(SsrfError::Rejected(
+                "unsupported OpenSSH configuration value".into(),
+            ));
+        }
+        if matches!(
+            key,
+            "identityfile"
+                | "certificatefile"
+                | "identityagent"
+                | "userknownhostsfile"
+                | "globalknownhostsfile"
+        ) && (value.contains('\\')
+            || value.contains('"')
+            || value.contains('\'')
+            || value.contains('%')
+            || (matches!(key, "identityfile" | "certificatefile" | "identityagent")
+                && value.contains(char::is_whitespace))
+            || (matches!(key, "userknownhostsfile" | "globalknownhostsfile")
+                && value
+                    .split_whitespace()
+                    .any(|p| !(p.starts_with('/') || p.starts_with("~/") || p == "none"))))
+        {
+            return Err(SsrfError::Rejected(format!(
+                "guarded SSH cannot safely freeze {key}"
+            )));
+        }
+        match key {
+            "include" | "match" | "localcommand" | "setenv" | "localforward" | "remoteforward"
+            | "dynamicforward" => {
+                return Err(SsrfError::Rejected(format!(
+                    "guarded SSH does not support dynamic {key}"
+                )));
+            }
+            "permitlocalcommand" if !matches!(value, "no" | "false") => {
+                return Err(SsrfError::Rejected(
+                    "guarded SSH does not support PermitLocalCommand".into(),
+                ));
+            }
+            "forwardagent" | "forwardx11" | "tunnel" if !matches!(value, "no" | "false") => {
+                return Err(SsrfError::Rejected(format!(
+                    "guarded SSH does not support effective {key}"
+                )));
+            }
+            "controlpath" if !value.eq_ignore_ascii_case("none") => {
+                return Err(SsrfError::Rejected(
+                    "guarded SSH does not support ControlPath multiplexing".into(),
+                ));
+            }
+            "proxycommand" | "proxyjump" if !value.eq_ignore_ascii_case("none") => {
+                return Err(SsrfError::Rejected(format!(
+                    "guarded SSH does not support effective {key}"
+                )));
+            }
+            "hostname" if !value.eq_ignore_ascii_case(host) => {
+                return Err(SsrfError::Rejected(
+                    "guarded SSH does not support a HostName rewrite".into(),
+                ));
+            }
+            "stricthostkeychecking" if matches!(value, "no" | "off" | "false") => {
+                return Err(SsrfError::Rejected(
+                    "guarded SSH requires host-key checking".into(),
+                ));
+            }
+            "knownhostscommand" if !value.eq_ignore_ascii_case("none") => {
+                return Err(SsrfError::Rejected(
+                    "guarded SSH does not support KnownHostsCommand".into(),
+                ));
+            }
+            "port" => port = value.parse::<u16>().ok(),
+            "hostkeyalias" if !value.eq_ignore_ascii_case("none") => alias = Some(value.to_owned()),
+            _ => {}
+        }
+        if !matches!(
+            key,
+            "host"
+                | "hostname"
+                | "hostkeyalias"
+                | "proxycommand"
+                | "proxyjump"
+                | "controlmaster"
+                | "controlpath"
+                | "canonicalizehostname"
+        ) {
+            options.push(format!("{key}={value}"));
+        }
+    }
+    let port =
+        port.ok_or_else(|| SsrfError::Rejected("OpenSSH did not report an effective port".into()))?;
+    let expected_alias = if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    if alias
+        .as_ref()
+        .is_some_and(|a| !a.eq_ignore_ascii_case(&expected_alias))
+    {
+        return Err(SsrfError::Rejected(
+            "guarded SSH does not support a different HostKeyAlias".into(),
+        ));
+    }
+    let alias = expected_alias;
+    let mut args = vec![ssh.to_owned(), "-F".into(), "/dev/null".into()];
+    for opt in [
+        format!("HostName={ip}"),
+        format!("HostKeyAlias={alias}"),
+        "ProxyCommand=none".into(),
+        "ProxyJump=none".into(),
+        "ControlMaster=no".into(),
+        "ControlPath=none".into(),
+        "ClearAllForwardings=yes".into(),
+        "CanonicalizeHostname=no".into(),
+    ]
+    .into_iter()
+    .chain(options)
+    {
+        args.push("-o".into());
+        args.push(opt);
+    }
+    Ok(args
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 /// Build the `git -c http.curloptResolve=…` value that pins `host:port` to a
@@ -421,8 +615,8 @@ fn pick_pin_ip(addrs: &[IpAddr]) -> Option<IpAddr> {
 ///   any resolved address is internal, then pins the validated public IP via
 ///   `-c http.curloptResolve=host:port:ip` **and** `-c http.followRedirects=false`
 ///   (block redirect-based rebinding).
-/// - `ssh` — runs the same validate + resolve-and-reject, but cannot pin via the
-///   CLI, so `config_args` is empty (residual sub-second TOCTOU; documented).
+/// - `ssh` — freezes effective OpenSSH settings and pins a direct numeric address
+///   while retaining the original host-key authority; proxy transports are rejected.
 /// - `file://`, `git://`, and any other scheme — **rejected**. `file://` is a
 ///   local clone source (arbitrary-repo disclosure) and `git://` is
 ///   plaintext/un-pinnable; neither may be reached over the clone/fetch path.
@@ -438,8 +632,8 @@ pub fn guard_git_url(url: &str) -> Result<GitNetGuard, SsrfError> {
         url::Url::parse(url).map_err(|e| SsrfError::InvalidUrl(format!("'{url}': {e}")))?;
     let scheme = parsed.scheme();
 
-    // Only schemes we can either pin (http/https) or validate-immediately (ssh)
-    // are allowed over the network. file:// (local-repo disclosure) and git://
+    // Only schemes we can pin are allowed over the network.
+    // file:// (local-repo disclosure) and git://
     // (plaintext, un-pinnable) are rejected here as the last line of defense.
     if !matches!(scheme, "https" | "http" | "ssh") {
         return Err(SsrfError::UnsupportedScheme(scheme.to_string()));
@@ -462,9 +656,17 @@ pub fn guard_git_url(url: &str) -> Result<GitNetGuard, SsrfError> {
         return Err(SsrfError::ResolvesInternal(host.to_string()));
     }
 
-    // ssh can't pin the connect IP via the CLI — validate-immediately only.
     if scheme == "ssh" {
-        return Ok(GitNetGuard::default());
+        let ssh_host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let ip =
+            pick_pin_ip(&resolved).ok_or_else(|| SsrfError::ResolutionFailed(host.to_owned()))?;
+        return Ok(GitNetGuard {
+            config_args: Vec::new(),
+            ssh_command: Some(pinned_ssh_command(&parsed, ssh_host, ip)?),
+        });
     }
 
     // http/https: pin the validated public IP and disable redirects.
@@ -476,12 +678,99 @@ pub fn guard_git_url(url: &str) -> Result<GitNetGuard, SsrfError> {
     }
     config_args.push("-c".to_string());
     config_args.push("http.followRedirects=false".to_string());
-    Ok(GitNetGuard { config_args })
+    Ok(GitNetGuard {
+        config_args,
+        ssh_command: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_frozen_options_keep_direct_pin_and_host_authority_nw_892() {
+        let host = "ssh.example.invalid";
+        let output = std::process::Command::new("/usr/bin/ssh")
+            .args(["-F", "/dev/null", "-G", "-p", "2222", "--", host])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let config = std::str::from_utf8(&output.stdout).unwrap();
+        let command = freeze_ssh_config(config, host, "192.0.2.10".parse().unwrap()).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{command} -G -- {host}"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let frozen = String::from_utf8(output.stdout).unwrap();
+        assert!(frozen.lines().any(|line| line == "hostname 192.0.2.10"));
+        assert!(
+            frozen
+                .lines()
+                .any(|line| line == "hostkeyalias [ssh.example.invalid]:2222")
+        );
+        assert!(frozen.lines().any(|line| line == "port 2222"));
+        assert!(frozen.lines().any(|line| line == "controlmaster false"));
+        assert!(
+            !frozen
+                .lines()
+                .any(|line| line.starts_with("proxycommand ") || line.starts_with("proxyjump "))
+        );
+    }
+
+    #[test]
+    fn ssh_effective_config_refuses_match_exec_nw_892() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "Match exec \"/usr/bin/true\"\n    HostName rewritten.example.invalid\n",
+        )
+        .unwrap();
+        let mut query = std::process::Command::new("/usr/bin/ssh");
+        query
+            .args(["-G", "-F"])
+            .arg(config.path())
+            .args(["--", "ssh.example.invalid"]);
+        let error = evaluate_ssh_config(query).unwrap_err();
+        assert!(error.to_string().contains("Match exec"), "{error}");
+    }
+
+    #[test]
+    fn ssh_ipv6_host_key_authority_has_one_bracket_pair_nw_892() {
+        let command = freeze_ssh_config(
+            "port 2222\nhostname 2606:4700:4700::1111\n",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1111".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(command.contains("HostKeyAlias=[2606:4700:4700::1111]:2222"));
+        assert!(!command.contains("HostKeyAlias=[["));
+    }
+
+    #[test]
+    fn ssh_rejects_proxy_rewrite_and_ambiguous_known_hosts_nw_892() {
+        for config in [
+            "port 22\nproxycommand arbitrary\n",
+            "port 22\nproxyjump elsewhere\n",
+            "port 22\nhostname elsewhere\n",
+            "port 22\nuserknownhostsfile /tmp/space name\n",
+            "port 22\nstricthostkeychecking false\n",
+            "port 22\nknownhostscommand arbitrary\n",
+            "port 22\nhostkeyalias different\n",
+            "port 22\ncontrolpath /tmp/control\n",
+            "port 22\nlocalcommand arbitrary\n",
+            "port 22\npermitlocalcommand yes\n",
+            "port 22\ninclude /tmp/config\n",
+        ] {
+            assert!(freeze_ssh_config(config, "8.8.8.8", "8.8.8.8".parse().unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn validate_repo_url_rejects_internal_targets() {

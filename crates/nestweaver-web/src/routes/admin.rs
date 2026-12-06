@@ -1268,14 +1268,18 @@ async fn reload_config_owned(
     let runtime_repos = state.runtime_repo_configs.clone();
     let enqueue_debt = state.reload_enqueue_debt.clone();
     let startup_authz_rules = state.startup_authz_rules.clone();
+    let startup_authz_project_rules = state.startup_authz_project_rules.clone();
     let write_gate = state.write_gate.clone();
     let (message, reloaded_cfg) = tokio::task::spawn_blocking(move || {
         let _guard = write_gate.as_ref().map(|gate| gate.blocking_lock("config_reload"));
         match nestweaver_engine::InstanceConfig::from_file_validated(&path) {
             Ok((cfg, warnings)) => {
                 let next_authz = cfg.authz.as_ref().map(|authz| &authz.rules);
+                let next_project_authz = cfg.authz.as_ref().map(|authz| &authz.project_rules);
                 if next_authz.is_some_and(|rules| rules != &startup_authz_rules)
                     || (next_authz.is_none() && !startup_authz_rules.is_empty())
+                    || next_project_authz.is_some_and(|rules| rules != &startup_authz_project_rules)
+                    || (next_project_authz.is_none() && !startup_authz_project_rules.is_empty())
                 {
                     return Err((StatusCode::CONFLICT,
                         "authorization changes require a daemon restart; reload was not applied".to_string()));
@@ -2514,6 +2518,7 @@ mod tests {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             startup_authz_rules: Default::default(),
+            startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token,
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -2893,6 +2898,7 @@ url = "https://github.com/example/existing"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             startup_authz_rules: Default::default(),
+            startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3428,6 +3434,24 @@ url = "https://example.com/org/kept"
         assert_eq!(*state.runtime_repo_configs.read().unwrap(), before);
     }
 
+    #[tokio::test]
+    async fn reload_refuses_project_grant_change_before_applying_repo_settings() {
+        let url = "https://example.com/org/project-grant-reload";
+        let (state, config_path) = state_with_config(&format!("[[repos]]\nurl = \"{url}\"\n"));
+        let before = state.runtime_repo_configs.read().unwrap().clone();
+        std::fs::write(
+            &config_path,
+            format!(
+                "{CONFIG_HEAD}\n[authz.project_rules]\ntest_token = [\"proj:default:allowed\"]\n[[repos]]\nurl = \"{url}\"\nexclude = [\"private/**\"]\n"
+            ),
+        )
+        .unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("authorization changes require a daemon restart"));
+        assert_eq!(*state.runtime_repo_configs.read().unwrap(), before);
+    }
+
     /// nw-932: a settings-only change whose enqueue failed is retried by the
     /// next reload even though the config file is unchanged, and a third
     /// identical reload does not queue it again.
@@ -3828,6 +3852,7 @@ credential_method = "ssh"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             startup_authz_rules: Default::default(),
+            startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3988,6 +4013,7 @@ credential_method = "ssh"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             startup_authz_rules: Default::default(),
+            startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),

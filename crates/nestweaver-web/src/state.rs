@@ -399,6 +399,9 @@ pub struct PendingDevice {
 pub struct AdminState {
     /// Authorization rules in force since daemon startup; changes require restart.
     pub startup_authz_rules: std::collections::HashMap<String, Vec<String>>,
+    /// Explicit project UID grants in force since daemon startup; changes
+    /// require restart just like repository rules.
+    pub startup_authz_project_rules: std::collections::HashMap<String, Vec<String>>,
     pub runtime_repo_configs: nestweaver_engine::worker::RuntimeRepoConfigs,
     /// nw-932: canonical ids of repos whose settings-only reload enqueue
     /// failed. The runtime settings are swapped before reconciliation, so a

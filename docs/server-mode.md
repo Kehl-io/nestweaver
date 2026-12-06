@@ -750,6 +750,17 @@ credential_method = "gh"    # use `gh auth git-credential` (GitHub CLI)
 # credential_method = "ssh" # use SSH keys (ssh:// repo URLs)
 ```
 
+Guarded SSH remotes use direct `/usr/bin/ssh` with a validated, pinned public
+address and the original host and port for host-key verification. Effective
+`ProxyJump`, `ProxyCommand`, custom Git SSH wrappers, hostname rewrites,
+`Match exec`, `KnownHostsCommand`, connection multiplexing, forwarding, local
+commands, different host-key aliases, and disabled host-key checking are
+rejected. Configure a direct SSH connection and unambiguous known-hosts and
+identity paths for the server process. Existing `ask`, `yes`, and `accept-new`
+host-key policies are preserved. If Git rewrites a managed clone's SSH origin,
+correct that origin to match the declared repository URL before retrying.
+
+
 The method applies to the bare clone, fetch and the poll `ls-remote`, and is read at
 startup (restart to change it). `credential-helper` means ambient git config, which
 server mode withholds on purpose, so it authenticates nothing there.

@@ -173,10 +173,8 @@ fn guard_clone_url(url: &str) -> Result<crate::ssrf::GitNetGuard, RemoteGitFailu
 
 /// A `git` command for a network operation: the `[git] credential_method`
 /// helper (nw-828) applied through the isolation env, then the SSRF pin args
-/// and the low-speed guards. Every bare clone/fetch/ls-remote builds its command
-/// here so the three can never differ in how they authenticate. Poll probes in
-/// the daemon use [`crate::git_cmd::apply_git_isolation_with_credentials`]
-/// directly — the same function this calls.
+/// and the low-speed guards. Bare clone, fetch, and daemon poll commands share
+/// the selected credentials and the guarded transport.
 pub fn net_git_command(
     guard: &crate::ssrf::GitNetGuard,
     credential_method: Option<&str>,
@@ -184,18 +182,14 @@ pub fn net_git_command(
     let mut cmd = Command::new("git");
     crate::git_cmd::apply_git_isolation_with_credentials(&mut cmd, credential_method);
     cmd.args(&guard.config_args);
+    if let Some(ssh) = &guard.ssh_command {
+        cmd.env_remove("GIT_CONFIG_PARAMETERS");
+        cmd.env("GIT_SSH_COMMAND", ssh);
+        cmd.env("GIT_SSH_VARIANT", "ssh");
+        cmd.env("GIT_ALLOW_PROTOCOL", "ssh");
+    }
     cmd.args(HTTP_LOW_SPEED_ARGS);
     cmd
-}
-
-/// Build a network-capable command with the same origin guard, IP pins and
-/// configured credentials for fetches and reads that may lazily fetch blobs.
-pub(crate) fn guarded_git_command(
-    url: &str,
-    credential_method: Option<&str>,
-) -> Result<std::process::Command> {
-    let guard = guard_clone_url(url)?;
-    Ok(net_git_command(&guard, credential_method))
 }
 
 /// Append the remedy to a git stderr that looks like missing credentials, so a
@@ -393,9 +387,40 @@ impl BareClone {
     /// defense); non-remote schemes (file://, git://) are rejected here (see
     /// `guard_clone_url`).
     fn fetch_command(&self, operands: Vec<String>) -> Result<Command> {
-        let mut cmd = guarded_git_command(&self.url, self.credential_method.as_deref())?;
+        let mut cmd = self.guarded_origin_command()?;
         cmd.arg("-C").arg(&self.path).args(operands);
         Ok(cmd)
+    }
+
+    fn guarded_origin_command(&self) -> Result<Command> {
+        let guard = guard_clone_url(&self.url)?;
+        if guard.ssh_command.is_some() {
+            self.verify_ssh_origin()?;
+        }
+        Ok(net_git_command(&guard, self.credential_method.as_deref()))
+    }
+
+    fn verify_ssh_origin(&self) -> Result<()> {
+        // Ask Git for the effective origin, including insteadOf expansion.
+        // Keeping the origin operand preserves the bare clone's fetch refspecs.
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_CONFIG_PARAMETERS")
+            .arg("-C")
+            .arg(&self.path)
+            .args(["remote", "get-url", "--all", "origin"]);
+        let output = crate::git_cmd::run_git_with_timeout_and_output_limit(
+            cmd,
+            crate::git_cmd::git_net_timeout(),
+            16 * 1024,
+        )
+        .context("verify the managed clone's SSH origin before connecting")?;
+        anyhow::ensure!(
+            output.status.success()
+                && std::str::from_utf8(&output.stdout)
+                    .is_ok_and(|origins| origins.lines().eq([self.url.as_str()])),
+            "managed clone SSH origin differs from its configured repository URL; correct the origin before retrying"
+        );
+        Ok(())
     }
 
     fn run_fetch(&self, cmd: Command) -> Result<()> {
@@ -467,8 +492,7 @@ impl BareClone {
     /// Check remote HEAD via `git ls-remote` (lightweight, no object transfer).
     pub fn ls_remote_head(&self) -> Result<String> {
         // SSRF guard before contacting the remote (see `fetch_branch`).
-        let guard = guard_clone_url(&self.url)?;
-        let mut cmd = net_git_command(&guard, self.credential_method.as_deref());
+        let mut cmd = self.guarded_origin_command()?;
         cmd.arg("-C").arg(&self.path).args(LS_REMOTE_HEAD_OPERANDS);
         let output = crate::git_cmd::run_git_with_timeout(cmd, crate::git_cmd::git_net_timeout())
             .map_err(RemoteGitFailure::from_command)
@@ -1065,6 +1089,29 @@ mod tests {
         create_source_repo(&src, &[("a.txt", "hi")]);
 
         assert!(read_origin_url(&src).is_err());
+    }
+
+    #[test]
+    fn ssh_origin_refuses_effective_git_rewrite_nw_892() {
+        let tmp = TempDir::new().unwrap();
+        let url = "ssh://git@repo.example.invalid/demo.git";
+        fixture_git(tmp.path(), &["init", "--bare", "-q"]);
+        fixture_git(tmp.path(), &["remote", "add", "origin", url]);
+        let clone = BareClone {
+            path: tmp.path().to_path_buf(),
+            url: url.to_owned(),
+            credential_method: None,
+        };
+        clone.verify_ssh_origin().unwrap();
+        fixture_git(
+            tmp.path(),
+            &[
+                "config",
+                "url.ssh://git@repo.example.invalid:2222/.insteadOf",
+                "ssh://git@repo.example.invalid/",
+            ],
+        );
+        assert!(clone.verify_ssh_origin().is_err());
     }
 
     fn fixture_git(dir: &Path, args: &[&str]) {

@@ -230,7 +230,10 @@ fn apply_isolation_with(cmd: &mut Command, extra: &[(OsString, OsString)]) {
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GIT_PAGER", "cat");
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+    if std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && std::env::var_os("GIT_SSH").is_none()
+        && !cmd.get_envs().any(|(key, _)| key == "GIT_SSH_COMMAND")
+    {
         cmd.env("GIT_SSH_COMMAND", "ssh");
     }
     // A second application (`run_git_with_timeout` re-applies isolation to

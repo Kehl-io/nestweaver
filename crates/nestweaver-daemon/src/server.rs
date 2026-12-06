@@ -8913,6 +8913,78 @@ fn backup_error_status(error: anyhow::Error) -> Status {
     }
 }
 
+/// Strip local locations and URL credentials from repo inventory returned to
+/// repository-scoped query callers. Unknown/local URL forms are withheld.
+fn safe_query_repo_url(raw: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return String::new();
+    };
+    if !matches!(url.scheme(), "http" | "https" | "ssh" | "git") || url.host_str().is_none() {
+        return String::new();
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+/// Derive a safe display name without carrying URL credentials or query and
+/// fragment text. Explicit configured names remain user-facing labels.
+fn safe_query_repo_display_name(repo: &nestweaver_schema::Repo) -> String {
+    if let Some(name) = repo.name.as_ref() {
+        return name.clone();
+    }
+    let raw = repo.url.split(['?', '#']).next().unwrap_or(&repo.url);
+    let safe_source = if let Ok(url) = url::Url::parse(raw) {
+        let path = url.path().trim_end_matches('/');
+        if path.is_empty() {
+            url.host_str().unwrap_or("repo").to_string()
+        } else {
+            path.to_string()
+        }
+    } else if let Some((_, host_or_path)) = raw.rsplit_once('@') {
+        host_or_path.to_string()
+    } else {
+        raw.to_string()
+    };
+    let mut safe_repo = repo.clone();
+    safe_repo.url = safe_source;
+    nestweaver_engine::repo_display_name(&safe_repo)
+}
+
+/// Repository grants cover code indexes. A server-indexed vault also has a
+/// Repo row, whose URL is the vault's stored name. Check both that identity
+/// (including rows older than index policy metadata) and the persisted policy.
+fn visible_query_code_repos(
+    state: &DaemonState,
+    identity: &nestweaver_engine::authz::Identity,
+) -> Result<Vec<nestweaver_schema::Repo>, nestweaver_store::StoreError> {
+    use nestweaver_engine::authz::repo_is_visible;
+
+    let mut repos = state.store.list_repos(None)?;
+    let visible = state.permission_source.visible_repos(identity, &repos);
+    repos.retain(|repo| repo_is_visible(&repo.uid, Some(&visible)));
+    if repos.is_empty() {
+        return Ok(repos);
+    }
+    let vault_repos: std::collections::HashSet<_> = state
+        .store
+        .list_vaults(None)?
+        .into_iter()
+        .map(|vault| nestweaver_schema::repo_uid(&vault.instance_id, &vault.name))
+        .collect();
+    repos
+        .into_iter()
+        .filter(|repo| !vault_repos.contains(&repo.uid))
+        .filter_map(|repo| match state.store.get_repo_index_policy(&repo.uid) {
+            Ok(Some(policy)) if policy.starts_with("vault:") => None,
+            Ok(_) => Some(Ok(repo)),
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
 #[tonic::async_trait]
 impl NestWeaverDaemon for DaemonService {
     // ── Lifecycle ───────────────────────────────────────────────────
@@ -12422,6 +12494,11 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         r: Request<JsonRequest>,
     ) -> Result<Response<JsonResponse>, Status> {
+        let identity = r
+            .extensions()
+            .get::<nestweaver_engine::authz::Identity>()
+            .cloned()
+            .unwrap_or(nestweaver_engine::authz::Identity::Anonymous);
         let _guard = ConnectionGuard::read(&self.state);
         let state = self.state.clone();
         let args: serde_json::Value = serde_json::from_str(&r.into_inner().args_json)
@@ -12429,14 +12506,59 @@ impl NestWeaverDaemon for DaemonService {
 
         let result = tokio::task::spawn_blocking(move || {
             let instance = args.get("instance").and_then(|v| v.as_str());
-            let repos = state
-                .store
-                .list_repos(instance)
-                .map_err(|e| Status::internal(format!("list_repos failed: {e:#}")))?;
+            let restricted = state.permission_source.is_enabled()
+                && !matches!(&identity, nestweaver_engine::authz::Identity::Admin);
+            if restricted && !state.permission_source.has_repo_grant(&identity) {
+                return Ok("[]".to_string());
+            }
+            let (repos, restricted_names): (Vec<_>, Option<Vec<String>>) = if restricted {
+                let repos = visible_query_code_repos(&state, &identity)
+                    .map_err(|_| Status::unavailable("repository listing unavailable"))?;
+                let filtered: Vec<_> = repos
+                    .into_iter()
+                    .filter(|repo| instance.is_none_or(|instance| repo.instance_id == instance))
+                    .map(|mut repo| {
+                        let display_name = safe_query_repo_display_name(&repo);
+                        // A repository grant permits graph data, not the
+                        // daemon's local filesystem layout or embedded URL
+                        // credentials. Keep the Repo wire shape stable.
+                        repo.root_path = None;
+                        repo.url = safe_query_repo_url(&repo.url);
+                        (repo, display_name)
+                    })
+                    .collect();
+                let (repos, names): (Vec<_>, Vec<_>) = filtered.into_iter().unzip();
+                (repos, Some(names))
+            } else {
+                let repos = state
+                    .store
+                    .list_repos(instance)
+                    .map_err(|e| Status::internal(format!("list_repos failed: {e:#}")))?;
+                (repos, None)
+            };
             // nw-634: additive `display_name` per row, resolved by the same
             // function `--repo` selectors and unknown-repo errors already
             // call — see `repos_json_with_display_name`.
-            let value = nestweaver_engine::repos_json_with_display_name(&repos);
+            let value = if restricted {
+                serde_json::Value::Array(
+                    repos
+                        .iter()
+                        .zip(restricted_names.as_deref().unwrap_or(&[]))
+                        .map(|(repo, display_name)| {
+                            let mut value = serde_json::to_value(repo).unwrap_or_default();
+                            if let serde_json::Value::Object(ref mut map) = value {
+                                map.insert(
+                                    "display_name".into(),
+                                    serde_json::Value::String(display_name.clone()),
+                                );
+                            }
+                            value
+                        })
+                        .collect(),
+                )
+            } else {
+                nestweaver_engine::repos_json_with_display_name(&repos)
+            };
             serde_json::to_string(&value)
                 .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))
         })
@@ -12585,38 +12707,105 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         r: Request<JsonRequest>,
     ) -> Result<Response<JsonResponse>, Status> {
-        refuse_vault_blind_caller(&self.state, r.extensions(), "ListProjectsJson")?;
+        let identity = r
+            .extensions()
+            .get::<nestweaver_engine::authz::Identity>()
+            .cloned()
+            .unwrap_or(nestweaver_engine::authz::Identity::Anonymous);
         let _guard = ConnectionGuard::read(&self.state);
         let state = self.state.clone();
         let _args: serde_json::Value = serde_json::from_str(&r.into_inner().args_json)
             .map_err(|e| Status::invalid_argument(format!("invalid args JSON: {e}")))?;
 
         let result = tokio::task::spawn_blocking(move || {
-            let projects = state
-                .store
-                .list_projects()
-                .map_err(|e| Status::internal(format!("list_projects failed: {e:#}")))?;
+            let restricted = state.permission_source.is_enabled()
+                && !matches!(&identity, nestweaver_engine::authz::Identity::Admin);
+            let visible_projects = state.permission_source.visible_projects(&identity);
+            if matches!(
+                &visible_projects,
+                nestweaver_engine::authz::VisibleProjects::Only(uids) if uids.is_empty()
+            ) {
+                return Ok("[]".to_string());
+            }
+            let projects = state.store.list_projects().map_err(|e| {
+                if restricted {
+                    Status::internal("project listing unavailable")
+                } else {
+                    Status::internal(format!("list_projects failed: {e:#}"))
+                }
+            })?;
+            if projects
+                .iter()
+                .all(|project| !visible_projects.allows(&project.uid))
+            {
+                return Ok("[]".to_string());
+            }
+            let visible_repos = if matches!(&identity, nestweaver_engine::authz::Identity::Admin)
+                || !state.permission_source.is_enabled()
+            {
+                nestweaver_engine::authz::VisibleRepos::All
+            } else if !state.permission_source.has_repo_grant(&identity) {
+                nestweaver_engine::authz::VisibleRepos::Only(Default::default())
+            } else {
+                let repos = visible_query_code_repos(&state, &identity)
+                    .map_err(|_| Status::internal("project membership listing unavailable"))?;
+                nestweaver_engine::authz::VisibleRepos::Only(
+                    repos.into_iter().map(|repo| repo.uid).collect(),
+                )
+            };
+            let repo_configs = state
+                .instance_cfg
+                .as_ref()
+                .map(|cfg| cfg.repos.as_slice())
+                .unwrap_or(&[]);
             // Each project carries its member repos (`repos`), which the CLI
             // cannot read itself while this daemon holds the store.
             let rows = projects
                 .iter()
+                .filter(|project| visible_projects.allows(&project.uid))
                 .map(|project| {
-                    let mut row = serde_json::to_value(project)?;
-                    let members = nestweaver_engine::project::project_member_repos_with_config(
-                        &state.store,
-                        &project.uid,
-                        state
-                            .instance_cfg
-                            .as_ref()
-                            .map(|cfg| cfg.repos.as_slice())
-                            .unwrap_or(&[]),
-                    )
-                    .unwrap_or_default();
-                    row["repos"] = serde_json::to_value(members)?;
-                    Ok(row)
+                    let mut row = serde_json::to_value(project)
+                        .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))?;
+                    let member_result =
+                        nestweaver_engine::project::project_member_repos_with_config(
+                            &state.store,
+                            &project.uid,
+                            repo_configs,
+                        );
+                    let members = match member_result {
+                        Ok(members) => members,
+                        Err(_) if restricted => {
+                            return Err(Status::internal("project membership listing unavailable"));
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    let mut members: Vec<_> = members
+                        .into_iter()
+                        .filter(|repo| {
+                            nestweaver_engine::authz::repo_is_visible(
+                                &repo.uid,
+                                Some(&visible_repos),
+                            )
+                        })
+                        .collect();
+                    if restricted {
+                        for member in &mut members {
+                            let repo = state.store.lookup_repo(&member.uid).map_err(|_| {
+                                Status::internal("project membership listing unavailable")
+                            })?;
+                            if let Some(repo) = repo
+                                && repo.name.is_none()
+                                && member.name == nestweaver_engine::repo_display_name(&repo)
+                            {
+                                member.name = safe_query_repo_display_name(&repo);
+                            }
+                        }
+                    }
+                    row["repos"] = serde_json::to_value(members)
+                        .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))?;
+                    Ok::<_, Status>(row)
                 })
-                .collect::<Result<Vec<_>, serde_json::Error>>()
-                .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))?;
+                .collect::<Result<Vec<_>, Status>>()?;
             serde_json::to_string(&rows)
                 .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))
         })
@@ -14336,8 +14525,9 @@ fn declared_rpc_repo_scope(method: &str) -> Option<RpcRepoScope> {
         // contract directly.
         "AffectedTests" | "BlastRadius" | "BrainDiff" | "BridgeNodes" | "CodeContext"
         | "DeadCode" | "DetectChanges" | "FlowTrace" | "GetContext" | "GetProjectContext"
-        | "HubNodes" | "Impact" | "ListContracts" | "PrImpactJson" | "ReadSymbols"
-        | "RegexSearch" | "RepoStates" | "Search" | "StaleCheck" => RpcRepoScope::Scoped,
+        | "HubNodes" | "Impact" | "ListContracts" | "ListProjectsJson" | "ListReposJson"
+        | "PrImpactJson" | "ReadSymbols" | "RegexSearch" | "RepoStates" | "Search"
+        | "StaleCheck" => RpcRepoScope::Scoped,
 
         // Vault/document-only tool routes plus process capabilities which do
         // not enumerate repository-owned graph objects. Raw-path project
@@ -14353,7 +14543,6 @@ fn declared_rpc_repo_scope(method: &str) -> Option<RpcRepoScope> {
         | "GetBacklinks"
         | "GetNote"
         | "HealthCheck"
-        | "ListProjectsJson"
         | "ListVaultsJson" => RpcRepoScope::NotRepoScoped,
 
         // Mutations and lifecycle/UI controls are never query-token surface.
@@ -14403,7 +14592,6 @@ fn declared_rpc_repo_scope(method: &str) -> Option<RpcRepoScope> {
         | "Investigate"
         | "InvestigateExpand"
         | "InvestigateHydrate"
-        | "ListReposJson"
         | "ListServicesJson"
         | "PlanEmbed"
         | "QueryExtensions"
@@ -14474,7 +14662,8 @@ fn declared_rpc_vault_scope(method: &str) -> Option<RpcVaultScope> {
 
         // Handlers that answer from vault inventory, or whose refusal lives in
         // the handler: refused at the guard so no handler work runs.
-        "ListVaultsJson" | "ListProjectsJson" | "PrImpactJson" => RpcVaultScope::FailClosed,
+        "ListVaultsJson" | "PrImpactJson" => RpcVaultScope::FailClosed,
+        "ListProjectsJson" | "ListReposJson" => RpcVaultScope::NoVaultData,
 
         // The watcher target can be a vault root.
         "HealthCheck" => RpcVaultScope::Redacted,
@@ -14504,10 +14693,8 @@ fn vault_scope_refusal(method: &str) -> Status {
     ))
 }
 
-/// Handler-level twin of the guard's vault refusal, for the two handlers that
-/// answer from vault inventory directly (`ListVaultsJson`, `ListProjectsJson`):
-/// a caller that reaches the handler without passing the guard is refused the
-/// same way.
+/// Handler-level twin of the guard's vault refusal for `ListVaultsJson`, which
+/// answers from vault inventory directly.
 fn refuse_vault_blind_caller(
     state: &DaemonState,
     extensions: &tonic::Extensions,
@@ -18125,6 +18312,12 @@ pub async fn run_server(
                     .and_then(|cfg| cfg.authz.as_ref())
                     .map(|authz| authz.rules.clone())
                     .unwrap_or_default(),
+                startup_authz_project_rules: state
+                    .instance_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.authz.as_ref())
+                    .map(|authz| authz.project_rules.clone())
+                    .unwrap_or_default(),
                 admin_token: admin_tok.clone(),
                 auth_token: opts.auth_token.clone(),
                 device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -19004,7 +19197,7 @@ pub async fn run_server(
                                         },
                                         |guard, cancel| {
                                             probe_remote_sha(
-                                                &guard.config_args,
+                                                &guard,
                                                 &probe_url,
                                                 &ref_spec,
                                                 probe_cred.as_deref(),
@@ -20239,17 +20432,13 @@ where
 ///   auth failure, bad URL). The caller logs and skips rather than treating the
 ///   empty stdout as an up-to-date signal.
 fn probe_remote_sha(
-    config_args: &[String],
+    guard: &nestweaver_engine::ssrf::GitNetGuard,
     url: &str,
     ref_spec: &str,
     credential_method: Option<&str>,
     cancel: &AtomicBool,
 ) -> anyhow::Result<Option<String>> {
-    let mut cmd = std::process::Command::new("git");
-    // nw-828: same isolation + `[git] credential_method` wiring as the bare
-    // clone/fetch commands (one shared function).
-    nestweaver_engine::git_cmd::apply_git_isolation_with_credentials(&mut cmd, credential_method);
-    cmd.args(config_args);
+    let mut cmd = nestweaver_engine::bare_clone::net_git_command(guard, credential_method);
     cmd.args(["ls-remote", "--", url, ref_spec]);
     let output = nestweaver_engine::git_cmd::run_git_with_timeout_cancellable(
         cmd,
@@ -29401,9 +29590,15 @@ repos = ["alpha"]
         init_repo(&repo);
         let url = format!("file://{}", repo.display());
 
-        let sha = probe_remote_sha(&[], &url, "HEAD", None, &AtomicBool::new(false))
-            .expect("ls-remote against a valid repo should succeed")
-            .expect("HEAD should advertise a SHA");
+        let sha = probe_remote_sha(
+            &nestweaver_engine::ssrf::GitNetGuard::default(),
+            &url,
+            "HEAD",
+            None,
+            &AtomicBool::new(false),
+        )
+        .expect("ls-remote against a valid repo should succeed")
+        .expect("HEAD should advertise a SHA");
         assert_eq!(sha.len(), 40, "should be a full SHA, got {sha:?}");
         assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
     }
@@ -29418,7 +29613,7 @@ repos = ["alpha"]
         let url = format!("file://{}", repo.display());
 
         let result = probe_remote_sha(
-            &[],
+            &nestweaver_engine::ssrf::GitNetGuard::default(),
             &url,
             "refs/heads/does-not-exist",
             None,
@@ -29465,7 +29660,7 @@ repos = ["alpha"]
         let url = format!("file://{}", repo.display());
 
         let sha = probe_remote_sha(
-            &[],
+            &nestweaver_engine::ssrf::GitNetGuard::default(),
             &url,
             "refs/heads/target",
             None,
@@ -29489,7 +29684,13 @@ repos = ["alpha"]
         let tmp = tempfile::TempDir::new().unwrap();
         let bogus = format!("file://{}/not-a-repo", tmp.path().display());
 
-        let result = probe_remote_sha(&[], &bogus, "HEAD", None, &AtomicBool::new(false));
+        let result = probe_remote_sha(
+            &nestweaver_engine::ssrf::GitNetGuard::default(),
+            &bogus,
+            "HEAD",
+            None,
+            &AtomicBool::new(false),
+        );
         assert!(
             result.is_err(),
             "a non-zero git exit must be an error, not Ok(None): {result:?}"
@@ -40663,6 +40864,8 @@ external_model = "unavailable-test-model"
         "HealthCheck",
         "Impact",
         "ListContracts",
+        "ListProjectsJson",
+        "ListReposJson",
         "RepoStates",
         "Search",
         "StaleCheck",
@@ -40798,20 +41001,6 @@ external_model = "unavailable-test-model"
                         .unwrap_err(),
                 ),
             ),
-            (
-                outcome(
-                    with_vault
-                        .list_projects_json(nw415_request(json("{}"), scoped()))
-                        .await
-                        .unwrap_err(),
-                ),
-                outcome(
-                    without_vault
-                        .list_projects_json(nw415_request(json("{}"), scoped()))
-                        .await
-                        .unwrap_err(),
-                ),
-            ),
         ];
         for (with, without) in vault_blind {
             assert_eq!(with.0, tonic::Code::PermissionDenied);
@@ -40842,6 +41031,178 @@ external_model = "unavailable-test-model"
             "{}",
             vaults.result_json
         );
+    }
+
+    #[tokio::test]
+    async fn project_listing_requires_explicit_uid_grant_and_filters_member_repos() {
+        use nestweaver_engine::authz::StaticConfigPermissionSource;
+        let json = || JsonRequest {
+            args_json: "{}".into(),
+        };
+        let ungranted = nw415_service()
+            .list_projects_json(nw415_request(json(), Identity::Token(NW415_TOKEN.into())))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ungranted.result_json, "[]");
+        assert!(!ungranted.result_json.contains("nw415-project"));
+
+        let source = Arc::new(
+            StaticConfigPermissionSource::new(
+                [(NW415_TOKEN.to_string(), vec!["repo:nw415-visible".into()])]
+                    .into_iter()
+                    .collect(),
+            )
+            .with_project_rules(
+                [(NW415_TOKEN.to_string(), vec!["proj:nw415".into()])]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        let service = DaemonService::new(test_state_with_authz(nw415_store(), source));
+        let authorized = service
+            .list_projects_json(nw415_request(json(), Identity::Token(NW415_TOKEN.into())))
+            .await
+            .unwrap()
+            .into_inner();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&authorized.result_json).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["uid"], "proj:nw415");
+        assert_eq!(rows[0]["summary"], "nw415 project summary");
+        assert_eq!(rows[0]["repos"].as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["repos"][0]["uid"], "repo:nw415-visible");
+        assert!(!authorized.result_json.contains("repo:nw415-hidden"));
+    }
+
+    #[tokio::test]
+    async fn repo_listing_is_visible_only_and_withholds_local_paths_and_url_credentials() {
+        use nestweaver_engine::authz::StaticConfigPermissionSource;
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        let granted = test_repo(
+            "repo:nw1096-granted",
+            "https://user:secret@example.test/team/granted.git?token=secret#local",
+            Some("/private/worktree/granted"),
+        );
+        store.insert_repo(&granted).unwrap();
+        store
+            .insert_repo(&test_repo(
+                "repo:nw1096-hidden",
+                "https://example.test/team/hidden.git",
+                None,
+            ))
+            .unwrap();
+        store
+            .insert_repo(&test_repo(
+                "repo:nw1096-vault",
+                "https://example.test/team/private-vault.git",
+                Some("/private/vault"),
+            ))
+            .unwrap();
+        store
+            .set_repo_index_policy("repo:nw1096-vault", "vault:fixture")
+            .unwrap();
+        let legacy_url = "https://example.test/team/legacy-vault.git";
+        let legacy_uid = nestweaver_schema::repo_uid("test", legacy_url);
+        store
+            .insert_repo(&test_repo(&legacy_uid, legacy_url, None))
+            .unwrap();
+        store
+            .insert_vault(&nestweaver_schema::Vault {
+                uid: "vlt:nw1096-legacy".into(),
+                name: legacy_url.into(),
+                root_path: "/private/legacy-vault".into(),
+                instance_id: "test".into(),
+            })
+            .unwrap();
+        store
+            .insert_project(&nestweaver_schema::Project {
+                uid: "proj:nw1096".into(),
+                name: "nw1096".into(),
+                summary: None,
+                instance_id: "test".into(),
+            })
+            .unwrap();
+        store
+            .replace_project_repo_edges(
+                &["proj:nw1096".into()],
+                &[
+                    ("proj:nw1096".into(), "repo:nw1096-granted".into()),
+                    ("proj:nw1096".into(), "repo:nw1096-vault".into()),
+                    ("proj:nw1096".into(), legacy_uid.clone()),
+                ],
+            )
+            .unwrap();
+        let source = Arc::new(
+            StaticConfigPermissionSource::new(
+                [(
+                    NW415_TOKEN.to_string(),
+                    vec![
+                        "repo:nw1096-granted".into(),
+                        "repo:nw1096-vault".into(),
+                        legacy_uid,
+                    ],
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .with_project_rules(
+                [(NW415_TOKEN.to_string(), vec!["proj:nw1096".into()])]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        let service = DaemonService::new(test_state_with_authz(store.clone(), source));
+        let request = |identity| {
+            nw415_request(
+                JsonRequest {
+                    args_json: "{}".into(),
+                },
+                identity,
+            )
+        };
+        let response = service
+            .list_repos_json(request(Identity::Token(NW415_TOKEN.into())))
+            .await
+            .unwrap()
+            .into_inner();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&response.result_json).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["uid"], "repo:nw1096-granted");
+        assert!(
+            rows[0]
+                .get("root_path")
+                .is_none_or(serde_json::Value::is_null)
+        );
+        assert_eq!(rows[0]["url"], "https://example.test/team/granted.git");
+        assert_eq!(rows[0]["display_name"], "granted");
+        assert!(!response.result_json.contains("secret"));
+        assert!(!response.result_json.contains("/private/worktree"));
+        assert!(!response.result_json.contains("repo:nw1096-vault"));
+
+        let projects = service
+            .list_projects_json(request(Identity::Token(NW415_TOKEN.into())))
+            .await
+            .unwrap()
+            .into_inner();
+        let projects: Vec<serde_json::Value> = serde_json::from_str(&projects.result_json).unwrap();
+        assert_eq!(projects[0]["repos"].as_array().unwrap().len(), 1);
+        assert_eq!(projects[0]["repos"][0]["name"], "granted");
+        assert!(!serde_json::to_string(&projects).unwrap().contains("secret"));
+
+        let project_only = Arc::new(
+            StaticConfigPermissionSource::new(Default::default()).with_project_rules(
+                [(NW415_TOKEN.to_string(), vec!["proj:nw1096".into()])]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        let service = DaemonService::new(test_state_with_authz(store, project_only));
+        let empty = service
+            .list_repos_json(request(Identity::Token(NW415_TOKEN.into())))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(empty.result_json, "[]");
     }
 
     /// `HealthCheck` keeps answering a restricted identity but returns no

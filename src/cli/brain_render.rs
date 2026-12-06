@@ -1150,7 +1150,7 @@ pub(crate) fn render_list_projects(
     if materialized.is_empty() && declared_only.is_empty() {
         writeln!(
             out,
-            "No projects found. Use an instance config with [[projects]] to define them."
+            "No projects found or visible to this caller. Use `nestweaver list-repos` to check repository grants; project metadata requires an explicit project UID grant."
         )?;
         return Ok(out);
     }
