@@ -2508,6 +2508,11 @@ const ENV_REGISTRY: &[EnvVar] = &[
         name: "NESTWEAVER_WEBHOOK_SECRET_OLD",
         role: EnvRole::Configures,
     },
+    // Store tests use this to identify the isolated fork fixture subprocess.
+    EnvVar {
+        name: "NESTWEAVER_WRITE_LEASE_FORK_FIXTURE",
+        role: EnvRole::Internal,
+    },
     EnvVar {
         name: "NESTWEAVER_XDG_DEFAULT_CHILD_OK",
         role: EnvRole::Internal,
