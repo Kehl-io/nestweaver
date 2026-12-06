@@ -187,6 +187,42 @@ open target/release/NestWeaver.app
 
 ## Upgrading an existing database
 
+**Before installing 12.4.0**, quit editors and agents that run
+`nestweaver mcp`, stop the old daemon using its binary or service manager, and
+save an archive with the version you are upgrading from. Store it outside the
+database directory.
+
+```sh
+nestweaver backup save <file> --db <db> --config <config>
+```
+
+The first writable checkpoint with LadybugDB 0.23.1 upgrades storage format
+49 to 53. The older binary refuses the upgraded database. To roll back, stop
+12.4.0, install the version that saved the archive, and use it to restore into
+a fresh data directory.
+
+```sh
+nestweaver backup restore <file> --data-dir <fresh-dir>
+```
+
+Verify the restored database before switching clients to it. See the
+[storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-023-upgrade)
+for the engine recovery copy and how to recognize it in status. A database
+built before LadybugDB 0.21 needs the
+[publication rebuild procedure](docs/guide/publication-rebuild.md#storage-engine-upgrade-ladybugdb-021-rebuild-required).
+
+After installing, validate your instance config with the new binary, and run
+`nestweaver stale-check` with your database and config. Force-index each
+repository marked `outdated_resolver` to move to resolver generation 26 and
+parsed cache 20. The daemon re-derives eligible vaults for Markdown derivation
+6. Refresh any vault still reported as needing it.
+
+Update any editor or service pinned to the old binary, restart clients, and
+confirm the daemon and client both report the new version. See the
+[changelog](CHANGELOG.md) for the full upgrade steps and earlier releases.
+
+### Historical 12.3.0 upgrade
+
 **Storage compatibility comes first.** A database built before LadybugDB 0.21
 is refused with `nestweaver::db_rebuild_required`. Back it up and follow the
 [publication rebuild guide](docs/guide/publication-rebuild.md#storage-engine-upgrade-ladybugdb-021-rebuild-required)
@@ -228,7 +264,7 @@ on every command, and see the 12.3.0 section of the
    `nestweaver config validate <instance.toml>`. 12.3.0 refuses a config with
    two `[[repos]]` entries that name the same directory under different
    spellings, which 12.2.9's check accepts. See [instance config](docs/guide/instance-config.md).
-2. Force re-index each repository once. The current **`RESOLVER_GENERATION` is
+2. Force re-index each repository once. In 12.3.0, **`RESOLVER_GENERATION` is
    25** (12.3.0 uses generation 25/cache 19). Compatibility requires an exact
    match: a graph written by an older or newer resolver must be fully
    re-indexed before you trust its edges and rankings.
