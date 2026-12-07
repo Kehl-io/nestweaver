@@ -5291,7 +5291,12 @@ fn observe_automatic_checkout_policy(
     source: &crate::content_reader::WorktreeObservation,
 ) -> anyhow::Result<()> {
     let dot_git = root.join(".git");
-    source.observe(&dot_git, false);
+    // A linked worktree's .git file is a source mapping. An ordinary .git
+    // directory changes during Git's internal lock/rename operations and
+    // contributes no source contents, so fence its relevant files instead.
+    if !std::fs::symlink_metadata(&dot_git).is_ok_and(|metadata| metadata.is_dir()) {
+        source.observe(&dot_git, false);
+    }
     if dot_git.exists() {
         let mut git = crate::git_cmd::isolated_git();
         git.current_dir(root).args([
@@ -5299,6 +5304,12 @@ fn observe_automatic_checkout_policy(
             "--path-format=absolute",
             "--git-path",
             "info/exclude",
+            "--git-path",
+            "config",
+            "--git-path",
+            "config.worktree",
+            // Staged membership is used to disclose tracked but ignored
+            // sources and distinguish them from missing committed inputs.
             "--git-path",
             "index",
         ]);
@@ -6320,7 +6331,7 @@ where
                 type_envs,
             )
         })??;
-        if !background.source.is_current() {
+        if !background.source.is_current(reader.root()) {
             return Err(
                 BackgroundIndexInputsChanged("working tree changed during preparation").into(),
             );
@@ -6408,7 +6419,7 @@ where
         if prepared.as_ref().is_some_and(|plan| plan.expected_head) {
             verify_automatic_head(reader.root(), indexed_sha)?;
         }
-        if !background.source.is_current() {
+        if !background.source.is_current(reader.root()) {
             return Err(
                 BackgroundIndexInputsChanged("working tree changed before publication").into(),
             );

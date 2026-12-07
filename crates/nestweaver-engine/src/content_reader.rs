@@ -440,31 +440,47 @@ fn io_read_error(verb: &str, path: &Path, error: std::io::Error) -> anyhow::Erro
     anyhow::Error::new(error).context(message)
 }
 
-/// File identity and change time, in addition to mtime and size. An editor
-/// that preserves mtime or saves by replacing a path must still invalidate a
-/// prepared publication.
+/// Device nodes such as Git's common `/dev/null` config override have
+/// identity but no stored source contents. On Darwin, unrelated device writes
+/// can advance mtime and ctime, so these times cannot fence a worktree plan.
 #[derive(Debug, PartialEq, Eq)]
 struct WorktreeStamp {
+    contents: Option<WorktreeContents>,
+    #[cfg(unix)]
+    identity: (u64, u64, u32, u64),
+}
+
+/// Retain change time and identity as well as mtime and size for stored
+/// contents. An editor can preserve mtime or save by replacing the path.
+#[derive(Debug, PartialEq, Eq)]
+struct WorktreeContents {
     modified: Option<std::time::SystemTime>,
     len: u64,
     #[cfg(unix)]
-    identity: (u64, u64, u32, i64, i64),
+    change_time: (i64, i64),
 }
 
 impl From<std::fs::Metadata> for WorktreeStamp {
     fn from(metadata: std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        let contents =
+            (metadata.is_file() || metadata.is_dir() || metadata.is_symlink()).then(|| {
+                WorktreeContents {
+                    modified: metadata.modified().ok(),
+                    len: metadata.len(),
+                    #[cfg(unix)]
+                    change_time: (metadata.ctime(), metadata.ctime_nsec()),
+                }
+            });
         Self {
-            modified: metadata.modified().ok(),
-            len: metadata.len(),
+            contents,
             #[cfg(unix)]
             identity: (
                 metadata.dev(),
                 metadata.ino(),
                 metadata.mode(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
+                metadata.rdev(),
             ),
         }
     }
@@ -491,37 +507,49 @@ impl WorktreeProbe {
 }
 
 #[derive(Debug, Default)]
+struct WorktreeInputs {
+    records: std::collections::HashMap<(PathBuf, bool), WorktreeProbe>,
+    changed: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct WorktreeObservation {
-    records: std::sync::Mutex<std::collections::HashMap<(PathBuf, bool), WorktreeProbe>>,
-    changed: std::sync::atomic::AtomicBool,
+    inputs: std::sync::Mutex<WorktreeInputs>,
 }
 
 impl WorktreeObservation {
     pub(crate) fn observe(&self, path: &Path, follow: bool) {
         use std::collections::hash_map::Entry;
         let now = WorktreeProbe::read(path, follow);
-        let mut records = self.records.lock().expect("worktree observation lock");
-        match records.entry((path.to_path_buf(), follow)) {
-            Entry::Occupied(entry) => {
-                if *entry.get() != now {
-                    self.changed
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+        let mut inputs = self.inputs.lock().expect("worktree observation lock");
+        match inputs.records.entry((path.to_path_buf(), follow)) {
+            Entry::Occupied(entry) if *entry.get() != now => {
+                inputs.changed.get_or_insert_with(|| path.to_path_buf());
             }
+            Entry::Occupied(_) => {}
             Entry::Vacant(entry) => {
                 entry.insert(now);
             }
         }
     }
 
-    pub(crate) fn is_current(&self) -> bool {
-        !self.changed.load(std::sync::atomic::Ordering::Relaxed)
-            && self
+    pub(crate) fn is_current(&self, root: &Path) -> bool {
+        let inputs = self.inputs.lock().expect("worktree observation lock");
+        let changed = inputs.changed.as_ref().or_else(|| {
+            inputs
                 .records
-                .lock()
-                .expect("worktree observation lock")
                 .iter()
-                .all(|((path, follow), expected)| *expected == WorktreeProbe::read(path, *follow))
+                .find_map(|((path, follow), expected)| {
+                    (*expected != WorktreeProbe::read(path, *follow)).then_some(path)
+                })
+        });
+        if let Some(path) = changed {
+            tracing::debug!(
+                path = %path.strip_prefix(root).unwrap_or(path).display(),
+                "automatic reindex observed a changed input"
+            );
+        }
+        changed.is_none()
     }
 }
 
@@ -1431,11 +1459,6 @@ impl ContentReader for FilesystemReader {
             .git_exclude(true)
             .filter_entry(move |e| {
                 if e.file_type().is_some_and(|ft| ft.is_dir()) {
-                    if let Some(observation) = &observation {
-                        observation.observe(e.path(), false);
-                        observation.observe(&e.path().join(".gitignore"), true);
-                        observation.observe(&e.path().join(".ignore"), true);
-                    }
                     // nw-325: every prune is RECORDED. Where the default is
                     // right (`dist`) the absence is now disclosed instead of
                     // silent; where it is wrong the user can see it and reach
@@ -1476,6 +1499,13 @@ impl ContentReader for FilesystemReader {
                     {
                         note(CONFIGURED_EXCLUDE_REASON);
                         return false;
+                    }
+                    // A pruned subtree contributes neither files nor local
+                    // ignore rules. Its internal metadata can change freely.
+                    if let Some(observation) = &observation {
+                        observation.observe(e.path(), false);
+                        observation.observe(&e.path().join(".gitignore"), true);
+                        observation.observe(&e.path().join(".ignore"), true);
                     }
                 }
                 true
@@ -2582,6 +2612,45 @@ impl ContentReader for GitBareReader {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_device_witness_uses_identity_without_io_timestamps() {
+        let null = WorktreeStamp::from(std::fs::metadata("/dev/null").unwrap());
+        assert!(null.contents.is_none());
+
+        // A special node must still invalidate a plan when the path starts
+        // referring to regular file contents.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let source = WorktreeObservation::default();
+        source.observe(&path, true);
+        assert!(source.is_current(dir.path()));
+        drop(socket);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "new config").unwrap();
+        assert!(!source.is_current(dir.path()));
+    }
+
+    #[test]
+    fn observed_walk_accepts_pruned_directory_churn_and_fences_visible_additions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::create_dir(root.join("visible")).unwrap();
+        let source = std::sync::Arc::new(WorktreeObservation::default());
+        FilesystemReader::new(root)
+            .observing(source.clone())
+            .list_files()
+            .unwrap();
+        std::fs::write(root.join("node_modules/dependency.js"), "ignored()").unwrap();
+        assert!(source.is_current(root));
+        // Linux directory timestamps can share one filesystem clock tick.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(root.join("visible/new.js"), "newFile()").unwrap();
+        assert!(!source.is_current(root));
+    }
 
     #[test]
     fn eligibility_fingerprint_tracks_policy_but_not_pattern_order() {

@@ -114,7 +114,7 @@ def search(fixture, symbol):
 
 def index_status(fixture):
     status = json.loads(cli(fixture, "brain", "status", "--json").stdout)
-    queue = status["local_reindex"]
+    queue = status["index_publication"]["local_reindex"]
     if queue is None:
         # Telemetry deliberately does not wait for the SQLite queue mutex.
         return None
@@ -397,7 +397,9 @@ def main():
         parser.error("require at least 1600 files to exercise catch-up and a positive timeout")
     args.evidence.mkdir(parents=True, exist_ok=False)
     fixture = IsolatedDaemon(args.binary, timeout=180)
-    fixture.env["RUST_LOG"] = "info"
+    fixture.env["RUST_LOG"] = (
+        "info,nestweaver_engine::content_reader=debug,nestweaver_daemon::server::local_reindex=debug"
+    )
     trace = args.evidence / "daemon.log"
     try:
         with fixture:

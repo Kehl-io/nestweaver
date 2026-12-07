@@ -11969,9 +11969,16 @@ impl NestWeaverDaemon for DaemonService {
             };
             value["queue_depth"] =
                 serde_json::json!(self.state.indexing_queue_depth.load(Ordering::Relaxed));
-            if !restricted && let Some(queue) = &self.state.local_reindex {
-                value["local_reindex"] =
-                    serde_json::json!(queue.try_lock().ok().and_then(|queue| queue.depth().ok()));
+            if !restricted
+                && let Some(queue) = &self.state.local_reindex
+                && let Some(publication) = value
+                    .get_mut("index_publication")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                publication.insert(
+                    "local_reindex".to_string(),
+                    serde_json::json!(queue.try_lock().ok().and_then(|queue| queue.depth().ok())),
+                );
             }
             // Write RPCs blocked on the daemon write lock are a different
             // population from index jobs (see the proto comment on

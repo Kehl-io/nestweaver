@@ -12919,7 +12919,6 @@ pub fn brain_status_json(
     // is at `json!`'s recursion limit.
     status["manifest_recovery"] = Value::Null;
     status["last_watcher_failure"] = Value::Null;
-    status["local_reindex"] = Value::Null;
     // No daemon observation exists on the shared/direct/standalone path.
     status["status_observation"] = Value::Null;
     status["index_publication_owner"] = store.index_publication_owner_snapshot()
@@ -12940,7 +12939,6 @@ pub const DAEMON_RUNTIME_STATUS_FIELDS: &[&str] = &[
     "indexing_active",
     "indexing_repo",
     "queue_depth",
-    "local_reindex",
     "write_queue_depth",
     "write_holder",
     "write_holder_seconds",
