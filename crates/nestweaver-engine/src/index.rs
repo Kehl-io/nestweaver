@@ -6325,12 +6325,7 @@ where
                 BackgroundIndexInputsChanged("working tree changed during preparation").into(),
             );
         }
-        let previous_services = store
-            .list_services(Some(instance_id))?
-            .into_iter()
-            .filter(|service| service.repo_uid == r_uid)
-            .map(|service| service.uid)
-            .collect();
+        let previous_services = store.repo_service_uids(&r_uid)?;
         tracing::info!(
             repo_uid = %r_uid,
             prepare_ms = started.elapsed().as_millis(),

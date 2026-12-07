@@ -32,10 +32,6 @@ pub struct LocalIndexQueueDepth {
 }
 
 impl LocalIndexQueue {
-    pub fn path_for_store(db_path: &Path) -> PathBuf {
-        crate::sidecar_path(db_path, ".local-index-jobs.sqlite")
-    }
-
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -248,7 +244,7 @@ mod tests {
     fn newer_notifications_survive_completion_and_reopen_as_one_followup() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("worktree");
-        let path = LocalIndexQueue::path_for_store(&dir.path().join("graph.lbug"));
+        let path = dir.path().join("queue.sqlite");
         let queue = LocalIndexQueue::open(&path).unwrap();
         queue.enqueue("repo", "brain", &root).unwrap();
         queue.enqueue("repo", "brain", &root).unwrap();

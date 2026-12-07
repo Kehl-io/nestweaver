@@ -114,24 +114,27 @@ def search(fixture, symbol):
 
 def index_status(fixture):
     status = json.loads(cli(fixture, "brain", "status", "--json").stdout)
-    queue = status.get("local_reindex")
+    queue = status["local_reindex"]
+    if queue is None:
+        # Telemetry deliberately does not wait for the SQLite queue mutex.
+        return None
     if not isinstance(queue, dict) or not all(
         isinstance(queue.get(key), int) for key in ("pending", "running")
     ):
-        raise AssertionError(f"local reindex queue telemetry unavailable: {queue}")
+        raise AssertionError(f"invalid local reindex queue telemetry: {queue}")
     return queue, status.get("index_publication_owner")
 
 
 def index_idle(fixture):
-    queue, publication_owner = index_status(fixture)
-    return queue == {"pending": 0, "running": 0} and publication_owner is None
+    return index_status(fixture) == ({"pending": 0, "running": 0}, None)
 
 
 def wait_until(description, predicate, timeout, interval=0.2):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if predicate():
-            return
+        observed = predicate()
+        if observed:
+            return observed
         time.sleep(interval)
     raise TimeoutError(f"timed out waiting for {description}")
 
@@ -312,7 +315,8 @@ def run_replay(fixture, evidence, files, timeout):
         with ThreadPoolExecutor(max_workers=3) as workers:
             write = workers.submit(cli, fixture, "brain", "add", vault, timeout=30)
             read = workers.submit(search, fixture, OLD_SYMBOL)
-            state = workers.submit(index_status, fixture)
+            state = workers.submit(wait_until, "local queue telemetry",
+                                   lambda: index_status(fixture), 5, 0.05)
             if not read.result():
                 raise AssertionError("the previous index was unreadable during preparation")
             queue, publication_owner = state.result()
@@ -394,11 +398,17 @@ def main():
     args.evidence.mkdir(parents=True, exist_ok=False)
     fixture = IsolatedDaemon(args.binary, timeout=180)
     fixture.env["RUST_LOG"] = "info"
+    trace = args.evidence / "daemon.log"
     try:
         with fixture:
-            run_replay(fixture, args.evidence, args.files, args.timeout)
+            try:
+                run_replay(fixture, args.evidence, args.files, args.timeout)
+            finally:
+                # Closing an ephemeral daemon can retire its persistent trace.
+                trace.write_text(daemon_log_since(fixture, {}))
     finally:
-        (args.evidence / "daemon.log").write_text(daemon_log_since(fixture, {}))
+        if not trace.exists():
+            trace.write_text(daemon_log_since(fixture, {}))
         source = fixture.root / "evidence.jsonl"
         if source.exists():
             shutil.copyfile(source, args.evidence / source.name)

@@ -1400,6 +1400,17 @@ pub fn last_successful_config_path(db_path: &Path) -> PathBuf {
     last_successful_config_dir(db_path).join(LAST_SUCCESSFUL_CONFIG_FILE)
 }
 
+/// Keep pending local indexing requests across daemon restarts. This state
+/// sits outside both the graph backup namespace and the per-process dirs
+/// that temp-daemon shutdown retires.
+pub(crate) fn local_index_queue_path(db_path: &Path) -> std::io::Result<PathBuf> {
+    let root = persistent_state_root().join("local-reindex");
+    secure_persistent_config_dir(&root)?;
+    let directory = root.join(database_path_fingerprint(db_path));
+    secure_persistent_config_dir(&directory)?;
+    Ok(directory.join("queue.sqlite"))
+}
+
 #[cfg(unix)]
 fn verify_persistent_config_dir_for_owner(dir: &Path, expected_uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

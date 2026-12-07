@@ -5955,6 +5955,22 @@ impl GraphStore {
         )
     }
 
+    /// Existing service identities needed to publish a repository delta.
+    pub fn repo_service_uids(
+        &self,
+        repo_uid: &str,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("MATCH (svc:Service {repo_uid: $repo}) RETURN svc.uid")
+            .map_err(|e| StoreError::Query(format!("prepare repo service IDs: {e}")))?;
+        let rows = conn
+            .execute(&mut stmt, vec![("repo", repo_uid.into())])
+            .map_err(|e| StoreError::Query(format!("read repo service IDs: {e}")))?;
+        rows.map(|row| crate::read::extract_string(&row, 0))
+            .collect()
+    }
+
     /// Retire a touched service only after its last symbol edge disappears.
     /// Unaffected services retain their metadata and symbol links.
     pub fn delete_empty_repo_services_on(
@@ -5965,15 +5981,37 @@ impl GraphStore {
         if service_uids.is_empty() {
             return Ok(());
         }
+        let live: std::collections::HashSet<_> = {
+            let mut stmt = conn
+                .prepare(
+                    "MATCH (svc:Service)-[:SERVICE_HAS_SYMBOL]->(:Symbol) \
+                 WHERE svc.repo_uid = $repo AND svc.uid IN $uids RETURN DISTINCT svc.uid",
+                )
+                .map_err(|e| StoreError::Query(format!("prepare live service IDs: {e}")))?;
+            let rows = conn
+                .execute(
+                    &mut stmt,
+                    vec![
+                        ("repo", repo_uid.into()),
+                        ("uids", string_list(service_uids)),
+                    ],
+                )
+                .map_err(|e| StoreError::Query(format!("read live service IDs: {e}")))?;
+            rows.map(|row| crate::read::extract_string(&row, 0))
+                .collect::<Result<_, _>>()?
+        };
+        let empty: Vec<_> = service_uids
+            .iter()
+            .copied()
+            .filter(|uid| !live.contains(*uid))
+            .collect();
+        if empty.is_empty() {
+            return Ok(());
+        }
         exec_params(
             conn,
-            "MATCH (svc:Service) WHERE svc.repo_uid = $repo AND svc.uid IN $uids \
-             OPTIONAL MATCH (svc)-[:SERVICE_HAS_SYMBOL]->(sym:Symbol) \
-             WITH svc, count(sym) AS symbols WHERE symbols = 0 DETACH DELETE svc",
-            vec![
-                ("repo", repo_uid.into()),
-                ("uids", string_list(service_uids)),
-            ],
+            "MATCH (svc:Service) WHERE svc.repo_uid = $repo AND svc.uid IN $uids DETACH DELETE svc",
+            vec![("repo", repo_uid.into()), ("uids", string_list(&empty))],
         )
     }
 

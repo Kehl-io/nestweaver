@@ -19,11 +19,31 @@ type EmbedOnChange = Mutex<Option<Box<dyn Fn() + Send>>>;
 const CATCH_UP_PATHS: usize = 512;
 
 pub(super) fn open(store: &GraphStore, db: &Path) -> anyhow::Result<Mutex<LocalIndexQueue>> {
-    let queue = LocalIndexQueue::open(&LocalIndexQueue::path_for_store(db))?;
+    let path = super::lifecycle::local_index_queue_path(db)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(
+            metadata.file_type().is_file(),
+            "local reindex queue path is not a regular file: {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let identity = store
         .publication_identity()?
         .context("local reindex store has no publication identity")?;
-    queue.bind_publication(&identity.publication_uuid)?;
+    let binding = identity.publication_uuid;
+    #[cfg(unix)]
+    let binding = {
+        use std::os::unix::fs::MetadataExt;
+
+        // Restoring an older copy can retain the graph's publication UUID.
+        // Restore replaces the file, whereas an ordinary restart retains it.
+        let file = std::fs::metadata(db)?;
+        format!("{binding}:{}:{}", file.dev(), file.ino())
+    };
+    let queue = LocalIndexQueue::open(&path)?;
+    queue.bind_publication(&binding)?;
     queue.recover_interrupted()?;
     Ok(Mutex::new(queue))
 }
