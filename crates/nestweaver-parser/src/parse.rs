@@ -7765,7 +7765,12 @@ fn annotate_js_export_receivers(
             };
             if let Some(symbol) = symbols.iter_mut().find(|symbol| {
                 symbol.name == name
-                    && symbol.start_line == declaration.start_position().row as u32 + 1
+                    && symbol
+                        .start_byte
+                        .is_some_and(|start| start <= variable.start_byte())
+                    && symbol
+                        .end_byte
+                        .is_some_and(|end| variable.end_byte() <= end)
             }) {
                 symbol.type_info = Some(TypeInfo {
                     declared_type: Some(receiver_type.into()),
@@ -13068,6 +13073,24 @@ use crate::config::{Settings, load as load_config};
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].kind, SymbolKind::Function);
         assert_eq!(f[0].visibility, Visibility::Public);
+
+        let sibling_export = parse_source(
+            Path::new("receiver.ts"),
+            "const marker = 0,\n  service = new Service();\nexport { service };",
+        )
+        .unwrap();
+        let service = sibling_export
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "service")
+            .unwrap();
+        assert_eq!(
+            service
+                .type_info
+                .as_ref()
+                .and_then(|info| info.declared_type.as_deref()),
+            Some("Service")
+        );
     }
 
     #[test]
