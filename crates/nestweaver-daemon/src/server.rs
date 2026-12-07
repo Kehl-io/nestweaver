@@ -5618,7 +5618,7 @@ impl DaemonService {
             let state = self.state.clone();
             let root = std::fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone());
             watcher = watcher.with_background_reindex(
-                move |store, uid, count, source_events, check_head| {
+                move |store, uid, count, source_events, check_head, startup_drift| {
                     let Some(queue) = &state.local_reindex else {
                         return Ok(false);
                     };
@@ -5628,7 +5628,7 @@ impl DaemonService {
                         uid,
                         &instance_id,
                         &root,
-                        (count, source_events, check_head),
+                        (count, source_events, check_head, startup_drift),
                     )
                 },
             );

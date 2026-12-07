@@ -3349,6 +3349,36 @@ struct BackgroundIndex<'a> {
     validate_claim: &'a dyn Fn() -> anyhow::Result<()>,
 }
 
+struct WatcherDebtInput {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl WatcherDebtInput {
+    fn capture(
+        db_path: &Path,
+        repo_uid: &str,
+        source: &crate::content_reader::WorktreeObservation,
+    ) -> anyhow::Result<Self> {
+        let path = crate::watch_code::watcher_resolution_debt_path(db_path, repo_uid);
+        // The watcher atomically replaces this file. The stat witness
+        // distinguishes a rewrite even when the path array is identical.
+        source.observe(&path, false);
+        let bytes = crate::watch_code::read_resolution_debt(&path)?;
+        if let Some(bytes) = &bytes {
+            crate::watch_code::decode_resolution_debt(bytes)?;
+        }
+        Ok(Self { path, bytes })
+    }
+
+    fn ensure_current(&self) -> anyhow::Result<()> {
+        if crate::watch_code::read_resolution_debt(&self.path)? != self.bytes {
+            return Err(BackgroundIndexInputsChanged("watcher resolution debt changed").into());
+        }
+        Ok(())
+    }
+}
+
 /// Prepare and publish a warm local index independently of an RPC stream.
 /// `validate_claim` fences the scheduler's claim at publication admission.
 pub fn index_directory_in_background(
@@ -4701,6 +4731,7 @@ struct PrepareIndexResolution<'a> {
     /// Infer CROSS_REPO_LINK edges into other repositories. The code watcher
     /// leaves them to its whole-graph relinker.
     infer_cross_repo: bool,
+    resolve_all: bool,
     background_timings: bool,
 }
 
@@ -4908,6 +4939,7 @@ fn prepare_index_resolution(
         extra_dependents,
         prior_resolver_inputs,
         infer_cross_repo,
+        resolve_all,
         background_timings,
     } = prep;
 
@@ -4943,11 +4975,34 @@ fn prepare_index_resolution(
         && file_languages.contains_key("src/main.rs")
         && (changed_or_removed.contains("src/lib.rs")
             || include_rust && resolver_inputs.as_deref() != prior_resolver_inputs);
-    let skip_resolution = !cargo_context_changed
+    let skip_resolution = !resolve_all
+        && !cargo_context_changed
         && changed_or_removed.is_empty()
         && resolution_deps.is_some_and(|rd| !rd.is_empty_for_repo(r_uid));
 
-    let resolve_filter = if cargo_context_changed && files_unchanged > 0 {
+    let resolve_filter = if resolve_all {
+        anyhow::ensure!(
+            resolver_inputs.is_some()
+                || !(include_rust
+                    || file_languages
+                        .values()
+                        .copied()
+                        .any(language_uses_workspace_context)),
+            "resolver configuration inputs are unavailable for watcher debt repair"
+        );
+        let included = include_missing_seeded_importer_parses(
+            reader,
+            parsed_files_for_resolver,
+            &mut type_envs,
+            file_languages,
+            eligible_files,
+        );
+        anyhow::ensure!(
+            included == *eligible_files,
+            "could not hydrate every eligible file for watcher debt repair"
+        );
+        None
+    } else if cargo_context_changed && files_unchanged > 0 {
         // Re-resolve the full view so simultaneous source changes still
         // refresh dependents outside the Cargo workspace languages.
         let affected = file_languages.keys().cloned().collect();
@@ -5550,6 +5605,14 @@ where
     // scan/parse/collection so worker threads can fan out expensive parsing and
     // only serialize LadybugDB writes.
     let r_uid = repo_uid(instance_id, repo_url);
+    let watcher_debt = background
+        .zip(store.db_path())
+        .map(|(background, db_path)| WatcherDebtInput::capture(db_path, &r_uid, &background.source))
+        .transpose()
+        .context("read watcher resolution debt for automatic reindex")?;
+    let repair_watcher_debt = watcher_debt
+        .as_ref()
+        .is_some_and(|debt| debt.bytes.is_some());
     if let Some(root) = root_path {
         crate::bare_clone::ensure_repo_root_matches_identity(store, &r_uid, Path::new(root))?;
     }
@@ -6326,6 +6389,7 @@ where
                     extra_dependents: None,
                     prior_resolver_inputs: prior_inputs.as_deref(),
                     infer_cross_repo: true,
+                    resolve_all: repair_watcher_debt,
                     background_timings: true,
                 },
                 type_envs,
@@ -6416,6 +6480,9 @@ where
             return Err(BackgroundIndexInputsChanged("graph changed during preparation").into());
         }
         (background.validate_claim)()?;
+        if let Some(debt) = &watcher_debt {
+            debt.ensure_current()?;
+        }
         if prepared.as_ref().is_some_and(|plan| plan.expected_head) {
             verify_automatic_head(reader.root(), indexed_sha)?;
         }
@@ -6680,6 +6747,7 @@ where
                     extra_dependents: None,
                     prior_resolver_inputs: prior_resolver_inputs.as_deref(),
                     infer_cross_repo: true,
+                    resolve_all: false,
                     background_timings: false,
                 },
                 type_envs,
@@ -6891,7 +6959,11 @@ where
             if let Some(db_path) = store.db_path() {
                 let path = crate::sidecar_path(db_path, ".resolution_deps.bin");
                 let mut deps = crate::resolution_cache::ResolutionDeps::load(&path);
-                deps.drop_files_for_repo(&r_uid, &paths.removed);
+                if repair_watcher_debt {
+                    deps.remove_repo(&r_uid);
+                } else {
+                    deps.drop_files_for_repo(&r_uid, &paths.removed);
+                }
                 record_resolution_deps(
                     &mut deps,
                     &r_uid,
@@ -7170,6 +7242,23 @@ where
     };
     let outcome = match (graph_result, finalization) {
         (Ok(result), Ok(())) => {
+            if let Some(debt) = watcher_debt.as_ref().filter(|debt| debt.bytes.is_some()) {
+                anyhow::ensure!(
+                    result.contracts_status == crate::blast_radius::AnalysisStatus::Complete,
+                    "code graph committed; watcher resolution debt is retained until contract publication succeeds"
+                );
+                debt.ensure_current()?;
+                nestweaver_store::durable_sidecar::remove_file_durable_if_exists(&debt.path)
+                    .context("code graph committed; retire repaired watcher resolution debt")?;
+                if let Some(db_path) = store.db_path() {
+                    crate::index_md::record_code_reconciliation_debt(
+                        db_path,
+                        reader.root(),
+                        Vec::new(),
+                    );
+                }
+                tracing::info!(repo_uid = %r_uid, "automatic reindex repaired watcher resolution debt");
+            }
             // nw-124: stamp WHICH resolver produced this repo's edges. Some
             // resolver fixes change edge shape rather than query behaviour
             // (nw-103's import fan-out), so upgrading the binary leaves already
@@ -12052,6 +12141,7 @@ pub(crate) fn prepare_watcher_batch_resolution(
             extra_dependents: Some(graph_dependents),
             prior_resolver_inputs: None,
             infer_cross_repo: false,
+            resolve_all: false,
             background_timings: false,
         },
         type_envs,
@@ -26112,6 +26202,85 @@ module.exports = { check, plain };\n";
                 .lookup_symbols_by_name("newSource")
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn automatic_index_repairs_and_retires_only_the_observed_watcher_debt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("watcher-debt.lbug");
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            repo.join("provider.js"),
+            "export function provider() { return 1; }",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("caller.js"),
+            "import { provider } from './provider.js';\nexport function caller() { return provider(); }",
+        )
+        .unwrap();
+        let url = "https://example.invalid/automatic-watcher-debt";
+        let uid = repo_uid("test", url);
+        index_directory(&repo, &db_path, "test", url, "indexed").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let provider = store.lookup_symbols_by_name("provider").unwrap()[0]
+            .uid
+            .clone();
+        assert!(
+            store
+                .callers_of(&provider)
+                .unwrap()
+                .iter()
+                .any(|symbol| symbol.name == "caller")
+        );
+
+        // Model an interrupted bounded watcher replay with current source
+        // hashes but a missing call edge. Its debt is durable across a restart.
+        store
+            .delete_resolved_edges_for_file(&uid, "caller.js")
+            .unwrap();
+        assert!(store.callers_of(&provider).unwrap().is_empty());
+        let debt = crate::watch_code::watcher_resolution_debt_path(&db_path, &uid);
+        fs::write(&debt, br#"["caller.js"]"#).unwrap();
+        for suffix in [".parsed_cache.bin", ".parsed_cache.log"] {
+            match fs::remove_file(crate::sidecar_path(&db_path, suffix)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("remove fixture parse cache: {error}"),
+            }
+        }
+        let opts = IndexOptions::new("test", url, "indexed")
+            .write_gate(crate::WriteGate::new(), "test_automatic_index");
+        let replacement = br#"["caller.js","provider.js"]"#;
+        let error = index_directory_in_background(&store, &repo, &db_path, &opts, None, &|| {
+            fs::write(&debt, replacement)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.is::<BackgroundIndexInputsChanged>(), "{error:#}");
+        assert_eq!(fs::read(&debt).unwrap(), replacement);
+        assert!(!store.is_index_publication_dirty());
+        assert!(store.callers_of(&provider).unwrap().is_empty());
+
+        let repaired =
+            index_directory_in_background(&store, &repo, &db_path, &opts, None, &|| Ok(()))
+                .unwrap();
+        assert_eq!(
+            repaired.files_unchanged, 2,
+            "debt must resolve without replacing the unchanged files"
+        );
+        assert!(
+            !debt.exists(),
+            "successful resolution retires the observed debt"
+        );
+        assert!(
+            store
+                .callers_of(&provider)
+                .unwrap()
+                .iter()
+                .any(|symbol| symbol.name == "caller")
         );
     }
 

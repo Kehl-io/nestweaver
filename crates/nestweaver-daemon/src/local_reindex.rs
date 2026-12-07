@@ -54,7 +54,7 @@ pub(super) fn enqueue(
     repo_uid: &str,
     instance_id: &str,
     root: &Path,
-    (source_count, source_events, check_head): (usize, bool, bool),
+    (source_count, source_events, check_head, startup_drift): (usize, bool, bool, bool),
 ) -> anyhow::Result<bool> {
     let Some(repo) = store.lookup_repo(repo_uid)? else {
         return Ok(false);
@@ -74,7 +74,8 @@ pub(super) fn enqueue(
         .unwrap_or_else(|e| e.into_inner())
         .has_pending(repo_uid)?;
     let needs_catch_up = !already_pending
-        && (source_count >= CATCH_UP_PATHS
+        && (startup_drift
+            || source_count >= CATCH_UP_PATHS
             || head.as_deref().is_some_and(|head| {
                 nestweaver_engine::git_diff::detect_changes(root, &repo.indexed_sha, head)
                     .is_ok_and(|changes| changes.len() >= CATCH_UP_PATHS)
@@ -82,7 +83,7 @@ pub(super) fn enqueue(
     if !already_pending && !needs_catch_up {
         return Ok(false);
     }
-    if needs_catch_up || source_events || head.is_some() {
+    if needs_catch_up || startup_drift || source_events || head.is_some() {
         // A Git HEAD is not a complete worktree fingerprint. The worker
         // snapshots the authorized worktree, including any uncommitted edits.
         queue
