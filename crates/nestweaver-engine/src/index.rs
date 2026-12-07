@@ -6057,12 +6057,14 @@ where
             None
         };
         let existing_repo = store.lookup_repo(&r_uid).context("lookup_repo")?;
-        // A full resolution pass replaces every edge set. Leaving the old
-        // file nodes in place cannot preserve their edges when the resolver
-        // cannot see their parsed symbols or references. Keep the last
-        // publication and its cache so a normal retry sees the pending edits.
+        // Re-resolving a readable edited caller without its indexed provider
+        // drops both the edge and the dependency needed to retry that caller.
+        // A full replacement has the same problem even without a source edit.
+        // Keep the last publication and cache until the provider can be read.
         if existing_repo.is_some()
-            && (files_unchanged == 0 || reader.strategy_replacement().is_some())
+            && (files_unchanged == 0
+                || !actually_changed_files.is_empty()
+                || reader.strategy_replacement().is_some())
             && !unreadable_dirs.is_empty()
             && store
                 .list_files_by_repo(&r_uid)?
@@ -6095,6 +6097,12 @@ where
                 contracts_status: crate::blast_radius::AnalysisStatus::Degraded,
             });
         }
+        crate::extensions::verify_annotated_symbol_replacements(
+            store,
+            all_symbols
+                .iter()
+                .filter_map(crate::extensions::js_ts_symbol_replacement),
+        )?;
         // An unreadable directory rules out replacing the entire repository:
         // the per-file delta below must retain the stored files under it.
         let force_reindex = reader.strategy_replacement().is_some()
@@ -8625,6 +8633,21 @@ fn incremental_index_with_name_and_io_and_authority(
             ));
         }
     };
+    if let Err(error) = crate::extensions::verify_annotated_symbol_replacements(
+        &store,
+        prepared_symbol_identities(
+            prepared_files.values().chain(missing_committed.values()),
+            &r_uid,
+            repo_url,
+        ),
+    ) {
+        return Err(retire_failed_index_preparation(
+            publication,
+            Some(db_path),
+            epilogue_io,
+            error,
+        ));
+    }
     // Recorded from the post-lease plan: the publication wait can change which
     // files the walk skips. A file both this plan and the change loop skip is
     // one row, because `record_incremental_file_outcome` dedupes by path.
@@ -9207,6 +9230,21 @@ where
     )?;
     let _write_guard = write_guard;
     crate::bare_clone::ensure_repo_root_matches_identity(store, &r_uid, git_repo_path)?;
+    if let Err(error) = crate::extensions::verify_annotated_symbol_replacements(
+        store,
+        prepared_symbol_identities(
+            prepared_files.values().chain(missing_committed.values()),
+            &r_uid,
+            repo_url,
+        ),
+    ) {
+        return Err(retire_failed_index_preparation(
+            publication,
+            store.db_path(),
+            &FileSystemIndexEpilogueIo,
+            error,
+        ));
+    }
     let txn = store
         .begin_transaction()
         .with_context(|| "begin incremental transaction")?;
@@ -9917,6 +9955,34 @@ fn write_missing_committed_sources_on(
         }
     }
     Ok(())
+}
+
+fn prepared_symbol_identities<'a>(
+    sources: impl Iterator<Item = &'a PreparedIncrementalOutcome> + 'a,
+    repo_uid: &'a str,
+    repo_url: &'a str,
+) -> impl Iterator<Item = (String, nestweaver_schema::SymbolKind, Option<String>)> + 'a {
+    sources
+        .filter_map(|source| match source {
+            PreparedIncrementalOutcome::Ready(file)
+                if matches!(
+                    detect_language(&file.abs_path),
+                    Some(Language::JavaScript | Language::TypeScript)
+                ) =>
+            {
+                Some(file)
+            }
+            _ => None,
+        })
+        .flat_map(move |file| {
+            file.parsed.symbols.iter().map(move |symbol| {
+                (
+                    symbol.uid(repo_uid, &file.rel_str),
+                    symbol.kind,
+                    Some(symbol.canonical_id(repo_url, &file.rel_str)),
+                )
+            })
+        })
 }
 
 fn prepare_incremental_files(
@@ -11360,6 +11426,7 @@ pub(crate) fn prepare_watcher_batch_resolution(
                     start_byte: None,
                     end_byte: None,
                     same_line_ordinal: nestweaver_schema::uid::symbol_uid_ordinal(&symbol.uid),
+                    canonical_ordinal: 0,
                     signature: symbol.signature,
                     content_hash: symbol.content_hash,
                     is_entry_point: symbol.is_entry_point,
@@ -11645,6 +11712,7 @@ fn build_reresolve_edges_unlogged(
                 start_byte: None,
                 end_byte: None,
                 same_line_ordinal: nestweaver_schema::uid::symbol_uid_ordinal(&sym.uid),
+                canonical_ordinal: 0,
                 signature: sym.signature.clone(),
                 content_hash: sym.content_hash.clone(),
                 is_entry_point: sym.is_entry_point,
@@ -12233,6 +12301,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: String::new(),
             content_hash: String::new(),
             is_entry_point: entry.is_some(),
@@ -13784,7 +13853,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_provider_defers_force_and_a_normal_retry_keeps_its_caller_edge() {
+    fn unreadable_provider_defers_replacement_and_a_normal_retry_keeps_its_caller_edge() {
         if running_as_root() {
             return;
         }
@@ -13840,20 +13909,94 @@ mod tests {
         check_graph("s0", "beforeEdit");
 
         fs::write(&control, "export function afterEdit() { return 100; }").unwrap();
+        fs::write(
+            repo.join("caller.ts"),
+            "import { provider } from './locked/provider';\nexport function caller() { return provider() + 1; }",
+        )
+        .unwrap();
         let mode = lock_dir(&locked);
-        let degraded = run(true, "s1");
-        assert!(degraded.publication_deferred);
-        assert!(degraded.skipped_files.iter().any(|skip| {
-            skip.path == "locked" && skip.reason_code == SkipReasonCode::ReadError
-        }));
-        check_graph("s0", "beforeEdit");
+        for force in [false, true] {
+            let degraded = run(force, "s1");
+            assert!(degraded.publication_deferred);
+            assert!(degraded.skipped_files.iter().any(|skip| {
+                skip.path == "locked" && skip.reason_code == SkipReasonCode::ReadError
+            }));
+            check_graph("s0", "beforeEdit");
+        }
         drop(mode);
 
         let recovered = run(false, "s1");
         assert!(!recovered.publication_deferred);
-        assert_eq!(recovered.files_count, 1);
+        assert_eq!(recovered.files_count, 2);
         assert!(recovered.skipped_files.is_empty());
         check_graph("s1", "afterEdit");
+    }
+
+    #[test]
+    fn replacement_keeps_annotated_types_when_a_new_callable_would_take_their_uid() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let source = repo.join("symbols.ts");
+        let db = temp.path().join("graph.lbug");
+        let url = "https://example.test/annotated-types";
+        let run = |revision| {
+            index_directory_with_options_and_limits(
+                &repo,
+                &db,
+                "test",
+                url,
+                revision,
+                true,
+                None,
+                crate::index_limits::IndexLimits::default(),
+            )
+        };
+        fs::write(&source, "type Shared = { tag: string };").unwrap();
+        run("s0").unwrap();
+        let original = {
+            let store = GraphStore::open_or_create(&db).unwrap();
+            store
+                .symbols_in_file("symbols.ts")
+                .unwrap()
+                .into_iter()
+                .find(|symbol| symbol.name == "Shared")
+                .unwrap()
+        };
+        let mut extensions = crate::extensions::ExtensionStore::new();
+        crate::extensions::set_property(
+            &mut extensions,
+            &original.uid,
+            "owner",
+            serde_json::json!("type-only"),
+        );
+        crate::extensions::save_extensions(&db, &extensions).unwrap();
+
+        fs::write(
+            &source,
+            "type Shared = { tag: string }; function Shared() { return 1; }",
+        )
+        .unwrap();
+        let error = run("s1").unwrap_err();
+        assert!(format!("{error:#}").contains("reuse annotated symbol"));
+        let store = GraphStore::open_or_create(&db).unwrap();
+        assert_eq!(
+            store
+                .lookup_repo(&repo_uid("test", url))
+                .unwrap()
+                .unwrap()
+                .indexed_sha,
+            "s0"
+        );
+        let shared = store
+            .symbols_in_file("symbols.ts")
+            .unwrap()
+            .into_iter()
+            .filter(|symbol| symbol.name == "Shared")
+            .collect::<Vec<_>>();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].kind, SymbolKind::TypeAlias);
+        assert_eq!(crate::extensions::load_extensions(&db), extensions);
     }
 
     /// nw-651 COUNTERWEIGHT: ignore rules win. A gitignored directory is never

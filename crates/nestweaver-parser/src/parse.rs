@@ -219,9 +219,13 @@ pub struct RawSymbol {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_byte: Option<usize>,
     /// Zero for an ordinary UID, otherwise the occurrence among same-name
-    /// declarations on this line, ordered by their source positions.
+    /// declarations on this line.
     #[serde(default, skip_serializing_if = "is_zero_ordinal")]
     pub same_line_ordinal: u32,
+    /// Distinguishes canonical identities that share a line, name and scope.
+    /// Distinct named scopes already have distinct canonical identities.
+    #[serde(default, skip_serializing_if = "is_zero_ordinal")]
+    pub canonical_ordinal: u32,
     pub signature: String,
     pub content_hash: String,
     pub is_entry_point: bool,
@@ -259,12 +263,12 @@ impl RawSymbol {
 
     pub fn canonical_id(&self, repo_url: &str, path: &str) -> String {
         let scope = self.scope_chain.as_deref().unwrap_or_default();
-        if self.same_line_ordinal == 0 {
+        if self.canonical_ordinal == 0 {
             nestweaver_schema::canonical_symbol_id(repo_url, path, &self.name, scope)
         } else {
             // Keep this occurrence distinct even if both declarations have
             // the same scope (for example, a one-line getter/setter pair).
-            let occurrence = format!("{scope}\0{}", self.same_line_ordinal);
+            let occurrence = format!("{scope}\0{}", self.canonical_ordinal);
             nestweaver_schema::canonical_symbol_id(repo_url, path, &self.name, &occurrence)
         }
     }
@@ -2491,6 +2495,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     start_byte: Some(span_node.start_byte()),
                     end_byte: Some(span_node.end_byte()),
                     same_line_ordinal: 0,
+                    canonical_ordinal: 0,
                     signature,
                     content_hash,
                     is_entry_point: ep_kind.is_some(),
@@ -3023,15 +3028,37 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
 }
 
 fn assign_same_line_ordinals(symbols: &mut [RawSymbol]) {
-    let mut by_position: Vec<_> = symbols.iter_mut().collect();
-    by_position.sort_by_key(|symbol| (symbol.start_line, symbol.start_byte));
-    let mut occurrences = std::collections::HashMap::new();
-    for symbol in by_position {
-        let next = occurrences
-            .entry((symbol.start_line, symbol.name.as_str()))
+    let mut declarations: Vec<_> = symbols.iter_mut().collect();
+    // A type-only declaration must not take a callable's established UID.
+    // Within the same kind, named lexical scopes give reorderings a stable
+    // identity. Source order only breaks ties within the same semantic group.
+    declarations.sort_by(|left, right| {
+        let type_only = |kind| matches!(kind, SymbolKind::TypeAlias | SymbolKind::Interface);
+        let scope_order = match (&left.scope_chain, &right.scope_chain) {
+            (Some(left_scope), Some(right_scope)) => left_scope.cmp(right_scope),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        left.start_line
+            .cmp(&right.start_line)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| type_only(left.kind).cmp(&type_only(right.kind)))
+            .then(scope_order)
+            .then_with(|| left.start_byte.cmp(&right.start_byte))
+    });
+    let mut uid_occurrences = std::collections::HashMap::new();
+    let mut canonical_occurrences = std::collections::HashMap::new();
+    for symbol in declarations {
+        let key = (symbol.start_line, symbol.name.as_str());
+        let uid = uid_occurrences.entry(key).or_insert(0);
+        symbol.same_line_ordinal = *uid;
+        *uid += 1;
+        let canonical = canonical_occurrences
+            .entry((key, symbol.scope_chain.as_deref()))
             .or_insert(0);
-        symbol.same_line_ordinal = *next;
-        *next += 1;
+        symbol.canonical_ordinal = *canonical;
+        *canonical += 1;
     }
 }
 
@@ -3170,6 +3197,7 @@ fn module_owner_symbol(
         start_byte: None,
         end_byte: None,
         same_line_ordinal: 0,
+        canonical_ordinal: 0,
         signature: String::new(),
         content_hash: sha256_hex(&region),
         is_entry_point: true,
@@ -18206,6 +18234,7 @@ export function G(a) {\n\
                 start_byte: None,
                 end_byte: None,
                 same_line_ordinal: 0,
+                canonical_ordinal: 0,
                 signature: String::new(),
                 content_hash: String::new(),
                 is_entry_point: true,
@@ -18375,6 +18404,40 @@ export function G(a) {\n\
         let first = nested.find("function f").unwrap();
         let second = nested.rfind("function f").unwrap();
         assert_eq!(offsets, vec![first, second]);
+    }
+
+    #[test]
+    fn js_ts_same_line_uid_order_preserves_callable_and_scoped_method_identity() {
+        fn ids(source: &str) -> std::collections::BTreeMap<String, (String, String)> {
+            parse_source(Path::new("types.ts"), source)
+                .unwrap()
+                .symbols
+                .into_iter()
+                .filter(|symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method))
+                .map(|symbol| {
+                    (
+                        symbol
+                            .scope_chain
+                            .clone()
+                            .unwrap_or_else(|| symbol.name.clone()),
+                        (
+                            symbol.uid("repo:test", "types.ts"),
+                            symbol.canonical_id("file:///repo", "types.ts"),
+                        ),
+                    )
+                })
+                .collect()
+        }
+        assert_eq!(
+            ids("function Shared() { return 1; }"),
+            ids("type Shared = { tag: string }; function Shared() { return 1; }"),
+        );
+        let left = "class Left { witness() { return 1; } }";
+        let right = "class Right { witness() { return 2; } }";
+        let both = ids(&format!("{left} {right}"));
+        assert_eq!(both, ids(&format!("{right} {left}")));
+        assert_eq!(both["Left"], ids(left)["Left"]);
+        assert_eq!(both["Right"].1, ids(right)["Right"].1);
     }
 
     /// nw-787 (M2): `.mjs`/`.mts` files are ES modules and strict; every

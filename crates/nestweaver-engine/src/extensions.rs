@@ -1944,6 +1944,63 @@ fn protected_migration_source_uids(db_path: &Path) -> Result<BTreeSet<String>, a
         .collect())
 }
 
+/// Refuse to publish a JS/TS replacement that reuses an annotated UID for
+/// another declaration. Properties are keyed by UID, so an ordinary upsert
+/// would otherwise attach them to whichever declaration inherited that UID.
+pub(crate) fn verify_annotated_symbol_replacements(
+    graph: &nestweaver_store::GraphStore,
+    replacements: impl Iterator<Item = (String, nestweaver_schema::SymbolKind, Option<String>)>,
+) -> Result<(), anyhow::Error> {
+    let mut replacements = replacements.peekable();
+    if replacements.peek().is_none() {
+        return Ok(());
+    }
+    let Some(db_path) = graph.db_path() else {
+        return Ok(());
+    };
+    let Some(extensions) = load_extensions_strict(&sidecar_path(db_path))? else {
+        return Ok(());
+    };
+    let mut annotated = HashMap::new();
+    for (uid, kind, canonical_id) in replacements {
+        if extensions
+            .get(&uid)
+            .is_some_and(|properties| !properties.is_empty())
+        {
+            annotated.insert(uid, (kind, canonical_id));
+        }
+    }
+    if annotated.is_empty() {
+        return Ok(());
+    }
+    let mut uids: Vec<_> = annotated.keys().cloned().collect();
+    uids.sort_unstable();
+    for previous in graph.lookup_symbols_by_uids(&uids)? {
+        let (kind, canonical_id) = &annotated[&previous.uid];
+        anyhow::ensure!(
+            previous.kind == *kind
+                && previous
+                    .canonical_id
+                    .as_ref()
+                    .is_none_or(|old| Some(old) == canonical_id.as_ref()),
+            "index kept the previous graph because {} would reuse annotated symbol {} for a different declaration",
+            previous.file_path,
+            previous.uid,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn js_ts_symbol_replacement(
+    symbol: &nestweaver_schema::Symbol,
+) -> Option<(String, nestweaver_schema::SymbolKind, Option<String>)> {
+    matches!(
+        nestweaver_parser::detect_language(Path::new(&symbol.file_path)),
+        Some(nestweaver_schema::Language::JavaScript | nestweaver_schema::Language::TypeScript)
+    )
+    .then(|| (symbol.uid.clone(), symbol.kind, symbol.canonical_id.clone()))
+}
+
 /// Load the query-visible extension view. Graph-shaped UIDs are returned only
 /// while their authoritative graph nodes are live; application-owned keys
 /// that are not graph UIDs remain supported.

@@ -180,7 +180,22 @@ fn typescript_class_expression_member_does_not_belong_to_outer_class() {
             .any(|symbol| symbol.parent_name.as_deref() == Some("Outer"))
     );
     assert!(runs.iter().any(|symbol| symbol.parent_name.is_none()));
-    assert!(calls(&files, &edges).contains("outer.ts::go -> outer.ts::run"));
+    let outer_run = runs
+        .iter()
+        .find(|symbol| symbol.parent_name.as_deref() == Some("Outer"))
+        .unwrap()
+        .uid(REPO, "outer.ts");
+    let caller = symbols
+        .iter()
+        .find(|symbol| symbol.name == "go")
+        .unwrap()
+        .uid(REPO, "outer.ts");
+    assert!(
+        edges.iter().any(|edge| edge.edge_type == EdgeType::Calls
+            && edge.source_uid == caller
+            && edge.target_uid == outer_run),
+        "{edges:?}"
+    );
 }
 
 #[test]
@@ -478,10 +493,7 @@ fn calls(files: &Files, edges: &[ResolvedEdge]) -> BTreeSet<String> {
     let mut names = HashMap::new();
     for (file, symbols, _) in files {
         for symbol in symbols {
-            names.insert(
-                symbol_uid(REPO, file, &symbol.name, symbol.start_line),
-                format!("{file}::{}", symbol.name),
-            );
+            names.insert(symbol.uid(REPO, file), format!("{file}::{}", symbol.name));
         }
     }
     edges

@@ -1365,6 +1365,12 @@ fn resolve_single_reference(
     // names an import (`Modal.latestProps` after `import { Modal }`) denotes
     // that import's member, never a same-file symbol of the bare member name,
     // even when the file stem matches the receiver (`Modal.test.js`).
+    // A direct JS/TS `this` reference with a known owner cannot bind to a
+    // homonym declared by another class or an anonymous class expression.
+    let js_self_owner = (matches!(language, Language::JavaScript | Language::TypeScript)
+        && reference.receiver.as_deref() == Some("this"))
+    .then_some(source_sym.parent_name.as_deref())
+    .flatten();
     let mut same_file_out_of_scope = false;
     let mut rejected_member = false;
     if let Some(syms) = symbol_map.get(name.as_str())
@@ -1372,6 +1378,7 @@ fn resolve_single_reference(
             .iter()
             .filter(|(f, sym)| {
                 *f == file_path
+                    && js_self_owner.is_none_or(|owner| sym.parent_name.as_deref() == Some(owner))
                     && !(reference.receiver.is_some() && binding.is_some())
                     && exact_rust_call.is_none_or(|assignment| {
                         assignment
@@ -4970,6 +4977,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: format!("function {name}()"),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7658,6 +7666,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "pub struct GraphStore".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7822,6 +7831,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class Foo".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7845,6 +7855,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class Baz".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7954,6 +7965,7 @@ mod tests {
                     start_byte: None,
                     end_byte: None,
                     same_line_ordinal: 0,
+                    canonical_ordinal: 0,
                     signature: "class MyClass".to_string(),
                     content_hash: String::new(),
                     is_entry_point: false,
@@ -8028,6 +8040,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class BaseClass".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -8047,6 +8060,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class ChildClass extends BaseClass".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -8198,6 +8212,7 @@ mod tests {
                 start_byte: None,
                 end_byte: None,
                 same_line_ordinal: 0,
+                canonical_ordinal: 0,
                 signature: format!("class {name}"),
                 content_hash: String::new(),
                 is_entry_point: false,
@@ -8218,6 +8233,7 @@ mod tests {
                 start_byte: None,
                 end_byte: None,
                 same_line_ordinal: 0,
+                canonical_ordinal: 0,
                 signature: format!("function {name}()"),
                 content_hash: String::new(),
                 is_entry_point: false,
@@ -8350,6 +8366,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class Store".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -8371,6 +8388,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class MyService".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -12258,16 +12276,19 @@ function varAfterInitialization() { var svc = new Service(); return svc.run(); }
         let source =
             "function f() {} function outer() { function f() {} f(); }\nfunction caller() { f(); }";
         let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
-        assert_eq!(
-            call_targets(&files, &edges, path, "outer"),
-            vec![nestweaver_schema::uid::symbol_uid_with_ordinal(
-                repo, path, "f", 1, 1
-            )]
-        );
-        assert_eq!(
-            call_targets(&files, &edges, path, "caller"),
-            vec![symbol_uid(repo, path, "f", 1)]
-        );
+        let uid_for_offset = |offset| {
+            files[0]
+                .1
+                .iter()
+                .find(|symbol| symbol.name == "f" && symbol.start_byte == Some(offset))
+                .unwrap()
+                .uid(repo, path)
+        };
+        let nested = uid_for_offset(source.rfind("function f").unwrap());
+        let module = uid_for_offset(source.find("function f").unwrap());
+        assert_ne!(nested, module);
+        assert_eq!(call_targets(&files, &edges, path, "outer"), vec![nested]);
+        assert_eq!(call_targets(&files, &edges, path, "caller"), vec![module]);
     }
 
     /// Targets of the CALLS edges whose source is `caller` in `path`.

@@ -2155,6 +2155,19 @@ impl CodeWatcher {
                 reason: anyhow::anyhow!("publication busy; code watcher batch must retry"),
             });
         };
+        if let Err(reason) = crate::extensions::verify_annotated_symbol_replacements(
+            store,
+            prepared_paths
+                .iter()
+                .filter_map(|path| match path {
+                    PreparedPath::Replace(file) => Some(file.symbols.iter()),
+                    PreparedPath::Delete { .. } => None,
+                })
+                .flatten()
+                .filter_map(crate::extensions::js_ts_symbol_replacement),
+        ) {
+            return Ok(WatchBatchOutcome::Skipped { reason });
+        }
         if manifest_changed {
             // The source publication below already advances the generation.
             // Record manifest debt before it; do not nest another publication.

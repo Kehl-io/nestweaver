@@ -88,7 +88,7 @@ Use the same database and configuration bindings throughout the upgrade.
 1. Validate your instance config with the new binary using
    `nestweaver config validate <config>`.
 2. Run `nestweaver stale-check --db <db> --config <config>`. This release uses
-   resolver generation 27 and parsed cache 21. Force-index each repository
+   resolver generation 28 and parsed cache 22. Force-index each repository
    reported as `outdated_resolver` with
    `nestweaver index --repo <path> --db <db> --config <config> --force`.
    This includes repositories indexed successfully by 12.4.0. An incremental

@@ -1266,6 +1266,7 @@ mod tests {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: format!("function {name}()"),
             content_hash: String::new(),
             is_entry_point: false,

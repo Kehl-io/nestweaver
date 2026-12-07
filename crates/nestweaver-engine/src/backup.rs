@@ -2709,9 +2709,13 @@ fn maybe_corrupt_after_copy_for_test(_dest: &Path) {}
 /// destroy or has just destroyed, and therefore the exact set that needs a
 /// held write lease for the whole operation.
 pub fn restore_lease_targets(data_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let dirs = [data_dir.to_path_buf(), restoring_dir_for(data_dir)];
+    let canonical_dirs = dirs
+        .each_ref()
+        .map(|dir| nestweaver_store::canonical_db_path(dir));
     let mut targets = Vec::new();
 
-    for dir in [data_dir.to_path_buf(), restoring_dir_for(data_dir)] {
+    for dir in dirs {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -2748,7 +2752,16 @@ pub fn restore_lease_targets(data_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
                 )
             })?;
             if metadata.is_file() {
-                targets.push(nestweaver_store::canonical_db_path(&path));
+                let canonical = nestweaver_store::canonical_db_path(&path);
+                anyhow::ensure!(
+                    canonical
+                        .parent()
+                        .is_some_and(|parent| canonical_dirs.iter().any(|dir| parent == dir)),
+                    "incumbent database {} points outside the restore namespace to {}",
+                    path.display(),
+                    canonical.display(),
+                );
+                targets.push(canonical);
             }
         }
     }
@@ -2900,6 +2913,35 @@ fn acquire_restore_authority(data_dir: &Path) -> anyhow::Result<RestoreAuthority
     })
 }
 
+/// Reject targets whose directory entry the restore cannot safely replace.
+pub fn validate_restore_target(data_dir: &Path) -> anyhow::Result<()> {
+    // nw-885: the cutover renames `data_dir` aside and installs a NEW real
+    // directory at that path. If `data_dir` is itself a symlink (for example to
+    // a separate volume) that renames the link, drops the data on the wrong
+    // filesystem, trips the aside-content proof at cleanup, and leaves a
+    // `.restoring` + journal pair that wedges every later restore. Refuse up
+    // front, before any lease, staging, or journal is created, and tell the
+    // operator the real path to use.
+    //
+    // `components()` drops a trailing separator: `lstat("link/")` follows the
+    // link (POSIX), which would let `--data-dir link/` slip past this check.
+    let data_dir_lexical: PathBuf = data_dir.components().collect();
+    if let Ok(metadata) = std::fs::symlink_metadata(&data_dir_lexical)
+        && metadata.file_type().is_symlink()
+    {
+        let target = std::fs::canonicalize(data_dir)
+            .map(|p| format!(" Restore into its target {} instead.", p.display()))
+            .unwrap_or_default();
+        refuse_backup!(
+            "backup restore refused: {} is a symlink. Restore replaces the data directory \
+             itself, which would replace the link rather than the directory it points to.{target} \
+             Nothing was changed.",
+            data_dir_lexical.display()
+        );
+    }
+    Ok(())
+}
+
 /// Restore a backup archive into a target directory.
 ///
 /// Extracts to a temporary directory first, verifies integrity, then
@@ -2913,30 +2955,7 @@ fn acquire_restore_authority(data_dir: &Path) -> anyhow::Result<RestoreAuthority
 /// is recognized rather than fought; a caller that does not gets it taken out
 /// from under it here, by construction, rather than never at all (nw-375).
 pub fn backup_restore(config: &RestoreConfig) -> anyhow::Result<RestoreResult> {
-    // nw-885: the cutover renames `data_dir` aside and installs a NEW real
-    // directory at that path. If `data_dir` is itself a symlink (for example to
-    // a separate volume) that renames the link, drops the data on the wrong
-    // filesystem, trips the aside-content proof at cleanup, and leaves a
-    // `.restoring` + journal pair that wedges every later restore. Refuse up
-    // front, before any lease, staging, or journal is created, and tell the
-    // operator the real path to use.
-    //
-    // `components()` drops a trailing separator: `lstat("link/")` follows the
-    // link (POSIX), which would let `--data-dir link/` slip past this check.
-    let data_dir_lexical: PathBuf = config.data_dir.components().collect();
-    if let Ok(metadata) = std::fs::symlink_metadata(&data_dir_lexical)
-        && metadata.file_type().is_symlink()
-    {
-        let target = std::fs::canonicalize(&config.data_dir)
-            .map(|p| format!(" Restore into its target {} instead.", p.display()))
-            .unwrap_or_default();
-        refuse_backup!(
-            "backup restore refused: {} is a symlink. Restore replaces the data directory \
-             itself, which would replace the link rather than the directory it points to.{target} \
-             Nothing was changed.",
-            data_dir_lexical.display()
-        );
-    }
+    validate_restore_target(&config.data_dir)?;
     let _authority = acquire_restore_authority(&config.data_dir)?;
     let start = Instant::now();
 

@@ -82,6 +82,7 @@ fn arb_symbol() -> impl Strategy<Value = RawSymbol> {
             start_byte: None,
             end_byte: None,
             same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: String::new(),
             content_hash: String::new(),
             is_entry_point: false,

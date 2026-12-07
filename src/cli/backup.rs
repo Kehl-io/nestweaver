@@ -479,7 +479,7 @@ impl RestoreWriteAuthority {
 /// - no incumbent database (fresh target, nothing to serve) → **permit**
 /// - pidfile absent → **permit**
 /// - pidfile present but EMPTY → **permit** (see below)
-/// - pidfile parses to a live pid → **refuse**
+/// - pidfile is locked and names a live PID → **refuse**
 /// - pidfile parses to a dead/stale pid → **permit**
 /// - pidfile present but unreadable / unparseable → **refuse**
 ///
@@ -496,6 +496,7 @@ impl RestoreWriteAuthority {
 /// writing" are different facts, and only the second one may authorize a
 /// destructive restore.
 pub(crate) fn ensure_no_live_daemon_for_restore(data_dir: &Path) -> anyhow::Result<()> {
+    nestweaver_engine::backup::validate_restore_target(data_dir)?;
     for db in restore_lease_targets(data_dir)? {
         check_restore_daemon(&db)?;
     }
@@ -532,15 +533,21 @@ fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
                  `nestweaver daemon --db {quoted_db} status` to verify ownership before retrying.",
                 pidfile.display(),
             ),
-            // Live pid → daemon is running → refuse.
-            Ok(pid) if nestweaver_client::autostart::is_process_alive(pid) => anyhow::bail!(
-                "a daemon (pid {pid}) is running on database {} — restoring \
+            // A recycled PID in an unlocked file supplies no daemon evidence.
+            // The exclusive database and namespace leases still guard cutover.
+            Ok(pid)
+                if nestweaver_client::autostart::is_process_alive(pid)
+                    && nestweaver_daemon::lifecycle::pidfile_has_lock_holder(&pidfile) =>
+            {
+                anyhow::bail!(
+                    "a daemon (pid {pid}) is running on database {} — restoring \
                  would rename its live files aside and delete them while it keeps writing to the \
                  unlinked inodes, silently diverging the restored state. Stop it with \
                  `nestweaver daemon --db {quoted_db} stop` and retry.",
-                db.display(),
-            ),
-            // Dead/stale pid → daemon is gone → permit.
+                    db.display(),
+                )
+            }
+            // No live claimant to this pidfile; use the write lease below.
             Ok(_) => Ok(()),
         },
     }

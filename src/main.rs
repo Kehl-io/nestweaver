@@ -38916,9 +38916,26 @@ mod restore_guard_tests {
         (data_dir, db_path, sidecar, pidfile)
     }
 
+    #[cfg(unix)]
+    fn lock_restore_pidfile(pidfile: &Path) -> std::fs::File {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pidfile)
+            .unwrap();
+        // SAFETY: the file descriptor is valid for the lifetime of the returned file.
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
     /// A restore against a data dir that a live daemon is serving must be
     /// refused before any filesystem mutation, so the live dir is never renamed
     /// aside or deleted out from under the running daemon.
+    #[cfg(unix)]
     #[test]
     fn backup_restore_refuses_live_daemon() {
         let rt = tempfile::tempdir().unwrap();
@@ -38926,8 +38943,10 @@ mod restore_guard_tests {
 
         let (data_dir, db, sidecar, pidfile) = fixture();
 
-        // Simulate a live daemon: pidfile holds THIS process's pid (alive).
         std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
+        ensure_no_live_daemon_for_restore(data_dir.path())
+            .expect("a recycled PID in an unlocked file is not a daemon");
+        let lock = lock_restore_pidfile(&pidfile);
         let err = ensure_no_live_daemon_for_restore(data_dir.path())
             .expect_err("restore must refuse while a daemon is live on the target");
         let stop = format!(
@@ -38944,6 +38963,7 @@ mod restore_guard_tests {
             "no .restoring rename must have happened"
         );
 
+        drop(lock);
         // A dead pid (no such process) must not block a restore.
         std::fs::write(&pidfile, i32::MAX.to_string()).unwrap();
         ensure_no_live_daemon_for_restore(data_dir.path())
@@ -38955,6 +38975,7 @@ mod restore_guard_tests {
             .expect("restore permitted when no daemon is live");
     }
 
+    #[cfg(unix)]
     #[test]
     fn backup_restore_checks_every_recognized_database_for_a_live_daemon() {
         let rt = tempfile::tempdir().unwrap();
@@ -38969,14 +38990,44 @@ mod restore_guard_tests {
             std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
             std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
 
+            ensure_no_live_daemon_for_restore(data_dir.path())
+                .expect("a stale custom database PID may name an unrelated process");
+            let lock = lock_restore_pidfile(&pidfile);
             let error = ensure_no_live_daemon_for_restore(data_dir.path()).unwrap_err();
             let stop = format!(
                 "nestweaver daemon --db {} stop",
                 shell_quote(&nestweaver_store::canonical_db_path(&db).to_string_lossy())
             );
             assert!(error.to_string().contains(&stop), "err was: {error}");
+            drop(lock);
             std::fs::remove_file(pidfile).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_restore_rejects_a_database_outside_the_target_before_daemon_advice() {
+        let rt = tempfile::tempdir().unwrap();
+        let _env = RuntimeDirGuard::set(rt.path());
+        let (target, _, _, _) = fixture();
+        let (sibling, db, _, pidfile) = fixture();
+        std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
+        let _lock = lock_restore_pidfile(&pidfile);
+        std::os::unix::fs::symlink(&db, target.path().join("outside.kuzu")).unwrap();
+        let error = ensure_no_live_daemon_for_restore(target.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("outside the restore namespace"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains(" stop"), "{error}");
+        assert!(sibling.path().join("graph.lbug").exists());
+
+        let alias_root = tempfile::tempdir().unwrap();
+        let alias = alias_root.path().join("target");
+        std::os::unix::fs::symlink(sibling.path(), &alias).unwrap();
+        let error = ensure_no_live_daemon_for_restore(&alias).unwrap_err();
+        assert!(error.to_string().contains("is a symlink"), "{error}");
+        assert!(!error.to_string().contains(" stop"), "{error}");
     }
 
     /// Restore is destructive, so a present-but-unreadable pidfile must fail

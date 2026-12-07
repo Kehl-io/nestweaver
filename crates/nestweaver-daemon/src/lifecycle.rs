@@ -2538,29 +2538,46 @@ fn state_dir_ownership(pidfile: &Path, db_path: &Path) -> StateDirOwnership {
 /// be the sole ownership test.
 #[cfg(unix)]
 pub(crate) fn pidfile_lock_held_at(pidfile: &Path) -> bool {
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pidfile)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    use std::os::unix::io::AsRawFd;
-    let fd = file.as_raw_fd();
-    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return true;
-    }
-    unsafe {
-        libc::flock(fd, libc::LOCK_UN);
-    }
-    false
+    probe_pidfile_lock(pidfile).unwrap_or(true)
 }
 
 #[cfg(not(unix))]
 fn pidfile_lock_held_at(_pidfile: &Path) -> bool {
     true
+}
+
+/// A diagnostic can name a daemon only when the kernel confirms that the
+/// exact pidfile is locked. An inconclusive probe is left to the write lease.
+pub fn pidfile_has_lock_holder(pidfile: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        probe_pidfile_lock(pidfile).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pidfile;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn probe_pidfile_lock(pidfile: &Path) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = match std::fs::File::open(pidfile) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // SAFETY: the live file owns this descriptor; dropping it releases a lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return Ok(true);
+    }
+    Err(error)
 }
 
 /// A daemon instance directory is named by the 8-hex instance id.
