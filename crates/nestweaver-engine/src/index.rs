@@ -9919,7 +9919,7 @@ fn write_prepared_incremental_file_txn(
 ) -> Result<IncrementalFileOutcome, anyhow::Error> {
     use nestweaver_parser::{RawReference, RawSymbol};
     use nestweaver_resolver::resolve_references_with_context;
-    use nestweaver_schema::{File, Symbol, canonical_symbol_id, file_uid, symbol_uid};
+    use nestweaver_schema::{File, Symbol, file_uid};
 
     let abs_path = &prepared.abs_path;
     let rel_str = &prepared.rel_str;
