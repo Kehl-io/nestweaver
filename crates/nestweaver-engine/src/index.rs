@@ -13995,7 +13995,7 @@ mod tests {
             .filter(|symbol| symbol.name == "Shared")
             .collect::<Vec<_>>();
         assert_eq!(shared.len(), 1);
-        assert_eq!(shared[0].kind, SymbolKind::TypeAlias);
+        assert_eq!(shared[0].kind, nestweaver_schema::SymbolKind::TypeAlias);
         assert_eq!(crate::extensions::load_extensions(&db), extensions);
     }
 
