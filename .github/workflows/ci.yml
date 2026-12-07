@@ -28,6 +28,10 @@ on:
         description: Replay a large local automatic reindex on the exact macOS build
         type: boolean
         default: false
+      macos_xcode_27:
+        description: Use the Xcode 27 Apple Silicon image for replay and npm smoke
+        type: boolean
+        default: false
       macos_witness_probe:
         description: Probe the hosted macOS witness runner and GUI domain
         type: boolean
@@ -262,7 +266,7 @@ jobs:
     name: Cold Metal daemon smoke
     needs: changes
     if: needs.changes.outputs.metal == 'true' || (github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex)
-    runs-on: macos-latest
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex && inputs.macos_xcode_27 && 'xcode-27' || 'macos-latest' }}
     # 60 did not fit a COLD cache. Measured on the run that failed: 36m14s to
     # build the release binary, then 5m51s + 12m51s of release test gates, and
     # the wall hit during the fourth step — so the job died having reached NONE
@@ -1279,7 +1283,7 @@ jobs:
     # `npm/**` is already in the `rust` filter above (it feeds the release
     # process), so this shares that gate rather than adding a new one.
     if: needs.changes.outputs.rust == 'true'
-    runs-on: macos-latest
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex && inputs.macos_xcode_27 && 'xcode-27' || 'macos-latest' }}
     permissions:
       contents: read
     steps:
