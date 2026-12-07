@@ -1526,6 +1526,11 @@ nestweaver backup restore /backups/brain-2026-06-25T10-30-00.nwsnap.zst \
 Restore leaves the namespace lock files `.<dir>.nestweaver-write-namespace.lock`
 and `.<dir>.restoring.nestweaver-write-namespace.lock` beside the target.
 
+Use `--start` to start a daemon for the restored database. The command succeeds
+once that daemon responds to its readiness check. If startup fails, the command
+reports failure and retains the restored data so you can correct the startup
+problem and start that database directly.
+
 `--data-dir` must be the real directory, not a symlink to one (a trailing `/`
 does not change that): restore replaces the directory itself, so a symlinked
 path is refused with the target to use instead.

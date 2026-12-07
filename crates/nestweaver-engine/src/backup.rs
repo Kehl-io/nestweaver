@@ -217,6 +217,8 @@ pub struct RestoreConfig {
 pub struct RestoreResult {
     pub manifest: BackupManifest,
     pub data_dir: PathBuf,
+    /// Installed path of the graph artifact verified before cutover.
+    pub db_path: PathBuf,
     pub duration: Duration,
     /// A pre-restore copy left by an EARLIER interrupted restore whose
     /// redundancy this run could not prove, and which was therefore renamed
@@ -3056,7 +3058,7 @@ fn restore_archive_under_authority(
     // and their rollback path), read only through the store's legacy
     // exemption, and the operator is told it must be rebuilt before use.
     let mut pre_cutover_engine = false;
-    let mut restored_graph_path = None;
+    let restored_graph_path;
 
     // Verify integrity before committing to the target directory.
     if let Err(e) = verify_backup_checksums(temp_dir.path(), &manifest) {
@@ -3095,7 +3097,7 @@ fn restore_archive_under_authority(
             .iter()
             .find(|artifact| artifact.kind == crate::publication::ArtifactKind::Graph)
             .ok_or_else(|| anyhow::anyhow!("backup publication has no graph artifact"))?;
-        restored_graph_path = Some(graph.path.clone());
+        restored_graph_path = graph.path.clone();
         let graph_store = nestweaver_store::GraphStore::open_read_only_allowing_legacy_engine(
             &temp_dir.path().join(&graph.path),
         )
@@ -3117,9 +3119,7 @@ fn restore_archive_under_authority(
                 graph_identity.publication_uuid
             );
         }
-    }
-
-    if manifest.version < 2 {
+    } else {
         // Legacy archives have no typed graph inventory. Accept only an
         // unambiguous database payload and prove its logical ownership too.
         let graphs: Vec<_> = manifest
@@ -3132,7 +3132,7 @@ fn restore_archive_under_authority(
                 "legacy backup has no unambiguous graph payload for logical identity validation"
             );
         };
-        restored_graph_path = Some((*graph).clone());
+        restored_graph_path = (*graph).clone();
         let store = nestweaver_store::GraphStore::open_read_only_allowing_legacy_engine(
             &temp_dir.path().join(graph),
         )
@@ -3179,7 +3179,7 @@ fn restore_archive_under_authority(
         restoring_identity: restore_directory_identity(&config.data_dir),
         destination_paths: restore_tree_paths(temp_dir.path())?,
         restoring_paths: restore_tree_paths(&config.data_dir)?,
-        graph_path: restored_graph_path,
+        graph_path: Some(restored_graph_path.clone()),
         source_checksums: Some(manifest.checksums.clone()),
         restoring_file_witnesses: Some(restore_tree_witnesses(&config.data_dir)?),
         destination_file_witnesses: None,
@@ -3365,6 +3365,7 @@ fn restore_archive_under_authority(
     Ok(RestoreResult {
         manifest,
         data_dir: config.data_dir.clone(),
+        db_path: config.data_dir.join(restored_graph_path),
         duration: start.elapsed(),
         preserved_copy: preserved_copies.first().cloned(),
         preserved_copies,

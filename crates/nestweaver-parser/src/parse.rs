@@ -179,8 +179,8 @@ pub enum ReferenceKind {
     /// body, or (strict code: TypeScript, an ES module, `"use strict"`) its
     /// own block. `position` is the declaration's own byte offset; it is
     /// hoisted, so `initialized_at` is the region's start. A module-level
-    /// declaration emits none: it is visible file-wide, and so is a nested
-    /// one that shares its name and line (the same graph symbol). Kept apart from `LocalBinding` because it names the graph
+    /// declaration emits none because it is visible file-wide. Kept apart
+    /// from `LocalBinding` because it names the graph
     /// symbol itself and never shadows it. Not an edge.
     HoistedDeclaration,
     /// Exact public export. `name` is the public name (including `default`),
@@ -218,6 +218,10 @@ pub struct RawSymbol {
     pub start_byte: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_byte: Option<usize>,
+    /// Zero for an ordinary UID, otherwise the occurrence among same-name
+    /// declarations on this line, ordered by their source positions.
+    #[serde(default)]
+    pub same_line_ordinal: u32,
     pub signature: String,
     pub content_hash: String,
     pub is_entry_point: bool,
@@ -237,6 +241,28 @@ impl RawSymbol {
     /// nw-113: see [`nestweaver_schema::is_module_owner`].
     pub fn is_module_owner(&self) -> bool {
         nestweaver_schema::is_module_owner(self.kind, &self.name, self.entry_point_kind)
+    }
+
+    pub fn uid(&self, repo_uid: &str, path: &str) -> String {
+        nestweaver_schema::uid::symbol_uid_with_ordinal(
+            repo_uid,
+            path,
+            &self.name,
+            self.start_line,
+            self.same_line_ordinal,
+        )
+    }
+
+    pub fn canonical_id(&self, repo_url: &str, path: &str) -> String {
+        let scope = self.scope_chain.as_deref().unwrap_or_default();
+        if self.same_line_ordinal == 0 {
+            nestweaver_schema::canonical_symbol_id(repo_url, path, &self.name, scope)
+        } else {
+            // Keep this occurrence distinct even if both declarations have
+            // the same scope (for example, a one-line getter/setter pair).
+            let occurrence = format!("{scope}\0{}", self.same_line_ordinal);
+            nestweaver_schema::canonical_symbol_id(repo_url, path, &self.name, &occurrence)
+        }
     }
 }
 
@@ -1950,7 +1976,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     // nw-113: rows (1-based) of JS/TS/Python/PHP calls, checked against
     // symbol spans after the capture loop. `require(...)` is an import
     // mechanism, not executable module code worth an owner.
-    let mut top_level_call_lines: Vec<u32> = Vec::new();
+    let mut module_call_sites = Vec::new();
 
     let mut cursor = QueryCursor::new();
     let source_bytes = source.as_bytes();
@@ -1993,8 +2019,9 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
         // used below to anchor a C++ `declaration` node's start line when the
         // node's own reported start precedes it (a tree-sitter-cpp grammar
         // misparse).
-        let (name_text, name_row): (Option<String>, Option<u32>) =
+        let (name_text, name_node) =
             find_name_capture(m.captures(), &capture_names, source_bytes).unzip();
+        let name_row = name_node.map(|name| name.start_position().row as u32);
 
         for capture in m.captures() {
             let capture_name = &capture_names[capture.index as usize];
@@ -2042,6 +2069,38 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                         continue;
                     }
                 };
+
+                // An enclosing declaration can contain several matching
+                // declarators. Keep a single declarator's established extent,
+                // but give siblings separate bodies and caller ranges.
+                let declarator = name_node
+                    .filter(|_| matches!(lang, Language::JavaScript | Language::TypeScript))
+                    .and_then(|name| name.parent())
+                    .filter(|parent| parent.kind() == "variable_declarator")
+                    .filter(|parent| parent.parent() == Some(node));
+                if kind == SymbolKind::Constant
+                    && declarator
+                        .and_then(|decl| decl.child_by_field_name("value"))
+                        .is_some_and(|value| {
+                            matches!(
+                                value.kind(),
+                                "arrow_function" | "function_expression" | "generator_function"
+                            )
+                        })
+                {
+                    continue;
+                }
+                let span_node = declarator
+                    .filter(|_| {
+                        let mut cursor = node.walk();
+                        node.named_children(&mut cursor)
+                            .filter(|child| child.kind() == "variable_declarator")
+                            .nth(1)
+                            .is_some()
+                    })
+                    .unwrap_or(node);
+                let node_text = span_node.utf8_text(source_bytes).unwrap_or("");
+                let start_line = span_node.start_position().row as u32 + 1;
 
                 // nw-965: a method-local Scala `val`/`var` is not a symbol.
                 if lang == Language::Scala && is_scala_method_local_binding(node) {
@@ -2238,9 +2297,13 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
 
                 if !seen_symbols.insert((
                     name.clone(),
-                    start_line,
                     if matches!(lang, Language::JavaScript | Language::TypeScript) {
-                        node.start_byte()
+                        name_row.map_or(start_line, |row| row + 1)
+                    } else {
+                        start_line
+                    },
+                    if matches!(lang, Language::JavaScript | Language::TypeScript) {
+                        name_node.unwrap_or(span_node).start_byte()
                     } else {
                         0
                     },
@@ -2265,7 +2328,14 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                 }
 
                 let content_hash = sha256_hex(node_text);
-                let signature = signature_line(node_text, lang_str);
+                let mut signature = signature_line(node_text, lang_str);
+                if span_node != node
+                    && let Some(keyword) = node.child(0)
+                {
+                    // Keep the declaration kind available for lexical scope
+                    // and signature consumers of sibling declarators.
+                    signature = format!("{} {signature}", keyword.kind());
+                }
 
                 // A `definition.function` captured on a `call_expression` node is a
                 // JS/TS test-runner block (test/it/describe). The calls inside its
@@ -2392,9 +2462,10 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     name,
                     kind,
                     start_line,
-                    end_line: trimmed_end_line(node, node_text),
-                    start_byte: Some(node.start_byte()),
-                    end_byte: Some(node.end_byte()),
+                    end_line: trimmed_end_line(span_node, node_text),
+                    start_byte: Some(span_node.start_byte()),
+                    end_byte: Some(span_node.end_byte()),
+                    same_line_ordinal: 0,
                     signature,
                     content_hash,
                     is_entry_point: ep_kind.is_some(),
@@ -2499,7 +2570,11 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     && matches!(lang_str, "javascript" | "typescript" | "python" | "php")
                     && name != "require"
                 {
-                    top_level_call_lines.push(node.start_position().row as u32 + 1);
+                    module_call_sites.push((
+                        node.start_position().row as u32 + 1,
+                        node.start_byte(),
+                        node.end_byte(),
+                    ));
                 }
 
                 // Extract receiver for method calls: in `obj.method()`,
@@ -2741,6 +2816,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
 
     // Preserve exact import bindings as well as package exclusions.
     if matches!(lang, Language::JavaScript | Language::TypeScript) {
+        assign_same_line_ordinals(&mut symbols);
         collect_js_import_bindings(
             tree.root_node(),
             source_bytes,
@@ -2893,7 +2969,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     // disclosed as a parse error (edge-diff B3).
     let error_without_symbols = tree.root_node().has_error() && symbols.is_empty();
     if !error_without_symbols
-        && let Some(owner) = module_owner_symbol(source, &symbols, &top_level_call_lines)
+        && let Some(owner) = module_owner_symbol(source, &symbols, &mut module_call_sites, lang)
     {
         symbols.insert(0, owner);
     }
@@ -2919,6 +2995,19 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
         has_syntax_errors: tree.root_node().has_error(),
         partial_parse_reason,
     })
+}
+
+fn assign_same_line_ordinals(symbols: &mut [RawSymbol]) {
+    let mut by_position: Vec<_> = symbols.iter_mut().collect();
+    by_position.sort_by_key(|symbol| (symbol.start_line, symbol.start_byte));
+    let mut occurrences = std::collections::HashMap::new();
+    for symbol in by_position {
+        let next = occurrences
+            .entry((symbol.start_line, symbol.name.as_str()))
+            .or_insert(0);
+        symbol.same_line_ordinal = *next;
+        *next += 1;
+    }
 }
 
 /// tree-sitter-sequel 0.3.13 represents SQLite's `CREATE TRIGGER ... BEGIN
@@ -2981,9 +3070,10 @@ fn sqlite_trigger_error_tail(
 fn module_owner_symbol(
     source: &str,
     symbols: &[RawSymbol],
-    call_lines: &[u32],
+    call_sites: &mut [(u32, usize, usize)],
+    language: Language,
 ) -> Option<RawSymbol> {
-    if call_lines.is_empty() {
+    if call_sites.is_empty() {
         return None;
     }
     let lines: Vec<&str> = source.lines().collect();
@@ -3011,7 +3101,33 @@ fn module_owner_symbol(
             .and_then(|index| covered.get(index))
             .is_some_and(|covered| !covered)
     };
-    if !call_lines.iter().any(|line| top_level(*line)) {
+    let mut mixed_line_calls = Vec::new();
+    if matches!(language, Language::JavaScript | Language::TypeScript) {
+        // A module call may follow a complete declaration on the same line.
+        // Sweep the declaration ranges so a line-level match cannot hide it.
+        let mut ranges: Vec<_> = symbols
+            .iter()
+            .filter(|symbol| symbol.kind.contains_code())
+            .filter_map(|symbol| symbol.start_byte.zip(symbol.end_byte))
+            .collect();
+        ranges.sort_unstable();
+        let mut ranges = ranges.into_iter().peekable();
+        call_sites.sort_unstable_by_key(|&(_, start, _)| start);
+        let mut covered_until = 0;
+        for &(line, start, end) in call_sites.iter() {
+            while let Some(&(range_start, range_end)) = ranges.peek() {
+                if range_start > start {
+                    break;
+                }
+                covered_until = covered_until.max(range_end);
+                ranges.next();
+            }
+            if !top_level(line) && start >= covered_until {
+                mixed_line_calls.extend(source.get(start..end));
+            }
+        }
+    }
+    if mixed_line_calls.is_empty() && !call_sites.iter().any(|&(line, _, _)| top_level(line)) {
         return None;
     }
     let region: String = lines
@@ -3019,6 +3135,7 @@ fn module_owner_symbol(
         .zip(&covered)
         .filter(|(_, covered)| !**covered)
         .flat_map(|(text, _)| [*text, "\n"])
+        .chain(mixed_line_calls.into_iter().flat_map(|text| [text, "\n"]))
         .collect();
     Some(RawSymbol {
         name: MODULE_OWNER_NAME.to_string(),
@@ -3027,6 +3144,7 @@ fn module_owner_symbol(
         end_line: line_count.max(1) as u32,
         start_byte: None,
         end_byte: None,
+        same_line_ordinal: 0,
         signature: String::new(),
         content_hash: sha256_hex(&region),
         is_entry_point: true,
@@ -4334,8 +4452,6 @@ fn collect_hoisted_declarations(
                     )
                 })
     };
-    let mut declarations = Vec::new();
-    let mut module_level = std::collections::HashSet::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let mut cursor = node.walk();
@@ -4371,20 +4487,13 @@ fn collect_hoisted_declarations(
                     || strict && matches!(ancestor.kind(), "statement_block" | "switch_body")
             })
         else {
-            module_level.insert((name, line));
             continue;
         };
-        declarations.push((name, line, node.start_byte(), region));
-    }
-    for (name, line, declared_at, region) in declarations {
-        if module_level.contains(&(name, line)) {
-            continue;
-        }
         references.push(RawReference {
             scope: Some(LexicalScope {
                 start: region.start_byte(),
                 end: region.end_byte(),
-                position: declared_at,
+                position: node.start_byte(),
                 initialized_at: region.start_byte(),
                 hoisted_var: false,
             }),
@@ -7151,8 +7260,7 @@ fn cpp_declaration_start_line(node: &tree_sitter::Node, name_row: u32, fallback:
     name_row + 1
 }
 
-/// Find the value of a `@name` capture within the same query match, along
-/// with the capture node's own (0-based) row.
+/// Find the value and syntax node of a `@name` capture within the same match.
 ///
 /// nw-356 (A): the row is returned alongside the text because it is the one
 /// value that is ALWAYS correct even when the enclosing capture (e.g. a C++
@@ -7161,15 +7269,15 @@ fn cpp_declaration_start_line(node: &tree_sitter::Node, name_row: u32, fallback:
 /// substitute — the declarator can end many lines after its own line (a
 /// multi-line parameter list), so only the name capture's own row is safe to
 /// anchor on.
-fn find_name_capture(
-    captures: &[tree_sitter::QueryCapture<'_>],
+fn find_name_capture<'tree>(
+    captures: &[tree_sitter::QueryCapture<'tree>],
     capture_names: &[String],
     source_bytes: &[u8],
-) -> Option<(String, u32)> {
+) -> Option<(String, tree_sitter::Node<'tree>)> {
     for c in captures {
         if capture_names[c.index as usize] == "name" {
             let text = c.node.utf8_text(source_bytes).unwrap_or("").to_string();
-            return Some((strip_quotes(&text), c.node.start_position().row as u32));
+            return Some((strip_quotes(&text), c.node));
         }
     }
     None
@@ -12913,6 +13021,80 @@ use crate::config::{Settings, load as load_config};
             "should find function 'Header'; got: {:?}",
             functions.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
+        let dashboard: Vec<_> = functions
+            .iter()
+            .filter(|symbol| symbol.name == "Dashboard")
+            .collect();
+        assert_eq!(dashboard.len(), 1);
+        assert_eq!(dashboard[0].start_line, 26);
+        assert_eq!(dashboard[0].visibility, Visibility::Public);
+    }
+
+    #[test]
+    fn js_and_ts_callable_declarators_have_separate_spans() {
+        for file in ["declarators.js", "declarators.ts", "declarators.tsx"] {
+            let source = "export const first = () => a(),\n  second = () => b();";
+            let parsed = parse_source(Path::new(file), source).unwrap();
+            for (name, body, line) in [
+                ("first", "first = () => a()", 1),
+                ("second", "second = () => b()", 2),
+            ] {
+                let symbols: Vec<_> = parsed
+                    .symbols
+                    .iter()
+                    .filter(|symbol| symbol.name == name)
+                    .collect();
+                assert_eq!(symbols.len(), 1, "{file}: {name}");
+                let symbol = symbols[0];
+                assert_eq!(symbol.kind, SymbolKind::Function);
+                assert_eq!(symbol.visibility, Visibility::Public);
+                assert_eq!(symbol.start_line, line);
+                assert_eq!(
+                    &source[symbol.start_byte.unwrap()..symbol.end_byte.unwrap()],
+                    body
+                );
+            }
+        }
+        let generic = parse_source(
+            Path::new("generic.ts"),
+            "export\nconst f = <T>(v: T): T => v;",
+        )
+        .unwrap();
+        let f: Vec<_> = generic
+            .symbols
+            .iter()
+            .filter(|sym| sym.name == "f")
+            .collect();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, SymbolKind::Function);
+        assert_eq!(f[0].visibility, Visibility::Public);
+    }
+
+    #[test]
+    fn same_line_accessor_canonical_ids_stay_distinct() {
+        let url = "https://example.org/accessors";
+        let repo = nestweaver_schema::repo_uid("default", url);
+        let path = "accessors.ts";
+        let parsed = parse_source(
+            Path::new(path),
+            "class A { get item() { return 1; } set item(value: number) {} }",
+        )
+        .unwrap();
+        let mut ids: Vec<_> = parsed
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.name == "item")
+            .map(|symbol| {
+                let uid = symbol.uid(&repo, path);
+                let canonical = symbol.canonical_id(url, path);
+                nestweaver_schema::uid::normalize_search_symbol_canonical_id(&uid, &canonical)
+                    .unwrap_or_else(|| panic!("{uid}: {canonical}"))
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 2);
     }
 
     // ── Unsupported language ───────────────────────────────────────────────
@@ -17975,6 +18157,7 @@ export function G(a) {\n\
                 end_line: 3,
                 start_byte: None,
                 end_byte: None,
+                same_line_ordinal: 0,
                 signature: String::new(),
                 content_hash: String::new(),
                 is_entry_point: true,
@@ -18113,14 +18296,28 @@ export function G(a) {\n\
             .collect()
     }
 
-    /// nw-787 (M1): the graph keys a symbol by name and line, so a nested
-    /// `f` sharing its line with a module-level `f` is that file-wide symbol
-    /// and must not narrow it to `a`'s body. Each region carries its own
-    /// declaration's byte offset.
+    /// Same-line declarations retain their own identities and visible regions.
     #[test]
-    fn a_nested_declaration_sharing_a_line_with_a_module_level_one_emits_no_region() {
+    fn nested_declarations_keep_their_regions_on_shared_lines() {
         let source = "function a(){ function f(){} } function f(){}\nf();\n";
-        assert!(hoisted_regions("s.js", source, "f").is_empty());
+        let regions = hoisted_regions("s.js", source, "f");
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].position, source.find("function f").unwrap());
+        let parsed = parse_source(Path::new("s.js"), source).unwrap();
+        let mut identities: Vec<_> = parsed
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.name == "f")
+            .map(|symbol| (symbol.start_byte.unwrap(), symbol.same_line_ordinal))
+            .collect();
+        identities.sort_unstable();
+        assert_eq!(
+            identities,
+            vec![
+                (source.find("function f").unwrap(), 0),
+                (source.rfind("function f").unwrap(), 1),
+            ]
+        );
         let nested = "function a(){ function f(){} }\nfunction b(){\n  function f(){}\n}\n";
         let mut offsets: Vec<usize> = hoisted_regions("s.js", nested, "f")
             .iter()

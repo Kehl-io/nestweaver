@@ -4256,7 +4256,7 @@ fn prepare_code_file(
     repo_url: &str,
 ) -> Result<PreparedCodeFile, anyhow::Error> {
     use nestweaver_parser::parse_source;
-    use nestweaver_schema::{File, Symbol, canonical_symbol_id, file_uid, symbol_uid};
+    use nestweaver_schema::{File, Symbol, file_uid};
 
     let abs_path = reader.root().join(rel_path);
     let rel_str = rel_path.to_string_lossy().into_owned();
@@ -4324,8 +4324,7 @@ fn prepare_code_file(
     }
 
     for (sym_idx, raw_sym) in parsed.symbols.iter().enumerate() {
-        let s_uid = symbol_uid(r_uid, &rel_str, &raw_sym.name, raw_sym.start_line);
-        let scope = raw_sym.scope_chain.as_deref().unwrap_or("");
+        let s_uid = raw_sym.uid(r_uid, &rel_str);
         let sym = Symbol {
             uid: s_uid.clone(),
             name: raw_sym.name.clone(),
@@ -4344,12 +4343,7 @@ fn prepare_code_file(
             visibility: raw_sym.visibility,
             type_info: raw_sym.type_info.clone(),
             framework_hint: hint_by_index.remove(&sym_idx),
-            canonical_id: Some(canonical_symbol_id(
-                repo_url,
-                &rel_str,
-                &raw_sym.name,
-                scope,
-            )),
+            canonical_id: Some(raw_sym.canonical_id(repo_url, &rel_str)),
         };
         symbols.push(sym);
         file_sym_pairs.push((f_uid.clone(), s_uid));

@@ -769,14 +769,45 @@ pub fn ensure_repo_root_matches_identity(
         }
         std::fs::canonicalize(String::from_utf8(output.stdout).ok()?.trim()).ok()
     };
-    if let (Some(left), Some(right)) = (common(incumbent), common(candidate_root))
-        && left == right
-        && has_verified_checkout_topology(candidate_root, &right)
-    {
-        return Ok(());
-    }
+    let reason = match (common(incumbent), common(candidate_root)) {
+        (Some(left), Some(right)) if left == right => {
+            if has_verified_checkout_topology(candidate_root, &right) {
+                return Ok(());
+            }
+            "the candidate checkout could not be verified as a registered worktree. \
+             Verify its Git worktree registration before retrying"
+                .to_owned()
+        }
+        (Some(_), Some(_)) => "the candidate is an independent checkout with the same origin. \
+             Index the registered checkout, use a registered linked worktree, \
+             or explicitly remove the existing repository before replacing its root"
+            .to_owned(),
+        (None, _) if matches!(incumbent.try_exists(), Ok(false)) => {
+            let target = crate::shell_quote(repo_uid);
+            let remove = match store.db_path() {
+                Some(db) => {
+                    let db = crate::publication::instance_anchor_database(db);
+                    format!(
+                        "nestweaver remove-repo --db {} {target}",
+                        crate::shell_quote(&db.to_string_lossy())
+                    )
+                }
+                None => format!("nestweaver remove-repo {target}"),
+            };
+            format!(
+                "the previously indexed checkout path is missing. If it was moved or removed, \
+                 remove its indexed registration with `{remove}` before reindexing the candidate"
+            )
+        }
+        (None, _) => "the previously indexed checkout's Git topology could not be verified. \
+             Check that path and its Git metadata before replacing the indexed binding"
+            .to_owned(),
+        (_, None) => "the candidate checkout's Git topology could not be verified. \
+             Check its path and Git metadata before retrying"
+            .to_owned(),
+    };
     anyhow::bail!(
-        "refusing repository identity collision: {} is already indexed at {}; {} is an independent checkout with the same origin. Index the registered checkout, use a registered linked worktree, or explicitly remove the existing repository before replacing its root",
+        "refusing repository identity collision: {} is already indexed at {}; candidate checkout: {}; {reason}",
         existing.url,
         incumbent.display(),
         candidate_root.display()
@@ -1380,7 +1411,52 @@ mod tests {
 
         let unrelated = tmp.path().join("unrelated");
         repo_with_origin(&unrelated, url);
-        assert!(ensure_repo_root_matches_identity(&store, &uid, &unrelated).is_err());
+        let unrelated_error = ensure_repo_root_matches_identity(&store, &uid, &unrelated)
+            .unwrap_err()
+            .to_string();
+        assert!(unrelated_error.contains("independent checkout"));
+
+        let moved = tmp.path().join("moved-worktree");
+        fixture_git(
+            &root,
+            &[
+                "worktree",
+                "move",
+                linked.to_str().unwrap(),
+                moved.to_str().unwrap(),
+            ],
+        );
+        ensure_repo_root_matches_identity(&store, &uid, &moved).unwrap();
+        for candidate in [&moved, &root] {
+            let error = ensure_repo_root_matches_identity(&reverse_store, &uid, candidate)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("previously indexed checkout path is missing"),
+                "{error}"
+            );
+            assert!(error.contains("remove its indexed registration"), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "nestweaver remove-repo {}",
+                    crate::shell_quote(&uid)
+                )),
+                "{error}"
+            );
+            assert!(error.contains(&*linked.to_string_lossy()), "{error}");
+            assert!(error.contains(&*candidate.to_string_lossy()), "{error}");
+            assert!(!error.contains("independent checkout"), "{error}");
+        }
+
+        std::fs::create_dir(&linked).unwrap();
+        let error = ensure_repo_root_matches_identity(&reverse_store, &uid, &moved)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Git topology could not be verified"),
+            "{error}"
+        );
+        assert!(!error.contains("path is missing"), "{error}");
     }
 
     /// A git repo ROOT with an origin remote mints that origin url.

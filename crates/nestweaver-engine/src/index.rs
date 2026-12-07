@@ -12,10 +12,9 @@ use nestweaver_parser::{
 use nestweaver_resolver::{
     discover_workspace_context_with_files_for_languages, resolve_references_with_file_languages,
 };
-use nestweaver_schema::{
-    File, Language, Repo, Service, Symbol, canonical_symbol_id, file_uid, repo_uid, service_uid,
-    symbol_uid,
-};
+#[cfg(test)]
+use nestweaver_schema::symbol_uid;
+use nestweaver_schema::{File, Language, Repo, Service, Symbol, file_uid, repo_uid, service_uid};
 use nestweaver_store::GraphStore;
 use serde::{Deserialize, Serialize};
 
@@ -1209,7 +1208,7 @@ impl PublicationWriteSet<'_> {
         });
 
         for (sym_idx, raw_sym) in raw_symbols.iter().enumerate() {
-            let s_uid = symbol_uid(self.r_uid, &rel_path, &raw_sym.name, raw_sym.start_line);
+            let s_uid = raw_sym.uid(self.r_uid, &rel_path);
 
             if let Some(hf) = handler_file.as_mut() {
                 hf.symbols.push((
@@ -1223,8 +1222,7 @@ impl PublicationWriteSet<'_> {
                 ));
             }
 
-            let scope_str = raw_sym.scope_chain.as_deref().unwrap_or("");
-            let canonical = canonical_symbol_id(self.repo_url, &rel_path, &raw_sym.name, scope_str);
+            let canonical = raw_sym.canonical_id(self.repo_url, &rel_path);
 
             self.all_symbols.push(Symbol {
                 uid: s_uid.clone(),
@@ -4202,16 +4200,16 @@ fn infer_cross_repo_call_edges_with(
                 continue;
             };
 
-            let Some(source_symbol) = containing_symbol_for_line(symbols, reference.start_line)
-            else {
+            let source_symbol = match (detect_language(Path::new(rel_path)), reference.start_byte) {
+                (Some(Language::JavaScript | Language::TypeScript), Some(byte)) => {
+                    nestweaver_resolver::exact_symbol_owner(symbols.iter(), byte)
+                }
+                _ => containing_symbol_for_line(symbols, reference.start_line),
+            };
+            let Some(source_symbol) = source_symbol else {
                 continue;
             };
-            let source_uid = symbol_uid(
-                current_repo_uid,
-                rel_path,
-                &source_symbol.name,
-                source_symbol.start_line,
-            );
+            let source_uid = source_symbol.uid(current_repo_uid, rel_path);
 
             // Collect eligible cross-repo candidates, then apply the ubiquity cap.
             let candidates: Vec<&NameTarget> = targets
@@ -4545,18 +4543,27 @@ pub(crate) fn file_member_of_edges(
         .iter()
         .filter_map(|symbol| {
             let named = containers.get(symbol.parent_name.as_deref()?)?;
-            let parent = named
-                .iter()
-                .filter(|container| {
-                    container.start_line <= symbol.start_line
-                        && symbol.start_line <= container.end_line
-                        && !std::ptr::eq(**container, symbol)
-                })
-                .min_by_key(|container| container.end_line - container.start_line)
-                .or_else(|| named.last())?;
+            let candidates = || {
+                named
+                    .iter()
+                    .copied()
+                    .filter(|parent| !std::ptr::eq(*parent, symbol))
+            };
+            let exact_parent = symbol
+                .start_byte
+                .and_then(|byte| nestweaver_resolver::exact_symbol_owner(candidates(), byte));
+            let parent = exact_parent.or_else(|| {
+                candidates()
+                    .filter(|container| {
+                        container.start_line <= symbol.start_line
+                            && symbol.start_line <= container.end_line
+                    })
+                    .min_by_key(|container| container.end_line - container.start_line)
+                    .or_else(|| named.last().copied())
+            })?;
             Some(nestweaver_schema::ResolvedEdge {
-                source_uid: symbol_uid(r_uid, rel_path, &symbol.name, symbol.start_line),
-                target_uid: symbol_uid(r_uid, rel_path, &parent.name, parent.start_line),
+                source_uid: symbol.uid(r_uid, rel_path),
+                target_uid: parent.uid(r_uid, rel_path),
                 edge_type: nestweaver_schema::EdgeType::MemberOf,
                 confidence: 1.0,
                 link_type: None,
@@ -4720,7 +4727,7 @@ fn record_resolution_deps(
         .iter()
         .flat_map(|(path, syms, _, _)| {
             syms.iter().map(move |s| {
-                let uid = symbol_uid(r_uid, path, &s.name, s.start_line);
+                let uid = s.uid(r_uid, path);
                 (uid, path.clone())
             })
         })
@@ -6035,21 +6042,26 @@ where
         // Detected before the parse phase (see above) so the filemeta cache was
         // already bypassed for this pass.
         //
-        // Every graph write from here on (the re-identify prune included)
-        // spans several store transactions. Commit the debt first so a process
-        // killed between them leaves a durable record that this repo's graph
-        // may be partial; the run's last write retires it. An error between
-        // the two also leaves it, deliberately: proving that every earlier
-        // transaction rolled back is harder than one spare full rebuild.
+        // Capture the old proof before marking a multi-transaction write
+        // incomplete. The warm delta instead marks debt inside its graph
+        // transaction so a refused replacement retains the previous proof.
         let prior_resolver_inputs = if root_path.is_some() {
             store.get_repo_resolver_inputs(&r_uid)?
         } else {
             None
         };
-        graph_mutation_attempted.set(true);
-        store
-            .set_repo_publication_incomplete(&r_uid, "index graph write")
-            .context("record publication-incomplete debt")?;
+        let existing_repo = store.lookup_repo(&r_uid).context("lookup_repo")?;
+        // An unreadable directory rules out replacing the entire repository:
+        // the per-file delta below must retain the stored files under it.
+        let force_reindex = reader.strategy_replacement().is_some()
+            || existing_repo.is_some() && files_unchanged == 0 && unreadable_dirs.is_empty();
+        let incremental_replacement = !force_reindex && existing_repo.is_some();
+        if !incremental_replacement || reidentify_old_uid.is_some() {
+            graph_mutation_attempted.set(true);
+            store
+                .set_repo_publication_incomplete(&r_uid, "index graph write")
+                .context("record publication-incomplete debt")?;
+        }
         if let Some(old_uid) = &reidentify_old_uid {
             graph_mutation_attempted.set(true);
             tracing::info!(
@@ -6068,11 +6080,6 @@ where
         // Insert the Repo node if it doesn't exist yet. The target SHA is recorded
         // only after every required graph write succeeds, so a later write failure
         // cannot make retry preparation think this commit is already indexed.
-        let existing_repo = store.lookup_repo(&r_uid).context("lookup_repo")?;
-        // Every successful path below performs at least one graph write. Mark the
-        // attempt before the first one so even a partially committed store error
-        // is conservatively finalized.
-        graph_mutation_attempted.set(true);
         if existing_repo.is_none() {
             let repo = Repo {
                 uid: r_uid.clone(),
@@ -6084,7 +6091,8 @@ where
                 root_path: root_path.map(String::from),
             };
             store.insert_repo(&repo).context("insert_repo")?;
-        } else if let (Some(rp), Some(existing)) = (root_path, existing_repo.as_ref())
+        } else if !incremental_replacement
+            && let (Some(rp), Some(existing)) = (root_path, existing_repo.as_ref())
             && existing.root_path.as_deref() != Some(rp)
         {
             // Keep the on-disk location current for pre-existing rows (old DBs
@@ -6094,91 +6102,40 @@ where
                 .context("update_repo_root_path")?;
         }
 
-        // 2b. When re-indexing over an existing store (tiered detection is active
-        //     and some files changed), clean up old File nodes and their symbols
-        //     for files we are about to re-insert.
-        //
-        //     For the incremental path, per-file deletes happen here (the window
-        //     is tiny per-file). For the force re-index path, the bulk delete is
-        //     deferred to step 3 and runs inside the same transaction as the
-        //     insert of files, symbols, AND resolved edges — see
-        //     `bulk_reindex_write` — so concurrent readers never see symbols
-        //     without CALLS while type-env/resolve CPU runs.
-        //
-        //     nw-651: never the whole-repo replacement while a directory was
-        //     unreadable — it would delete that directory's stored files, which
-        //     this run never saw. The per-file branch below re-inserts every
-        //     parsed file just the same and its prune skips those paths.
-        let force_reindex = reader.strategy_replacement().is_some()
-            || existing_repo.is_some() && files_unchanged == 0 && unreadable_dirs.is_empty();
-        // Snapshot before the per-file deletes below. Those deletes remove
-        // the nodes of files we are about to re-insert, so a later listing
-        // cannot tell a recreated file from a modification.
-        let added_files: std::collections::HashSet<String> = match store.list_files_by_repo(&r_uid)
-        {
-            Ok(stored) => {
-                let stored: std::collections::HashSet<String> =
-                    stored.into_iter().map(|(_, path)| path).collect();
-                actually_changed_files
-                    .iter()
-                    .filter(|path| !stored.contains(*path))
-                    .cloned()
-                    .collect()
-            }
-            Err(error) => {
-                tracing::warn!("listing files for unresolved-import re-resolution failed: {error}");
-                std::collections::HashSet::new()
-            }
+        // Plan additions and removals against the last published graph. The
+        // resolver needs the vanished paths before we open the transaction,
+        // so unchanged importers can be resolved against the new tree.
+        let stored_files = store
+            .list_files_by_repo(&r_uid)
+            .context("list indexed files for repository replacement")?;
+        let stored_paths: HashSet<&str> =
+            stored_files.iter().map(|(_, path)| path.as_str()).collect();
+        let added_files: HashSet<String> = actually_changed_files
+            .iter()
+            .filter(|path| !stored_paths.contains(path.as_str()))
+            .cloned()
+            .collect();
+        let vanished_files: Vec<_> = if incremental_replacement {
+            stored_files
+                .iter()
+                .filter(|(_, path)| {
+                    !present_files.contains(path)
+                        && !path_under_unreadable_dir(path, &unreadable_dirs)
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
+        let removed_files = vanished_files
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect();
         // nw-204: this whole-store re-index path deletes symbols too, and used
         // to discard the fact entirely. Accumulate what it removed so the
         // epilogue can tombstone the embeddings of symbols that do not come
         // back — the same treatment the incremental and watcher paths get.
         let mut reindex_deleted_uids: Vec<String> = Vec::new();
         let mut reindex_deleted_files: Vec<String> = Vec::new();
-        let mut removed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if !force_reindex && existing_repo.is_some() {
-            // Incremental: only delete the specific files we're about to re-insert.
-            for file in &all_files {
-                // Remove old symbols belonging to this file.
-                if let Ok(removed) = store.delete_symbols_in_file(&r_uid, &file.path) {
-                    reindex_deleted_uids.extend(removed);
-                    reindex_deleted_files.push(file.path.clone());
-                }
-                // Remove old File node.
-                let _ = store.delete_file_node(&file.uid);
-            }
-            // Prune File/Symbol nodes for files that vanished since the last
-            // index (e.g. a force-push that removed a file). The incremental
-            // branch above only deletes files being re-inserted, so without
-            // this pass removed files would linger. `present_files` covers
-            // Unchanged/CachedParsed/Parsed files — anything in the store but
-            // not present anymore is stale and gets dropped.
-            if let Ok(stored_files) = store.list_files_by_repo(&r_uid) {
-                for (f_uid, path) in &stored_files {
-                    if !present_files.contains(path)
-                        && !path_under_unreadable_dir(path, &unreadable_dirs)
-                    {
-                        if let Ok(removed) = store.delete_symbols_in_file(&r_uid, path) {
-                            reindex_deleted_uids.extend(removed);
-                            reindex_deleted_files.push(path.clone());
-                        }
-                        let _ = store.delete_file_node(f_uid);
-                        removed_files.insert(path.clone());
-                        // nw-055 (P1b): a vanished file is a genuine deletion. Count
-                        // it so the index-time PageRank guard fires on a delete-only
-                        // re-index (files_count == 0) instead of leaving surviving
-                        // nodes' ranks stale.
-                        files_deleted += 1;
-                    }
-                }
-            }
-            // Clear repo-scoped derived nodes (Service, Contract) before
-            // re-insert. `bulk_index_write` plain-CREATEs Service nodes whose UID
-            // is derived deterministically from repo_uid + directory, so an
-            // incremental re-index would otherwise collide on the primary key.
-            let _ = store.clear_repo_derived_nodes(&r_uid);
-        }
 
         // 3-7. Build service groupings and perform all bulk inserts in a single transaction.
         let _phase_write_span = tracing::info_span!("index_phase_write").entered();
@@ -6277,28 +6234,82 @@ where
             reindex_deleted_uids.extend(removed_symbol_uids);
             reindex_deleted_files.extend(all_files.iter().map(|file| file.path.clone()));
         } else {
-            store
-                .bulk_index_write(
+            if incremental_replacement {
+                GraphStore::validate_repo_replacement_input(
+                    &r_uid,
                     &all_files,
                     &all_symbols,
                     &repo_file_refs,
                     &file_sym_refs,
                     &all_services,
                     &svc_sym_refs,
-                )
-                .context("bulk_index_write")?;
+                )?;
+            }
+            let txn = store.begin_transaction().context("begin index delta")?;
+            if incremental_replacement {
+                GraphStore::set_repo_publication_incomplete_on(&txn, &r_uid, "index graph write")
+                    .context("record publication-incomplete debt")?;
+                for (file_uid, path) in all_files
+                    .iter()
+                    .map(|file| (&file.uid, &file.path))
+                    .chain(vanished_files.iter().map(|(uid, path)| (uid, path)))
+                {
+                    reindex_deleted_uids
+                        .extend(GraphStore::delete_symbols_in_file_on(&txn, &r_uid, path)?);
+                    reindex_deleted_files.push(path.clone());
+                    GraphStore::delete_file_node_on(&txn, file_uid)?;
+                }
+                // Contract reconciliation has its own post-commit outcome.
+                // Service nodes, however, use COPY with deterministic IDs.
+                GraphStore::clear_repo_services_on(&txn, &r_uid)?;
+                files_deleted += vanished_files.len();
+                #[cfg(test)]
+                fail_index_delta_at(IndexDeltaFault::AfterFileRemoval)?;
+            }
+            GraphStore::bulk_index_write_on(
+                &txn,
+                &all_files,
+                &all_symbols,
+                &repo_file_refs,
+                &file_sym_refs,
+                &all_services,
+                &svc_sym_refs,
+            )
+            .context("bulk_index_write")?;
             if !resolution.skip_resolution {
                 if let Some(ref filter) = resolution.resolve_filter {
                     for file_path in filter {
-                        let _ = store.delete_resolved_edges_for_file(&r_uid, file_path);
+                        GraphStore::delete_resolved_edges_for_file_on(&txn, &r_uid, file_path)?;
                     }
                 } else {
-                    let _ = store.delete_resolved_edges_for_repo(&r_uid);
+                    GraphStore::delete_resolved_edges_for_repo_on(&txn, &r_uid)?;
                 }
-                store
-                    .batch_insert_edges(&publication_edges)
+                #[cfg(test)]
+                if incremental_replacement {
+                    fail_index_delta_at(IndexDeltaFault::BeforeEdgeInsertion)?;
+                }
+                GraphStore::batch_insert_edges_on(&txn, &publication_edges)
                     .context("batch_insert_edges (resolved)")?;
             }
+            if !all_files.is_empty() || !vanished_files.is_empty() {
+                GraphStore::mark_regex_scope_dirty_on(&txn, &r_uid, false)?;
+            }
+            if incremental_replacement {
+                GraphStore::update_repo_source_on(&txn, &r_uid, indexed_sha, root_path)?;
+                GraphStore::set_repo_index_policy_on(
+                    &txn,
+                    &r_uid,
+                    &reader.eligibility_fingerprint(),
+                )
+                .context("persist indexed reader eligibility")?;
+            }
+            // A COMMIT error can be raised while checkpointing durable data.
+            // Finalize conservatively once commit begins, not on a refusal
+            // before it that rolled back the whole delta.
+            graph_mutation_attempted.set(true);
+            store
+                .commit_transaction(&txn)
+                .context("commit index delta")?;
         }
         let edges_count = resolution.edges_count();
         tracing::info!(
@@ -6370,10 +6381,10 @@ where
         // result reuses that vocabulary end to end rather than inventing a
         // second way to say the same thing.
         //
-        // The two incremental paths deliberately keep returning Err: their
-        // contract apply shares one transaction with their symbol writes and
-        // SHA update, so a failure there rolls the entire change back and
-        // commits nothing. Failing is honest for them; it is not honest here.
+        // The separate Git-diff index paths apply contracts in their source
+        // transaction and can return Err without committing their changes.
+        // This scan-based path, including its warm delta, has already
+        // committed the source graph and must report contract degradation.
         let contract_apply =
             apply_contract_derivation_checked(&contract_txn, &r_uid, &contract_plan).and_then(
                 |count| {
@@ -6418,12 +6429,14 @@ where
         );
         drop(_phase_contracts_span);
 
-        store
-            .update_repo_sha(&r_uid, indexed_sha)
-            .context("update_repo_sha")?;
-        store
-            .set_repo_index_policy(&r_uid, &reader.eligibility_fingerprint())
-            .context("persist indexed reader eligibility")?;
+        if !incremental_replacement {
+            store
+                .update_repo_sha(&r_uid, indexed_sha)
+                .context("update_repo_sha")?;
+            store
+                .set_repo_index_policy(&r_uid, &reader.eligibility_fingerprint())
+                .context("persist indexed reader eligibility")?;
+        }
         let mut resolver_inputs = None;
         if root_path.is_some()
             && let Some(proof) = resolution.resolver_inputs.as_deref()
@@ -6914,34 +6927,31 @@ fn collect_contract_derivation_inputs(
         };
         let rel_path_string = rel_path.to_string_lossy().into_owned();
         if grpc_candidate {
-            all_symbols.extend(parsed.symbols.iter().map(|symbol| {
-                let scope = symbol.scope_chain.as_deref().unwrap_or("");
-                nestweaver_schema::Symbol {
-                    uid: symbol_uid(r_uid, &rel_path_string, &symbol.name, symbol.start_line),
-                    name: symbol.name.clone(),
-                    kind: symbol.kind,
-                    repo_uid: r_uid.to_string(),
-                    file_path: rel_path_string.clone(),
-                    start_line: symbol.start_line,
-                    end_line: symbol.end_line,
-                    signature: symbol.signature.clone(),
-                    summary: None,
-                    content_hash: symbol.content_hash.clone(),
-                    embedding: None,
-                    pagerank_score: None,
-                    is_entry_point: symbol.is_entry_point,
-                    entry_point_kind: symbol.entry_point_kind,
-                    visibility: symbol.visibility,
-                    type_info: symbol.type_info.clone(),
-                    framework_hint: None,
-                    canonical_id: Some(canonical_symbol_id(
-                        repo_url,
-                        &rel_path_string,
-                        &symbol.name,
-                        scope,
-                    )),
-                }
-            }));
+            all_symbols.extend(
+                parsed
+                    .symbols
+                    .iter()
+                    .map(|symbol| nestweaver_schema::Symbol {
+                        uid: symbol.uid(r_uid, &rel_path_string),
+                        name: symbol.name.clone(),
+                        kind: symbol.kind,
+                        repo_uid: r_uid.to_string(),
+                        file_path: rel_path_string.clone(),
+                        start_line: symbol.start_line,
+                        end_line: symbol.end_line,
+                        signature: symbol.signature.clone(),
+                        summary: None,
+                        content_hash: symbol.content_hash.clone(),
+                        embedding: None,
+                        pagerank_score: None,
+                        is_entry_point: symbol.is_entry_point,
+                        entry_point_kind: symbol.entry_point_kind,
+                        visibility: symbol.visibility,
+                        type_info: symbol.type_info.clone(),
+                        framework_hint: None,
+                        canonical_id: Some(symbol.canonical_id(repo_url, &rel_path_string)),
+                    }),
+            );
         }
         if !controller_candidate {
             continue;
@@ -6988,7 +6998,7 @@ fn collect_contract_derivation_inputs(
             .iter()
             .map(|symbol| {
                 (
-                    symbol_uid(r_uid, &rel_path_string, &symbol.name, symbol.start_line),
+                    symbol.uid(r_uid, &rel_path_string),
                     crate::contracts::HandlerSymbol {
                         name: symbol.name.clone(),
                         signature: symbol.signature.clone(),
@@ -7543,6 +7553,25 @@ fn prepare_contract_derivation(
 #[cfg(test)]
 thread_local! {
     static FAIL_CONTRACT_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_INDEX_DELTA: std::cell::Cell<Option<IndexDeltaFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexDeltaFault {
+    AfterFileRemoval,
+    BeforeEdgeInsertion,
+}
+
+#[cfg(test)]
+fn fail_index_delta_at(stage: IndexDeltaFault) -> anyhow::Result<()> {
+    FAIL_INDEX_DELTA.with(|fault| {
+        if fault.get() == Some(stage) {
+            fault.set(None);
+            anyhow::bail!("injected incremental index failure at {stage:?}");
+        }
+        Ok(())
+    })
 }
 
 /// Arm a one-shot injected failure for the next post-write contract apply.
@@ -9916,9 +9945,8 @@ fn write_prepared_incremental_file_txn(
     let mut file_sym_pairs: Vec<(String, String)> = Vec::new();
 
     for raw_sym in &parsed.symbols {
-        let s_uid = symbol_uid(r_uid, rel_str, &raw_sym.name, raw_sym.start_line);
-        let scope_str = raw_sym.scope_chain.as_deref().unwrap_or("");
-        let canonical = canonical_symbol_id(repo_url, rel_str, &raw_sym.name, scope_str);
+        let s_uid = raw_sym.uid(r_uid, rel_str);
+        let canonical = raw_sym.canonical_id(repo_url, rel_str);
         let sym = Symbol {
             uid: s_uid.clone(),
             name: raw_sym.name.clone(),
@@ -11283,6 +11311,7 @@ pub(crate) fn prepare_watcher_batch_resolution(
                     end_line: symbol.end_line,
                     start_byte: None,
                     end_byte: None,
+                    same_line_ordinal: nestweaver_schema::uid::symbol_uid_ordinal(&symbol.uid),
                     signature: symbol.signature,
                     content_hash: symbol.content_hash,
                     is_entry_point: symbol.is_entry_point,
@@ -11399,11 +11428,7 @@ pub(crate) fn prepare_watcher_batch_resolution(
             continue;
         }
         protected_files.insert(path.clone());
-        unverified_uids.extend(
-            symbols
-                .iter()
-                .map(|symbol| symbol_uid(r_uid, path, &symbol.name, symbol.start_line)),
-        );
+        unverified_uids.extend(symbols.iter().map(|symbol| symbol.uid(r_uid, path)));
     }
     protected_uids.extend(unverified_uids.iter().cloned());
     Ok(Some(WatcherBatchResolution {
@@ -11523,7 +11548,7 @@ fn build_reresolve_edges_unlogged(
         };
         file_languages.insert(rel_str.clone(), language);
         for raw_sym in &raw_symbols {
-            let s_uid = symbol_uid(r_uid, rel_str, &raw_sym.name, raw_sym.start_line);
+            let s_uid = raw_sym.uid(r_uid, rel_str);
             uid_to_file.insert(s_uid, rel_str.clone());
         }
         file_data.push((rel_str.clone(), raw_symbols, raw_references));
@@ -11571,6 +11596,7 @@ fn build_reresolve_edges_unlogged(
                 end_line: sym.end_line,
                 start_byte: None,
                 end_byte: None,
+                same_line_ordinal: nestweaver_schema::uid::symbol_uid_ordinal(&sym.uid),
                 signature: sym.signature.clone(),
                 content_hash: sym.content_hash.clone(),
                 is_entry_point: sym.is_entry_point,
@@ -12147,6 +12173,7 @@ mod tests {
             end_line,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
             signature: String::new(),
             content_hash: String::new(),
             is_entry_point: entry.is_some(),
@@ -25231,6 +25258,147 @@ module.exports = { check, plain };\n";
         assert_eq!(delta.nodes_deleted, 1);
         assert_eq!(delta.postings_added, 0);
         assert!(delta.postings_deleted > 0);
+    }
+
+    #[test]
+    fn failed_index_delta_preserves_previous_files_edges_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.lbug");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("pkg")).unwrap();
+        fs::write(
+            repo.join("pkg/provider.js"),
+            "export function previousProvider() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("pkg/vanished.js"),
+            "export function vanished() { return 2; }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("app.js"),
+            "import { previousProvider } from './pkg/provider.js';\n\
+             export function caller() { return previousProvider(); }\n",
+        )
+        .unwrap();
+        let url = "https://example.com/nw-1148-delta";
+        let uid = repo_uid("test", url);
+        index_directory(&repo, &db_path, "test", url, "before").unwrap();
+
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let files = store.list_files_by_repo(&uid).unwrap();
+        let services: HashSet<_> = store
+            .list_services(Some("test"))
+            .unwrap()
+            .into_iter()
+            .map(|service| service.uid)
+            .collect();
+        assert!(!services.is_empty());
+        assert!(
+            store
+                .files_referencing_file(&uid, "pkg/provider.js")
+                .unwrap()
+                .contains("app.js")
+        );
+        let proof = store.get_repo_resolver_inputs(&uid).unwrap();
+        let policy = store.get_repo_index_policy(&uid).unwrap();
+        store.rebuild_trigram_index().unwrap();
+        assert_eq!(store.pending_regex_scope_count().unwrap(), 0);
+        drop(store);
+        let generation_path = crate::sidecar_path(&db_path, ".generation");
+        let generation = fs::read(&generation_path).unwrap();
+
+        fs::write(
+            repo.join("pkg/provider.js"),
+            "export function previousProvider() { return 123; }\n\
+             export function replacementProvider() { return previousProvider(); }\n",
+        )
+        .unwrap();
+        fs::remove_file(repo.join("pkg/vanished.js")).unwrap();
+
+        for fault in [
+            IndexDeltaFault::AfterFileRemoval,
+            IndexDeltaFault::BeforeEdgeInsertion,
+        ] {
+            FAIL_INDEX_DELTA.with(|cell| cell.set(Some(fault)));
+            let error = index_directory(&repo, &db_path, "test", url, "after").unwrap_err();
+            assert!(
+                format!("{error:#}").contains(&format!("{fault:?}")),
+                "{error:#}"
+            );
+            let store = GraphStore::open_or_create(&db_path).unwrap();
+            assert_eq!(
+                store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+                "before"
+            );
+            assert_eq!(store.get_repo_resolver_inputs(&uid).unwrap(), proof);
+            assert_eq!(store.get_repo_index_policy(&uid).unwrap(), policy);
+            assert!(!store.repo_publication_incomplete(&uid).unwrap());
+            assert!(!store.is_index_publication_dirty());
+            assert_eq!(fs::read(&generation_path).unwrap(), generation);
+            assert_eq!(store.pending_regex_scope_count().unwrap(), 0);
+            assert_eq!(
+                store
+                    .list_files_by_repo(&uid)
+                    .unwrap()
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+                files.iter().cloned().collect()
+            );
+            assert_eq!(
+                store
+                    .list_services(Some("test"))
+                    .unwrap()
+                    .into_iter()
+                    .map(|service| service.uid)
+                    .collect::<HashSet<_>>(),
+                services
+            );
+            assert!(
+                store
+                    .lookup_symbols_by_name("replacementProvider")
+                    .unwrap()
+                    .is_empty(),
+                "uncommitted symbols must not become queryable"
+            );
+            assert!(!store.symbols_in_file("pkg/vanished.js").unwrap().is_empty());
+            assert!(
+                store
+                    .files_referencing_file(&uid, "pkg/provider.js")
+                    .unwrap()
+                    .contains("app.js")
+            );
+        }
+
+        let retry = index_directory(&repo, &db_path, "test", url, "after").unwrap();
+        assert!(retry.files_unchanged > 0, "retry must stay incremental");
+        assert_eq!(retry.files_deleted, 1);
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            "after"
+        );
+        assert!(!store.repo_publication_incomplete(&uid).unwrap());
+        assert!(store.symbols_in_file("pkg/vanished.js").unwrap().is_empty());
+        let updated_symbols = store.symbols_in_file("pkg/provider.js").unwrap();
+        assert!(
+            updated_symbols
+                .iter()
+                .any(|s| s.name == "replacementProvider")
+        );
+        let provider = updated_symbols
+            .iter()
+            .find(|s| s.name == "previousProvider")
+            .unwrap();
+        assert!(
+            store
+                .callers_of(&provider.uid)
+                .unwrap()
+                .iter()
+                .any(|caller| caller.name == "caller"),
+            "the unchanged importer must keep its edge to the replacement"
+        );
     }
 
     #[test]

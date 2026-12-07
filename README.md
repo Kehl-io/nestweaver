@@ -187,7 +187,7 @@ notes below before using an older database with a new binary.
 
 ## Upgrading — re-index before you trust a ranking
 
-**Before installing 12.4.0**, quit editors and agents that run `nestweaver mcp`,
+**Before upgrading**, quit editors and agents that run `nestweaver mcp`,
 stop the daemon using the old binary or its service manager, and save a backup
 with that binary. Keep the archive outside the database directory.
 
@@ -195,9 +195,9 @@ with that binary. Keep the archive outside the database directory.
 nestweaver backup save <file> --db <db> --config <config>
 ```
 
-LadybugDB 0.23.1 upgrades a format-49 database to format 53 at the first
-writable checkpoint. To roll back, stop the new daemon and use the version
-that created the backup to run
+NestWeaver 12.4.0 introduced LadybugDB 0.23.1. When upgrading from format 49,
+the first writable checkpoint moves the database to format 53. To roll back,
+stop the new daemon and use the version that created the backup to run
 `nestweaver backup restore <file> --data-dir <fresh-dir>`. Verify the restored
 database before pointing clients at it. See the
 [storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-023-upgrade)
@@ -206,7 +206,8 @@ for the automatic engine recovery copy.
 After installing, validate the instance config with the new binary and run
 `nestweaver stale-check` with the same database and config. Force-index
 repositories marked `OLD-RESOLVER` (`outdated_resolver` in JSON) to move to
-resolver generation 26 and parsed cache 20. The daemon re-derives eligible
+resolver generation 27 and parsed cache 21. This also applies to repositories
+that successfully indexed with 12.4.0. The daemon re-derives eligible
 vaults for Markdown derivation 6. Run `nestweaver brain refresh <vault>` for
 any vault that still reports stale derivation.
 

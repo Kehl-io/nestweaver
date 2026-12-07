@@ -474,7 +474,7 @@ enum ParsedUid<'a> {
         repo_hash: &'a str,
         file_hash: &'a str,
         name_hash: &'a str,
-        line: u32,
+        location: &'a str,
     },
     Project {
         instance: &'a str,
@@ -615,8 +615,10 @@ fn parse_instance_migration_uid(uid: &str) -> Result<ParsedUid<'_>, anyhow::Erro
             && is_uid_hash(file_hash)
             && is_uid_hash(name_hash) =>
         {
-            let parsed_line: u32 = line.parse().map_err(|_| invalid())?;
-            if parsed_line.to_string() != *line {
+            if !matches!(
+                nestweaver_schema::uid::parse_canonical_entity_uid(uid),
+                Some(nestweaver_schema::uid::CanonicalEntityUid::Symbol { .. })
+            ) {
                 return Err(invalid());
             }
             Ok(ParsedUid::Symbol {
@@ -624,7 +626,7 @@ fn parse_instance_migration_uid(uid: &str) -> Result<ParsedUid<'_>, anyhow::Erro
                 repo_hash,
                 file_hash,
                 name_hash,
-                line: parsed_line,
+                location: line,
             })
         }
         ["proj", instance, name_hash] if !instance.is_empty() && is_uid_hash(name_hash) => {
@@ -711,21 +713,21 @@ fn validate_deterministic_destination(
                 repo_hash: source_repo,
                 file_hash: source_file,
                 name_hash: source_name,
-                line: source_line,
+                location: source_location,
                 ..
             },
             ParsedUid::Symbol {
                 repo_hash: destination_repo,
                 file_hash: destination_file,
                 name_hash: destination_name,
-                line: destination_line,
+                location: destination_location,
                 ..
             },
         ) => {
             source_repo == destination_repo
                 && source_file == destination_file
                 && source_name == destination_name
-                && source_line == destination_line
+                && source_location == destination_location
         }
         (ParsedUid::Project { .. }, ParsedUid::Project { .. }) => true,
         (
@@ -3521,6 +3523,21 @@ mod tests {
 
         assert!(error.to_string().contains("parse extension sidecar"));
         assert_eq!(std::fs::read(&extension_path).unwrap(), b"{not-json");
+    }
+
+    #[test]
+    fn instance_migration_keeps_distinct_same_line_symbol_occurrences() {
+        let source =
+            parse_instance_migration_uid("sym:repo:old:111111111111:222222222222:333333333333:4~1")
+                .unwrap();
+        let destination =
+            parse_instance_migration_uid("sym:repo:new:111111111111:222222222222:333333333333:4~1")
+                .unwrap();
+        let sibling =
+            parse_instance_migration_uid("sym:repo:new:111111111111:222222222222:333333333333:4")
+                .unwrap();
+        assert!(validate_deterministic_destination(source, destination).is_ok());
+        assert!(validate_deterministic_destination(source, sibling).is_err());
     }
 
     #[test]

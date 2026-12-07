@@ -3,7 +3,10 @@ use std::path::Path;
 use nestweaver_schema::{
     Contract, EdgeType, File, Heading, Note, Project, Repo, ResolvedEdge, Section, Service, Symbol,
     Tag, Vault,
-    uid::{file_uid, project_uid, repo_uid, service_uid, symbol_uid, vault_uid},
+    uid::{
+        file_uid, project_uid, repo_uid, service_uid, symbol_uid_ordinal, symbol_uid_with_ordinal,
+        vault_uid,
+    },
 };
 use serde_json;
 
@@ -2115,7 +2118,7 @@ impl GraphStore {
         resolved_edges: &[ResolvedEdge],
         strategy: Option<&RepoStrategyReplacement>,
     ) -> Result<(usize, usize, Vec<String>), StoreError> {
-        Self::validate_bulk_reindex_input(
+        Self::validate_repo_replacement_input(
             repo_uid,
             files,
             symbols,
@@ -2168,8 +2171,10 @@ impl GraphStore {
         Ok((file_count, symbol_count, deleted_symbol_uids))
     }
 
+    /// Validate the new nodes and structural edges for a repository delta
+    /// before modifying any previous rows.
     #[allow(clippy::too_many_arguments)]
-    fn validate_bulk_reindex_input(
+    pub fn validate_repo_replacement_input(
         repo_uid: &str,
         files: &[File],
         symbols: &[Symbol],
@@ -5260,6 +5265,27 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Mark a committed source delta without replacing the Repo node.
+    /// Its file links and project memberships remain valid for unchanged files.
+    pub fn update_repo_source_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        indexed_sha: &str,
+        root_path: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut params = vec![
+            ("uid", lbug::Value::String(repo_uid.to_string())),
+            ("sha", lbug::Value::String(indexed_sha.to_string())),
+        ];
+        let query = if let Some(root_path) = root_path {
+            params.push(("root", lbug::Value::String(root_path.to_string())));
+            "MATCH (r:Repo {uid: $uid}) SET r.indexed_sha = $sha, r.root_path = $root"
+        } else {
+            "MATCH (r:Repo {uid: $uid}) SET r.indexed_sha = $sha"
+        };
+        exec_params(conn, query, params)
+    }
+
     /// Update the `root_path` field of a Repo node, leaving every other
     /// field (including the identity `url`) untouched. Used at index time
     /// to keep the on-disk location current for pre-existing rows.
@@ -5831,12 +5857,7 @@ impl GraphStore {
         conn: &crate::db::StoreConnection<'_>,
         repo_uid: &str,
     ) -> Result<(), StoreError> {
-        // Service nodes for this repo.
-        exec_params(
-            conn,
-            "MATCH (s:Service {repo_uid: $uid}) DETACH DELETE s",
-            vec![("uid", lbug::Value::String(repo_uid.to_string()))],
-        )?;
+        Self::clear_repo_services_on(conn, repo_uid)?;
         // Contract nodes for this repo (table may not exist on older DBs).
         if let Err(e) = exec_params(
             conn,
@@ -5846,6 +5867,18 @@ impl GraphStore {
             tracing::trace!("clear_repo_derived_nodes: Contract delete skipped: {e}");
         }
         Ok(())
+    }
+
+    /// Clear services before inserting their replacement in the same transaction.
+    pub fn clear_repo_services_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+    ) -> Result<(), StoreError> {
+        exec_params(
+            conn,
+            "MATCH (s:Service {repo_uid: $uid}) DETACH DELETE s",
+            vec![("uid", lbug::Value::String(repo_uid.to_string()))],
+        )
     }
 
     /// Cascade-delete every graph row whose `instance_id` matches `id`:
@@ -8297,11 +8330,12 @@ impl GraphStore {
                 });
             }
             for symbol in self.lookup_symbols_by_repo(&repo.uid)? {
-                let destination_uid = symbol_uid(
+                let destination_uid = symbol_uid_with_ordinal(
                     &destination_repo_uid,
                     &symbol.file_path,
                     &symbol.name,
                     symbol.start_line,
+                    symbol_uid_ordinal(&symbol.uid),
                 );
                 remaps.push(InstanceUidRemap {
                     source_uid: symbol.uid.clone(),
@@ -9535,28 +9569,33 @@ impl GraphStore {
         reason: &str,
     ) -> Result<(), StoreError> {
         let conn = self.begin_transaction()?;
-        let key = format!("{REPO_PUBLICATION_INCOMPLETE_PREFIX}{repo_uid}");
-        let result = exec_params(
-            &conn,
-            "MATCH (m:Meta {key: $k}) DETACH DELETE m",
-            vec![("k", lbug::Value::String(key.clone()))],
-        )
-        .and_then(|()| {
-            exec_params(
-                &conn,
-                "CREATE (:Meta {key: $k, value: $v})",
-                vec![
-                    ("k", lbug::Value::String(key)),
-                    ("v", lbug::Value::String(reason.to_string())),
-                ],
-            )
-        })
-        .and_then(|()| Self::clear_repo_resolver_inputs_on(&conn, repo_uid))
-        .and_then(|()| self.commit_transaction(&conn));
+        let result = Self::set_repo_publication_incomplete_on(&conn, repo_uid, reason)
+            .and_then(|()| self.commit_transaction(&conn));
         if result.is_err() {
             let _ = conn.query("ROLLBACK");
         }
         result
+    }
+
+    /// Record publication debt on the same transaction as its first graph write.
+    pub fn set_repo_publication_incomplete_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        Self::clear_repo_publication_incomplete_on(conn, repo_uid)?;
+        exec_params(
+            conn,
+            "CREATE (:Meta {key: $k, value: $v})",
+            vec![
+                (
+                    "k",
+                    lbug::Value::String(format!("{REPO_PUBLICATION_INCOMPLETE_PREFIX}{repo_uid}")),
+                ),
+                ("v", lbug::Value::String(reason.to_string())),
+            ],
+        )?;
+        Self::clear_repo_resolver_inputs_on(conn, repo_uid)
     }
 
     /// Retire the publication-incomplete debt for `repo_uid` after a

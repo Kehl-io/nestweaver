@@ -38865,7 +38865,10 @@ mod restore_guard_tests {
     /// A target data dir with a db + sidecar, as a live daemon would serve, plus
     /// the pidfile path derived from the db for the isolated runtime dir.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::Builder::new()
+            .prefix("restore target ")
+            .tempdir()
+            .unwrap();
         let db = data_dir.path().join("graph.lbug");
         std::fs::write(&db, b"db").unwrap();
         let sidecar = data_dir.path().join("graph.lbug.filemeta.json");
@@ -38886,13 +38889,17 @@ mod restore_guard_tests {
         let rt = tempfile::tempdir().unwrap();
         let _env = RuntimeDirGuard::set(rt.path());
 
-        let (data_dir, _db, sidecar, pidfile) = fixture();
+        let (data_dir, db, sidecar, pidfile) = fixture();
 
         // Simulate a live daemon: pidfile holds THIS process's pid (alive).
         std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
         let err = ensure_no_live_daemon_for_restore(data_dir.path())
             .expect_err("restore must refuse while a daemon is live on the target");
-        assert!(err.to_string().contains("daemon"), "err was: {err}");
+        let stop = format!(
+            "nestweaver daemon --db {} stop",
+            shell_quote(&db.to_string_lossy())
+        );
+        assert!(err.to_string().contains(&stop), "err was: {err}");
 
         // The guard must not have touched the live data dir.
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
@@ -38921,13 +38928,17 @@ mod restore_guard_tests {
         let rt = tempfile::tempdir().unwrap();
         let _env = RuntimeDirGuard::set(rt.path());
 
-        let (data_dir, _db, sidecar, pidfile) = fixture();
+        let (data_dir, db, sidecar, pidfile) = fixture();
 
         // Garbage, non-numeric pidfile → cannot parse a pid → fail closed.
         std::fs::write(&pidfile, b"not-a-pid\n").unwrap();
         let err = ensure_no_live_daemon_for_restore(data_dir.path())
             .expect_err("restore must refuse when the pidfile cannot be parsed");
-        assert!(err.to_string().contains("pidfile"), "err was: {err}");
+        let status = format!(
+            "nestweaver daemon --db {} status",
+            shell_quote(&db.to_string_lossy())
+        );
+        assert!(err.to_string().contains(&status), "err was: {err}");
 
         // The live data dir must be untouched.
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
