@@ -5082,48 +5082,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_declarator_callers_and_module_call_have_distinct_owners() {
-        let path = "src/owners.ts";
-        let repo = "repo:test:abc";
-        let source = "function x() {}\nfunction y() {}\n\
-                      export const a = () => x(), b = () => y(); x();";
-        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
-        assert_eq!(
-            call_targets(&files, &edges, path, "a"),
-            vec![symbol_uid(repo, path, "x", 1)]
-        );
-        assert_eq!(
-            call_targets(&files, &edges, path, "b"),
-            vec![symbol_uid(repo, path, "y", 2)]
-        );
-        assert!(edges.iter().any(|edge| {
-            edge.edge_type == EdgeType::Calls
-                && edge.source_uid
-                    == symbol_uid(repo, path, nestweaver_schema::MODULE_OWNER_NAME, 1)
-                && edge.target_uid == symbol_uid(repo, path, "x", 1)
-        }));
-    }
-
-    #[test]
-    fn same_line_nested_and_module_targets_have_distinct_call_edges() {
-        let path = "src/owners.ts";
-        let repo = "repo:test:abc";
-        let source =
-            "function f() {} function outer() { function f() {} f(); }\nfunction caller() { f(); }";
-        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
-        assert_eq!(
-            call_targets(&files, &edges, path, "outer"),
-            vec![nestweaver_schema::uid::symbol_uid_with_ordinal(
-                repo, path, "f", 1, 1
-            )]
-        );
-        assert_eq!(
-            call_targets(&files, &edges, path, "caller"),
-            vec![symbol_uid(repo, path, "f", 1)]
-        );
-    }
-
-    #[test]
     fn scoped_call_index_reads_each_reference_once_and_preserves_ambiguity() {
         use nestweaver_parser::LexicalScope;
         let scope = |position| LexicalScope {
@@ -12267,6 +12225,48 @@ function varAfterInitialization() { var svc = new Service(); return svc.run(); }
                 .map(|name| uid(&files, path, name))
                 .collect(),
             "{files:#?} {edges:#?}"
+        );
+    }
+
+    #[test]
+    fn multi_declarator_callers_and_module_call_have_distinct_owners() {
+        let path = "src/owners.ts";
+        let repo = "repo:test:abc";
+        let source = "function x() {}\nfunction y() {}\n\
+                      export const a = () => x(), b = () => y(); x();";
+        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
+        assert_eq!(
+            call_targets(&files, &edges, path, "a"),
+            vec![symbol_uid(repo, path, "x", 1)]
+        );
+        assert_eq!(
+            call_targets(&files, &edges, path, "b"),
+            vec![symbol_uid(repo, path, "y", 2)]
+        );
+        assert!(edges.iter().any(|edge| {
+            edge.edge_type == EdgeType::Calls
+                && edge.source_uid
+                    == symbol_uid(repo, path, nestweaver_schema::MODULE_OWNER_NAME, 1)
+                && edge.target_uid == symbol_uid(repo, path, "x", 1)
+        }));
+    }
+
+    #[test]
+    fn same_line_nested_and_module_targets_have_distinct_call_edges() {
+        let path = "src/owners.ts";
+        let repo = "repo:test:abc";
+        let source =
+            "function f() {} function outer() { function f() {} f(); }\nfunction caller() { f(); }";
+        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
+        assert_eq!(
+            call_targets(&files, &edges, path, "outer"),
+            vec![nestweaver_schema::uid::symbol_uid_with_ordinal(
+                repo, path, "f", 1, 1
+            )]
+        );
+        assert_eq!(
+            call_targets(&files, &edges, path, "caller"),
+            vec![symbol_uid(repo, path, "f", 1)]
         );
     }
 
