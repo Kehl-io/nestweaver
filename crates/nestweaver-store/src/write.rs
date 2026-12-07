@@ -1060,7 +1060,7 @@ const RESOLVED_SOURCE_EDGE_TYPES: &[&str] = &[
     "MEMBER_OF",
 ];
 
-fn string_list(values: &[&str]) -> lbug::Value {
+pub(crate) fn string_list(values: &[&str]) -> lbug::Value {
     lbug::Value::List(
         lbug::LogicalType::String,
         values.iter().map(|value| (*value).into()).collect(),
@@ -5104,19 +5104,7 @@ impl GraphStore {
                 ("paths", string_list(file_paths)),
             ]
         };
-        let uids = {
-            let mut statement = conn
-                .prepare(&format!("{predicate} RETURN s.uid"))
-                .map_err(|e| StoreError::Query(format!("prepare list symbols for files: {e}")))?;
-            let rows = conn
-                .execute(&mut statement, params())
-                .map_err(|e| StoreError::Query(format!("list symbols for files: {e}")))?;
-            rows.filter_map(|row| match row.into_iter().next() {
-                Some(lbug::Value::String(uid)) => Some(uid),
-                _ => None,
-            })
-            .collect()
-        };
+        let uids = Self::symbol_uids_for_files_on(conn, repo_uid, file_paths)?;
         exec_params(conn, &format!("{predicate} DETACH DELETE s"), params())?;
         exec_params(
             conn,
@@ -5126,7 +5114,7 @@ impl GraphStore {
                 ("uids", string_list(file_uids)),
             ],
         )?;
-        Ok(uids)
+        Ok(uids.into_iter().collect())
     }
 
     /// Delete all resolved (semantic) edges originating from symbols in a
