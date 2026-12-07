@@ -220,7 +220,7 @@ pub struct RawSymbol {
     pub end_byte: Option<usize>,
     /// Zero for an ordinary UID, otherwise the occurrence among same-name
     /// declarations on this line, ordered by their source positions.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_ordinal")]
     pub same_line_ordinal: u32,
     pub signature: String,
     pub content_hash: String,
@@ -235,6 +235,10 @@ pub struct RawSymbol {
     /// tree-sitter AST parent chain (e.g. `"mymod::MyClass"`).
     /// `None` for top-level symbols or languages without scope constructs.
     pub scope_chain: Option<String>,
+}
+
+fn is_zero_ordinal(ordinal: &u32) -> bool {
+    *ordinal == 0
 }
 
 impl RawSymbol {
@@ -633,6 +637,25 @@ fn has_export_ancestor(node: &tree_sitter::Node) -> bool {
         }
     }
     false
+}
+
+/// The JS/TS grammar can separate `export\nconst` into a statement whose
+/// sole identifier is the reserved keyword and the following declaration.
+fn follows_split_export(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    if !node
+        .parent()
+        .is_some_and(|parent| parent.kind() == "program")
+        || !matches!(node.kind(), "lexical_declaration" | "variable_declaration")
+    {
+        return false;
+    }
+    let preceding = std::iter::successors(node.prev_named_sibling(), |sibling| {
+        sibling.prev_named_sibling()
+    })
+    .find(|sibling| sibling.kind() != "comment");
+    preceding.is_some_and(|sibling| {
+        sibling.kind() == "expression_statement" && sibling.utf8_text(source) == Ok("export")
+    })
 }
 
 /// True if `node` is NOT lexically nested inside any function/method body —
@@ -2385,6 +2408,8 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
                     node_text,
                     lang,
                     has_export_ancestor(&node)
+                        || (matches!(lang, Language::JavaScript | Language::TypeScript)
+                            && follows_split_export(node, source_bytes))
                         || commonjs_object_methods.contains(&node.start_byte())
                         || (exported_locals.contains(name.as_str())
                             && is_local_runtime_declaration(node))

@@ -14622,17 +14622,23 @@ class Constructor {
         }
     }
 
-    /// nw-787 (M1): the graph keys a symbol by name and line, so a nested
-    /// `f` on the same line as a module-level `f` is that file-wide symbol: a
-    /// call outside `a` still binds it.
+    /// Each function on the shared line has a separate identity and scope.
     #[test]
     fn a_one_line_nested_homonym_keeps_the_module_level_function_file_wide() {
         let source =
-            "function a(){ function f(){} } function f(){}\nfunction g() { return f(); }\n";
-        let (files, edges) = review_edges(&[("src/app.js", source)], Language::JavaScript);
+            "function a(){ function f(){} f(); } function f(){}\nfunction g() { return f(); }\n";
+        let path = "src/app.js";
+        let repo = "repo:test:abc";
+        let (files, edges) = review_edges(&[(path, source)], Language::JavaScript);
         assert_eq!(
-            call_targets(&files, &edges, "src/app.js", "g"),
-            vec![uid_at(&files, "src/app.js", "f", 1)]
+            call_targets(&files, &edges, path, "a"),
+            vec![symbol_uid(repo, path, "f", 1)]
+        );
+        assert_eq!(
+            call_targets(&files, &edges, path, "g"),
+            vec![nestweaver_schema::uid::symbol_uid_with_ordinal(
+                repo, path, "f", 1, 1
+            )]
         );
     }
 

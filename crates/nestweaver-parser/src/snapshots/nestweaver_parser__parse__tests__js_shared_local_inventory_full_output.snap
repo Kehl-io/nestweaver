@@ -97,6 +97,7 @@ symbols:
     end_line: 1
     start_byte: 138
     end_byte: 146
+    same_line_ordinal: 1
     signature: "run() {}"
     content_hash: adc43d3352bd45c8c22c060162e3032a665c1bdec92f7af15c5bdfe62727a05c
     is_entry_point: true

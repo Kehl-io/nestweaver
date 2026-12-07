@@ -25289,9 +25289,10 @@ module.exports = { check, plain };\n";
         let store = GraphStore::open_or_create(&db_path).unwrap();
         let files = store.list_files_by_repo(&uid).unwrap();
         let services: HashSet<_> = store
-            .list_services(Some("test"))
+            .list_services(None)
             .unwrap()
             .into_iter()
+            .filter(|service| service.repo_uid == uid)
             .map(|service| service.uid)
             .collect();
         assert!(!services.is_empty());
@@ -25348,9 +25349,10 @@ module.exports = { check, plain };\n";
             );
             assert_eq!(
                 store
-                    .list_services(Some("test"))
+                    .list_services(None)
                     .unwrap()
                     .into_iter()
+                    .filter(|service| service.repo_uid == uid)
                     .map(|service| service.uid)
                     .collect::<HashSet<_>>(),
                 services
