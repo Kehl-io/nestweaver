@@ -11,6 +11,8 @@
 
 use std::sync::OnceLock;
 
+static BACKGROUND_INDEX_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
 /// Run `work` with the dedicated parse pool as the current rayon pool.
 ///
 /// Pool construction is attempted once per process; if it fails (thread
@@ -21,38 +23,53 @@ where
     F: FnOnce() -> R + Send,
     R: Send,
 {
+    if BACKGROUND_INDEX_POOL
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|pool| pool.current_thread_index().is_some())
+    {
+        return work();
+    }
     match parse_pool() {
         Some(pool) => pool.install(work),
         None => work(),
     }
 }
 
+pub(crate) fn install_background_index_pool<F, R>(work: F) -> anyhow::Result<R>
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    match BACKGROUND_INDEX_POOL
+        .get_or_init(|| build_utility_pool("nw-background-index", available_threads().min(2)))
+    {
+        Some(pool) => Ok(pool.install(work)),
+        None => anyhow::bail!("could not start the automatic index preparation pool"),
+    }
+}
+
+fn available_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
 fn parse_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        // Note this DOUBLES the process's rayon thread count: the global pool
-        // (kept responsive for query serving) retains its own N threads on
-        // top of these N parse workers. Accepted deliberately — the throttle
-        // (cpu_throttle) bounds total CPU, and utility-QoS parse threads
-        // preempt poorly against query latency, not the other way round.
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let builder = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("nw-parse-{i}"));
-        #[cfg(target_os = "macos")]
-        let builder = builder.start_handler(|_| {
-            // Demote each worker to utility QoS for its whole lifetime.
-            // Return value is a KernReturn-style status; nothing actionable
-            // to do on failure, so ignore it.
-            unsafe {
-                pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-            }
-        });
-        builder.build().ok()
-    })
-    .as_ref()
+    POOL.get_or_init(|| build_utility_pool("nw-parse", available_threads()))
+        .as_ref()
+}
+
+fn build_utility_pool(name: &'static str, threads: usize) -> Option<rayon::ThreadPool> {
+    let builder = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("{name}-{i}"));
+    #[cfg(target_os = "macos")]
+    let builder = builder.start_handler(|_| unsafe {
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    });
+    builder.build().ok()
 }
 
 // `pthread_set_qos_class_self_np` is not exposed by the `libc` crate, and a

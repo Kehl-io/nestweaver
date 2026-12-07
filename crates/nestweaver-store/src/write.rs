@@ -1049,6 +1049,24 @@ fn count_parameterized_write() {
     PARAMETERIZED_WRITES.with(|count| count.set(count.get() + 1));
 }
 
+const RESOLVED_SOURCE_EDGE_TYPES: &[&str] = &[
+    "CALLS",
+    "IMPORTS",
+    "EXTENDS_SYM",
+    "IMPLEMENTS_SYM",
+    "INCLUDES_SYM",
+    "USES",
+    "ACCESSES",
+    "MEMBER_OF",
+];
+
+fn string_list(values: &[&str]) -> lbug::Value {
+    lbug::Value::List(
+        lbug::LogicalType::String,
+        values.iter().map(|value| (*value).into()).collect(),
+    )
+}
+
 fn exec_params(
     conn: &crate::db::StoreConnection<'_>,
     query: &str,
@@ -5015,16 +5033,7 @@ impl GraphStore {
         // LadybugDB does not support `type(e) IN [...]`, so we issue one
         // DELETE per relationship type. Each query is cheap because the
         // WHERE clause narrows to a single file's symbols.
-        for rel in &[
-            "CALLS",
-            "IMPORTS",
-            "EXTENDS_SYM",
-            "IMPLEMENTS_SYM",
-            "INCLUDES_SYM",
-            "USES",
-            "ACCESSES",
-            "MEMBER_OF",
-        ] {
+        for rel in RESOLVED_SOURCE_EDGE_TYPES {
             // The rel type must be interpolated (LadybugDB doesn't support
             // parameterized relationship types), but the WHERE values are
             // parameterized to avoid injection.
@@ -5044,6 +5053,80 @@ impl GraphStore {
             .map_err(|e| StoreError::Query(format!("delete {rel} edges for file: {e}")))?;
         }
         Ok(())
+    }
+
+    /// Clear semantic edges for an explicit set of source files in the
+    /// caller's transaction. Use one statement per relationship type rather
+    /// than one per file and type. Incoming edges from outside the set
+    /// remain untouched.
+    pub fn delete_resolved_edges_for_files_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        file_paths: &[&str],
+    ) -> Result<(), StoreError> {
+        if file_paths.is_empty() {
+            return Ok(());
+        }
+        for rel in RESOLVED_SOURCE_EDGE_TYPES {
+            let query = format!(
+                "MATCH (s:Symbol)-[r:{rel}]->() \
+                 WHERE s.repo_uid = $repo AND s.file_path IN $paths \
+                 DELETE r"
+            );
+            exec_params(
+                conn,
+                &query,
+                vec![
+                    ("repo", repo_uid.to_string().into()),
+                    ("paths", string_list(file_paths)),
+                ],
+            )
+            .map_err(|e| StoreError::Query(format!("delete {rel} edges for files: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Replace or remove graph nodes for an explicit set of files, retaining
+    /// their prior symbol UIDs for post-publication embedding reconciliation.
+    pub fn delete_repo_file_set_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        file_paths: &[&str],
+        file_uids: &[&str],
+    ) -> Result<Vec<String>, StoreError> {
+        if file_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let predicate = "MATCH (s:Symbol) WHERE s.repo_uid = $repo AND s.file_path IN $paths";
+        let params = || {
+            vec![
+                ("repo", repo_uid.to_string().into()),
+                ("paths", string_list(file_paths)),
+            ]
+        };
+        let uids = {
+            let mut statement = conn
+                .prepare(&format!("{predicate} RETURN s.uid"))
+                .map_err(|e| StoreError::Query(format!("prepare list symbols for files: {e}")))?;
+            let rows = conn
+                .execute(&mut statement, params())
+                .map_err(|e| StoreError::Query(format!("list symbols for files: {e}")))?;
+            rows.filter_map(|row| match row.into_iter().next() {
+                Some(lbug::Value::String(uid)) => Some(uid),
+                _ => None,
+            })
+            .collect()
+        };
+        exec_params(conn, &format!("{predicate} DETACH DELETE s"), params())?;
+        exec_params(
+            conn,
+            "MATCH (f:File) WHERE f.repo_uid = $repo AND f.uid IN $uids DETACH DELETE f",
+            vec![
+                ("repo", repo_uid.to_string().into()),
+                ("uids", string_list(file_uids)),
+            ],
+        )?;
+        Ok(uids)
     }
 
     /// Delete all resolved (semantic) edges originating from symbols in a
@@ -5076,16 +5159,7 @@ impl GraphStore {
     ) -> Result<(), StoreError> {
         // Same one-DELETE-per-rel-type pattern as the per-file variant;
         // the WHERE clause is scoped to the repo instead of a single file.
-        for rel in &[
-            "CALLS",
-            "IMPORTS",
-            "EXTENDS_SYM",
-            "IMPLEMENTS_SYM",
-            "INCLUDES_SYM",
-            "USES",
-            "ACCESSES",
-            "MEMBER_OF",
-        ] {
+        for rel in RESOLVED_SOURCE_EDGE_TYPES {
             let query = format!(
                 "MATCH (s:Symbol)-[r:{rel}]->() \
                  WHERE s.repo_uid = $repo \
@@ -5878,6 +5952,28 @@ impl GraphStore {
             conn,
             "MATCH (s:Service {repo_uid: $uid}) DETACH DELETE s",
             vec![("uid", lbug::Value::String(repo_uid.to_string()))],
+        )
+    }
+
+    /// Retire a touched service only after its last symbol edge disappears.
+    /// Unaffected services retain their metadata and symbol links.
+    pub fn delete_empty_repo_services_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        service_uids: &[&str],
+    ) -> Result<(), StoreError> {
+        if service_uids.is_empty() {
+            return Ok(());
+        }
+        exec_params(
+            conn,
+            "MATCH (svc:Service) WHERE svc.repo_uid = $repo AND svc.uid IN $uids \
+             OPTIONAL MATCH (svc)-[:SERVICE_HAS_SYMBOL]->(sym:Symbol) \
+             WITH svc, count(sym) AS symbols WHERE symbols = 0 DETACH DELETE svc",
+            vec![
+                ("repo", repo_uid.into()),
+                ("uids", string_list(service_uids)),
+            ],
         )
     }
 

@@ -440,9 +440,95 @@ fn io_read_error(verb: &str, path: &Path, error: std::io::Error) -> anyhow::Erro
     anyhow::Error::new(error).context(message)
 }
 
+/// File identity and change time, in addition to mtime and size. An editor
+/// that preserves mtime or saves by replacing a path must still invalidate a
+/// prepared publication.
+#[derive(Debug, PartialEq, Eq)]
+struct WorktreeStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, u32, i64, i64),
+}
+
+impl From<std::fs::Metadata> for WorktreeStamp {
+    fn from(metadata: std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorktreeProbe {
+    Present(WorktreeStamp),
+    Unavailable(std::io::ErrorKind),
+}
+
+impl WorktreeProbe {
+    fn read(path: &Path, follow: bool) -> Self {
+        let result = if follow {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+        match result {
+            Ok(metadata) => Self::Present(metadata.into()),
+            Err(error) => Self::Unavailable(error.kind()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WorktreeObservation {
+    records: std::sync::Mutex<std::collections::HashMap<(PathBuf, bool), WorktreeProbe>>,
+    changed: std::sync::atomic::AtomicBool,
+}
+
+impl WorktreeObservation {
+    pub(crate) fn observe(&self, path: &Path, follow: bool) {
+        use std::collections::hash_map::Entry;
+        let now = WorktreeProbe::read(path, follow);
+        let mut records = self.records.lock().expect("worktree observation lock");
+        match records.entry((path.to_path_buf(), follow)) {
+            Entry::Occupied(entry) => {
+                if *entry.get() != now {
+                    self.changed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(now);
+            }
+        }
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        !self.changed.load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .records
+                .lock()
+                .expect("worktree observation lock")
+                .iter()
+                .all(|((path, follow), expected)| *expected == WorktreeProbe::read(path, *follow))
+    }
+}
+
 /// Local filesystem reader — wraps the existing `ignore::WalkBuilder` + `fs::read_to_string`.
 pub struct FilesystemReader {
     repo_path: PathBuf,
+    observation: Option<std::sync::Arc<WorktreeObservation>>,
     strict_enumeration: bool,
     limits: IndexLimits,
     /// Configured `[[repos]] exclude` globs, matched against repo-relative
@@ -799,6 +885,18 @@ fn classify_walk_error(err: &ignore::Error, root: &Path) -> Vec<SkippedDir> {
 }
 
 impl FilesystemReader {
+    pub(crate) fn observing(mut self, observation: std::sync::Arc<WorktreeObservation>) -> Self {
+        self.observation = Some(observation);
+        self
+    }
+
+    fn observe_file(&self, path: &Path) {
+        if let Some(observation) = &self.observation {
+            observation.observe(path, false);
+            observation.observe(path, true);
+        }
+    }
+
     /// Record walk-error rows (nw-651), once per path and reason.
     fn record_walk_rows(&self, rows: Vec<SkippedDir>) {
         let Ok(mut recorded) = self.skipped_dirs.lock() else {
@@ -817,6 +915,7 @@ impl FilesystemReader {
     pub fn new(repo_path: &Path) -> Self {
         Self {
             repo_path: repo_path.to_path_buf(),
+            observation: None,
             strict_enumeration: false,
             limits: IndexLimits::default(),
             excludes: None,
@@ -833,6 +932,7 @@ impl FilesystemReader {
     pub fn with_limits(repo_path: &Path, limits: IndexLimits) -> Self {
         Self {
             repo_path: repo_path.to_path_buf(),
+            observation: None,
             strict_enumeration: false,
             limits,
             excludes: None,
@@ -1152,7 +1252,9 @@ impl ContentReader for FilesystemReader {
     }
 
     fn has_file(&self, rel_path: &Path) -> bool {
-        self.repo_path.join(rel_path).is_file()
+        let path = self.repo_path.join(rel_path);
+        self.observe_file(&path);
+        path.is_file()
     }
 
     /// `read_file` reports a stat failure as text, so absence is decided here
@@ -1164,6 +1266,7 @@ impl ContentReader for FilesystemReader {
     /// pattern. Invalid UTF-8 is an error carrying a typed
     /// [`std::string::FromUtf8Error`].
     fn read_optional_file(&self, rel_path: &Path) -> Result<Option<String>> {
+        self.observe_file(&self.repo_path.join(rel_path));
         let abs = self.contained_path(rel_path)?;
         let metadata = match std::fs::metadata(&abs) {
             Ok(metadata) => metadata,
@@ -1224,6 +1327,7 @@ impl ContentReader for FilesystemReader {
     }
 
     fn read_file_with_utf8_quality(&self, rel_path: &Path) -> Result<(String, Option<bool>)> {
+        self.observe_file(&self.repo_path.join(rel_path));
         let abs = self.contained_path(rel_path)?;
         let observed_bytes = std::fs::metadata(&abs)
             .map_err(|e| io_read_error("stat", &abs, e))?
@@ -1309,6 +1413,12 @@ impl ContentReader for FilesystemReader {
         }
         let record = std::sync::Arc::clone(&recorded);
         let record_root = self.repo_path.clone();
+        let observation = self.observation.clone();
+        if let Some(observation) = &observation {
+            observation.observe(&self.repo_path, false);
+            observation.observe(&self.repo_path.join(".gitignore"), true);
+            observation.observe(&self.repo_path.join(".ignore"), true);
+        }
         let walker = WalkBuilder::new(&self.repo_path)
             // Git anchors global-excludes patterns at the worktree top; the
             // `ignore` crate anchors them at the process CWD unless told, so
@@ -1321,6 +1431,11 @@ impl ContentReader for FilesystemReader {
             .git_exclude(true)
             .filter_entry(move |e| {
                 if e.file_type().is_some_and(|ft| ft.is_dir()) {
+                    if let Some(observation) = &observation {
+                        observation.observe(e.path(), false);
+                        observation.observe(&e.path().join(".gitignore"), true);
+                        observation.observe(&e.path().join(".ignore"), true);
+                    }
                     // nw-325: every prune is RECORDED. Where the default is
                     // right (`dist`) the absence is now disclosed instead of
                     // silent; where it is wrong the user can see it and reach
@@ -1345,7 +1460,12 @@ impl ContentReader for FilesystemReader {
                     if let Some(name) = e.file_name().to_str()
                         && skip_dirs.contains(&name)
                         && !unskip.contains(name)
-                        && crate::index::skip_dir_applies(e.path(), name, &|probe| probe.is_file())
+                        && crate::index::skip_dir_applies(e.path(), name, &|probe| {
+                            if let Some(observation) = &observation {
+                                observation.observe(probe, true);
+                            }
+                            probe.is_file()
+                        })
                     {
                         note(name);
                         return false;
@@ -1458,6 +1578,7 @@ impl ContentReader for FilesystemReader {
 
     fn file_meta_nanos(&self, rel_path: &Path) -> Result<Option<(u64, u64)>> {
         let abs = self.repo_path.join(rel_path);
+        self.observe_file(&abs);
         let meta = std::fs::metadata(&abs)?;
         // Nanoseconds, deliberately. See the trait doc: truncating to seconds
         // here is what made same-second edits permanently invisible (nw-200).

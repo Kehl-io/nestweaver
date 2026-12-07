@@ -73,7 +73,11 @@ pub struct CodeWatcher {
     /// and when one publishes again (`None`), so a supervisor can report a
     /// watcher that is alive but not indexing.
     batch_failure_reporter: Option<BatchFailureReporter>,
+    background_reindex: Option<BackgroundReindex>,
 }
+
+type BackgroundReindex =
+    Box<dyn Fn(&GraphStore, &str, usize, bool, bool) -> anyhow::Result<bool> + Send + Sync>;
 
 /// Receives a batch's publish error, or `None` once a batch publishes again.
 type BatchFailureReporter = Box<dyn Fn(Option<&str>) + Send + Sync>;
@@ -477,6 +481,40 @@ impl CodeWatcher {
             #[cfg(test)]
             batch_plan_observer: None,
             batch_failure_reporter: None,
+            background_reindex: None,
+        }
+    }
+
+    /// Delegate large catch-up work to the daemon after a durable enqueue.
+    /// Returning false leaves the batch on the watcher's ordinary path.
+    pub fn with_background_reindex(
+        mut self,
+        enqueue: impl Fn(&GraphStore, &str, usize, bool, bool) -> anyhow::Result<bool>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.background_reindex = Some(Box::new(enqueue));
+        self
+    }
+
+    fn delegate_reindex(
+        &self,
+        store: &GraphStore,
+        repo_uid: &str,
+        source_count: usize,
+        source_events: bool,
+        check_head: bool,
+    ) -> bool {
+        let Some(enqueue) = &self.background_reindex else {
+            return false;
+        };
+        match enqueue(store, repo_uid, source_count, source_events, check_head) {
+            Ok(delegated) => delegated,
+            Err(error) => {
+                tracing::warn!(repo_uid, %error, "retaining code watcher batch after local enqueue failed");
+                false
+            }
         }
     }
 
@@ -890,7 +928,8 @@ impl CodeWatcher {
         // before readiness so "ready" normally means the graph matches disk.
         // A failure does not stop live watching (a restart would only meet
         // the same failure): it is disclosed and retried below with backoff.
-        if !cold {
+        let startup_delegated = !cold && self.delegate_reindex(&store, &r_uid, 0, false, true);
+        if !cold && !startup_delegated {
             if self.stop_flag.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -913,7 +952,8 @@ impl CodeWatcher {
         // A commit that landed while nothing was watching never produces a
         // live event. Once startup has applied the tree, record that HEAD
         // under the same clean-tree rule as a live ref update.
-        if pending.is_none()
+        if !startup_delegated
+            && pending.is_none()
             && self.record_applied_head_quietly(&store, &r_uid, false, "at startup")?
         {
             return Ok(());
@@ -942,7 +982,12 @@ impl CodeWatcher {
             // nw-664: retry an owed startup reconciliation once its backoff
             // elapses — on the receive-timeout tick when idle, between
             // batches when busy.
-            if let Some(owed) = pending.take_if(|owed| Instant::now() >= owed.next_attempt) {
+            if pending
+                .as_ref()
+                .is_some_and(|owed| Instant::now() >= owed.next_attempt)
+                && !self.delegate_reindex(&store, &r_uid, 0, false, false)
+                && let Some(owed) = pending.take()
+            {
                 match self.attempt_reconciliation(
                     &store,
                     &r_uid,
@@ -1048,6 +1093,24 @@ impl CodeWatcher {
                 })
                 .cloned()
                 .collect();
+            let possible_source_change = self.background_reindex.is_some()
+                && source_events
+                    .iter()
+                    .any(|path| !is_graph_artifact(&self.db_path, path));
+            if (possible_source_change || head_moved)
+                && self.delegate_reindex(
+                    &store,
+                    &r_uid,
+                    source_events
+                        .iter()
+                        .filter(|path| is_watcher_input(path))
+                        .count(),
+                    possible_source_change,
+                    head_moved,
+                )
+            {
+                continue;
+            }
             if source_events.is_empty() {
                 if head_moved
                     && self.record_applied_head_quietly(
@@ -3776,6 +3839,30 @@ fn ignore_rules_scope(rel: &Path) -> Option<&Path> {
         return rel.parent();
     }
     (rel == Path::new(".git/info/exclude")).then_some(Path::new(""))
+}
+
+// An index may be inside the watched directory. Its own writes and the
+// queue's SQLite WAL must not enqueue another job.
+fn is_graph_artifact(db: &Path, path: &Path) -> bool {
+    let Some(parent) = db.parent() else {
+        return false;
+    };
+    let Some(db_name) = db.file_name() else {
+        return false;
+    };
+    let Some(entry) = path
+        .strip_prefix(parent)
+        .ok()
+        .and_then(|rel| rel.iter().next())
+    else {
+        return false;
+    };
+    entry
+        .as_encoded_bytes()
+        .strip_prefix(db_name.as_encoded_bytes())
+        .is_some_and(|suffix| {
+            suffix.is_empty() || suffix.starts_with(b".") || suffix.starts_with(b"-")
+        })
 }
 
 fn is_watcher_input(path: &Path) -> bool {

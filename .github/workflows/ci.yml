@@ -24,6 +24,10 @@ on:
         description: Run the isolated macOS launchd and MCP vault policy witness
         type: boolean
         default: false
+      macos_local_reindex:
+        description: Replay a large local automatic reindex on the exact macOS build
+        type: boolean
+        default: false
       macos_witness_probe:
         description: Probe the hosted macOS witness runner and GUI domain
         type: boolean
@@ -250,13 +254,14 @@ jobs:
               - 'tests/support/isolated_daemon.py'
               - 'scripts/fetch-lbug-source.sh'
               - 'scripts/ci-build-observe.py'
+              - 'scripts/macos-witness/local-reindex.py'
             frontend:
               - 'crates/nestweaver-web/frontend/**'
 
   metal-smoke:
     name: Cold Metal daemon smoke
     needs: changes
-    if: needs.changes.outputs.metal == 'true'
+    if: needs.changes.outputs.metal == 'true' || (github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex)
     runs-on: macos-latest
     # 60 did not fit a COLD cache. Measured on the run that failed: 36m14s to
     # build the release binary, then 5m51s + 12m51s of release test gates, and
@@ -268,7 +273,7 @@ jobs:
     # made rust-cache's save step fail with "file changed as we read it", so
     # nothing was cached and the next run was cold too. Two PRs failed this way
     # back to back. The budget has to cover a cold build, not just a warm one.
-    timeout-minutes: 90
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex && 115 || 90 }}
     env:
       NESTWEAVER_ALLOW_NO_DAEMON: "1"
       MACOSX_DEPLOYMENT_TARGET: "13.3"
@@ -348,6 +353,22 @@ jobs:
           cp target/release/nestweaver staged/standard/nestweaver
           codesign --force --sign - staged/standard/nestweaver
           chmod a-w staged/standard/nestweaver
+      - name: Replay automatic local reindex on the standard macOS binary
+        if: github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/macos-witness/local-reindex.py \
+            --binary "$PWD/staged/standard/nestweaver" \
+            --evidence "$RUNNER_TEMP/macos-local-reindex"
+      - name: Preserve automatic local reindex evidence
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-local-reindex-${{ github.sha }}
+          path: ${{ runner.temp }}/macos-local-reindex/
+          if-no-files-found: error
       - name: Share the exact standard binary with the hosted macOS witness
         if: github.event_name == 'workflow_dispatch' && inputs.macos_vault_policy
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
