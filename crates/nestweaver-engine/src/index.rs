@@ -69,6 +69,8 @@ pub struct IndexResult {
     /// Symbols removed by replacement/deletion transactions during this run.
     pub symbols_deleted: usize,
     pub skipped_files: Vec<SkippedFile>,
+    /// A full replacement was deferred to preserve a readable incumbent graph.
+    pub publication_deferred: bool,
     pub exclusion_inventory: crate::content_reader::ExclusionInventory,
     /// Contract nodes written by the contract phase. `0` on a repo with no
     /// specs and no route handlers — and also `0` when derivation failed, which
@@ -3618,6 +3620,10 @@ fn index_directory_with_store_inner(
         )?
     };
 
+    if result.publication_deferred {
+        return Ok(result);
+    }
+
     // Merge this repo's fresh entries into the shared sidecar and evict
     // parse/resolution cache entries using cross-repo live unions.
     //
@@ -6051,6 +6057,44 @@ where
             None
         };
         let existing_repo = store.lookup_repo(&r_uid).context("lookup_repo")?;
+        // A full resolution pass replaces every edge set. Leaving the old
+        // file nodes in place cannot preserve their edges when the resolver
+        // cannot see their parsed symbols or references. Keep the last
+        // publication and its cache so a normal retry sees the pending edits.
+        if existing_repo.is_some()
+            && (files_unchanged == 0 || reader.strategy_replacement().is_some())
+            && !unreadable_dirs.is_empty()
+            && store
+                .list_files_by_repo(&r_uid)?
+                .iter()
+                .any(|(_, path)| path_under_unreadable_dir(path, &unreadable_dirs))
+        {
+            for skipped in &mut skipped_files {
+                if skipped.reason_code == SkipReasonCode::ReadError
+                    && unreadable_dirs
+                        .iter()
+                        .any(|dir| dir == Path::new(&skipped.path))
+                {
+                    skipped.reason.push_str(
+                        ". Kept the previous index and deferred the replacement until the directory can be read",
+                    );
+                }
+            }
+            return Ok(IndexResult {
+                repo_uid: r_uid.clone(),
+                symbols_count: 0,
+                edges_count: 0,
+                files_count: 0,
+                files_unchanged: 0,
+                files_deleted: 0,
+                symbols_deleted: 0,
+                skipped_files,
+                publication_deferred: true,
+                exclusion_inventory: reader.exclusion_inventory(),
+                contracts_derived: 0,
+                contracts_status: crate::blast_radius::AnalysisStatus::Degraded,
+            });
+        }
         // An unreadable directory rules out replacing the entire repository:
         // the per-file delta below must retain the stored files under it.
         let force_reindex = reader.strategy_replacement().is_some()
@@ -6521,6 +6565,7 @@ where
             files_deleted,
             symbols_deleted,
             skipped_files,
+            publication_deferred: false,
             exclusion_inventory: reader.exclusion_inventory(),
             contracts_derived,
             contracts_status,
@@ -6535,6 +6580,7 @@ where
                 // A recovered owner cannot prove that the preceding owner made
                 // no graph changes. A successful no-op therefore heals that
                 // unknown committed graph as one unified publication.
+                Ok(result) if result.publication_deferred => Ok(result),
                 Ok(result) => finalize_committed_index_for_scope_with_io(
                     publication,
                     store.db_path(),
@@ -7809,6 +7855,7 @@ pub struct IncrementalResult {
     /// every save.
     pub deleted_symbol_files: Vec<String>,
     pub fell_back_to_full: bool,
+    pub publication_deferred: bool,
     /// Resolved relationships from a completed fallback full build.
     pub full_edges_count: Option<usize>,
 }
@@ -8913,6 +8960,7 @@ where
         )?;
         Ok(IncrementalResult {
             fell_back_to_full: true,
+            publication_deferred: result.publication_deferred,
             files_added: result.files_count,
             files_skipped: result.skipped_files.len(),
             skipped_files: result.skipped_files,
@@ -11978,6 +12026,17 @@ fn full_index_fallback(
         || Ok::<(), anyhow::Error>(()),
     )?;
 
+    if result.publication_deferred {
+        return Ok(IncrementalResult {
+            fell_back_to_full: true,
+            publication_deferred: true,
+            files_skipped: result.skipped_files.len(),
+            skipped_files: result.skipped_files,
+            exclusion_inventory: result.exclusion_inventory,
+            ..Default::default()
+        });
+    }
+
     // Merge this repo's fresh entries into the shared sidecar (preserving
     // other repos' slices) and evict parse/resolution cache entries using the
     // cross-repo live unions.
@@ -13721,6 +13780,80 @@ mod tests {
                 "{label}: an unreadable file is not a deleted one"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_provider_defers_force_and_a_normal_retry_keeps_its_caller_edge() {
+        if running_as_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let locked = repo.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(
+            locked.join("provider.ts"),
+            "export function provider() { return 1; }",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("caller.ts"),
+            "import { provider } from './locked/provider';\nexport function caller() { return provider(); }",
+        )
+        .unwrap();
+        let control = repo.join("control.ts");
+        fs::write(&control, "export function beforeEdit() { return 1; }").unwrap();
+        let db = temp.path().join("graph.lbug");
+        let url = "https://example.test/unreadable-provider";
+        let run = |force, revision| {
+            index_directory_with_options_and_limits(
+                &repo,
+                &db,
+                "test",
+                url,
+                revision,
+                force,
+                None,
+                crate::index_limits::IndexLimits::default(),
+            )
+            .unwrap()
+        };
+        let check_graph = |revision, symbol: &str| {
+            let store = GraphStore::open_or_create(&db).unwrap();
+            let indexed = store.lookup_repo(&repo_uid("test", url)).unwrap().unwrap();
+            assert_eq!(indexed.indexed_sha, revision);
+            let control = store.symbols_in_file("control.ts").unwrap();
+            assert_eq!(control[0].name, symbol);
+            let caller = store
+                .symbols_in_file("caller.ts")
+                .unwrap()
+                .into_iter()
+                .find(|s| s.name == "caller")
+                .unwrap();
+            let callees = store.callees_of(&caller.uid).unwrap();
+            assert_eq!(callees.len(), 1, "{callees:?}");
+            assert_eq!(callees[0].file_path, "locked/provider.ts");
+            assert_eq!(callees[0].name, "provider");
+        };
+        run(false, "s0");
+        check_graph("s0", "beforeEdit");
+
+        fs::write(&control, "export function afterEdit() { return 100; }").unwrap();
+        let mode = lock_dir(&locked);
+        let degraded = run(true, "s1");
+        assert!(degraded.publication_deferred);
+        assert!(degraded.skipped_files.iter().any(|skip| {
+            skip.path == "locked" && skip.reason_code == SkipReasonCode::ReadError
+        }));
+        check_graph("s0", "beforeEdit");
+        drop(mode);
+
+        let recovered = run(false, "s1");
+        assert!(!recovered.publication_deferred);
+        assert_eq!(recovered.files_count, 1);
+        assert!(recovered.skipped_files.is_empty());
+        check_graph("s1", "afterEdit");
     }
 
     /// nw-651 COUNTERWEIGHT: ignore rules win. A gitignored directory is never

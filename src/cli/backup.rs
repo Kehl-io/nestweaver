@@ -314,21 +314,6 @@ fn start_restored_daemon(path: &Path) -> anyhow::Result<u32> {
     Ok(health.pid)
 }
 
-/// Find the first .lbug file in a directory (non-recursive).
-pub(crate) fn find_lbug_in_dir(dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .find_map(|entry| {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("lbug") && p.is_file() {
-                Some(p)
-            } else {
-                None
-            }
-        })
-}
-
 /// Every incumbent database a restore of `data_dir` is about to rename aside,
 /// copy over, or delete.
 ///
@@ -484,14 +469,14 @@ impl RestoreWriteAuthority {
 /// Restore renames the live data dir aside and `remove_dir_all`s it. If a
 /// daemon is actively serving that dir, it keeps writing to now-unlinked inodes
 /// and the restored state silently diverges. Mirror the snapshot-build quiesce
-/// guard (commit 9a1e6fa): derive the instance from the target's `.lbug`, probe
-/// the pidfile for a live daemon, and refuse if one holds it.
+/// guard: probe the pidfile for every database in the restore lease inventory,
+/// including custom names and an interrupted restore's rename-aside directory.
 ///
 /// Because restore is *destructive*, this **fails closed** — unlike the
 /// non-destructive snapshot-build guard, an unreadable/garbage pidfile refuses
 /// rather than permits. The precondition is "the daemon is provably stopped";
 /// anything we cannot confirm is treated as still-running:
-/// - no `.lbug` in `data_dir` (fresh target, nothing to serve) → **permit**
+/// - no incumbent database (fresh target, nothing to serve) → **permit**
 /// - pidfile absent → **permit**
 /// - pidfile present but EMPTY → **permit** (see below)
 /// - pidfile parses to a live pid → **refuse**
@@ -511,10 +496,14 @@ impl RestoreWriteAuthority {
 /// writing" are different facts, and only the second one may authorize a
 /// destructive restore.
 pub(crate) fn ensure_no_live_daemon_for_restore(data_dir: &Path) -> anyhow::Result<()> {
-    let Some(db) = find_lbug_in_dir(data_dir) else {
-        return Ok(());
-    };
-    let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db);
+    for db in restore_lease_targets(data_dir)? {
+        check_restore_daemon(&db)?;
+    }
+    Ok(())
+}
+
+fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
+    let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(db);
     let pidfile = nestweaver_daemon::lifecycle::pidfile_path(&instance_id);
     let quoted_db = shell_quote(&db.to_string_lossy());
 
@@ -545,11 +534,11 @@ pub(crate) fn ensure_no_live_daemon_for_restore(data_dir: &Path) -> anyhow::Resu
             ),
             // Live pid → daemon is running → refuse.
             Ok(pid) if nestweaver_client::autostart::is_process_alive(pid) => anyhow::bail!(
-                "a daemon (pid {pid}) is running on the target data directory {} — restoring \
+                "a daemon (pid {pid}) is running on database {} — restoring \
                  would rename its live files aside and delete them while it keeps writing to the \
                  unlinked inodes, silently diverging the restored state. Stop it with \
                  `nestweaver daemon --db {quoted_db} stop` and retry.",
-                data_dir.display(),
+                db.display(),
             ),
             // Dead/stale pid → daemon is gone → permit.
             Ok(_) => Ok(()),

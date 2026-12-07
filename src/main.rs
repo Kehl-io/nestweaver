@@ -28926,6 +28926,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             let (files_count, symbols_count, edges_count);
             let skipped_files;
             let exclusion_inventory;
+            let publication_deferred;
 
             // Per-repo `exclude` globs and `unskip` names from `--config`. The
             // daemon route resolves these from its own loaded config; this is
@@ -28967,11 +28968,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 )
                 .context("index_directory")?;
 
+                publication_deferred = result.publication_deferred;
                 files_count = result.files_count;
                 symbols_count = result.symbols_count;
                 edges_count = Some(result.edges_count);
 
-                if !json {
+                if !json && !publication_deferred {
                     println!(
                         "Indexed {} file(s), {} symbol(s), {} edge(s).",
                         files_count, symbols_count, result.edges_count
@@ -29004,17 +29006,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 )
                 .context("incremental_index")?;
 
+                publication_deferred = inc.publication_deferred;
                 files_count = inc.files_added + inc.files_modified;
                 symbols_count = inc.symbols_added;
                 edges_count = inc.full_edges_count;
                 skipped_files = inc.skipped_files.clone();
                 exclusion_inventory = inc.exclusion_inventory.clone();
 
-                if inc.fell_back_to_full {
+                if !publication_deferred && inc.fell_back_to_full {
                     out.status(
                         "Incremental: prior index missing or incomplete, performed full index.",
                     );
-                } else {
+                } else if !publication_deferred {
                     out.status(&format!(
                         "Incremental: {} added, {} modified, {} deleted, {} renamed, {} skipped.",
                         inc.files_added,
@@ -29051,6 +29054,38 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         file.path, file.reason_code, file.reason
                     ));
                 }
+            }
+
+            if publication_deferred {
+                cross_repo_debt.armed = false;
+                let message =
+                    "Kept the previous index. Restore access to unreadable directories and retry.";
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "coverage_status": "degraded",
+                            "files_processed": files_count,
+                            "symbols_found": symbols_count,
+                            "edges_found": edges_count,
+                            "skipped_count": skipped_files.len(),
+                            "skipped_files": skipped_files,
+                            "exclusion_inventory": exclusion_inventory,
+                            "trigram_refresh": null,
+                            "message": message,
+                        }))?
+                    );
+                } else {
+                    out.status(message);
+                }
+                return Ok((
+                    if fail_on_skip {
+                        EXIT_ERROR
+                    } else {
+                        EXIT_SUCCESS
+                    },
+                    None,
+                ));
             }
 
             // nw-029: PageRank is computed and saved at index time on every path
@@ -38918,6 +38953,30 @@ mod restore_guard_tests {
         std::fs::remove_file(&pidfile).unwrap();
         ensure_no_live_daemon_for_restore(data_dir.path())
             .expect("restore permitted when no daemon is live");
+    }
+
+    #[test]
+    fn backup_restore_checks_every_recognized_database_for_a_live_daemon() {
+        let rt = tempfile::tempdir().unwrap();
+        let _env = RuntimeDirGuard::set(rt.path());
+        let (data_dir, _, _, _) = fixture();
+        for filename in ["writer's graph.kuzu", "writer's graph.graphdb"] {
+            let db = data_dir.path().join(filename);
+            drop(nestweaver_store::GraphStore::create(&db).unwrap());
+
+            let instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db);
+            let pidfile = nestweaver_daemon::lifecycle::pidfile_path(&instance);
+            std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
+            std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
+
+            let error = ensure_no_live_daemon_for_restore(data_dir.path()).unwrap_err();
+            let stop = format!(
+                "nestweaver daemon --db {} stop",
+                shell_quote(&nestweaver_store::canonical_db_path(&db).to_string_lossy())
+            );
+            assert!(error.to_string().contains(&stop), "err was: {error}");
+            std::fs::remove_file(pidfile).unwrap();
+        }
     }
 
     /// Restore is destructive, so a present-but-unreadable pidfile must fail

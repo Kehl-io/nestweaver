@@ -10233,6 +10233,25 @@ impl NestWeaverDaemon for DaemonService {
                 &index_opts,
                 Some(&cancel_for_index),
             );
+            if let Ok(result) = &index_result
+                && result.publication_deferred
+            {
+                let _ = tx.blocking_send(Ok(IndexProgress {
+                    phase: Phase::Done as i32,
+                    message: "Kept the previous index. Restore access to unreadable directories and retry."
+                        .to_string(),
+                    skipped_count: result.skipped_files.len() as u64,
+                    skipped_files: index_skip_details(&result.skipped_files),
+                    coverage_status: CoverageStatus::Degraded as i32,
+                    exclusion_inventory: Some(nestweaver_proto::ExclusionInventory {
+                        patterns: result.exclusion_inventory.patterns.clone(),
+                        tracked_files: result.exclusion_inventory.tracked_files.map(|n| n as u64),
+                        observed_paths: result.exclusion_inventory.observed_paths.clone(),
+                    }),
+                    ..Default::default()
+                }));
+                return;
+            }
             // nw-675: a re-index deletes changed files' symbols, and the
             // cascade takes note links into them. Owed, disclosed, and
             // rebuilt by the code-link reconciler. Recorded AFTER the write
