@@ -170,10 +170,26 @@ def stop_watcher(process):
             process.wait(timeout=10)
 
 
-def daemon_log_since(fixture, start):
-    with (fixture.root / "daemon.log").open("rb") as log:
-        log.seek(start)
-        return re.sub(r"\x1b\[[0-9;]*m", "", log.read().decode(errors="replace"))
+def daemon_log_paths(fixture):
+    # The foreground child writes its startup diagnostics to stdio, while the
+    # tracing subscriber writes structured phases to XDG state's daily logs.
+    log_dir = Path(fixture.env["XDG_STATE_HOME"]) / "nestweaver" / fixture.instance
+    return [fixture.root / "daemon.log", *sorted(log_dir.glob("daemon.log.*"))]
+
+
+def daemon_log_cursor(fixture):
+    return {path: path.stat().st_size for path in daemon_log_paths(fixture) if path.is_file()}
+
+
+def daemon_log_since(fixture, cursor):
+    chunks = []
+    for path in daemon_log_paths(fixture):
+        if path.is_file():
+            with path.open("rb") as log:
+                start = cursor.get(path, 0)
+                log.seek(start if path.stat().st_size >= start else 0)
+                chunks.append(log.read().decode(errors="replace"))
+    return re.sub(r"\x1b\[[0-9;]*m", "", "\n".join(chunks))
 
 
 def preparation_log(fixture, start, head):
@@ -235,8 +251,8 @@ def stage_fields(log, marker, fields):
     return {field: int(match[1]) for field, match in matches.items()}
 
 
-def publication_timings(fixture):
-    log = daemon_log_since(fixture, 0)
+def publication_timings(fixture, cursor):
+    log = daemon_log_since(fixture, cursor)
     if not any(PUBLISHED in line and "succeeded=true" in line for line in log.splitlines()):
         return None
     return {
@@ -259,7 +275,7 @@ def kill_owned_daemon(fixture, evidence):
     if child.wait(timeout=15) != -signal.SIGKILL:
         raise RuntimeError("fixture daemon did not receive the intended interruption")
     fixture.log.close()
-    shutil.copyfile(fixture.root / "daemon.log", evidence / "daemon-before-restart.log")
+    (evidence / "daemon-before-restart.log").write_text(daemon_log_since(fixture, {}))
     fixture.record(kind="abrupt_interruption", pid=child.pid)
     fixture.child = None
 
@@ -289,7 +305,7 @@ def run_replay(fixture, evidence, files, timeout):
 
     watcher = register_watcher(fixture, evidence)
     try:
-        start = (fixture.root / "daemon.log").stat().st_size
+        start = daemon_log_cursor(fixture)
         began = time.monotonic()
         git(fixture, "merge", "--ff-only", large)
         wait_until(PREPARING, lambda: preparation_log(fixture, start, large), timeout, interval=0.05)
@@ -313,6 +329,7 @@ def run_replay(fixture, evidence, files, timeout):
     finally:
         stop_watcher(watcher)
 
+    restart_cursor = daemon_log_cursor(fixture)
     fixture.start()
     # No watcher registration or manual index here: the queue must recover the
     # large update by itself, even though its original watcher process is gone.
@@ -323,10 +340,11 @@ def run_replay(fixture, evidence, files, timeout):
         wait_until("large revision after daemon restart",
                    lambda: indexed_sha(fixture) == large and search(fixture, LARGE_SYMBOL),
                    timeout, interval=0.25)
-        wait_until("publication timing", lambda: publication_timings(fixture) is not None, 30)
+        wait_until("publication timing", lambda: publication_timings(fixture, restart_cursor)
+                   is not None, 30)
 
     large_samples = observe_foreground(fixture, LARGE_SYMBOL, await_large)
-    timings = publication_timings(fixture)
+    timings = publication_timings(fixture, restart_cursor)
     if not all(timings.values()):
         raise AssertionError(f"replay missed a required graph update phase: {timings}")
     fixture.record(kind="large_revision_searchable", sha=large,
@@ -380,10 +398,10 @@ def main():
         with fixture:
             run_replay(fixture, args.evidence, args.files, args.timeout)
     finally:
-        for name in ("daemon.log", "evidence.jsonl"):
-            source = fixture.root / name
-            if source.exists():
-                shutil.copyfile(source, args.evidence / name)
+        (args.evidence / "daemon.log").write_text(daemon_log_since(fixture, {}))
+        source = fixture.root / "evidence.jsonl"
+        if source.exists():
+            shutil.copyfile(source, args.evidence / source.name)
 
 
 if __name__ == "__main__":

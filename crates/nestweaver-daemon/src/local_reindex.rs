@@ -260,7 +260,28 @@ fn index_claim(
     Ok(!result?.publication_deferred)
 }
 
-fn config_stamp(path: &Path) -> std::io::Result<(u64, std::time::SystemTime)> {
+#[derive(PartialEq, Eq)]
+struct ConfigStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn config_stamp(path: &Path) -> std::io::Result<ConfigStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     let metadata = std::fs::metadata(path)?;
-    Ok((metadata.len(), metadata.modified()?))
+    Ok(ConfigStamp {
+        len: metadata.len(),
+        modified: metadata.modified()?,
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+    })
 }
