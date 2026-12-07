@@ -8681,7 +8681,7 @@ mod tests {
             store
                 .symbol_uids_for_files("repo:target", &touched)
                 .unwrap(),
-            HashSet::from(["symbol:current".to_owned()])
+            std::collections::HashSet::from(["symbol:current".to_owned()])
         );
         store.set_embedding_metadata("test-model", 2).unwrap();
         for uid in ["symbol:current", "symbol:deleted", "symbol:foreign"] {
