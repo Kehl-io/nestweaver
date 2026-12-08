@@ -205,7 +205,15 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
             //
             // A pure read, run FIRST so that this refusal — the one that can
             // name the daemon and its pid — mutates nothing whatsoever.
-            ensure_no_live_daemon_for_restore(&data_dir)?;
+            if let Err(error) = ensure_no_live_daemon_for_restore(&data_dir) {
+                if let Some(refusal) = error.downcast_ref::<LiveRestoreDaemon>() {
+                    // Keep literal whitespace in the shell command intact.
+                    // Miette wraps diagnostic bodies and adds a gutter.
+                    eprint_best_effort(refusal)?;
+                    return Ok(EXIT_ERROR);
+                }
+                return Err(error);
+            }
 
             // THE authorization, and it is held for the whole restore: through
             // the rename-aside, the cutover, the recovery journal and the
@@ -503,6 +511,17 @@ pub(crate) fn ensure_no_live_daemon_for_restore(data_dir: &Path) -> anyhow::Resu
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a daemon (pid {pid}) is running on database {database}. Restore would replace its live files. \
+     Stop the daemon, then retry the restore:\n\n{stop_command}"
+)]
+struct LiveRestoreDaemon {
+    pid: i32,
+    database: String,
+    stop_command: String,
+}
+
 fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
     let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(db);
     let pidfile = nestweaver_daemon::lifecycle::pidfile_path(&instance_id);
@@ -539,13 +558,12 @@ fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
                 if nestweaver_client::autostart::is_process_alive(pid)
                     && nestweaver_daemon::lifecycle::pidfile_has_lock_holder(&pidfile) =>
             {
-                anyhow::bail!(
-                    "a daemon (pid {pid}) is running on database {} — restoring \
-                 would rename its live files aside and delete them while it keeps writing to the \
-                 unlinked inodes, silently diverging the restored state. Stop it with \
-                 `nestweaver daemon --db {quoted_db} stop` and retry.",
-                    db.display(),
-                )
+                Err(LiveRestoreDaemon {
+                    pid,
+                    database: db.display().to_string(),
+                    stop_command: format!("nestweaver daemon --db {quoted_db} stop"),
+                }
+                .into())
             }
             // No live claimant to this pidfile; use the write lease below.
             Ok(_) => Ok(()),

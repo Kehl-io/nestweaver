@@ -38954,6 +38954,10 @@ mod restore_guard_tests {
             shell_quote(&db.to_string_lossy())
         );
         assert!(err.to_string().contains(&stop), "err was: {err}");
+        assert!(
+            err.to_string().ends_with(&format!("\n\n{stop}")),
+            "the refusal must end with a standalone shell command: {err}"
+        );
 
         // The guard must not have touched the live data dir.
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
