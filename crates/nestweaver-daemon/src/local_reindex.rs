@@ -305,10 +305,8 @@ fn checkout_head(root: &Path, shutdown: &AtomicBool) -> Option<String> {
         root,
         &[
             "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--absolute-git-dir",
-            "--git-common-dir",
+            "--is-inside-work-tree",
+            "--show-prefix",
             "--verify",
             "HEAD^{commit}",
         ],
@@ -317,28 +315,43 @@ fn checkout_head(root: &Path, shutdown: &AtomicBool) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let mut fields = std::str::from_utf8(&output.stdout).ok()?.lines();
-    let top = Path::new(fields.next()?).canonicalize().ok()?;
-    let admin = Path::new(fields.next()?).canonicalize().ok()?;
-    let common = Path::new(fields.next()?).canonicalize().ok()?;
-    let head = fields.next()?;
-    // Rev-parse must discover this exact worktree. Before using the shared
-    // ownership check, require its bounded metadata inputs for linked trees.
-    if top != root
-        || (admin != common
-            && ["commondir", "gitdir"].iter().any(|name| {
-                !admin
-                    .join(name)
-                    .metadata()
-                    .is_ok_and(|metadata| small_regular_file(&metadata))
-            }))
+    // A true worktree with an empty prefix is the root. Use those fields
+    // instead of a line-delimited absolute path, which can contain newlines.
+    let head = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_prefix("true\n\n")?
+        .strip_suffix('\n')?;
+    if !is_git_revision(head)
+        || (metadata.is_file() && !small_gitfile_metadata(root, shutdown))
         || nestweaver_engine::ensure_own_git_metadata(root).is_err()
-        || !is_git_revision(head)
-        || fields.next().is_some()
     {
         return None;
     }
     Some(head.to_owned())
+}
+
+fn small_gitfile_metadata(root: &Path, shutdown: &AtomicBool) -> bool {
+    let Some(admin) = checkout_git(root, &["rev-parse", "--absolute-git-dir"], shutdown)
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+    else {
+        return false;
+    };
+    let Some(admin) = admin.strip_suffix('\n').map(Path::new) else {
+        return false;
+    };
+    // The shared ownership check will read these files for linked worktrees.
+    // A separate Git directory has no commondir and does not need a backlink.
+    match admin.join("commondir").metadata() {
+        Ok(metadata) => {
+            small_regular_file(&metadata)
+                && admin
+                    .join("gitdir")
+                    .metadata()
+                    .is_ok_and(|metadata| small_regular_file(&metadata))
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn small_regular_file(metadata: &std::fs::Metadata) -> bool {

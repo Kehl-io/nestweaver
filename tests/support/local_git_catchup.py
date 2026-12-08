@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--binary", required=True)
     args = parser.parse_args()
     fixture = IsolatedDaemon(args.binary, timeout=60)
+    fixture.repo = fixture.root / "repo with\na newline"
     print(f"Local Git catch-up fixture: {fixture.root}", flush=True)
     with fixture:
         fixture.bootstrap()
