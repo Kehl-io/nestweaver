@@ -354,24 +354,26 @@ def run_replay(fixture, evidence, files, timeout):
     fixture.record(kind="large_revision_searchable", sha=large,
                    elapsed_seconds=time.monotonic() - began, **timings, **large_samples)
 
-    watcher = register_watcher(fixture, evidence)
-    try:
-        began = time.monotonic()
+    # Leave the restarted daemon unwatched. This is a new Git update, so
+    # restart recovery of the earlier queue entry alone cannot pick it up.
+    wait_until("the earlier local index to settle", lambda: index_idle(fixture), 90)
+    follow_up_cursor = daemon_log_cursor(fixture)
+    began = time.monotonic()
 
-        def await_follow_up():
-            git(fixture, "merge", "--ff-only", final)
-            wait_until("latest two-file revision",
-                       lambda: indexed_sha(fixture) == final and search(fixture, FINAL_SYMBOL),
-                       timeout, interval=0.25)
-            wait_until("the local index and its publication to settle", lambda: index_idle(fixture), 90)
+    def await_follow_up():
+        git(fixture, "merge", "--ff-only", final)
+        wait_until("latest two-file revision without a watcher",
+                   lambda: indexed_sha(fixture) == final and search(fixture, FINAL_SYMBOL),
+                   timeout, interval=0.25)
+        wait_until("the local index and its publication to settle", lambda: index_idle(fixture), 90)
 
-        follow_up_samples = observe_foreground(fixture, FINAL_SYMBOL, await_follow_up)
-        if search(fixture, OLD_SYMBOL) or search(fixture, LARGE_SYMBOL):
-            raise AssertionError("obsolete symbols survived the two-file update")
-        fixture.record(kind="follow_up_revision_searchable", sha=final,
-                       elapsed_seconds=time.monotonic() - began, **follow_up_samples)
-    finally:
-        stop_watcher(watcher)
+    follow_up_samples = observe_foreground(fixture, FINAL_SYMBOL, await_follow_up)
+    if not preparation_log(fixture, follow_up_cursor, final):
+        raise AssertionError("the unwatched Git update never entered the local reindex worker")
+    if search(fixture, OLD_SYMBOL) or search(fixture, LARGE_SYMBOL):
+        raise AssertionError("obsolete symbols survived the two-file update")
+    fixture.record(kind="follow_up_revision_searchable", sha=final, watcher_attached=False,
+                   elapsed_seconds=time.monotonic() - began, **follow_up_samples)
 
     indexed = graph_fingerprint(fixture, fixture.root / "updated.cypher")
     with IsolatedDaemon(fixture.binary, timeout=180) as rebuilt:

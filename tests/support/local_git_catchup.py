@@ -1,0 +1,61 @@
+"""Check daemon Git catch-up while running and across a stopped interval."""
+
+import argparse
+import json
+import subprocess
+import time
+
+from isolated_daemon import IsolatedDaemon
+
+
+def commit(fixture, marker):
+    (fixture.repo / "main.js").write_text(f"export function {marker}() {{ return 1; }}\n")
+    command = [
+        "git", "-c", f"core.hooksPath={fixture.git_empty}", "-c", "commit.gpgSign=false",
+        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    ]
+    subprocess.run([*command, "commit", "-am", marker], cwd=fixture.repo,
+                   env=fixture.env, capture_output=True, check=True, timeout=20)
+    return subprocess.check_output([*command, "rev-parse", "HEAD"], cwd=fixture.repo,
+                                   env=fixture.env, text=True, timeout=10).strip()
+
+
+def wait_for_revision(fixture, revision, marker):
+    deadline = time.monotonic() + 45
+    indexed = None
+    while time.monotonic() < deadline:
+        result = fixture.run("list-repos", "--db", fixture.db, "--json", timeout=15)
+        indexed = next(
+            (row["indexed_sha"] for row in json.loads(result.stdout)
+             if row.get("root_path") == str(fixture.repo)),
+            None,
+        )
+        if indexed == revision:
+            result = fixture.run("search", marker, "--db", fixture.db, "--json", timeout=15)
+            if any(row["name"] == marker for row in json.loads(result.stdout)["results"]):
+                fixture.record(kind="git_revision_searchable", revision=revision, marker=marker)
+                return
+        time.sleep(0.25)
+    raise AssertionError(f"wanted searchable {revision} ({marker}), last indexed {indexed}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True)
+    args = parser.parse_args()
+    fixture = IsolatedDaemon(args.binary, timeout=60)
+    print(f"Local Git catch-up fixture: {fixture.root}", flush=True)
+    with fixture:
+        fixture.bootstrap()
+        running = commit(fixture, "committedWhileDaemonRunning")
+        wait_for_revision(fixture, running, "committedWhileDaemonRunning")
+
+        fixture.stop_owned_daemon()
+        fixture.log.close()
+        offline = commit(fixture, "committedWhileDaemonStopped")
+        fixture.start()
+        wait_for_revision(fixture, offline, "committedWhileDaemonStopped")
+
+
+if __name__ == "__main__":
+    main()

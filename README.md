@@ -181,6 +181,10 @@ MCP integrations use the full set. For a client you configure manually, launch
 nestweaver watch . --db ./nestweaver.lbug
 ```
 
+The local daemon also catches up indexed Git worktrees when their checked-out
+revision changes. This runs in the background, including after daemon restart.
+Use `watch` to pick up uncommitted edits as you save them.
+
 Run `nestweaver --help` for the full command list. Most commands support
 `--json` for machine-readable output. Existing users should read the upgrade
 notes below before using an older database with a new binary.

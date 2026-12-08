@@ -6,17 +6,23 @@ use nestweaver_engine::index::{
     BackgroundIndexInputsChanged, IndexOptions, index_directory_in_background,
 };
 use nestweaver_engine::jobs::{LocalIndexClaim, LocalIndexQueue};
+use nestweaver_schema::Repo;
 use nestweaver_store::GraphStore;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::process::Output;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type EmbedOnChange = Mutex<Option<Box<dyn Fn() + Send>>>;
 
 // Small saves keep the watcher's existing low-latency delta path. A directory
 // event can represent thousands of files, so also check Git when HEAD moves.
 const CATCH_UP_PATHS: usize = 512;
+const HEAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const HEAD_PROBE_BUDGET: usize = 8;
+const HEAD_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const WATCHED_HEAD_GRACE: Duration = Duration::from_secs(12);
 
 pub(super) fn open(store: &GraphStore, db: &Path) -> anyhow::Result<Mutex<LocalIndexQueue>> {
     let path = super::lifecycle::local_index_queue_path(db)?;
@@ -95,6 +101,10 @@ pub(super) fn enqueue(
 }
 
 pub(super) async fn run(state: Arc<DaemonState>) {
+    tokio::join!(dispatch_jobs(state.clone()), reconcile_local_heads(state));
+}
+
+async fn dispatch_jobs(state: Arc<DaemonState>) {
     let mut shutdown = state.shutdown_tx.subscribe();
     let on_change = Arc::new(Mutex::new(super::DaemonService::make_embed_on_change(
         state.embedding_runtime.clone(),
@@ -132,6 +142,240 @@ pub(super) async fn run(state: Arc<DaemonState>) {
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
+}
+
+async fn reconcile_local_heads(state: Arc<DaemonState>) {
+    let mut shutdown = state.shutdown_tx.subscribe();
+    let mut tick = tokio::time::interval(HEAD_POLL_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut poll = LocalHeadPoll::default();
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tick.tick() => {}
+        }
+        if state.shutdown_started.load(Ordering::Acquire) {
+            break;
+        }
+        let state = state.clone();
+        // Join each bounded pass even when shutdown arrives. The Git probe
+        // observes the drain flag so a stalled child cannot hold up teardown.
+        match tokio::task::spawn_blocking(move || {
+            let result = poll.scan(&state);
+            (poll, result)
+        })
+        .await
+        {
+            Ok((next, result)) => {
+                poll = next;
+                if let Err(error) = result {
+                    tracing::debug!(%error, "local repository HEAD check deferred");
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "local repository HEAD check worker panicked");
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LocalHeadPoll {
+    last_repo: Option<String>,
+    watched_head: Option<(u64, String, Instant)>,
+}
+
+impl LocalHeadPoll {
+    fn scan(&mut self, state: &DaemonState) -> anyhow::Result<()> {
+        let Some(queue) = &state.local_reindex else {
+            return Ok(());
+        };
+        let watch = super::watcher_status(state).filter(|watch| watch.kind == "code");
+        let watch_root = watch
+            .as_ref()
+            .and_then(|watch| std::fs::canonicalize(&watch.target).ok());
+        let manual_root = state
+            .rpc_indexing_repo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // One cheap registration census, no crawl of the working trees.
+        // Rotating by uid limits the Git work even when many repos are stale.
+        let mut repos = state.store.list_repos(None)?;
+        repos.retain(|repo| registered_git_root(repo).is_some());
+        repos.sort_unstable_by(|a, b| a.uid.cmp(&b.uid));
+        let start = self.last_repo.as_ref().map_or(0, |last| {
+            repos.partition_point(|repo| repo.uid.as_str() <= last.as_str())
+        });
+        for repo in repos[start..]
+            .iter()
+            .chain(&repos[..start])
+            .take(HEAD_PROBE_BUDGET)
+        {
+            if state.shutdown_started.load(Ordering::Acquire) {
+                break;
+            }
+            self.last_repo = Some(repo.uid.clone());
+            let Some(root) = registered_git_root(repo) else {
+                continue;
+            };
+            let watched = watch_root.as_deref() == Some(root);
+            if manual_root.as_deref().map(Path::new) == Some(root) {
+                continue;
+            }
+            {
+                let Ok(queue) = queue.try_lock() else {
+                    continue;
+                };
+                if queue.has_pending(&repo.uid)? {
+                    continue;
+                }
+            }
+            let Some(head) = checkout_head(root, &state.shutdown_started) else {
+                continue;
+            };
+            if head == repo.indexed_sha {
+                if watched {
+                    self.watched_head = None;
+                }
+                continue;
+            }
+            if watched
+                && let Some(watch) = &watch
+                && !self.watched_head_due(watch.id, &head, Instant::now())
+            {
+                continue;
+            }
+            if checkout_matches_identity(repo, root, &state.shutdown_started) != Some(true) {
+                continue;
+            }
+            let Ok(_admission) = ConnectionGuard::background_write(state) else {
+                break;
+            };
+            // A foreground index or removal may have finished during Git.
+            let Some(current) = state.store.lookup_repo(&repo.uid)? else {
+                continue;
+            };
+            if registered_git_root(&current) != Some(root) || current.indexed_sha == head {
+                continue;
+            }
+            let Ok(queue) = queue.try_lock() else {
+                continue;
+            };
+            if !queue.has_pending(&repo.uid)? {
+                queue.enqueue(&repo.uid, &repo.instance_id, root)?;
+                tracing::info!(repo_uid = %repo.uid, %head, "queued automatic index after detecting local Git HEAD change");
+            }
+        }
+        Ok(())
+    }
+
+    fn watched_head_due(&mut self, watcher_id: u64, head: &str, now: Instant) -> bool {
+        match &self.watched_head {
+            Some((id, revision, since)) if *id == watcher_id && revision == head => {
+                now.duration_since(*since) >= WATCHED_HEAD_GRACE
+            }
+            _ => {
+                self.watched_head = Some((watcher_id, head.to_owned(), now));
+                false
+            }
+        }
+    }
+}
+
+fn registered_git_root(repo: &Repo) -> Option<&Path> {
+    // A file:// identity alone is not a code checkout registration. Older
+    // vault-backed Repo rows can also use that scheme, without a root_path.
+    let root = Path::new(repo.root_path.as_deref()?);
+    (root.is_absolute() && is_git_revision(&repo.indexed_sha)).then_some(root)
+}
+
+fn is_git_revision(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn checkout_head(root: &Path, shutdown: &AtomicBool) -> Option<String> {
+    let dot_git = root.join(".git");
+    let metadata = dot_git.metadata().ok()?;
+    if !(metadata.is_dir() || small_regular_file(&metadata)) || !is_registered_checkout_path(root) {
+        return None;
+    }
+    let output = checkout_git(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--verify",
+            "HEAD^{commit}",
+        ],
+        shutdown,
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut fields = std::str::from_utf8(&output.stdout).ok()?.lines();
+    let top = Path::new(fields.next()?).canonicalize().ok()?;
+    let admin = Path::new(fields.next()?).canonicalize().ok()?;
+    let common = Path::new(fields.next()?).canonicalize().ok()?;
+    let head = fields.next()?;
+    // Rev-parse must discover this exact worktree. Before using the shared
+    // ownership check, require its bounded metadata inputs for linked trees.
+    if top != root
+        || (admin != common
+            && ["commondir", "gitdir"].iter().any(|name| {
+                !admin
+                    .join(name)
+                    .metadata()
+                    .is_ok_and(|metadata| small_regular_file(&metadata))
+            }))
+        || nestweaver_engine::ensure_own_git_metadata(root).is_err()
+        || !is_git_revision(head)
+        || fields.next().is_some()
+    {
+        return None;
+    }
+    Some(head.to_owned())
+}
+
+fn small_regular_file(metadata: &std::fs::Metadata) -> bool {
+    metadata.is_file() && metadata.len() <= 8192
+}
+
+fn is_registered_checkout_path(root: &Path) -> bool {
+    !super::is_unsafe_index_root(root)
+        && root.canonicalize().is_ok_and(|canonical| canonical == root)
+}
+
+fn checkout_matches_identity(repo: &Repo, root: &Path, shutdown: &AtomicBool) -> Option<bool> {
+    let output = checkout_git(root, &["config", "--get", "remote.origin.url"], shutdown)?;
+    let url = match output.status.code() {
+        Some(0) => std::str::from_utf8(&output.stdout).ok()?.trim().to_owned(),
+        Some(1) => format!("file://{}", root.display()),
+        _ => return None,
+    };
+    Some(nestweaver_schema::uid::repo_uid(&repo.instance_id, &url) == repo.uid)
+}
+
+fn checkout_git(root: &Path, args: &[&str], shutdown: &AtomicBool) -> Option<Output> {
+    let mut git = nestweaver_engine::git_cmd::isolated_git();
+    // The daemon can be started from a shell that exported a different Git
+    // checkout. These read-only probes are always anchored to the registered root.
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_NAMESPACE",
+        "GIT_INDEX_FILE",
+    ] {
+        git.env_remove(key);
+    }
+    git.current_dir(root).args(args);
+    nestweaver_engine::git_cmd::run_git_with_timeout_cancellable(git, HEAD_PROBE_TIMEOUT, shutdown)
+        .ok()
 }
 
 fn run_next(
@@ -208,11 +452,28 @@ fn index_claim(
         return Ok(true);
     }
     ensure!(
+        is_registered_checkout_path(&claim.root),
+        "local reindex checkout is no longer at the registered path"
+    );
+    ensure!(
         nestweaver_schema::uid::repo_uid(&claim.instance_id, &repo.url) == claim.repo_uid,
         "local reindex claim does not match the registered repository"
     );
-    let head = if claim.root.join(".git").exists() {
-        nestweaver_engine::git_diff::current_head_sha(&claim.root)?
+    let head = if claim.root.join(".git").try_exists()? {
+        let head = checkout_head(&claim.root, &state.shutdown_started)
+            .context("could not verify HEAD for the registered local checkout")?;
+        if !repo.url.starts_with("file://")
+            && !checkout_matches_identity(&repo, &claim.root, &state.shutdown_started)
+                .context("could not verify the registered local checkout's origin")?
+        {
+            return Ok(true);
+        }
+        head
+    } else if is_git_revision(&repo.indexed_sha) {
+        // The durable job may outlive a checkout move or a temporarily
+        // unavailable .git file. Do not reclassify its published Git graph as
+        // a non-Git directory, which could retract the previous revision.
+        return Ok(false);
     } else {
         "local".to_string()
     };
@@ -252,9 +513,10 @@ fn index_claim(
             .lookup_repo(&claim.repo_uid)?
             .context("local reindex repository was removed")?;
         ensure!(
-            current
-                .local_root()
-                .is_some_and(|path| Path::new(path) == claim.root),
+            is_registered_checkout_path(&claim.root)
+                && current
+                    .local_root()
+                    .is_some_and(|path| Path::new(path) == claim.root),
             "local reindex repository root changed"
         );
         Ok(())
@@ -305,4 +567,41 @@ fn config_stamp(path: &Path) -> std::io::Result<ConfigStamp> {
             metadata.ctime_nsec(),
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_poll_requires_an_explicit_git_checkout_registration() {
+        let mut repo = Repo {
+            uid: "repo:test:example".into(),
+            url: "file:///tmp/worktree".into(),
+            indexed_sha: "a".repeat(40),
+            staleness_commits_behind: 0,
+            instance_id: "test".into(),
+            name: None,
+            root_path: None,
+        };
+        assert!(registered_git_root(&repo).is_none());
+        repo.root_path = Some("/tmp/worktree".into());
+        repo.url = "https://example.invalid/project".into();
+        assert_eq!(registered_git_root(&repo), Some(Path::new("/tmp/worktree")));
+        repo.indexed_sha = "b".repeat(64);
+        assert!(registered_git_root(&repo).is_some());
+        repo.indexed_sha = "local".into();
+        assert!(registered_git_root(&repo).is_none());
+    }
+
+    #[test]
+    fn live_watch_has_grace_to_apply_each_new_head() {
+        let mut poll = LocalHeadPoll::default();
+        let now = Instant::now();
+        assert!(!poll.watched_head_due(1, "a", now));
+        assert!(!poll.watched_head_due(1, "a", now + HEAD_POLL_INTERVAL));
+        assert!(poll.watched_head_due(1, "a", now + WATCHED_HEAD_GRACE));
+        assert!(!poll.watched_head_due(1, "b", now + WATCHED_HEAD_GRACE));
+        assert!(!poll.watched_head_due(2, "b", now + WATCHED_HEAD_GRACE + WATCHED_HEAD_GRACE));
+    }
 }
