@@ -364,8 +364,20 @@ pub(crate) fn registered_checkout_git_path(root: &Path, name: &str) -> Result<st
 pub fn isolated_git_in(repo: &Path) -> Result<Command> {
     let mut query = Command::new("git");
     query.current_dir(repo);
+    without_attribute_programs(Command::new("git"), query)
+}
+
+/// A worktree command whose checkout and attribute-driver lookup both use
+/// the registered path, even when the process inherited Git overrides.
+pub(crate) fn git_for_registered_worktree(root: &Path) -> Result<Command> {
+    without_attribute_programs(
+        git_for_registered_checkout(root),
+        git_for_registered_checkout(root),
+    )
+}
+
+fn without_attribute_programs(mut cmd: Command, query: Command) -> Result<Command> {
     let overrides = attribute_program_overrides(query)?;
-    let mut cmd = Command::new("git");
     apply_isolation_with(&mut cmd, &overrides);
     Ok(cmd)
 }

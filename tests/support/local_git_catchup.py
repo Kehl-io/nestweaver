@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import signal
 import subprocess
 import time
 
@@ -13,16 +14,19 @@ def set_origin(fixture, url):
                    env=fixture.env, capture_output=True, check=True, timeout=10)
 
 
-def commit(fixture, marker):
-    (fixture.repo / "main.js").write_text(f"export function {marker}() {{ return 1; }}\n")
+def git(fixture, *args):
     command = [
         "git", "-c", f"core.hooksPath={fixture.git_empty}", "-c", "commit.gpgSign=false",
         "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     ]
-    subprocess.run([*command, "commit", "-am", marker], cwd=fixture.repo,
-                   env=fixture.env, capture_output=True, check=True, timeout=20)
-    return subprocess.check_output([*command, "rev-parse", "HEAD"], cwd=fixture.repo,
-                                   env=fixture.env, text=True, timeout=10).strip()
+    return subprocess.check_output([*command, *args], cwd=fixture.repo,
+                                   env=fixture.env, text=True, timeout=20).strip()
+
+
+def commit(fixture, marker):
+    (fixture.repo / "main.js").write_text(f"export function {marker}() {{ return 1; }}\n")
+    git(fixture, "commit", "-am", marker)
+    return git(fixture, "rev-parse", "HEAD")
 
 
 def wait_for_revision(fixture, revision, marker):
@@ -42,6 +46,49 @@ def wait_for_revision(fixture, revision, marker):
                 return
         time.sleep(0.25)
     raise AssertionError(f"wanted searchable {revision} ({marker}), last indexed {indexed}")
+
+
+def check_watched_head(fixture, before, decoy, origin):
+    log = fixture.root / "watcher.log"
+    with log.open("w") as output:
+        watcher = subprocess.Popen(
+            [str(fixture.binary), "watch", str(fixture.repo), "--db", str(fixture.db)],
+            cwd=fixture.root, env=fixture.env, stdin=subprocess.DEVNULL,
+            stdout=output, stderr=subprocess.STDOUT,
+        )
+    try:
+        deadline = time.monotonic() + 15
+        while "via daemon (Ctrl-C to stop)" not in log.read_text():
+            assert watcher.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.1)
+
+        # The foreign commit has identical source bytes. The watcher must
+        # leave the real HEAD current, then record a genuine watched advance.
+        def check_revision():
+            assert watcher.poll() is None, log.read_text()
+            [row] = json.loads(fixture.run("list-repos", "--db", fixture.db, "--json").stdout)
+            assert row["url"] == origin and row["indexed_sha"] != decoy, row
+            return row["indexed_sha"]
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            assert check_revision() == before
+            time.sleep(0.2)
+        git(fixture, "commit", "--allow-empty", "-m", "real watched HEAD advance")
+        after = git(fixture, "rev-parse", "HEAD")
+        deadline = time.monotonic() + 20
+        while check_revision() != after:
+            assert time.monotonic() < deadline, "watcher did not record the registered HEAD"
+            time.sleep(0.2)
+        fixture.record(kind="watched_git_head_verified", before=before, after=after, decoy=decoy)
+    finally:
+        if watcher.poll() is None:
+            watcher.send_signal(signal.SIGINT)
+            try:
+                watcher.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                watcher.kill()
+                watcher.wait(timeout=10)
 
 
 def main():
@@ -69,13 +116,14 @@ def main():
         fixture.repo = fixture.root / "unrelated-checkout"
         fixture.create_repository()
         set_origin(fixture, "https://example.invalid/fixture/unrelated")
-        commit(fixture, "unrelatedGitMarker")
+        decoy = commit(fixture, "committedWhileDaemonStopped")
+        decoy_tree = git(fixture, "rev-parse", "HEAD^{tree}")
         unrelated = fixture.repo
         fixture.repo = registered
+        assert decoy != offline and git(fixture, "rev-parse", "HEAD^{tree}") == decoy_tree
         clean_env = fixture.env
         try:
-            fixture.env = dict(clean_env, GIT_DIR=str(unrelated / ".git"),
-                               GIT_WORK_TREE=str(unrelated))
+            fixture.env = dict(clean_env, GIT_DIR=str(unrelated / ".git"))
             fixture.start()
         finally:
             fixture.env = clean_env
@@ -93,6 +141,8 @@ def main():
             assert row["indexed_sha"] == offline and row["url"] == origin, row
         finally:
             fixture.env = clean_env
+
+        check_watched_head(fixture, offline, decoy, origin)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ fn daemon_brain_status_text_with_user_upstream_has_a_live_reactor() {
 }
 
 #[test]
-fn daemon_catches_up_git_without_a_watcher_during_and_between_runs() {
+fn daemon_indexes_registered_git_with_and_without_a_watcher() {
     let output = std::process::Command::new("python3")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .arg(

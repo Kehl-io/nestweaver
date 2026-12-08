@@ -4014,24 +4014,20 @@ fn external_git_metadata_dirs(repo_root: &Path) -> Vec<PathBuf> {
 }
 
 fn rev_parse_absolute_dir(repo_root: &Path, flag: &str) -> Option<PathBuf> {
-    let mut command = std::process::Command::new("git");
-    command.current_dir(repo_root).args(["rev-parse", flag]);
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut command = crate::git_cmd::git_for_registered_checkout(repo_root);
+    command.args(["rev-parse", "--path-format=absolute", flag]);
     let output = crate::git_cmd::run_git_with_timeout(command, Duration::from_secs(15)).ok()?;
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let line = text.lines().next()?.trim();
-    if line.is_empty() {
-        return None;
-    }
-    let raw = PathBuf::from(line);
-    let absolute = if raw.is_absolute() {
-        raw
-    } else {
-        repo_root.join(raw)
-    };
-    Some(std::fs::canonicalize(&absolute).unwrap_or(absolute))
+    // Strip Git's terminator and keep whitespace inside the path.
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(
+        output.stdout.strip_suffix(b"\n")?,
+    ));
+    path.is_absolute()
+        .then(|| std::fs::canonicalize(&path).unwrap_or(path))
 }
 
 /// Subscribe to git metadata directories the checkout watch does not cover.
@@ -4121,7 +4117,7 @@ impl CodeWatcher {
         let Some(repo) = store.lookup_repo(r_uid)? else {
             return Ok(());
         };
-        let head = match crate::git_diff::current_head_sha(&self.repo_root) {
+        let head = match crate::git_diff::resolve_registered_commit_ref(&self.repo_root, "HEAD") {
             Ok(head) if crate::repo_head::is_full_sha(&head) => head,
             Ok(_) => return Ok(()),
             Err(error) => {
@@ -4238,10 +4234,10 @@ impl CodeWatcher {
         reader: &crate::content_reader::FilesystemReader,
     ) -> anyhow::Result<bool> {
         // `status` hashes stat-dirty files through the repository's clean
-        // filter: `isolated_git_in` disables attribute-selected programs.
-        let mut command = crate::git_cmd::isolated_git_in(&self.repo_root)
+        // filter. Disable those programs using the watched checkout's config.
+        let mut command = crate::git_cmd::git_for_registered_worktree(&self.repo_root)
             .context("git status for watcher HEAD record")?;
-        command.current_dir(&self.repo_root).args([
+        command.args([
             "status",
             "--porcelain=v1",
             "-z",
@@ -4366,12 +4362,10 @@ fn path_not_gitignored(root: &Path, relative: &Path) -> anyhow::Result<bool> {
     if !root.join(".git").exists() {
         return Ok(true);
     }
-    let mut command = std::process::Command::new("git");
+    let mut command = crate::git_cmd::git_for_registered_checkout(root);
     command
-        .current_dir(root)
         .args(["check-ignore", "--no-index", "--quiet", "--"])
         .arg(relative);
-    crate::git_cmd::apply_git_isolation(&mut command);
     let result = crate::git_cmd::run_git_with_timeout(command, Duration::from_secs(5))?;
     match result.status.code() {
         Some(0) => Ok(false),

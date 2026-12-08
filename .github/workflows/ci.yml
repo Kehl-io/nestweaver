@@ -452,10 +452,12 @@ jobs:
           # Isolate the witnesses that compare the daemon inventory. On macOS
           # a parallel fixture's clean teardown can look like protected-process drift.
           cargo test --locked --release --features metal,ci-direct-tests --test daemon_test daemon_brain_status_text_with_user_upstream_has_a_live_reactor -- --exact
-          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test daemon_catches_up_git_without_a_watcher_during_and_between_runs -- --exact
+          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test daemon_indexes_registered_git_with_and_without_a_watcher -- --exact
+          cargo test --locked --release --features metal,ci-direct-tests --test daemon_test backup_restore_prints_copyable_commands_after_startup_failure -- --exact
           cargo test --locked --release --features metal,ci-direct-tests --test daemon_test -- \
             --skip daemon_brain_status_text_with_user_upstream_has_a_live_reactor \
-            --skip daemon_catches_up_git_without_a_watcher_during_and_between_runs
+            --skip daemon_indexes_registered_git_with_and_without_a_watcher \
+            --skip backup_restore_prints_copyable_commands_after_startup_failure
           mkdir -p staged/ci-direct
           cp target/release/nestweaver staged/ci-direct/nestweaver
           chmod a-w staged/ci-direct/nestweaver
