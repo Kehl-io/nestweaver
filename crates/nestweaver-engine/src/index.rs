@@ -5327,9 +5327,8 @@ fn bind_filemeta_to_store(
 }
 
 fn verify_automatic_head(root: &Path, expected: &str) -> anyhow::Result<()> {
-    let mut git = crate::git_cmd::isolated_git();
-    git.current_dir(root)
-        .args(["rev-parse", "--verify", "HEAD"]);
+    let mut git = crate::git_cmd::git_for_registered_checkout(root);
+    git.args(["rev-parse", "--verify", "HEAD"]);
     // A loaded machine may delay or hang the subprocess. Treat failure to
     // confirm HEAD as a deferral instead of holding the writer for the
     // network Git timeout.
@@ -5353,28 +5352,11 @@ fn observe_automatic_checkout_policy(
         source.observe(&dot_git, false);
     }
     if dot_git.exists() {
-        let mut git = crate::git_cmd::isolated_git();
-        git.current_dir(root).args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "info/exclude",
-            "--git-path",
-            "config",
-            "--git-path",
-            "config.worktree",
-            // Staged membership is used to disclose tracked but ignored
-            // sources and distinguish them from missing committed inputs.
-            "--git-path",
-            "index",
-        ]);
-        let output = crate::git_cmd::run_git_with_timeout(git, crate::git_cmd::git_net_timeout())?;
-        anyhow::ensure!(
-            output.status.success(),
-            "could not locate Git's indexing inputs"
-        );
-        for path in std::str::from_utf8(&output.stdout)?.lines() {
-            source.observe(Path::new(path), true);
+        // Observe the index too: staged membership distinguishes tracked but
+        // ignored sources from missing committed inputs.
+        for name in ["info/exclude", "config", "config.worktree", "index"] {
+            let path = crate::git_cmd::registered_checkout_git_path(root, name)?;
+            source.observe(&path, true);
         }
     }
     // A concurrently reconfigured global ignore path must invalidate this
@@ -5443,7 +5425,8 @@ fn disclose_unobserved_committed_files(
             // recording it as indexed would be false. A known commit whose
             // tree cannot be listed is a damaged object store.
             Err(error)
-                if crate::git_diff::resolve_commit_ref(reader.root(), indexed_sha).is_ok() =>
+                if crate::git_diff::resolve_registered_commit_ref(reader.root(), indexed_sha)
+                    .is_ok() =>
             {
                 skipped_files.push(unverified_committed_coverage(&error));
             }
@@ -6325,10 +6308,8 @@ where
             && matches!(indexed_sha.len(), 40 | 64)
             && indexed_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
             && reader.root().join(".git").symlink_metadata().is_ok();
-        if expected_head
-            && crate::git_diff::current_head_sha(reader.root())?.as_str() != indexed_sha
-        {
-            return Err(BackgroundIndexInputsChanged("Git HEAD moved").into());
+        if expected_head {
+            verify_automatic_head(reader.root(), indexed_sha)?;
         }
         if reidentify_old_uid.is_some() {
             return Err(BackgroundIndexInputsChanged("repository identity changed").into());

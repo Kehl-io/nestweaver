@@ -374,19 +374,8 @@ fn checkout_matches_identity(repo: &Repo, root: &Path, shutdown: &AtomicBool) ->
 }
 
 fn checkout_git(root: &Path, args: &[&str], shutdown: &AtomicBool) -> Option<Output> {
-    let mut git = nestweaver_engine::git_cmd::isolated_git();
-    // The daemon can be started from a shell that exported a different Git
-    // checkout. These read-only probes are always anchored to the registered root.
-    for key in [
-        "GIT_DIR",
-        "GIT_COMMON_DIR",
-        "GIT_WORK_TREE",
-        "GIT_NAMESPACE",
-        "GIT_INDEX_FILE",
-    ] {
-        git.env_remove(key);
-    }
-    git.current_dir(root).args(args);
+    let mut git = nestweaver_engine::git_cmd::git_for_registered_checkout(root);
+    git.args(args);
     nestweaver_engine::git_cmd::run_git_with_timeout_cancellable(git, HEAD_PROBE_TIMEOUT, shutdown)
         .ok()
 }

@@ -284,6 +284,54 @@ pub fn isolated_git() -> Command {
     cmd
 }
 
+/// Git for a registered checkout or repository whose path supplies its identity.
+/// A daemon can inherit these overrides from a shell or Git hook in a
+/// different checkout. Leave the environment of the process itself alone.
+pub fn git_for_registered_checkout(root: &Path) -> Command {
+    let mut cmd = isolated_git();
+    cmd.current_dir(root);
+    for key in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+/// Read exactly one administrative path so newlines in the path remain data.
+pub(crate) fn registered_checkout_git_path(root: &Path, name: &str) -> Result<std::path::PathBuf> {
+    let mut cmd = git_for_registered_checkout(root);
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-path", name]);
+    let output = run_git_with_timeout(cmd, git_net_timeout())
+        .with_context(|| format!("locate Git path {name} in {}", root.display()))?;
+    anyhow::ensure!(output.status.success(), "could not locate Git path {name}");
+    let path = output
+        .stdout
+        .strip_suffix(b"\n")
+        .filter(|bytes| !bytes.is_empty())
+        .context("missing path in Git response")?;
+    let path = std::path::PathBuf::from(OsString::from_vec(path.to_vec()));
+    anyhow::ensure!(
+        path.is_absolute(),
+        "Git returned a relative path for {name}"
+    );
+    Ok(path)
+}
+
 /// An isolated `git` command for `repo` that also disables every program the
 /// repository's attributes can select.
 ///
@@ -794,6 +842,31 @@ pub(crate) mod hostile_repo {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn registered_checkout_git_path_preserves_newlines() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("checkout\nname");
+        std::fs::create_dir(&root).unwrap();
+        let output = run_git_with_timeout(
+            {
+                let mut cmd = git_for_registered_checkout(&root);
+                cmd.args(["init", "--quiet", "--template="]);
+                cmd
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            registered_checkout_git_path(&root, "info/exclude").unwrap(),
+            root.join(".git/info/exclude")
+        );
+    }
 
     /// A repository's own config names programs Git would run. Plain Git runs
     /// them; an isolated invocation must not.

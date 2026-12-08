@@ -13,7 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-use crate::git_cmd::{apply_git_isolation, git_net_timeout, run_git_with_timeout};
+use crate::git_cmd::{
+    apply_git_isolation, git_for_registered_checkout, git_net_timeout, run_git_with_timeout,
+};
 use crate::index_limits::{DEFAULT_MAX_SOURCE_FILE_BYTES, IndexLimits};
 
 /// A source was rejected from metadata/object headers before allocation.
@@ -1222,12 +1224,8 @@ fn load_git_tracked_files(root: &Path) -> Option<HashSet<PathBuf>> {
     if !root.join(".git").exists() {
         return None;
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("ls-files")
-        .arg("-z")
-        .arg("--cached")
-        .current_dir(root);
-    apply_git_isolation(&mut cmd);
+    let mut cmd = git_for_registered_checkout(root);
+    cmd.args(["ls-files", "-z", "--cached"]);
     // Bounded: `ls-files` is a local index read with no network, but an index
     // this run cannot read is a reason to disclose nothing, never a reason to
     // park the whole index forever.

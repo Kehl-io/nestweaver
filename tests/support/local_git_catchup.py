@@ -54,7 +54,22 @@ def main():
         fixture.stop_owned_daemon()
         fixture.log.close()
         offline = commit(fixture, "committedWhileDaemonStopped")
-        fixture.start()
+
+        # Starting a daemon from a Git hook or shell can inherit the identity
+        # of an entirely different checkout. It should still index its own.
+        registered = fixture.repo
+        fixture.repo = fixture.root / "unrelated-checkout"
+        fixture.create_repository()
+        commit(fixture, "unrelatedGitMarker")
+        unrelated = fixture.repo
+        fixture.repo = registered
+        clean_env = fixture.env
+        try:
+            fixture.env = dict(clean_env, GIT_DIR=str(unrelated / ".git"),
+                               GIT_WORK_TREE=str(unrelated))
+            fixture.start()
+        finally:
+            fixture.env = clean_env
         wait_for_revision(fixture, offline, "committedWhileDaemonStopped")
 
 
