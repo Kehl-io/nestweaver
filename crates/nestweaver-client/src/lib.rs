@@ -24,6 +24,7 @@ use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 use tracing::{debug, info, warn};
 
+use nestweaver_engine::shell_quote;
 use nestweaver_proto::nest_weaver_daemon_client::NestWeaverDaemonClient;
 
 /// A cheap predicate polled by [`DaemonClient::wait_ready`] that can end the
@@ -191,29 +192,36 @@ impl RestartConfig {
                 anyhow::bail!(
                     "cannot honor persisted daemon configuration for {}: {error}. \
                      To deliberately reset this database to compiled defaults, run \
-                     `nestweaver daemon --db {} start --reset`",
+                     `{}`",
                     db_path.display(),
-                    db_path.display()
+                    reset_startup_config_command(db_path)
                 );
             }
         };
         let recorded = PathBuf::from(&record.config_path);
         let canonical = validate_restart_config(&recorded).with_context(|| {
             format!(
-                "persisted daemon config {} for {} is no longer usable; automatic startup refuses to fall back to compiled defaults. To deliberately reset, run `nestweaver daemon --db {} start --reset`",
+                "persisted daemon config {} for {} is no longer usable; automatic startup refuses to fall back to compiled defaults. To deliberately reset, run `{}`",
                 recorded.display(),
                 db_path.display(),
-                db_path.display()
+                reset_startup_config_command(db_path)
             )
         })?;
         anyhow::ensure!(
             canonical == recorded,
-            "persisted daemon config path is not canonical: {}. To deliberately reset, run `nestweaver daemon --db {} start --reset`",
+            "persisted daemon config path is not canonical: {}. To deliberately reset, run `{}`",
             recorded.display(),
-            db_path.display()
+            reset_startup_config_command(db_path)
         );
         Ok(Self::Configured(canonical))
     }
+}
+
+fn reset_startup_config_command(db_path: &Path) -> String {
+    format!(
+        "nestweaver daemon --db {} start --reset",
+        shell_quote(&db_path.to_string_lossy())
+    )
 }
 
 /// How long a wait for a daemon to exit lasts before it is worth explaining.
@@ -2596,6 +2604,15 @@ credential_method = "gh"
         assert!(
             RestartConfig::for_cold_start(Some(&missing)).is_err(),
             "an explicit cold config is validated even though stale sidecar provenance is ignored"
+        );
+    }
+
+    #[test]
+    fn startup_configuration_reset_command_quotes_the_database_path() {
+        let db = Path::new("/tmp/operator's data/graph.lbug");
+        assert_eq!(
+            reset_startup_config_command(db),
+            r"nestweaver daemon --db '/tmp/operator'\''s data/graph.lbug' start --reset"
         );
     }
 
