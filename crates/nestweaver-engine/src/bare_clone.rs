@@ -698,11 +698,9 @@ impl BareCloneWorkspace {
 ///
 /// Errors when the repo has no configured origin remote (or git fails),
 /// in which case callers fall back to a `file://<path>` identity.
-pub fn read_origin_url(bare_path: &Path) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(bare_path)
-        .args(["config", "--get", "remote.origin.url"]);
+pub fn read_origin_url(repo_path: &Path) -> Result<String> {
+    let mut cmd = crate::git_cmd::git_for_registered_checkout(repo_path);
+    cmd.args(["config", "--get", "remote.origin.url"]);
     let output = crate::git_cmd::run_git_with_timeout(cmd, crate::git_cmd::git_net_timeout())
         .context("failed to run git config")?;
     if !output.status.success() {

@@ -28887,20 +28887,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // Direct-write fallback for test/CI (NESTWEAVER_NO_DAEMON=1).
             out.status(&format!("Indexing {}", repo_path.display()));
 
-            let indexed_sha = nestweaver_engine::git_cmd::isolated_git()
-                .args(["rev-parse", "HEAD"])
-                .current_dir(&repo_path)
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        String::from_utf8(o.stdout)
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
+            let indexed_sha = nestweaver_engine::repo_head::local_head(&repo_path)
                 .unwrap_or_else(|| "local".to_string());
 
             // The direct index path writes the graph AND four sidecars

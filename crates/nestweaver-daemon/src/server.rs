@@ -10190,20 +10190,7 @@ impl NestWeaverDaemon for DaemonService {
             // (and collide with) its parent repo's identity.
             let repo_url = nestweaver_engine::mint_repo_identity(&repo_path);
 
-            let indexed_sha = nestweaver_engine::git_cmd::isolated_git()
-                .args(["rev-parse", "HEAD"])
-                .current_dir(&repo_path)
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        String::from_utf8(o.stdout)
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
+            let indexed_sha = nestweaver_engine::repo_head::local_head(&repo_path)
                 .unwrap_or_else(|| "local".to_string());
 
             let _ = tx.blocking_send(Ok(IndexProgress {

@@ -8,6 +8,11 @@ import time
 from isolated_daemon import IsolatedDaemon
 
 
+def set_origin(fixture, url):
+    subprocess.run(["git", "remote", "add", "origin", url], cwd=fixture.repo,
+                   env=fixture.env, capture_output=True, check=True, timeout=10)
+
+
 def commit(fixture, marker):
     (fixture.repo / "main.js").write_text(f"export function {marker}() {{ return 1; }}\n")
     command = [
@@ -47,7 +52,10 @@ def main():
     fixture.repo = fixture.root / "repo with\na newline"
     print(f"Local Git catch-up fixture: {fixture.root}", flush=True)
     with fixture:
-        fixture.bootstrap()
+        fixture.create_repository()
+        origin = "https://example.invalid/fixture/registered"
+        set_origin(fixture, origin)
+        fixture.run("index", "--repo", fixture.repo, "--db", fixture.db)
         running = commit(fixture, "committedWhileDaemonRunning")
         wait_for_revision(fixture, running, "committedWhileDaemonRunning")
 
@@ -60,6 +68,7 @@ def main():
         registered = fixture.repo
         fixture.repo = fixture.root / "unrelated-checkout"
         fixture.create_repository()
+        set_origin(fixture, "https://example.invalid/fixture/unrelated")
         commit(fixture, "unrelatedGitMarker")
         unrelated = fixture.repo
         fixture.repo = registered
@@ -71,6 +80,19 @@ def main():
         finally:
             fixture.env = clean_env
         wait_for_revision(fixture, offline, "committedWhileDaemonStopped")
+
+        # The CLI freshness route and foreground index must use the same
+        # checkout as automatic catch-up, even with independently set env.
+        try:
+            fixture.env = dict(clean_env, GIT_DIR=str(unrelated / ".git"))
+            stale_check = fixture.run("stale-check", "--db", fixture.db, "--json")
+            [row] = json.loads(stale_check.stdout)["repos"]
+            assert row["current_head"] == offline and not row["is_stale"], row
+            fixture.run("index", "--repo", registered, "--db", fixture.db, "--force")
+            [row] = json.loads(fixture.run("list-repos", "--db", fixture.db, "--json").stdout)
+            assert row["indexed_sha"] == offline and row["url"] == origin, row
+        finally:
+            fixture.env = clean_env
 
 
 if __name__ == "__main__":
