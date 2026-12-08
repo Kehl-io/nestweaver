@@ -47,6 +47,26 @@ fn daemon_catches_up_git_without_a_watcher_during_and_between_runs() {
     );
 }
 
+#[test]
+fn backup_restore_prints_copyable_commands_after_startup_failure() {
+    let output = std::process::Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/support/restore_startup_guidance.py"),
+        )
+        .arg("--binary")
+        .arg(env!("CARGO_BIN_EXE_nestweaver"))
+        .output()
+        .expect("restore startup guidance fixture must execute");
+    assert!(
+        output.status.success(),
+        "restore startup guidance failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[path = "helpers/catalogue_contract.rs"]
 mod catalogue_contract;
 

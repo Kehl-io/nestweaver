@@ -266,14 +266,24 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
                 eprintln!("Starting daemon with restored data...");
                 let db = &result.db_path;
                 eprintln!("  Database: {}", db.display());
-                let pid = start_restored_daemon(db).with_context(|| {
-                    let quoted_db = shell_quote(&db.to_string_lossy());
-                    format!(
-                        "backup restored to {}; daemon startup was not confirmed. \
-                         Check `nestweaver daemon --db {quoted_db} status` before retrying startup",
-                        data_dir.display()
-                    )
-                })?;
+                let pid = match start_restored_daemon(db) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        // Keep both status and any command in the error chain
+                        // free of the diagnostic renderer's wrapping and gutter.
+                        let quoted_db = shell_quote(&db.to_string_lossy());
+                        eprint_best_effort(format_args!(
+                            "backup restored to {}; daemon startup was not confirmed. \
+                             Check the daemon status before retrying startup:\n\n\
+                             nestweaver daemon --db {quoted_db} status",
+                            data_dir.display()
+                        ))?;
+                        for cause in error.chain() {
+                            eprint_best_effort(format_args!("\n{cause}"))?;
+                        }
+                        return Ok(EXIT_ERROR);
+                    }
+                };
                 eprintln!("  Daemon started (pid {pid})");
             }
 

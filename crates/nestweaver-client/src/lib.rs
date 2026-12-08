@@ -191,8 +191,7 @@ impl RestartConfig {
             Err(error) => {
                 anyhow::bail!(
                     "cannot honor persisted daemon configuration for {}: {error}. \
-                     To deliberately reset this database to compiled defaults, run \
-                     `{}`",
+                     To deliberately reset this database to compiled defaults, run:\n\n{}",
                     db_path.display(),
                     reset_startup_config_command(db_path)
                 );
@@ -201,7 +200,7 @@ impl RestartConfig {
         let recorded = PathBuf::from(&record.config_path);
         let canonical = validate_restart_config(&recorded).with_context(|| {
             format!(
-                "persisted daemon config {} for {} is no longer usable; automatic startup refuses to fall back to compiled defaults. To deliberately reset, run `{}`",
+                "persisted daemon config {} for {} is no longer usable; automatic startup refuses to fall back to compiled defaults. To deliberately reset, run:\n\n{}",
                 recorded.display(),
                 db_path.display(),
                 reset_startup_config_command(db_path)
@@ -209,7 +208,7 @@ impl RestartConfig {
         })?;
         anyhow::ensure!(
             canonical == recorded,
-            "persisted daemon config path is not canonical: {}. To deliberately reset, run `{}`",
+            "persisted daemon config path is not canonical: {}. To deliberately reset, run:\n\n{}",
             recorded.display(),
             reset_startup_config_command(db_path)
         );
