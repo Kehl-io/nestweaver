@@ -18,9 +18,9 @@
 //! that keeps diverging lives HERE, and both routes call it.
 
 /// The HEAD sha of a local working tree, or `None` if it cannot be read.
-pub fn local_head(repo_path: &str) -> Option<String> {
-    let mut command = std::process::Command::new("git");
-    command.args(["-C", repo_path, "rev-parse", "HEAD"]);
+pub fn local_head(repo_path: impl AsRef<std::path::Path>) -> Option<String> {
+    let mut command = crate::git_cmd::git_for_registered_checkout(repo_path.as_ref());
+    command.args(["rev-parse", "HEAD"]);
     let output =
         crate::git_cmd::run_git_with_timeout(command, std::time::Duration::from_secs(15)).ok()?;
     output
@@ -100,9 +100,9 @@ pub fn current_head(local_missing: bool, local_root: Option<&str>, url: &str) ->
 /// because the caller only asks when HEAD already differs from the indexed
 /// SHA: a zero there is a contradiction, not an answer (nw-256).
 pub fn commits_between(repo_path: &str, from_sha: &str, to_sha: &str) -> Option<u64> {
-    let mut command = std::process::Command::new("git");
+    let mut command = crate::git_cmd::git_for_registered_checkout(std::path::Path::new(repo_path));
     command
-        .args(["-C", repo_path, "rev-list", "--count"])
+        .args(["rev-list", "--count"])
         .arg(format!("{from_sha}..{to_sha}"));
     let output =
         crate::git_cmd::run_git_with_timeout(command, std::time::Duration::from_secs(15)).ok()?;

@@ -8,6 +8,9 @@
 use rusqlite::{Connection, params};
 use std::path::Path;
 
+mod local;
+pub use local::{LocalIndexClaim, LocalIndexQueue, LocalIndexQueueDepth};
+
 /// Schema for the persisted periodic-full reindex tracker. One row per repo:
 /// `update_count` is the number of incremental updates since the last full
 /// re-index, `last_full_unix` is the wall-clock time (Unix epoch seconds) of

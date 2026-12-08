@@ -340,13 +340,7 @@ fn compute_rename_moves(
     let mut moves = Vec::new();
     for old_sym in old_parsed.symbols.iter().filter(|s| !s.is_module_owner()) {
         if new_symbols.contains(&(old_sym.name.as_str(), old_sym.kind)) {
-            let scope = old_sym.scope_chain.as_deref().unwrap_or("");
-            let canonical_id = nestweaver_schema::uid::canonical_symbol_id(
-                repo_url,
-                old_path,
-                &old_sym.name,
-                scope,
-            );
+            let canonical_id = old_sym.canonical_id(repo_url, old_path);
             moves.push(AtomicChange::SymbolMoved {
                 canonical_id,
                 name: old_sym.name.clone(),

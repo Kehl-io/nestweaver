@@ -73,7 +73,11 @@ pub struct CodeWatcher {
     /// and when one publishes again (`None`), so a supervisor can report a
     /// watcher that is alive but not indexing.
     batch_failure_reporter: Option<BatchFailureReporter>,
+    background_reindex: Option<BackgroundReindex>,
 }
+
+type BackgroundReindex =
+    Box<dyn Fn(&GraphStore, &str, usize, bool, bool, bool) -> anyhow::Result<bool> + Send + Sync>;
 
 /// Receives a batch's publish error, or `None` once a batch publishes again.
 type BatchFailureReporter = Box<dyn Fn(Option<&str>) + Send + Sync>;
@@ -477,6 +481,48 @@ impl CodeWatcher {
             #[cfg(test)]
             batch_plan_observer: None,
             batch_failure_reporter: None,
+            background_reindex: None,
+        }
+    }
+
+    /// Delegate large catch-up work to the daemon after a durable enqueue.
+    /// Returning false leaves the batch on the watcher's ordinary path.
+    pub fn with_background_reindex(
+        mut self,
+        enqueue: impl Fn(&GraphStore, &str, usize, bool, bool, bool) -> anyhow::Result<bool>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.background_reindex = Some(Box::new(enqueue));
+        self
+    }
+
+    fn delegate_reindex(
+        &self,
+        store: &GraphStore,
+        repo_uid: &str,
+        source_count: usize,
+        source_events: bool,
+        check_head: bool,
+        startup_drift: bool,
+    ) -> bool {
+        let Some(enqueue) = &self.background_reindex else {
+            return false;
+        };
+        match enqueue(
+            store,
+            repo_uid,
+            source_count,
+            source_events,
+            check_head,
+            startup_drift,
+        ) {
+            Ok(delegated) => delegated,
+            Err(error) => {
+                tracing::warn!(repo_uid, %error, "retaining code watcher batch after local enqueue failed");
+                false
+            }
         }
     }
 
@@ -890,7 +936,9 @@ impl CodeWatcher {
         // before readiness so "ready" normally means the graph matches disk.
         // A failure does not stop live watching (a restart would only meet
         // the same failure): it is disclosed and retried below with backoff.
-        if !cold {
+        let mut startup_delegated =
+            !cold && self.delegate_reindex(&store, &r_uid, 0, false, true, false);
+        if !cold && !startup_delegated {
             if self.stop_flag.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -910,10 +958,17 @@ impl CodeWatcher {
                 }
             };
         }
+        // A stopped-window scan may transfer real drift after the initial
+        // HEAD-only admission. Do not try to certify HEAD while queued work
+        // still owns reconciliation.
+        if !cold && !startup_delegated && pending.is_none() {
+            startup_delegated = self.delegate_reindex(&store, &r_uid, 0, false, false, false);
+        }
         // A commit that landed while nothing was watching never produces a
         // live event. Once startup has applied the tree, record that HEAD
         // under the same clean-tree rule as a live ref update.
-        if pending.is_none()
+        if !startup_delegated
+            && pending.is_none()
             && self.record_applied_head_quietly(&store, &r_uid, false, "at startup")?
         {
             return Ok(());
@@ -942,7 +997,12 @@ impl CodeWatcher {
             // nw-664: retry an owed startup reconciliation once its backoff
             // elapses — on the receive-timeout tick when idle, between
             // batches when busy.
-            if let Some(owed) = pending.take_if(|owed| Instant::now() >= owed.next_attempt) {
+            if pending
+                .as_ref()
+                .is_some_and(|owed| Instant::now() >= owed.next_attempt)
+                && !self.delegate_reindex(&store, &r_uid, 0, false, false, false)
+                && let Some(owed) = pending.take()
+            {
                 match self.attempt_reconciliation(
                     &store,
                     &r_uid,
@@ -954,6 +1014,7 @@ impl CodeWatcher {
                         let landed = next.is_none();
                         pending = next;
                         if landed
+                            && !self.delegate_reindex(&store, &r_uid, 0, false, false, false)
                             && self.record_applied_head_quietly(
                                 &store,
                                 &r_uid,
@@ -1048,6 +1109,25 @@ impl CodeWatcher {
                 })
                 .cloned()
                 .collect();
+            let possible_source_change = self.background_reindex.is_some()
+                && source_events
+                    .iter()
+                    .any(|path| !is_graph_artifact(&self.db_path, path));
+            if (possible_source_change || head_moved)
+                && self.delegate_reindex(
+                    &store,
+                    &r_uid,
+                    source_events
+                        .iter()
+                        .filter(|path| is_watcher_input(path))
+                        .count(),
+                    possible_source_change,
+                    head_moved,
+                    false,
+                )
+            {
+                continue;
+            }
             if source_events.is_empty() {
                 if head_moved
                     && self.record_applied_head_quietly(
@@ -2155,6 +2235,19 @@ impl CodeWatcher {
                 reason: anyhow::anyhow!("publication busy; code watcher batch must retry"),
             });
         };
+        if let Err(reason) = crate::extensions::verify_annotated_symbol_replacements(
+            store,
+            prepared_paths
+                .iter()
+                .filter_map(|path| match path {
+                    PreparedPath::Replace(file) => Some(file.symbols.iter()),
+                    PreparedPath::Delete { .. } => None,
+                })
+                .flatten()
+                .filter_map(crate::extensions::js_ts_symbol_replacement),
+        ) {
+            return Ok(WatchBatchOutcome::Skipped { reason });
+        }
         if manifest_changed {
             // The source publication below already advances the generation.
             // Record manifest debt before it; do not nest another publication.
@@ -3060,17 +3153,9 @@ impl CodeWatcher {
                 drift.replay.push(path.clone());
             }
         }
-        let resolution_debt = self.resolution_debt_path(r_uid);
-        if resolution_debt.exists() {
-            let paths: Vec<String> = serde_json::from_slice(&std::fs::read(&resolution_debt)?)?;
-            for path in paths {
+        if let Some(bytes) = read_resolution_debt(&self.resolution_debt_path(r_uid))? {
+            for path in decode_resolution_debt(&bytes)? {
                 let relative = Path::new(&path);
-                anyhow::ensure!(
-                    relative
-                        .components()
-                        .all(|component| matches!(component, std::path::Component::Normal(_))),
-                    "invalid watcher resolution debt path"
-                );
                 if reader.accepts_path(relative) {
                     drift.replay.push(self.repo_root.join(relative));
                 }
@@ -3136,6 +3221,28 @@ impl CodeWatcher {
                     &[],
                     &drift.unindexable,
                 );
+                let startup_drift =
+                    !drift.replay.is_empty() || drift.spec_changed || drift.resolver_config_changed;
+                // A committed batch normally writes its evidence debt to
+                // disk. Keep the watcher retry when that write itself failed:
+                // the new queue owner could not recover memory-only evidence
+                // after a restart.
+                let transferable = startup_drift
+                    && (self
+                        .committed_replay_paths
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty()
+                        || self.resolution_debt_path(r_uid).is_file());
+                if transferable
+                    && self.delegate_reindex(store, r_uid, drift.replay.len(), true, false, true)
+                {
+                    self.committed_replay_paths
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    return Ok(None);
+                }
                 let replayed = self.replay_startup(store, r_uid, repo_url, &drift, on_change);
                 match replayed {
                     // Shutdown, not a failure: no debt to record, and every
@@ -3410,33 +3517,28 @@ impl CodeWatcher {
                     )?;
                 }
             }
+            if last {
+                nestweaver_store::durable_sidecar::remove_file_durable_if_exists(
+                    &self.resolution_debt_path(r_uid),
+                )?;
+            }
             drop(mutation_lease);
             // Shutdown is checked before the next chunk.
         }
-        nestweaver_store::durable_sidecar::remove_file_durable_if_exists(
-            &self.resolution_debt_path(r_uid),
-        )?;
         Ok(WatchBatchOutcome::Published {
             files_processed: processed,
         })
     }
 
     fn resolution_debt_path(&self, r_uid: &str) -> PathBuf {
-        crate::sidecar_path(
-            &self.db_path,
-            &format!(
-                ".watch-code-resolution-{}.json",
-                crate::hash::blake3_hex(r_uid)
-            ),
-        )
+        watcher_resolution_debt_path(&self.db_path, r_uid)
     }
 
     fn save_resolution_debt(&self, r_uid: &str, replay: &[PathBuf]) -> anyhow::Result<()> {
         let path = self.resolution_debt_path(r_uid);
-        let mut paths: Vec<String> = if path.exists() {
-            serde_json::from_slice(&std::fs::read(&path)?)?
-        } else {
-            Vec::new()
+        let mut paths = match read_resolution_debt(&path)? {
+            Some(bytes) => decode_resolution_debt(&bytes)?,
+            None => Vec::new(),
         };
         paths.extend(
             replay
@@ -3765,6 +3867,63 @@ fn ignore_rules_scope(rel: &Path) -> Option<&Path> {
     (rel == Path::new(".git/info/exclude")).then_some(Path::new(""))
 }
 
+pub(crate) fn watcher_resolution_debt_path(db_path: &Path, r_uid: &str) -> PathBuf {
+    crate::sidecar_path(
+        db_path,
+        &format!(
+            ".watch-code-resolution-{}.json",
+            crate::hash::blake3_hex(r_uid)
+        ),
+    )
+}
+
+pub(crate) fn read_resolution_debt(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn decode_resolution_debt(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    let paths: Vec<String> = serde_json::from_slice(bytes)?;
+    for path in &paths {
+        let relative = Path::new(path);
+        anyhow::ensure!(
+            !relative.as_os_str().is_empty()
+                && relative
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_))),
+            "invalid watcher resolution debt path"
+        );
+    }
+    Ok(paths)
+}
+
+// An index may be inside the watched directory. Its own writes and the
+// queue's SQLite WAL must not enqueue another job.
+fn is_graph_artifact(db: &Path, path: &Path) -> bool {
+    let Some(parent) = db.parent() else {
+        return false;
+    };
+    let Some(db_name) = db.file_name() else {
+        return false;
+    };
+    let Some(entry) = path
+        .strip_prefix(parent)
+        .ok()
+        .and_then(|rel| rel.iter().next())
+    else {
+        return false;
+    };
+    entry
+        .as_encoded_bytes()
+        .strip_prefix(db_name.as_encoded_bytes())
+        .is_some_and(|suffix| {
+            suffix.is_empty() || suffix.starts_with(b".") || suffix.starts_with(b"-")
+        })
+}
+
 fn is_watcher_input(path: &Path) -> bool {
     is_supported_source(path) || crate::contracts::is_spec_file(&path.to_string_lossy())
 }
@@ -3855,24 +4014,20 @@ fn external_git_metadata_dirs(repo_root: &Path) -> Vec<PathBuf> {
 }
 
 fn rev_parse_absolute_dir(repo_root: &Path, flag: &str) -> Option<PathBuf> {
-    let mut command = std::process::Command::new("git");
-    command.current_dir(repo_root).args(["rev-parse", flag]);
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut command = crate::git_cmd::git_for_registered_checkout(repo_root);
+    command.args(["rev-parse", "--path-format=absolute", flag]);
     let output = crate::git_cmd::run_git_with_timeout(command, Duration::from_secs(15)).ok()?;
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let line = text.lines().next()?.trim();
-    if line.is_empty() {
-        return None;
-    }
-    let raw = PathBuf::from(line);
-    let absolute = if raw.is_absolute() {
-        raw
-    } else {
-        repo_root.join(raw)
-    };
-    Some(std::fs::canonicalize(&absolute).unwrap_or(absolute))
+    // Strip Git's terminator and keep whitespace inside the path.
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(
+        output.stdout.strip_suffix(b"\n")?,
+    ));
+    path.is_absolute()
+        .then(|| std::fs::canonicalize(&path).unwrap_or(path))
 }
 
 /// Subscribe to git metadata directories the checkout watch does not cover.
@@ -3962,7 +4117,7 @@ impl CodeWatcher {
         let Some(repo) = store.lookup_repo(r_uid)? else {
             return Ok(());
         };
-        let head = match crate::git_diff::current_head_sha(&self.repo_root) {
+        let head = match crate::git_diff::resolve_registered_commit_ref(&self.repo_root, "HEAD") {
             Ok(head) if crate::repo_head::is_full_sha(&head) => head,
             Ok(_) => return Ok(()),
             Err(error) => {
@@ -4079,10 +4234,10 @@ impl CodeWatcher {
         reader: &crate::content_reader::FilesystemReader,
     ) -> anyhow::Result<bool> {
         // `status` hashes stat-dirty files through the repository's clean
-        // filter: `isolated_git_in` disables attribute-selected programs.
-        let mut command = crate::git_cmd::isolated_git_in(&self.repo_root)
+        // filter. Disable those programs using the watched checkout's config.
+        let mut command = crate::git_cmd::git_for_registered_worktree(&self.repo_root)
             .context("git status for watcher HEAD record")?;
-        command.current_dir(&self.repo_root).args([
+        command.args([
             "status",
             "--porcelain=v1",
             "-z",
@@ -4207,12 +4362,10 @@ fn path_not_gitignored(root: &Path, relative: &Path) -> anyhow::Result<bool> {
     if !root.join(".git").exists() {
         return Ok(true);
     }
-    let mut command = std::process::Command::new("git");
+    let mut command = crate::git_cmd::git_for_registered_checkout(root);
     command
-        .current_dir(root)
         .args(["check-ignore", "--no-index", "--quiet", "--"])
         .arg(relative);
-    crate::git_cmd::apply_git_isolation(&mut command);
     let result = crate::git_cmd::run_git_with_timeout(command, Duration::from_secs(5))?;
     match result.status.code() {
         Some(0) => Ok(false),
@@ -4256,7 +4409,7 @@ fn prepare_code_file(
     repo_url: &str,
 ) -> Result<PreparedCodeFile, anyhow::Error> {
     use nestweaver_parser::parse_source;
-    use nestweaver_schema::{File, Symbol, canonical_symbol_id, file_uid, symbol_uid};
+    use nestweaver_schema::{File, Symbol, file_uid};
 
     let abs_path = reader.root().join(rel_path);
     let rel_str = rel_path.to_string_lossy().into_owned();
@@ -4324,8 +4477,7 @@ fn prepare_code_file(
     }
 
     for (sym_idx, raw_sym) in parsed.symbols.iter().enumerate() {
-        let s_uid = symbol_uid(r_uid, &rel_str, &raw_sym.name, raw_sym.start_line);
-        let scope = raw_sym.scope_chain.as_deref().unwrap_or("");
+        let s_uid = raw_sym.uid(r_uid, &rel_str);
         let sym = Symbol {
             uid: s_uid.clone(),
             name: raw_sym.name.clone(),
@@ -4344,12 +4496,7 @@ fn prepare_code_file(
             visibility: raw_sym.visibility,
             type_info: raw_sym.type_info.clone(),
             framework_hint: hint_by_index.remove(&sym_idx),
-            canonical_id: Some(canonical_symbol_id(
-                repo_url,
-                &rel_str,
-                &raw_sym.name,
-                scope,
-            )),
+            canonical_id: Some(raw_sym.canonical_id(repo_url, &rel_str)),
         };
         symbols.push(sym);
         file_sym_pairs.push((f_uid.clone(), s_uid));
@@ -11138,6 +11285,53 @@ mod tests {
             1,
             "fallible manifest epilogue must not suppress the clean committed graph event"
         );
+    }
+
+    #[test]
+    fn startup_source_drift_transfers_before_watcher_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let db = dir.path().join("graph.lbug");
+        let url = format!("file://{}", root.display());
+        let uid = nestweaver_schema::repo_uid("test", &url);
+        let source = root.join("helper.js");
+        std::fs::write(&source, "export function previous() {}").unwrap();
+        crate::index::index_directory(&root, &db, "test", &url, "base").unwrap();
+        let store = GraphStore::open_or_create(&db).unwrap();
+        std::fs::write(&source, "export function updatedSource() {}").unwrap();
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::clone(&requests);
+        let watcher = CodeWatcher::new(&db, &root, "test").with_background_reindex(
+            move |_, _, count, source_events, check_head, startup_drift| {
+                received
+                    .lock()
+                    .unwrap()
+                    .push((count, source_events, check_head, startup_drift));
+                Ok(true)
+            },
+        );
+        assert!(
+            watcher
+                .attempt_reconciliation(&store, &uid, &url, None, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*requests.lock().unwrap(), [(1, true, false, true)]);
+        assert!(
+            store
+                .lookup_symbols_by_name("updatedSource")
+                .unwrap()
+                .is_empty(),
+            "the watcher must leave publication to the queue after a durable handoff"
+        );
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            "base"
+        );
+        assert!(!watcher.resolution_debt_path(&uid).exists());
     }
 
     #[test]

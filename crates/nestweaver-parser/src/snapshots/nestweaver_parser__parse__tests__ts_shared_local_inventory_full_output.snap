@@ -106,6 +106,7 @@ symbols:
     end_line: 1
     start_byte: 172
     end_byte: 186
+    same_line_ordinal: 1
     signature: "run(): void {}"
     content_hash: d68272cb2f07f771033b4f115e2b18374f276cf993827392aa092ebb34f9b720
     is_entry_point: true

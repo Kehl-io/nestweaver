@@ -87,11 +87,12 @@ Use the same database and configuration bindings throughout the upgrade.
 
 1. Validate your instance config with the new binary using
    `nestweaver config validate <config>`.
-2. Run `nestweaver stale-check --db <db> --config <config>`. NestWeaver 12.4.0
-   uses resolver generation 26 and parsed cache 20. Force-index each repository
+2. Run `nestweaver stale-check --db <db> --config <config>`. This release uses
+   resolver generation 28 and parsed cache 22. Force-index each repository
    reported as `outdated_resolver` with
    `nestweaver index --repo <path> --db <db> --config <config> --force`.
-   An incremental index at the same Git commit can leave old edges in place.
+   This includes repositories indexed successfully by 12.4.0. An incremental
+   index at the same Git commit can leave old edges in place.
 3. The daemon re-derives eligible vaults for Markdown derivation 6. If a vault
    still needs a refresh, run
    `nestweaver brain refresh <vault> --db <db> --config <config>`.

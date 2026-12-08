@@ -47,6 +47,43 @@ pub fn symbol_uid(repo_uid: &str, file_path: &str, name: &str, line: u32) -> Str
     )
 }
 
+/// Keep the original UID for the first occurrence, and distinguish additional
+/// declarations with the same file, name and line in source order.
+pub fn symbol_uid_with_ordinal(
+    repo_uid: &str,
+    file_path: &str,
+    name: &str,
+    line: u32,
+    ordinal: u32,
+) -> String {
+    let uid = symbol_uid(repo_uid, file_path, name, line);
+    if ordinal == 0 {
+        uid
+    } else {
+        format!("{uid}~{ordinal}")
+    }
+}
+
+/// Recover the occurrence when the resolver reuses an indexed symbol without
+/// its original parsed file.
+pub fn symbol_uid_ordinal(uid: &str) -> u32 {
+    uid.rsplit_once(':')
+        .and_then(|(_, location)| parse_symbol_location(location))
+        .unwrap_or_default()
+}
+
+fn parse_symbol_location(location: &str) -> Option<u32> {
+    match location.split_once('~') {
+        Some((line, ordinal))
+            if is_canonical_u32(line) && is_canonical_u32(ordinal) && ordinal != "0" =>
+        {
+            ordinal.parse().ok()
+        }
+        None if is_canonical_u32(location) => Some(0),
+        _ => None,
+    }
+}
+
 /// nw-113: whether `uid` is a per-file `<module>` owner's [`symbol_uid`]: its
 /// name hash is `<module>`'s and its line is 1. Lets a vector index drop a
 /// stale owner vector without a store lookup per hit.
@@ -255,7 +292,7 @@ pub enum CanonicalEntityUid<'a> {
     },
     /// `vlt:<instance>:<vault>`
     Vault { instance: &'a str, vault: &'a str },
-    /// `sym:repo:<instance>:<repo>:<file>:<name>:<line>`
+    /// `sym:repo:<instance>:<repo>:<file>:<name>:<line>[~<ordinal>]`
     Symbol {
         instance: &'a str,
         repo: &'a str,
@@ -282,7 +319,8 @@ pub enum CanonicalEntityUid<'a> {
 /// Parse a canonical entity UID (see [`CanonicalEntityUid`]). Instances follow
 /// the graph UID rule: nonempty, no whitespace (a colon changes the component
 /// count and is rejected). Hashes are 12 lowercase hex, lines canonical u32,
-/// section content hashes 6 lowercase hex. Anything else is `None`.
+/// and a symbol location may add a nonzero u32 occurrence. Section content
+/// hashes are 6 lowercase hex. Anything else is `None`.
 pub fn parse_canonical_entity_uid(uid: &str) -> Option<CanonicalEntityUid<'_>> {
     let parts: Vec<&str> = uid.split(':').collect();
     let h = is_lowercase_12_hex;
@@ -348,7 +386,7 @@ pub fn parse_canonical_entity_uid(uid: &str) -> Option<CanonicalEntityUid<'_>> {
                 && h(repo)
                 && h(file)
                 && h(name)
-                && is_canonical_u32(line) =>
+                && parse_symbol_location(line).is_some() =>
         {
             Some(CanonicalEntityUid::Symbol {
                 instance,
@@ -388,7 +426,7 @@ pub fn parse_canonical_entity_uid(uid: &str) -> Option<CanonicalEntityUid<'_>> {
 /// Accepted constructor grammars are:
 ///
 /// - `note|tag:vlt:<instance>:<12-lower-hex-vault>:<12-lower-hex-entity>`;
-/// - `sym:repo:<instance>:<12-lower-hex-repo>:<12-lower-hex-file>:<12-lower-hex-name>:<u32-line>`.
+/// - `sym:repo:<instance>:<12-lower-hex-repo>:<12-lower-hex-file>:<12-lower-hex-name>:<u32-line>[~<ordinal>]`.
 ///
 /// Instances follow the graph UID rule: nonempty, with no whitespace. A colon
 /// necessarily changes the exact component count and is therefore rejected.
@@ -706,6 +744,25 @@ mod tests {
         assert_eq!(repo_uid_of_symbol_uid(&uid), Some(repo));
         assert_eq!(repo_uid_of_symbol_uid("note:x"), None);
         assert_eq!(repo_uid_of_symbol_uid("sym:too:short"), None);
+    }
+
+    #[test]
+    fn same_line_symbol_occurrences_keep_uid_ownership_and_search_identity() {
+        let repo = "repo:kory-brain:c8f000561246";
+        let path = "src/a.ts";
+        let ordinary = symbol_uid(repo, path, "run", 12);
+        assert_eq!(symbol_uid_with_ordinal(repo, path, "run", 12, 0), ordinary);
+        let sibling = symbol_uid_with_ordinal(repo, path, "run", 12, 1);
+        assert_eq!(sibling, format!("{ordinary}~1"));
+        assert_eq!(repo_uid_of_symbol_uid(&sibling), Some(repo));
+        assert_eq!(symbol_uid_ordinal(&sibling), 1);
+        assert_ne!(
+            normalize_search_entity_uid(&sibling),
+            normalize_search_entity_uid(&ordinary)
+        );
+        for invalid in ["0", "01", "1~2", "4294967296"] {
+            assert!(parse_canonical_entity_uid(&format!("{ordinary}~{invalid}")).is_none());
+        }
     }
 
     /// nw-301. The point of `UidKind` is that it is TOTAL — every UID this

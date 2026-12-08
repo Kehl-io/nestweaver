@@ -4,6 +4,8 @@
 //! existing MCP tool dispatch layer, avoiding any duplication of
 //! business logic.
 
+#[path = "local_reindex.rs"]
+mod local_reindex;
 #[path = "manifest_recovery.rs"]
 mod manifest_recovery;
 #[path = "status_snapshot.rs"]
@@ -3222,6 +3224,7 @@ struct VaultSearchInterleaveTestHook {
 
 pub struct DaemonState {
     pub store: Arc<GraphStore>,
+    local_reindex: Option<std::sync::Mutex<nestweaver_engine::jobs::LocalIndexQueue>>,
     #[cfg(test)]
     vault_search_interleave_test_hook: std::sync::Mutex<Option<Arc<VaultSearchInterleaveTestHook>>>,
     // The server owns the strong lease; state must not extend its lifetime.
@@ -5611,6 +5614,25 @@ impl DaemonService {
             nestweaver_engine::CodeWatcher::new(&self.state.db_path, &repo_path, &instance_id)
                 .with_limits(limits)
                 .with_instance_config(eligibility_config);
+        if self.state.local_reindex.is_some() {
+            let state = self.state.clone();
+            let root = std::fs::canonicalize(&repo_path).unwrap_or_else(|_| repo_path.clone());
+            watcher = watcher.with_background_reindex(
+                move |store, uid, count, source_events, check_head, startup_drift| {
+                    let Some(queue) = &state.local_reindex else {
+                        return Ok(false);
+                    };
+                    local_reindex::enqueue(
+                        queue,
+                        store,
+                        uid,
+                        &instance_id,
+                        &root,
+                        (count, source_events, check_head, startup_drift),
+                    )
+                },
+            );
+        }
         let shutdown_handle = watcher.shutdown_handle();
 
         // Refuse shutdown before mutating the registry. This admission guard
@@ -7599,6 +7621,15 @@ where
             ))
         }
     };
+    if mutation.is_ok()
+        && let Some(queue) = &state.local_reindex
+        && let Err(error) = queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel(repo_uid)
+    {
+        tracing::warn!(repo_uid, %error, "could not clear the removed repository's local reindex job");
+    }
     // nw-664: only this repo's (now gone) watcher would ever clear it.
     if mutation.is_ok()
         && let Some(root) = &repo_root
@@ -10159,20 +10190,7 @@ impl NestWeaverDaemon for DaemonService {
             // (and collide with) its parent repo's identity.
             let repo_url = nestweaver_engine::mint_repo_identity(&repo_path);
 
-            let indexed_sha = nestweaver_engine::git_cmd::isolated_git()
-                .args(["rev-parse", "HEAD"])
-                .current_dir(&repo_path)
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        String::from_utf8(o.stdout)
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
+            let indexed_sha = nestweaver_engine::repo_head::local_head(&repo_path)
                 .unwrap_or_else(|| "local".to_string());
 
             let _ = tx.blocking_send(Ok(IndexProgress {
@@ -10233,6 +10251,25 @@ impl NestWeaverDaemon for DaemonService {
                 &index_opts,
                 Some(&cancel_for_index),
             );
+            if let Ok(result) = &index_result
+                && result.publication_deferred
+            {
+                let _ = tx.blocking_send(Ok(IndexProgress {
+                    phase: Phase::Done as i32,
+                    message: "Kept the previous index. Restore access to unreadable directories and retry."
+                        .to_string(),
+                    skipped_count: result.skipped_files.len() as u64,
+                    skipped_files: index_skip_details(&result.skipped_files),
+                    coverage_status: CoverageStatus::Degraded as i32,
+                    exclusion_inventory: Some(nestweaver_proto::ExclusionInventory {
+                        patterns: result.exclusion_inventory.patterns.clone(),
+                        tracked_files: result.exclusion_inventory.tracked_files.map(|n| n as u64),
+                        observed_paths: result.exclusion_inventory.observed_paths.clone(),
+                    }),
+                    ..Default::default()
+                }));
+                return;
+            }
             // nw-675: a re-index deletes changed files' symbols, and the
             // cascade takes note links into them. Owed, disclosed, and
             // rebuilt by the code-link reconciler. Recorded AFTER the write
@@ -11919,6 +11956,17 @@ impl NestWeaverDaemon for DaemonService {
             };
             value["queue_depth"] =
                 serde_json::json!(self.state.indexing_queue_depth.load(Ordering::Relaxed));
+            if !restricted
+                && let Some(queue) = &self.state.local_reindex
+                && let Some(publication) = value
+                    .get_mut("index_publication")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                publication.insert(
+                    "local_reindex".to_string(),
+                    serde_json::json!(queue.try_lock().ok().and_then(|queue| queue.depth().ok())),
+                );
+            }
             // Write RPCs blocked on the daemon write lock are a different
             // population from index jobs (see the proto comment on
             // `queue_depth`), so they get their own documented key rather than
@@ -17519,8 +17567,20 @@ pub async fn run_server(
     // (the daemon's main `block_on` thread — see `service_embedding_reloads`).
     let (embedding_reload_tx, mut embedding_reload_rx) =
         tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
+    let local_reindex = if !read_only && !is_server_mode {
+        match local_reindex::open(&store, &db_path) {
+            Ok(queue) => Some(queue),
+            Err(error) => {
+                tracing::warn!(%error, "local reindex queue unavailable; retaining code watcher updates");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let state = Arc::new(DaemonState {
         store,
+        local_reindex,
         #[cfg(test)]
         vault_search_interleave_test_hook: Default::default(),
         vault_recovery_authority: write_authority.as_ref().map(Arc::downgrade),
@@ -17665,6 +17725,10 @@ pub async fn run_server(
 
     // Keep this task joined at shutdown: the blocking repair can write after
     // the async task starts and must not outlive database writer authority.
+    let local_reindex_handle = state
+        .local_reindex
+        .as_ref()
+        .map(|_| tokio::spawn(local_reindex::run(state.clone())));
     let publication_recovery_handle = write_authority.clone().map(|authority| {
         let state = state.clone();
         let mut recovery_shutdown = shutdown_tx.subscribe();
@@ -19680,6 +19744,11 @@ pub async fn run_server(
         tracing::error!(%error, "manifest reconciliation task failed while draining");
     }
 
+    if let Some(handle) = local_reindex_handle
+        && let Err(error) = handle.await
+    {
+        tracing::error!(%error, "local reindex queue worker failed while draining");
+    }
     if let Some(handle) = publication_recovery_handle {
         let _ = handle.await;
     }
@@ -31917,6 +31986,7 @@ repos = ["alpha"]
         let (embedding_reload_tx, embedding_reload_rx) =
             tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
         let state = Arc::new(DaemonState {
+            local_reindex: None,
             store,
             vault_search_interleave_test_hook: Default::default(),
             vault_recovery_authority: None,
@@ -33249,6 +33319,7 @@ credential_method = "gh"
         let (embedding_reload_tx, _embedding_reload_rx) =
             tokio::sync::mpsc::channel::<EmbeddingReloadRequest>(8);
         Arc::new(DaemonState {
+            local_reindex: None,
             store,
             vault_search_interleave_test_hook: Default::default(),
             vault_recovery_authority: None,

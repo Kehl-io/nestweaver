@@ -3,7 +3,10 @@ use std::path::Path;
 use nestweaver_schema::{
     Contract, EdgeType, File, Heading, Note, Project, Repo, ResolvedEdge, Section, Service, Symbol,
     Tag, Vault,
-    uid::{file_uid, project_uid, repo_uid, service_uid, symbol_uid, vault_uid},
+    uid::{
+        file_uid, project_uid, repo_uid, service_uid, symbol_uid_ordinal, symbol_uid_with_ordinal,
+        vault_uid,
+    },
 };
 use serde_json;
 
@@ -1044,6 +1047,24 @@ pub fn parameterized_writes_on_this_thread() -> u64 {
 
 fn count_parameterized_write() {
     PARAMETERIZED_WRITES.with(|count| count.set(count.get() + 1));
+}
+
+const RESOLVED_SOURCE_EDGE_TYPES: &[&str] = &[
+    "CALLS",
+    "IMPORTS",
+    "EXTENDS_SYM",
+    "IMPLEMENTS_SYM",
+    "INCLUDES_SYM",
+    "USES",
+    "ACCESSES",
+    "MEMBER_OF",
+];
+
+pub(crate) fn string_list(values: &[&str]) -> lbug::Value {
+    lbug::Value::List(
+        lbug::LogicalType::String,
+        values.iter().map(|value| (*value).into()).collect(),
+    )
 }
 
 fn exec_params(
@@ -2115,7 +2136,7 @@ impl GraphStore {
         resolved_edges: &[ResolvedEdge],
         strategy: Option<&RepoStrategyReplacement>,
     ) -> Result<(usize, usize, Vec<String>), StoreError> {
-        Self::validate_bulk_reindex_input(
+        Self::validate_repo_replacement_input(
             repo_uid,
             files,
             symbols,
@@ -2168,8 +2189,10 @@ impl GraphStore {
         Ok((file_count, symbol_count, deleted_symbol_uids))
     }
 
+    /// Validate the new nodes and structural edges for a repository delta
+    /// before modifying any previous rows.
     #[allow(clippy::too_many_arguments)]
-    fn validate_bulk_reindex_input(
+    pub fn validate_repo_replacement_input(
         repo_uid: &str,
         files: &[File],
         symbols: &[Symbol],
@@ -5010,16 +5033,7 @@ impl GraphStore {
         // LadybugDB does not support `type(e) IN [...]`, so we issue one
         // DELETE per relationship type. Each query is cheap because the
         // WHERE clause narrows to a single file's symbols.
-        for rel in &[
-            "CALLS",
-            "IMPORTS",
-            "EXTENDS_SYM",
-            "IMPLEMENTS_SYM",
-            "INCLUDES_SYM",
-            "USES",
-            "ACCESSES",
-            "MEMBER_OF",
-        ] {
+        for rel in RESOLVED_SOURCE_EDGE_TYPES {
             // The rel type must be interpolated (LadybugDB doesn't support
             // parameterized relationship types), but the WHERE values are
             // parameterized to avoid injection.
@@ -5039,6 +5053,68 @@ impl GraphStore {
             .map_err(|e| StoreError::Query(format!("delete {rel} edges for file: {e}")))?;
         }
         Ok(())
+    }
+
+    /// Clear semantic edges for an explicit set of source files in the
+    /// caller's transaction. Use one statement per relationship type rather
+    /// than one per file and type. Incoming edges from outside the set
+    /// remain untouched.
+    pub fn delete_resolved_edges_for_files_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        file_paths: &[&str],
+    ) -> Result<(), StoreError> {
+        if file_paths.is_empty() {
+            return Ok(());
+        }
+        for rel in RESOLVED_SOURCE_EDGE_TYPES {
+            let query = format!(
+                "MATCH (s:Symbol)-[r:{rel}]->() \
+                 WHERE s.repo_uid = $repo AND s.file_path IN $paths \
+                 DELETE r"
+            );
+            exec_params(
+                conn,
+                &query,
+                vec![
+                    ("repo", repo_uid.to_string().into()),
+                    ("paths", string_list(file_paths)),
+                ],
+            )
+            .map_err(|e| StoreError::Query(format!("delete {rel} edges for files: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Replace or remove graph nodes for an explicit set of files, retaining
+    /// their prior symbol UIDs for post-publication embedding reconciliation.
+    pub fn delete_repo_file_set_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        file_paths: &[&str],
+        file_uids: &[&str],
+    ) -> Result<Vec<String>, StoreError> {
+        if file_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let predicate = "MATCH (s:Symbol) WHERE s.repo_uid = $repo AND s.file_path IN $paths";
+        let params = || {
+            vec![
+                ("repo", repo_uid.to_string().into()),
+                ("paths", string_list(file_paths)),
+            ]
+        };
+        let uids = Self::symbol_uids_for_files_on(conn, repo_uid, file_paths)?;
+        exec_params(conn, &format!("{predicate} DETACH DELETE s"), params())?;
+        exec_params(
+            conn,
+            "MATCH (f:File) WHERE f.repo_uid = $repo AND f.uid IN $uids DETACH DELETE f",
+            vec![
+                ("repo", repo_uid.to_string().into()),
+                ("uids", string_list(file_uids)),
+            ],
+        )?;
+        Ok(uids.into_iter().collect())
     }
 
     /// Delete all resolved (semantic) edges originating from symbols in a
@@ -5071,16 +5147,7 @@ impl GraphStore {
     ) -> Result<(), StoreError> {
         // Same one-DELETE-per-rel-type pattern as the per-file variant;
         // the WHERE clause is scoped to the repo instead of a single file.
-        for rel in &[
-            "CALLS",
-            "IMPORTS",
-            "EXTENDS_SYM",
-            "IMPLEMENTS_SYM",
-            "INCLUDES_SYM",
-            "USES",
-            "ACCESSES",
-            "MEMBER_OF",
-        ] {
+        for rel in RESOLVED_SOURCE_EDGE_TYPES {
             let query = format!(
                 "MATCH (s:Symbol)-[r:{rel}]->() \
                  WHERE s.repo_uid = $repo \
@@ -5258,6 +5325,27 @@ impl GraphStore {
         Self::restore_project_repo_memberships_on(conn, &uid, &membership)?;
 
         Ok(())
+    }
+
+    /// Mark a committed source delta without replacing the Repo node.
+    /// Its file links and project memberships remain valid for unchanged files.
+    pub fn update_repo_source_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        indexed_sha: &str,
+        root_path: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut params = vec![
+            ("uid", lbug::Value::String(repo_uid.to_string())),
+            ("sha", lbug::Value::String(indexed_sha.to_string())),
+        ];
+        let query = if let Some(root_path) = root_path {
+            params.push(("root", lbug::Value::String(root_path.to_string())));
+            "MATCH (r:Repo {uid: $uid}) SET r.indexed_sha = $sha, r.root_path = $root"
+        } else {
+            "MATCH (r:Repo {uid: $uid}) SET r.indexed_sha = $sha"
+        };
+        exec_params(conn, query, params)
     }
 
     /// Update the `root_path` field of a Repo node, leaving every other
@@ -5831,12 +5919,7 @@ impl GraphStore {
         conn: &crate::db::StoreConnection<'_>,
         repo_uid: &str,
     ) -> Result<(), StoreError> {
-        // Service nodes for this repo.
-        exec_params(
-            conn,
-            "MATCH (s:Service {repo_uid: $uid}) DETACH DELETE s",
-            vec![("uid", lbug::Value::String(repo_uid.to_string()))],
-        )?;
+        Self::clear_repo_services_on(conn, repo_uid)?;
         // Contract nodes for this repo (table may not exist on older DBs).
         if let Err(e) = exec_params(
             conn,
@@ -5846,6 +5929,78 @@ impl GraphStore {
             tracing::trace!("clear_repo_derived_nodes: Contract delete skipped: {e}");
         }
         Ok(())
+    }
+
+    /// Clear services before inserting their replacement in the same transaction.
+    pub fn clear_repo_services_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+    ) -> Result<(), StoreError> {
+        exec_params(
+            conn,
+            "MATCH (s:Service {repo_uid: $uid}) DETACH DELETE s",
+            vec![("uid", lbug::Value::String(repo_uid.to_string()))],
+        )
+    }
+
+    /// Existing service identities needed to publish a repository delta.
+    pub fn repo_service_uids(
+        &self,
+        repo_uid: &str,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("MATCH (svc:Service {repo_uid: $repo}) RETURN svc.uid")
+            .map_err(|e| StoreError::Query(format!("prepare repo service IDs: {e}")))?;
+        let rows = conn
+            .execute(&mut stmt, vec![("repo", repo_uid.into())])
+            .map_err(|e| StoreError::Query(format!("read repo service IDs: {e}")))?;
+        rows.map(|row| crate::read::extract_string(&row, 0))
+            .collect()
+    }
+
+    /// Retire a touched service only after its last symbol edge disappears.
+    /// Unaffected services retain their metadata and symbol links.
+    pub fn delete_empty_repo_services_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        service_uids: &[&str],
+    ) -> Result<(), StoreError> {
+        if service_uids.is_empty() {
+            return Ok(());
+        }
+        let live: std::collections::HashSet<_> = {
+            let mut stmt = conn
+                .prepare(
+                    "MATCH (svc:Service)-[:SERVICE_HAS_SYMBOL]->(:Symbol) \
+                 WHERE svc.repo_uid = $repo AND svc.uid IN $uids RETURN DISTINCT svc.uid",
+                )
+                .map_err(|e| StoreError::Query(format!("prepare live service IDs: {e}")))?;
+            let rows = conn
+                .execute(
+                    &mut stmt,
+                    vec![
+                        ("repo", repo_uid.into()),
+                        ("uids", string_list(service_uids)),
+                    ],
+                )
+                .map_err(|e| StoreError::Query(format!("read live service IDs: {e}")))?;
+            rows.map(|row| crate::read::extract_string(&row, 0))
+                .collect::<Result<_, _>>()?
+        };
+        let empty: Vec<_> = service_uids
+            .iter()
+            .copied()
+            .filter(|uid| !live.contains(*uid))
+            .collect();
+        if empty.is_empty() {
+            return Ok(());
+        }
+        exec_params(
+            conn,
+            "MATCH (svc:Service) WHERE svc.repo_uid = $repo AND svc.uid IN $uids DETACH DELETE svc",
+            vec![("repo", repo_uid.into()), ("uids", string_list(&empty))],
+        )
     }
 
     /// Cascade-delete every graph row whose `instance_id` matches `id`:
@@ -8297,11 +8452,12 @@ impl GraphStore {
                 });
             }
             for symbol in self.lookup_symbols_by_repo(&repo.uid)? {
-                let destination_uid = symbol_uid(
+                let destination_uid = symbol_uid_with_ordinal(
                     &destination_repo_uid,
                     &symbol.file_path,
                     &symbol.name,
                     symbol.start_line,
+                    symbol_uid_ordinal(&symbol.uid),
                 );
                 remaps.push(InstanceUidRemap {
                     source_uid: symbol.uid.clone(),
@@ -9535,28 +9691,33 @@ impl GraphStore {
         reason: &str,
     ) -> Result<(), StoreError> {
         let conn = self.begin_transaction()?;
-        let key = format!("{REPO_PUBLICATION_INCOMPLETE_PREFIX}{repo_uid}");
-        let result = exec_params(
-            &conn,
-            "MATCH (m:Meta {key: $k}) DETACH DELETE m",
-            vec![("k", lbug::Value::String(key.clone()))],
-        )
-        .and_then(|()| {
-            exec_params(
-                &conn,
-                "CREATE (:Meta {key: $k, value: $v})",
-                vec![
-                    ("k", lbug::Value::String(key)),
-                    ("v", lbug::Value::String(reason.to_string())),
-                ],
-            )
-        })
-        .and_then(|()| Self::clear_repo_resolver_inputs_on(&conn, repo_uid))
-        .and_then(|()| self.commit_transaction(&conn));
+        let result = Self::set_repo_publication_incomplete_on(&conn, repo_uid, reason)
+            .and_then(|()| self.commit_transaction(&conn));
         if result.is_err() {
             let _ = conn.query("ROLLBACK");
         }
         result
+    }
+
+    /// Record publication debt on the same transaction as its first graph write.
+    pub fn set_repo_publication_incomplete_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        Self::clear_repo_publication_incomplete_on(conn, repo_uid)?;
+        exec_params(
+            conn,
+            "CREATE (:Meta {key: $k, value: $v})",
+            vec![
+                (
+                    "k",
+                    lbug::Value::String(format!("{REPO_PUBLICATION_INCOMPLETE_PREFIX}{repo_uid}")),
+                ),
+                ("v", lbug::Value::String(reason.to_string())),
+            ],
+        )?;
+        Self::clear_repo_resolver_inputs_on(conn, repo_uid)
     }
 
     /// Retire the publication-incomplete debt for `repo_uid` after a

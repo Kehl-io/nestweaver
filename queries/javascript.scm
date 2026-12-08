@@ -30,13 +30,6 @@
     name: (identifier) @name
     value: [(arrow_function) (function_expression) (generator_function)])) @definition.function
 
-; Export-wrapped arrow functions
-(export_statement
-  (lexical_declaration
-    (variable_declarator
-      name: (identifier) @name
-      value: (arrow_function)))) @definition.function
-
 ; CommonJS exports (nw-687): `module.exports.X = function|arrow` and
 ; `exports.X = function|arrow` define X, and so does a generator (`function*`).
 ; Only function values: re-exporting an existing binding

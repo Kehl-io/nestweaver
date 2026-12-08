@@ -187,7 +187,7 @@ open target/release/NestWeaver.app
 
 ## Upgrading an existing database
 
-**Before installing 12.4.0**, quit editors and agents that run
+**Before upgrading**, quit editors and agents that run
 `nestweaver mcp`, stop the old daemon using its binary or service manager, and
 save an archive with the version you are upgrading from. Store it outside the
 database directory.
@@ -197,9 +197,9 @@ nestweaver backup save <file> --db <db> --config <config>
 ```
 
 The first writable checkpoint with LadybugDB 0.23.1 upgrades storage format
-49 to 53. The older binary refuses the upgraded database. To roll back, stop
-12.4.0, install the version that saved the archive, and use it to restore into
-a fresh data directory.
+49 to 53. Older binaries using format 49 refuse the upgraded database. To roll
+back, stop the new daemon, install the version that saved the archive, and use
+it to restore into a fresh data directory.
 
 ```sh
 nestweaver backup restore <file> --data-dir <fresh-dir>
@@ -213,9 +213,10 @@ built before LadybugDB 0.21 needs the
 
 After installing, validate your instance config with the new binary, and run
 `nestweaver stale-check` with your database and config. Force-index each
-repository marked `outdated_resolver` to move to resolver generation 26 and
-parsed cache 20. The daemon re-derives eligible vaults for Markdown derivation
-6. Refresh any vault still reported as needing it.
+repository marked `outdated_resolver` to move to resolver generation 28 and
+parsed cache 22, including repositories indexed successfully by 12.4.0. The
+daemon re-derives eligible vaults for Markdown derivation 6. Refresh any vault
+still reported as needing it.
 
 Update any editor or service pinned to the old binary, restart clients, and
 confirm the daemon and client both report the new version. See the

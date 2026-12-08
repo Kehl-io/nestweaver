@@ -519,16 +519,63 @@ fn relocate(text: &str, name: &str, len: u32) -> Option<(u32, u32)> {
 /// stale span like any other vanished symbol.
 fn module_owner_body(text: &str, parsed: &nestweaver_parser::ParsedFile) -> Option<(u32, String)> {
     let owner = parsed.symbols.iter().find(|raw| raw.is_module_owner())?;
+    let declarations = || {
+        parsed
+            .symbols
+            .iter()
+            .filter(|raw| raw.kind.contains_code() && !raw.is_module_owner())
+    };
     let lines: Vec<&str> = text.lines().collect();
     let mut covered = vec![false; lines.len()];
-    for raw in parsed
-        .symbols
-        .iter()
-        .filter(|raw| raw.kind.contains_code() && !raw.is_module_owner())
-    {
+    for raw in declarations() {
         let start = (raw.start_line.max(1) as usize - 1).min(lines.len());
         let end = (raw.end_line.max(raw.start_line) as usize).min(lines.len());
         covered[start..end].iter_mut().for_each(|line| *line = true);
+    }
+    if matches!(
+        nestweaver_parser::detect_language(Path::new(&parsed.path)),
+        Some(Language::JavaScript | Language::TypeScript)
+    ) {
+        // A top-level call can share a line with a complete declaration.
+        // Elide only declaration bytes so that call remains in the body.
+        let mut ranges: Vec<_> = declarations()
+            .filter_map(|raw| raw.start_byte.zip(raw.end_byte))
+            .collect();
+        ranges.sort_unstable();
+        let mut outside = Vec::new();
+        let mut covered_until = 0;
+        for (start, end) in ranges {
+            if covered_until < start {
+                outside.push((covered_until, start));
+            }
+            covered_until = covered_until.max(end);
+        }
+        outside.push((covered_until, text.len()));
+        let mixed_line_call = parsed.references.iter().any(|reference| {
+            reference.kind == nestweaver_parser::ReferenceKind::Call
+                && reference.name != "require"
+                && covered
+                    .get(reference.start_line.saturating_sub(1) as usize)
+                    .copied()
+                    .unwrap_or(false)
+                && reference.start_byte.is_some_and(|byte| {
+                    let index = outside.partition_point(|&(_, end)| end <= byte);
+                    outside.get(index).is_some_and(|&(start, _)| start <= byte)
+                })
+        });
+        if mixed_line_call {
+            let runs = outside
+                .into_iter()
+                .map(|(start, end)| text.get(start..end))
+                .collect::<Option<Vec<_>>>()?;
+            let body = runs
+                .into_iter()
+                .filter(|run| !run.trim().is_empty())
+                .map(|run| run.trim_matches('\n'))
+                .collect::<Vec<_>>()
+                .join(&format!("\n{ELISION}\n"));
+            return Some((owner.end_line, body));
+        }
     }
     let mut runs: Vec<Vec<&str>> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
@@ -568,7 +615,12 @@ fn verified_current_span(
         .collect();
     let raw = match hash_matches.as_slice() {
         [only] => *only,
-        many if many.len() > 1 => *many.iter().find(|raw| raw.start_line == sym.start_line)?,
+        many if many.len() > 1 => {
+            let ordinal = nestweaver_schema::uid::symbol_uid_ordinal(&sym.uid);
+            *many
+                .iter()
+                .find(|raw| raw.start_line == sym.start_line && raw.same_line_ordinal == ordinal)?
+        }
         _ => match candidates.as_slice() {
             [only] => *only,
             _ => return None,
@@ -589,6 +641,15 @@ fn verified_current_span(
         raw.end_line,
         body,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn same_line_module_owner_body_keeps_calls_after_unicode_declaration() {
+    let source = "function f() { return 'é'; } f();";
+    let parsed = nestweaver_parser::parse_source(Path::new("demo.ts"), source).unwrap();
+    let (_, body) = module_owner_body(source, &parsed).unwrap();
+    assert_eq!(body.trim(), "f();");
 }
 
 /// Resolve a spec (`sym:` UID, bare name, `file::name`,

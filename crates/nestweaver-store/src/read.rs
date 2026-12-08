@@ -2765,32 +2765,48 @@ impl GraphStore {
         Ok(live)
     }
 
+    /// Read symbol identities for these files in one repository.
     pub fn symbol_uids_for_files(
         &self,
         repo_uid: &str,
         file_paths: &[String],
     ) -> Result<HashSet<String>, StoreError> {
+        if file_paths.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let conn = self.conn()?;
+        let paths: Vec<_> = file_paths.iter().map(String::as_str).collect();
+        Self::symbol_uids_for_files_on(&conn, repo_uid, &paths)
+    }
+
+    /// Read through the caller's connection so a replacement and its
+    /// post-commit embedding check use the same repo and file predicates.
+    pub(crate) fn symbol_uids_for_files_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        file_paths: &[&str],
+    ) -> Result<HashSet<String>, StoreError> {
+        const FILES_PER_QUERY: usize = 1024;
         let mut uids = HashSet::new();
         if file_paths.is_empty() {
             return Ok(uids);
         }
-        let conn = self.conn()?;
-        // LadybugDB does not support parameterized compound WHERE clauses.
-        // Escaping deliberately mirrors `delete_symbols_in_file_on` (`\'`), NOT
-        // the SQL-style `''` doubling used elsewhere in this file: these two
-        // queries must select the SAME rows for the liveness difference to be
-        // sound, so they have to agree with each other rather than with the
-        // file. That the codebase carries two escaping conventions is a real
-        // inconsistency and its own cleanup.
-        let safe_repo_uid = repo_uid.replace('\'', "\\'");
-        for file_path in file_paths {
-            let safe_file_path = file_path.replace('\'', "\\'");
-            let result = conn
-                .query(&format!(
-                    "MATCH (s:Symbol) WHERE s.repo_uid = '{safe_repo_uid}' AND s.file_path = '{safe_file_path}' RETURN s.uid"
-                ))
-                .map_err(|e| StoreError::Query(format!("list symbol uids in file: {e}")))?;
-            for row in result {
+        let mut statement = conn
+            .prepare(
+                "MATCH (s:Symbol) WHERE s.repo_uid = $repo AND s.file_path IN $paths RETURN s.uid",
+            )
+            .map_err(|e| StoreError::Query(format!("prepare symbol UID batch: {e}")))?;
+        for batch in file_paths.chunks(FILES_PER_QUERY) {
+            let rows = conn
+                .execute(
+                    &mut statement,
+                    vec![
+                        ("repo", repo_uid.into()),
+                        ("paths", crate::write::string_list(batch)),
+                    ],
+                )
+                .map_err(|e| StoreError::Query(format!("list symbol UIDs for file batch: {e}")))?;
+            for row in rows {
                 uids.insert(extract_string(&row, 0)?);
             }
         }

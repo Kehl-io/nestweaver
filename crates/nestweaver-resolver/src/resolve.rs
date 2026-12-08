@@ -325,12 +325,7 @@ pub fn resolve_references_with_file_languages(
                     .filter(|symbol| {
                         matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
                     })
-                    .map(move |symbol| {
-                        (
-                            symbol_uid(repo_uid, file, &symbol.name, symbol.start_line),
-                            (file, symbol),
-                        )
-                    })
+                    .map(move |symbol| (symbol.uid(repo_uid, file), (file, symbol)))
             })
             .collect();
         for ((file_path, _, references), sorted_syms) in files.iter().zip(&sorted_symbols_per_file)
@@ -603,8 +598,8 @@ pub fn resolve_references_with_file_languages(
                 }
                 let confidence = confidence_score(MatchType::ImportResolved, Language::Rust);
                 edges.push(ResolvedEdge {
-                    source_uid: symbol_uid(repo_uid, file, &source.name, source.start_line),
-                    target_uid: symbol_uid(repo_uid, path, &target.name, target.start_line),
+                    source_uid: source.uid(repo_uid, file),
+                    target_uid: target.uid(repo_uid, path),
                     edge_type: EdgeType::Imports,
                     confidence,
                     link_type: None,
@@ -656,9 +651,11 @@ fn go_build_variant_edges(
     let Some(siblings) = symbol_map.get(name) else {
         return Vec::new();
     };
-    let Some((target_file, target)) = siblings.iter().copied().find(|(file, symbol)| {
-        symbol_uid(repo_uid, file, &symbol.name, symbol.start_line) == edge.target_uid
-    }) else {
+    let Some((target_file, target)) = siblings
+        .iter()
+        .copied()
+        .find(|(file, symbol)| symbol.uid(repo_uid, file) == edge.target_uid)
+    else {
         return Vec::new();
     };
     // A declaration in the calling file is the one this build compiles with
@@ -679,7 +676,7 @@ fn go_build_variant_edges(
         })
         .map(|(file, symbol)| ResolvedEdge {
             source_uid: edge.source_uid.clone(),
-            target_uid: symbol_uid(repo_uid, file, &symbol.name, symbol.start_line),
+            target_uid: symbol.uid(repo_uid, file),
             edge_type: edge.edge_type,
             confidence: edge.confidence,
             link_type: None,
@@ -789,7 +786,7 @@ fn resolve_single_reference(
         Enclosing::Degenerate(s) => module_owner().unwrap_or(s),
         Enclosing::ModuleScope => module_owner()?,
     };
-    let source_uid = symbol_uid(repo_uid, file_path, &source_sym.name, source_sym.start_line);
+    let source_uid = source_sym.uid(repo_uid, file_path);
 
     // In the Go grammar, `pkg.Name[T](x)` with one value argument is
     // structurally indistinguishable from a generic type conversion. The
@@ -827,7 +824,7 @@ fn resolve_single_reference(
                 );
                 ResolvedEdge {
                     source_uid,
-                    target_uid: symbol_uid(repo_uid, target_file, &symbol.name, symbol.start_line),
+                    target_uid: symbol.uid(repo_uid, target_file),
                     edge_type,
                     confidence,
                     link_type: None,
@@ -1096,7 +1093,7 @@ fn resolve_single_reference(
             if direct.len() == 1
                 && let Some((candidate_file, sym)) = direct.first().copied()
             {
-                let target_uid = symbol_uid(repo_uid, candidate_file, &sym.name, sym.start_line);
+                let target_uid = sym.uid(repo_uid, candidate_file);
                 let confidence = binding.confidence.min(0.95);
                 return Some(ResolvedEdge {
                     source_uid,
@@ -1175,8 +1172,7 @@ fn resolve_single_reference(
                                 if inherited.len() == 1
                                     && let Some((cf, sym)) = inherited.first().copied()
                                 {
-                                    let target_uid =
-                                        symbol_uid(repo_uid, cf, &sym.name, sym.start_line);
+                                    let target_uid = sym.uid(repo_uid, cf);
                                     let conf =
                                         binding.confidence * 0.95_f32.powi((depth + 1) as i32);
                                     return Some(ResolvedEdge {
@@ -1230,7 +1226,7 @@ fn resolve_single_reference(
         let confidence = confidence_score(MatchType::SamePackageFallback, language);
         return Some(ResolvedEdge {
             source_uid,
-            target_uid: symbol_uid(repo_uid, target_file, &target.name, target.start_line),
+            target_uid: target.uid(repo_uid, target_file),
             edge_type,
             confidence,
             link_type: None,
@@ -1369,6 +1365,12 @@ fn resolve_single_reference(
     // names an import (`Modal.latestProps` after `import { Modal }`) denotes
     // that import's member, never a same-file symbol of the bare member name,
     // even when the file stem matches the receiver (`Modal.test.js`).
+    // A direct JS/TS `this` reference with a known owner cannot bind to a
+    // homonym declared by another class or an anonymous class expression.
+    let js_self_owner = (matches!(language, Language::JavaScript | Language::TypeScript)
+        && reference.receiver.as_deref() == Some("this"))
+    .then_some(source_sym.parent_name.as_deref())
+    .flatten();
     let mut same_file_out_of_scope = false;
     let mut rejected_member = false;
     if let Some(syms) = symbol_map.get(name.as_str())
@@ -1376,6 +1378,7 @@ fn resolve_single_reference(
             .iter()
             .filter(|(f, sym)| {
                 *f == file_path
+                    && js_self_owner.is_none_or(|owner| sym.parent_name.as_deref() == Some(owner))
                     && !(reference.receiver.is_some() && binding.is_some())
                     && exact_rust_call.is_none_or(|assignment| {
                         assignment
@@ -1433,7 +1436,7 @@ fn resolve_single_reference(
             .min_by_key(|(width, (_, sym))| (*width, sym.start_line))
             .map(|(_, candidate)| candidate)
     {
-        let target_uid = symbol_uid(repo_uid, file_path, &sym.name, sym.start_line);
+        let target_uid = sym.uid(repo_uid, file_path);
         let confidence = confidence_score(MatchType::SameFileExact, language);
         return Some(ResolvedEdge {
             source_uid,
@@ -1702,7 +1705,7 @@ fn resolve_single_reference(
                     );
                     return Some(ResolvedEdge {
                         source_uid,
-                        target_uid: symbol_uid(repo_uid, file, &symbol.name, symbol.start_line),
+                        target_uid: symbol.uid(repo_uid, file),
                         edge_type,
                         confidence,
                         link_type: None,
@@ -1819,7 +1822,7 @@ fn resolve_single_reference(
             qualified.into_iter().next()
         };
         if let Some((candidate_file, sym)) = selected {
-            let target_uid = symbol_uid(repo_uid, candidate_file, &sym.name, sym.start_line);
+            let target_uid = sym.uid(repo_uid, candidate_file);
             let confidence = confidence_score(MatchType::ImportResolved, language);
             return Some(ResolvedEdge {
                 source_uid,
@@ -1931,7 +1934,7 @@ fn resolve_single_reference(
         }
     }
     if let Some((_, imported_file, sym)) = imported {
-        let target_uid = symbol_uid(repo_uid, imported_file, &sym.name, sym.start_line);
+        let target_uid = sym.uid(repo_uid, imported_file);
         let confidence = confidence_score(MatchType::ImportResolved, language);
         return Some(ResolvedEdge {
             source_uid,
@@ -1984,7 +1987,7 @@ fn resolve_single_reference(
                         && candidate_matches(reference, file_path, f, sym, language, graph)
                 })
             {
-                let target_uid = symbol_uid(repo_uid, transitive_file, &sym.name, sym.start_line);
+                let target_uid = sym.uid(repo_uid, transitive_file);
                 let confidence = confidence_score(MatchType::ReExportResolved, language);
                 return Some(ResolvedEdge {
                     source_uid,
@@ -2070,7 +2073,7 @@ fn resolve_single_reference(
             )
         });
         if let Some((candidate_file, sym)) = same_pkg.into_iter().next() {
-            let target_uid = symbol_uid(repo_uid, candidate_file, &sym.name, sym.start_line);
+            let target_uid = sym.uid(repo_uid, candidate_file);
             let confidence = confidence_score(MatchType::SamePackageFallback, language);
             return Some(ResolvedEdge {
                 source_uid,
@@ -3980,18 +3983,20 @@ impl<'a> FileScopeIndex<'a> {
         self
     }
 
-    /// The visible region of the nested `function name` declared on `line`.
-    /// A graph symbol is keyed by name and line, so declarations that share
-    /// both are one symbol: the parser emits no region when one of them is
-    /// module-level (the symbol is file-wide), and among nested ones, each
-    /// carrying its own declaration offset in `position`, the widest region
-    /// wins.
-    fn hoisted_region(&self, name: &str, line: u32) -> Option<nestweaver_parser::LexicalScope> {
+    /// The visible region of the exact nested function declaration.
+    fn hoisted_region(&self, symbol: &RawSymbol) -> Option<nestweaver_parser::LexicalScope> {
         self.hoisted
-            .get(name)?
+            .get(symbol.name.as_str())?
             .iter()
-            .filter(|reference| reference.start_line == line)
-            .filter_map(|reference| reference.scope)
+            .filter_map(|reference| {
+                let scope = reference.scope?;
+                symbol
+                    .start_byte
+                    .map_or(reference.start_line == symbol.start_line, |byte| {
+                        scope.position == byte
+                    })
+                    .then_some(scope)
+            })
             .max_by_key(|scope| scope.end - scope.start)
     }
 
@@ -4140,7 +4145,7 @@ fn same_file_declaration_scope(
         return Some(usize::MAX);
     };
     if !is_declarator_form(&sym.signature) {
-        return match scope_index.hoisted_region(&sym.name, sym.start_line) {
+        return match scope_index.hoisted_region(sym) {
             Some(region) => (region.start <= call.position && call.position < region.end)
                 .then_some(region.end - region.start),
             None => Some(usize::MAX),
@@ -4152,7 +4157,12 @@ fn same_file_declaration_scope(
         // not its first line.
         .declarators_in(&sym.name, sym.start_line, sym.end_line.max(sym.start_line))
         .iter()
-        .filter_map(|binding| binding.scope.map(|scope| (binding.start_line, scope)))
+        .filter_map(|binding| {
+            let scope = binding.scope?;
+            (sym.start_byte.is_none_or(|start| start <= scope.position)
+                && sym.end_byte.is_none_or(|end| scope.position < end))
+            .then_some((binding.start_line, scope))
+        })
         .max_by_key(|(_, scope)| scope.end - scope.start)
     else {
         return Some(usize::MAX);
@@ -4813,6 +4823,20 @@ fn find_enclosing_symbol_for<'a>(
     }
 }
 
+/// Find the narrowest executable declaration containing an exact source byte.
+pub fn exact_symbol_owner<'a>(
+    symbols: impl Iterator<Item = &'a RawSymbol>,
+    byte: usize,
+) -> Option<&'a RawSymbol> {
+    symbols
+        .filter_map(|symbol| {
+            let (start, end) = symbol.start_byte.zip(symbol.end_byte)?;
+            (start <= byte && byte < end && can_contain_code(symbol)).then(|| (end - start, symbol))
+        })
+        .min_by_key(|(width, _)| *width)
+        .map(|(_, symbol)| symbol)
+}
+
 /// Position-aware variant used for AST references. Legacy cache records have
 /// no byte positions and retain the established line-based behavior.
 fn find_enclosing_symbol_at<'a>(
@@ -4821,25 +4845,21 @@ fn find_enclosing_symbol_at<'a>(
     ref_byte: Option<usize>,
     language: Language,
 ) -> Enclosing<'a> {
-    let enclosing = ref_byte
-        .and_then(|byte| {
-            symbols
-                .iter()
-                .filter(|symbol| {
-                    symbol.start_byte.is_some_and(|start| start <= byte)
-                        && symbol.end_byte.is_some_and(|end| byte < end)
-                        && can_contain_code(symbol)
-                })
-                .min_by_key(|symbol| {
-                    symbol
-                        .end_byte
-                        .unwrap_or(usize::MAX)
-                        .saturating_sub(symbol.start_byte.unwrap_or(0))
-                })
-                .copied()
-        })
-        .map(Enclosing::Exact)
-        .unwrap_or_else(|| find_enclosing_symbol(symbols, ref_line));
+    let exact = ref_byte.and_then(|byte| exact_symbol_owner(symbols.iter().copied(), byte));
+    let enclosing = exact.map(Enclosing::Exact).unwrap_or_else(|| {
+        let fallback = find_enclosing_symbol(symbols, ref_line);
+        if ref_byte.is_some()
+            && matches!(language, Language::JavaScript | Language::TypeScript)
+            && matches!(fallback, Enclosing::Exact(symbol)
+                if symbol.start_byte.is_some() && symbol.end_byte.is_some())
+        {
+            // A line match cannot put a reference back inside a declaration
+            // when its exact source position is outside every declaration.
+            Enclosing::ModuleScope
+        } else {
+            fallback
+        }
+    });
     match enclosing {
         Enclosing::Degenerate(_)
             if !degenerate_spans_possible(language) && !module_owner_language(language) =>
@@ -4956,6 +4976,8 @@ mod tests {
             end_line: line + 5,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: format!("function {name}()"),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7643,6 +7665,8 @@ mod tests {
             end_line: 100,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "pub struct GraphStore".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7806,6 +7830,8 @@ mod tests {
             end_line: 20,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class Foo".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7828,6 +7854,8 @@ mod tests {
             end_line: 20,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class Baz".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -7936,6 +7964,8 @@ mod tests {
                     end_line: 30,
                     start_byte: None,
                     end_byte: None,
+                    same_line_ordinal: 0,
+                    canonical_ordinal: 0,
                     signature: "class MyClass".to_string(),
                     content_hash: String::new(),
                     is_entry_point: false,
@@ -8009,6 +8039,8 @@ mod tests {
             end_line: 20,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class BaseClass".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -8027,6 +8059,8 @@ mod tests {
             end_line: 50,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class ChildClass extends BaseClass".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -8177,6 +8211,8 @@ mod tests {
                 end_line: line + 20,
                 start_byte: None,
                 end_byte: None,
+                same_line_ordinal: 0,
+                canonical_ordinal: 0,
                 signature: format!("class {name}"),
                 content_hash: String::new(),
                 is_entry_point: false,
@@ -8196,6 +8232,8 @@ mod tests {
                 end_line: line,
                 start_byte: None,
                 end_byte: None,
+                same_line_ordinal: 0,
+                canonical_ordinal: 0,
                 signature: format!("function {name}()"),
                 content_hash: String::new(),
                 is_entry_point: false,
@@ -8327,6 +8365,8 @@ mod tests {
             end_line: 20,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class Store".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -8347,6 +8387,8 @@ mod tests {
             end_line: 30,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: "class MyService".to_string(),
             content_hash: String::new(),
             is_entry_point: false,
@@ -12204,6 +12246,51 @@ function varAfterInitialization() { var svc = new Service(); return svc.run(); }
         );
     }
 
+    #[test]
+    fn multi_declarator_callers_and_module_call_have_distinct_owners() {
+        let path = "src/owners.ts";
+        let repo = "repo:test:abc";
+        let source = "function x() {}\nfunction y() {}\n\
+                      export const a = () => x(), b = () => y(); x();";
+        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
+        assert_eq!(
+            call_targets(&files, &edges, path, "a"),
+            vec![symbol_uid(repo, path, "x", 1)]
+        );
+        assert_eq!(
+            call_targets(&files, &edges, path, "b"),
+            vec![symbol_uid(repo, path, "y", 2)]
+        );
+        assert!(edges.iter().any(|edge| {
+            edge.edge_type == EdgeType::Calls
+                && edge.source_uid
+                    == symbol_uid(repo, path, nestweaver_schema::MODULE_OWNER_NAME, 1)
+                && edge.target_uid == symbol_uid(repo, path, "x", 1)
+        }));
+    }
+
+    #[test]
+    fn same_line_nested_and_module_targets_have_distinct_call_edges() {
+        let path = "src/owners.ts";
+        let repo = "repo:test:abc";
+        let source =
+            "function f() {} function outer() { function f() {} f(); }\nfunction caller() { f(); }";
+        let (files, edges) = review_edges(&[(path, source)], Language::TypeScript);
+        let uid_for_offset = |offset| {
+            files[0]
+                .1
+                .iter()
+                .find(|symbol| symbol.name == "f" && symbol.start_byte == Some(offset))
+                .unwrap()
+                .uid(repo, path)
+        };
+        let nested = uid_for_offset(source.rfind("function f").unwrap());
+        let module = uid_for_offset(source.find("function f").unwrap());
+        assert_ne!(nested, module);
+        assert_eq!(call_targets(&files, &edges, path, "outer"), vec![nested]);
+        assert_eq!(call_targets(&files, &edges, path, "caller"), vec![module]);
+    }
+
     /// Targets of the CALLS edges whose source is `caller` in `path`.
     fn call_targets(
         files: &ReviewParsedFiles,
@@ -14556,17 +14643,23 @@ class Constructor {
         }
     }
 
-    /// nw-787 (M1): the graph keys a symbol by name and line, so a nested
-    /// `f` on the same line as a module-level `f` is that file-wide symbol: a
-    /// call outside `a` still binds it.
+    /// Each function on the shared line has a separate identity and scope.
     #[test]
     fn a_one_line_nested_homonym_keeps_the_module_level_function_file_wide() {
         let source =
-            "function a(){ function f(){} } function f(){}\nfunction g() { return f(); }\n";
-        let (files, edges) = review_edges(&[("src/app.js", source)], Language::JavaScript);
+            "function a(){ function f(){} f(); } function f(){}\nfunction g() { return f(); }\n";
+        let path = "src/app.js";
+        let repo = "repo:test:abc";
+        let (files, edges) = review_edges(&[(path, source)], Language::JavaScript);
         assert_eq!(
-            call_targets(&files, &edges, "src/app.js", "g"),
-            vec![uid_at(&files, "src/app.js", "f", 1)]
+            call_targets(&files, &edges, path, "a"),
+            vec![symbol_uid(repo, path, "f", 1)]
+        );
+        assert_eq!(
+            call_targets(&files, &edges, path, "g"),
+            vec![nestweaver_schema::uid::symbol_uid_with_ordinal(
+                repo, path, "f", 1, 1
+            )]
         );
     }
 

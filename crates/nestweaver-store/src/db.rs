@@ -4727,6 +4727,18 @@ impl GraphStore {
         if deleted_uids.is_empty() {
             return Ok(0);
         }
+        // For an index without vectors there is nothing for this targeted
+        // pass to retire. Do not fetch graph liveness or hold this mutex
+        // across the database read. Publication still runs its authoritative
+        // reconciliation and durable recovery.
+        if self
+            .embedding_index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return Ok(0);
+        }
         let live = self.symbol_uids_for_files(repo_uid, touched_files)?;
         let dead: Vec<String> = deleted_uids
             .iter()
@@ -8637,6 +8649,57 @@ mod tests {
             u64::MAX,
             "generation exhaustion must never wrap to a reused value"
         );
+    }
+
+    #[test]
+    fn batched_symbol_liveness_keeps_reinserted_vectors_and_retires_deleted_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("batched-embeddings.lbug");
+        let store = GraphStore::open_or_create(&db).unwrap();
+        let mut touched: Vec<_> = (0..2048).map(|i| format!("absent/{i}.js")).collect();
+        touched.push("src/it's-live.js".to_owned());
+        touched.push("src/deleted.js".to_owned());
+        let candidates = ["symbol:current".to_owned(), "symbol:deleted".to_owned()];
+        assert_eq!(
+            store
+                .tombstone_deleted_symbol_embeddings("repo:target", &touched, &candidates)
+                .unwrap(),
+            0
+        );
+
+        // Graph state after replacing a file and reinserting one of its old
+        // symbol UIDs. A foreign repo can use exactly the same relative path.
+        {
+            let conn = store.conn().unwrap();
+            conn.query(
+                "CREATE (:Symbol {uid: 'symbol:current', repo_uid: 'repo:target', file_path: \"src/it's-live.js\"}),
+                        (:Symbol {uid: 'symbol:foreign', repo_uid: 'repo:foreign', file_path: \"src/it's-live.js\"})",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .symbol_uids_for_files("repo:target", &touched)
+                .unwrap(),
+            std::collections::HashSet::from(["symbol:current".to_owned()])
+        );
+        store.set_embedding_metadata("test-model", 2).unwrap();
+        for uid in ["symbol:current", "symbol:deleted", "symbol:foreign"] {
+            assert!(store.add_embedding(uid, vec![1.0, 0.0]));
+        }
+        store.flush_embedding_index().unwrap();
+        assert_eq!(
+            store
+                .tombstone_deleted_symbol_embeddings("repo:target", &touched, &candidates)
+                .unwrap(),
+            1
+        );
+        drop(store);
+
+        let store = GraphStore::open_or_create(&db).unwrap();
+        assert!(store.has_embedding("symbol:current"));
+        assert!(store.has_embedding("symbol:foreign"));
+        assert!(!store.has_embedding("symbol:deleted"));
     }
 
     #[test]

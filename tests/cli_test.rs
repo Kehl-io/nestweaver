@@ -1877,7 +1877,10 @@ fn ci_metal_smoke_is_required_and_narrowly_routed_to_apple_hardware_changes() {
     for required in [
         "needs: changes",
         "if: needs.changes.outputs.metal == 'true'",
-        "runs-on: macos-latest",
+        concat!(
+            "runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex",
+            " && inputs.macos_xcode_27 && 'xcode-27' || 'macos-latest' }}"
+        ),
         "test \"$(uname -m)\" = \"arm64\"",
     ] {
         assert!(

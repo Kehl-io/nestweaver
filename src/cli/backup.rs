@@ -205,7 +205,15 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
             //
             // A pure read, run FIRST so that this refusal — the one that can
             // name the daemon and its pid — mutates nothing whatsoever.
-            ensure_no_live_daemon_for_restore(&data_dir)?;
+            if let Err(error) = ensure_no_live_daemon_for_restore(&data_dir) {
+                if let Some(refusal) = error.downcast_ref::<LiveRestoreDaemon>() {
+                    // Keep literal whitespace in the shell command intact.
+                    // Miette wraps diagnostic bodies and adds a gutter.
+                    eprint_best_effort(refusal)?;
+                    return Ok(EXIT_ERROR);
+                }
+                return Err(error);
+            }
 
             // THE authorization, and it is held for the whole restore: through
             // the rename-aside, the cutover, the recovery journal and the
@@ -256,60 +264,27 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
             if start {
                 eprintln!();
                 eprintln!("Starting daemon with restored data...");
-                let lbug = find_lbug_in_dir(&data_dir);
-                if let Some(db) = lbug {
-                    eprintln!("  Database: {}", db.display());
-                    let exe =
-                        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nestweaver"));
-                    let db_str = db.display().to_string();
-                    match std::process::Command::new(&exe)
-                        .args(["daemon", "run", "--db", &db_str])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                    {
-                        Ok(mut child) => {
-                            // spawn() returns as soon as the fork succeeds — before
-                            // the daemon initializes or binds. Give it a moment, then
-                            // confirm it did not immediately exit (port/socket
-                            // conflict, unreadable db, ...) before claiming success.
-                            std::thread::sleep(std::time::Duration::from_millis(700));
-                            match child.try_wait() {
-                                Ok(Some(status)) => {
-                                    eprintln!(
-                                        "  Daemon exited immediately ({status}) — it is NOT running."
-                                    );
-                                    eprintln!(
-                                        "  Run manually to see the error: nestweaver daemon run --db {}",
-                                        db.display()
-                                    );
-                                }
-                                Ok(None) => {
-                                    eprintln!("  Daemon started (pid {})", child.id());
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "  Daemon spawned (pid {}) but its status could not be \
-                                         confirmed: {e}",
-                                        child.id()
-                                    );
-                                }
-                            }
+                let db = &result.db_path;
+                eprintln!("  Database: {}", db.display());
+                let pid = match start_restored_daemon(db) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        // Keep both status and any command in the error chain
+                        // free of the diagnostic renderer's wrapping and gutter.
+                        let quoted_db = shell_quote(&db.to_string_lossy());
+                        eprint_best_effort(format_args!(
+                            "backup restored to {}; daemon startup was not confirmed. \
+                             Check the daemon status before retrying startup:\n\n\
+                             nestweaver daemon --db {quoted_db} status",
+                            data_dir.display()
+                        ))?;
+                        for cause in error.chain() {
+                            eprint_best_effort(format_args!("\n{cause}"))?;
                         }
-                        Err(e) => {
-                            eprintln!("  Failed to start daemon: {e}");
-                            eprintln!(
-                                "  Run manually: nestweaver daemon run --db {}",
-                                db.display()
-                            );
-                        }
+                        return Ok(EXIT_ERROR);
                     }
-                } else {
-                    eprintln!(
-                        "  No .lbug file found in {}; launch manually.",
-                        data_dir.display()
-                    );
-                }
+                };
+                eprintln!("  Daemon started (pid {pid})");
             }
 
             Ok(EXIT_SUCCESS)
@@ -317,19 +292,44 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
     }
 }
 
-/// Find the first .lbug file in a directory (non-recursive).
-pub(crate) fn find_lbug_in_dir(dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .find_map(|entry| {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("lbug") && p.is_file() {
-                Some(p)
-            } else {
-                None
-            }
-        })
+fn start_restored_daemon(path: &Path) -> anyhow::Result<u32> {
+    let db = daemon_lifecycle_db_path(&std::path::absolute(path)?);
+    let expected_config = nestweaver_client::RestartConfig::for_automatic_cold_start(&db, None)?;
+    let timeout = nestweaver_client::autostart::daemon_boot_timeout_for(&db);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("create runtime for restored daemon readiness")?;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(["daemon", "--db"])
+        .arg(&db)
+        .arg("run")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("spawn restored daemon")?;
+    let health = runtime.block_on(nestweaver_client::DaemonClient::wait_ready(
+        &db,
+        timeout,
+        None,
+        &expected_config,
+        Some(&mut || match child.try_wait() {
+            Ok(Some(status)) => Some(format!("the restored daemon child exited ({status})")),
+            Ok(None) => None,
+            Err(error) => Some(format!(
+                "could not inspect the restored daemon child: {error}"
+            )),
+        }),
+    ))?;
+    nestweaver_client::verify_endpoint_binding(&db, &health)?;
+    anyhow::ensure!(
+        child.id() == health.pid,
+        "daemon {} answered for the restored database; the started child {} did not",
+        health.pid,
+        child.id()
+    );
+    Ok(health.pid)
 }
 
 /// Every incumbent database a restore of `data_dir` is about to rename aside,
@@ -487,17 +487,17 @@ impl RestoreWriteAuthority {
 /// Restore renames the live data dir aside and `remove_dir_all`s it. If a
 /// daemon is actively serving that dir, it keeps writing to now-unlinked inodes
 /// and the restored state silently diverges. Mirror the snapshot-build quiesce
-/// guard (commit 9a1e6fa): derive the instance from the target's `.lbug`, probe
-/// the pidfile for a live daemon, and refuse if one holds it.
+/// guard: probe the pidfile for every database in the restore lease inventory,
+/// including custom names and an interrupted restore's rename-aside directory.
 ///
 /// Because restore is *destructive*, this **fails closed** — unlike the
 /// non-destructive snapshot-build guard, an unreadable/garbage pidfile refuses
 /// rather than permits. The precondition is "the daemon is provably stopped";
 /// anything we cannot confirm is treated as still-running:
-/// - no `.lbug` in `data_dir` (fresh target, nothing to serve) → **permit**
+/// - no incumbent database (fresh target, nothing to serve) → **permit**
 /// - pidfile absent → **permit**
 /// - pidfile present but EMPTY → **permit** (see below)
-/// - pidfile parses to a live pid → **refuse**
+/// - pidfile is locked and names a live PID → **refuse**
 /// - pidfile parses to a dead/stale pid → **permit**
 /// - pidfile present but unreadable / unparseable → **refuse**
 ///
@@ -514,11 +514,28 @@ impl RestoreWriteAuthority {
 /// writing" are different facts, and only the second one may authorize a
 /// destructive restore.
 pub(crate) fn ensure_no_live_daemon_for_restore(data_dir: &Path) -> anyhow::Result<()> {
-    let Some(db) = find_lbug_in_dir(data_dir) else {
-        return Ok(());
-    };
-    let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db);
+    nestweaver_engine::backup::validate_restore_target(data_dir)?;
+    for db in restore_lease_targets(data_dir)? {
+        check_restore_daemon(&db)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a daemon (pid {pid}) is running on database {database}. Restore would replace its live files. \
+     Stop the daemon, then retry the restore:\n\n{stop_command}"
+)]
+struct LiveRestoreDaemon {
+    pid: i32,
+    database: String,
+    stop_command: String,
+}
+
+fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
+    let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(db);
     let pidfile = nestweaver_daemon::lifecycle::pidfile_path(&instance_id);
+    let quoted_db = shell_quote(&db.to_string_lossy());
 
     match std::fs::read_to_string(&pidfile) {
         // No pidfile → nothing claims this data dir → permit.
@@ -527,8 +544,8 @@ pub(crate) fn ensure_no_live_daemon_for_restore(data_dir: &Path) -> anyhow::Resu
         // restore is destructive → fail closed.
         Err(e) => anyhow::bail!(
             "a pidfile exists at {} but could not be read to confirm the daemon is stopped \
-             ({e}) — refusing a destructive restore. Stop the daemon \
-             (`nestweaver daemon stop`) or remove the stale pidfile, then retry.",
+             ({e}) — refusing a destructive restore. Check \
+             `nestweaver daemon --db {quoted_db} status` to verify ownership before retrying.",
             pidfile.display(),
         ),
         // Present but EMPTY → claims no PID at all, which is the same fact as
@@ -541,19 +558,24 @@ pub(crate) fn ensure_no_live_daemon_for_restore(data_dir: &Path) -> anyhow::Resu
             // Present but garbage (non-numeric) → cannot confirm → fail closed.
             Err(_) => anyhow::bail!(
                 "a pidfile exists at {} but could not be parsed to confirm the daemon is \
-                 stopped — refusing a destructive restore. Stop the daemon \
-                 (`nestweaver daemon stop`) or remove the stale pidfile, then retry.",
+                 stopped — refusing a destructive restore. Check \
+                 `nestweaver daemon --db {quoted_db} status` to verify ownership before retrying.",
                 pidfile.display(),
             ),
-            // Live pid → daemon is running → refuse.
-            Ok(pid) if nestweaver_client::autostart::is_process_alive(pid) => anyhow::bail!(
-                "a daemon (pid {pid}) is running on the target data directory {} — restoring \
-                 would rename its live files aside and delete them while it keeps writing to the \
-                 unlinked inodes, silently diverging the restored state. Stop it with \
-                 `nestweaver daemon stop` and retry.",
-                data_dir.display(),
-            ),
-            // Dead/stale pid → daemon is gone → permit.
+            // A recycled PID in an unlocked file supplies no daemon evidence.
+            // The exclusive database and namespace leases still guard cutover.
+            Ok(pid)
+                if nestweaver_client::autostart::is_process_alive(pid)
+                    && nestweaver_daemon::lifecycle::pidfile_has_lock_holder(&pidfile) =>
+            {
+                Err(LiveRestoreDaemon {
+                    pid,
+                    database: db.display().to_string(),
+                    stop_command: format!("nestweaver daemon --db {quoted_db} stop"),
+                }
+                .into())
+            }
+            // No live claimant to this pidfile; use the write lease below.
             Ok(_) => Ok(()),
         },
     }

@@ -13,7 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-use crate::git_cmd::{apply_git_isolation, git_net_timeout, run_git_with_timeout};
+use crate::git_cmd::{
+    apply_git_isolation, git_for_registered_checkout, git_net_timeout, run_git_with_timeout,
+};
 use crate::index_limits::{DEFAULT_MAX_SOURCE_FILE_BYTES, IndexLimits};
 
 /// A source was rejected from metadata/object headers before allocation.
@@ -440,9 +442,123 @@ fn io_read_error(verb: &str, path: &Path, error: std::io::Error) -> anyhow::Erro
     anyhow::Error::new(error).context(message)
 }
 
+/// Device nodes such as Git's common `/dev/null` config override have
+/// identity but no stored source contents. On Darwin, unrelated device writes
+/// can advance mtime and ctime, so these times cannot fence a worktree plan.
+#[derive(Debug, PartialEq, Eq)]
+struct WorktreeStamp {
+    contents: Option<WorktreeContents>,
+    #[cfg(unix)]
+    identity: (u64, u64, u32, u64),
+}
+
+/// Retain change time and identity as well as mtime and size for stored
+/// contents. An editor can preserve mtime or save by replacing the path.
+#[derive(Debug, PartialEq, Eq)]
+struct WorktreeContents {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    change_time: (i64, i64),
+}
+
+impl From<std::fs::Metadata> for WorktreeStamp {
+    fn from(metadata: std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let contents =
+            (metadata.is_file() || metadata.is_dir() || metadata.is_symlink()).then(|| {
+                WorktreeContents {
+                    modified: metadata.modified().ok(),
+                    len: metadata.len(),
+                    #[cfg(unix)]
+                    change_time: (metadata.ctime(), metadata.ctime_nsec()),
+                }
+            });
+        Self {
+            contents,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode(),
+                metadata.rdev(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorktreeProbe {
+    Present(WorktreeStamp),
+    Unavailable(std::io::ErrorKind),
+}
+
+impl WorktreeProbe {
+    fn read(path: &Path, follow: bool) -> Self {
+        let result = if follow {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+        match result {
+            Ok(metadata) => Self::Present(metadata.into()),
+            Err(error) => Self::Unavailable(error.kind()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct WorktreeInputs {
+    records: std::collections::HashMap<(PathBuf, bool), WorktreeProbe>,
+    changed: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WorktreeObservation {
+    inputs: std::sync::Mutex<WorktreeInputs>,
+}
+
+impl WorktreeObservation {
+    pub(crate) fn observe(&self, path: &Path, follow: bool) {
+        use std::collections::hash_map::Entry;
+        let now = WorktreeProbe::read(path, follow);
+        let mut inputs = self.inputs.lock().expect("worktree observation lock");
+        match inputs.records.entry((path.to_path_buf(), follow)) {
+            Entry::Occupied(entry) if *entry.get() != now => {
+                inputs.changed.get_or_insert_with(|| path.to_path_buf());
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(entry) => {
+                entry.insert(now);
+            }
+        }
+    }
+
+    pub(crate) fn is_current(&self, root: &Path) -> bool {
+        let inputs = self.inputs.lock().expect("worktree observation lock");
+        let changed = inputs.changed.as_ref().or_else(|| {
+            inputs
+                .records
+                .iter()
+                .find_map(|((path, follow), expected)| {
+                    (*expected != WorktreeProbe::read(path, *follow)).then_some(path)
+                })
+        });
+        if let Some(path) = changed {
+            tracing::debug!(
+                path = %path.strip_prefix(root).unwrap_or(path).display(),
+                "automatic reindex observed a changed input"
+            );
+        }
+        changed.is_none()
+    }
+}
+
 /// Local filesystem reader — wraps the existing `ignore::WalkBuilder` + `fs::read_to_string`.
 pub struct FilesystemReader {
     repo_path: PathBuf,
+    observation: Option<std::sync::Arc<WorktreeObservation>>,
     strict_enumeration: bool,
     limits: IndexLimits,
     /// Configured `[[repos]] exclude` globs, matched against repo-relative
@@ -799,6 +915,18 @@ fn classify_walk_error(err: &ignore::Error, root: &Path) -> Vec<SkippedDir> {
 }
 
 impl FilesystemReader {
+    pub(crate) fn observing(mut self, observation: std::sync::Arc<WorktreeObservation>) -> Self {
+        self.observation = Some(observation);
+        self
+    }
+
+    fn observe_file(&self, path: &Path) {
+        if let Some(observation) = &self.observation {
+            observation.observe(path, false);
+            observation.observe(path, true);
+        }
+    }
+
     /// Record walk-error rows (nw-651), once per path and reason.
     fn record_walk_rows(&self, rows: Vec<SkippedDir>) {
         let Ok(mut recorded) = self.skipped_dirs.lock() else {
@@ -817,6 +945,7 @@ impl FilesystemReader {
     pub fn new(repo_path: &Path) -> Self {
         Self {
             repo_path: repo_path.to_path_buf(),
+            observation: None,
             strict_enumeration: false,
             limits: IndexLimits::default(),
             excludes: None,
@@ -833,6 +962,7 @@ impl FilesystemReader {
     pub fn with_limits(repo_path: &Path, limits: IndexLimits) -> Self {
         Self {
             repo_path: repo_path.to_path_buf(),
+            observation: None,
             strict_enumeration: false,
             limits,
             excludes: None,
@@ -1094,12 +1224,8 @@ fn load_git_tracked_files(root: &Path) -> Option<HashSet<PathBuf>> {
     if !root.join(".git").exists() {
         return None;
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("ls-files")
-        .arg("-z")
-        .arg("--cached")
-        .current_dir(root);
-    apply_git_isolation(&mut cmd);
+    let mut cmd = git_for_registered_checkout(root);
+    cmd.args(["ls-files", "-z", "--cached"]);
     // Bounded: `ls-files` is a local index read with no network, but an index
     // this run cannot read is a reason to disclose nothing, never a reason to
     // park the whole index forever.
@@ -1152,7 +1278,9 @@ impl ContentReader for FilesystemReader {
     }
 
     fn has_file(&self, rel_path: &Path) -> bool {
-        self.repo_path.join(rel_path).is_file()
+        let path = self.repo_path.join(rel_path);
+        self.observe_file(&path);
+        path.is_file()
     }
 
     /// `read_file` reports a stat failure as text, so absence is decided here
@@ -1164,6 +1292,7 @@ impl ContentReader for FilesystemReader {
     /// pattern. Invalid UTF-8 is an error carrying a typed
     /// [`std::string::FromUtf8Error`].
     fn read_optional_file(&self, rel_path: &Path) -> Result<Option<String>> {
+        self.observe_file(&self.repo_path.join(rel_path));
         let abs = self.contained_path(rel_path)?;
         let metadata = match std::fs::metadata(&abs) {
             Ok(metadata) => metadata,
@@ -1224,6 +1353,7 @@ impl ContentReader for FilesystemReader {
     }
 
     fn read_file_with_utf8_quality(&self, rel_path: &Path) -> Result<(String, Option<bool>)> {
+        self.observe_file(&self.repo_path.join(rel_path));
         let abs = self.contained_path(rel_path)?;
         let observed_bytes = std::fs::metadata(&abs)
             .map_err(|e| io_read_error("stat", &abs, e))?
@@ -1309,6 +1439,12 @@ impl ContentReader for FilesystemReader {
         }
         let record = std::sync::Arc::clone(&recorded);
         let record_root = self.repo_path.clone();
+        let observation = self.observation.clone();
+        if let Some(observation) = &observation {
+            observation.observe(&self.repo_path, false);
+            observation.observe(&self.repo_path.join(".gitignore"), true);
+            observation.observe(&self.repo_path.join(".ignore"), true);
+        }
         let walker = WalkBuilder::new(&self.repo_path)
             // Git anchors global-excludes patterns at the worktree top; the
             // `ignore` crate anchors them at the process CWD unless told, so
@@ -1345,7 +1481,12 @@ impl ContentReader for FilesystemReader {
                     if let Some(name) = e.file_name().to_str()
                         && skip_dirs.contains(&name)
                         && !unskip.contains(name)
-                        && crate::index::skip_dir_applies(e.path(), name, &|probe| probe.is_file())
+                        && crate::index::skip_dir_applies(e.path(), name, &|probe| {
+                            if let Some(observation) = &observation {
+                                observation.observe(probe, true);
+                            }
+                            probe.is_file()
+                        })
                     {
                         note(name);
                         return false;
@@ -1356,6 +1497,13 @@ impl ContentReader for FilesystemReader {
                     {
                         note(CONFIGURED_EXCLUDE_REASON);
                         return false;
+                    }
+                    // A pruned subtree contributes neither files nor local
+                    // ignore rules. Its internal metadata can change freely.
+                    if let Some(observation) = &observation {
+                        observation.observe(e.path(), false);
+                        observation.observe(&e.path().join(".gitignore"), true);
+                        observation.observe(&e.path().join(".ignore"), true);
                     }
                 }
                 true
@@ -1458,6 +1606,7 @@ impl ContentReader for FilesystemReader {
 
     fn file_meta_nanos(&self, rel_path: &Path) -> Result<Option<(u64, u64)>> {
         let abs = self.repo_path.join(rel_path);
+        self.observe_file(&abs);
         let meta = std::fs::metadata(&abs)?;
         // Nanoseconds, deliberately. See the trait doc: truncating to seconds
         // here is what made same-second edits permanently invisible (nw-200).
@@ -2461,6 +2610,45 @@ impl ContentReader for GitBareReader {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_device_witness_uses_identity_without_io_timestamps() {
+        let null = WorktreeStamp::from(std::fs::metadata("/dev/null").unwrap());
+        assert!(null.contents.is_none());
+
+        // A special node must still invalidate a plan when the path starts
+        // referring to regular file contents.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let source = WorktreeObservation::default();
+        source.observe(&path, true);
+        assert!(source.is_current(dir.path()));
+        drop(socket);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "new config").unwrap();
+        assert!(!source.is_current(dir.path()));
+    }
+
+    #[test]
+    fn observed_walk_accepts_pruned_directory_churn_and_fences_visible_additions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        std::fs::create_dir(root.join("visible")).unwrap();
+        let source = std::sync::Arc::new(WorktreeObservation::default());
+        FilesystemReader::new(root)
+            .observing(source.clone())
+            .list_files()
+            .unwrap();
+        std::fs::write(root.join("node_modules/dependency.js"), "ignored()").unwrap();
+        assert!(source.is_current(root));
+        // Linux directory timestamps can share one filesystem clock tick.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(root.join("visible/new.js"), "newFile()").unwrap();
+        assert!(!source.is_current(root));
+    }
 
     #[test]
     fn eligibility_fingerprint_tracks_policy_but_not_pattern_order() {

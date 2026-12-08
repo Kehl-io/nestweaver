@@ -12,10 +12,9 @@ use nestweaver_parser::{
 use nestweaver_resolver::{
     discover_workspace_context_with_files_for_languages, resolve_references_with_file_languages,
 };
-use nestweaver_schema::{
-    File, Language, Repo, Service, Symbol, canonical_symbol_id, file_uid, repo_uid, service_uid,
-    symbol_uid,
-};
+#[cfg(test)]
+use nestweaver_schema::symbol_uid;
+use nestweaver_schema::{File, Language, Repo, Service, Symbol, file_uid, repo_uid, service_uid};
 use nestweaver_store::GraphStore;
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +69,8 @@ pub struct IndexResult {
     /// Symbols removed by replacement/deletion transactions during this run.
     pub symbols_deleted: usize,
     pub skipped_files: Vec<SkippedFile>,
+    /// A full replacement was deferred to preserve a readable incumbent graph.
+    pub publication_deferred: bool,
     pub exclusion_inventory: crate::content_reader::ExclusionInventory,
     /// Contract nodes written by the contract phase. `0` on a repo with no
     /// specs and no route handlers — and also `0` when derivation failed, which
@@ -1209,7 +1210,7 @@ impl PublicationWriteSet<'_> {
         });
 
         for (sym_idx, raw_sym) in raw_symbols.iter().enumerate() {
-            let s_uid = symbol_uid(self.r_uid, &rel_path, &raw_sym.name, raw_sym.start_line);
+            let s_uid = raw_sym.uid(self.r_uid, &rel_path);
 
             if let Some(hf) = handler_file.as_mut() {
                 hf.symbols.push((
@@ -1223,8 +1224,7 @@ impl PublicationWriteSet<'_> {
                 ));
             }
 
-            let scope_str = raw_sym.scope_chain.as_deref().unwrap_or("");
-            let canonical = canonical_symbol_id(self.repo_url, &rel_path, &raw_sym.name, scope_str);
+            let canonical = raw_sym.canonical_id(self.repo_url, &rel_path);
 
             self.all_symbols.push(Symbol {
                 uid: s_uid.clone(),
@@ -2608,6 +2608,7 @@ fn tiered_change_check(
     reader: &dyn crate::content_reader::ContentReader,
     rel_path: &str,
     cache: &FileMetaCache,
+    check_content: bool,
 ) -> Result<ChangeVerdict, anyhow::Error> {
     let rel = Path::new(rel_path);
     let enforce_actual_size = |source: String| -> Result<String, anyhow::Error> {
@@ -2711,7 +2712,7 @@ fn tiered_change_check(
         // now bounded by the platform tick (per-write on APFS, ~1 jiffy on
         // Linux) rather than by a full second, which turns routine data loss
         // into a narrow remainder.
-        if cached.mtime_nanos == mtime_nanos && cached.size_bytes == size_bytes {
+        if !check_content && cached.mtime_nanos == mtime_nanos && cached.size_bytes == size_bytes {
             return Ok(ChangeVerdict::Unchanged { refreshed: None });
         }
 
@@ -3335,6 +3336,77 @@ pub fn index_directory_with_store_opts(
     index_directory_with_store_inner(store, repo_path, db_path, opts, cancel)
 }
 
+/// The automatic job's source or graph changed during preparation. Requeue it
+/// without counting this as a failed indexing attempt.
+#[derive(Debug, thiserror::Error)]
+#[error("automatic index preparation must be retried: {0}")]
+pub struct BackgroundIndexInputsChanged(&'static str);
+
+struct BackgroundIndex<'a> {
+    graph_generation: u64,
+    publication_revision: u64,
+    source: std::sync::Arc<crate::content_reader::WorktreeObservation>,
+    validate_claim: &'a dyn Fn() -> anyhow::Result<()>,
+}
+
+struct WatcherDebtInput {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl WatcherDebtInput {
+    fn capture(
+        db_path: &Path,
+        repo_uid: &str,
+        source: &crate::content_reader::WorktreeObservation,
+    ) -> anyhow::Result<Self> {
+        let path = crate::watch_code::watcher_resolution_debt_path(db_path, repo_uid);
+        // The watcher atomically replaces this file. The stat witness
+        // distinguishes a rewrite even when the path array is identical.
+        source.observe(&path, false);
+        let bytes = crate::watch_code::read_resolution_debt(&path)?;
+        if let Some(bytes) = &bytes {
+            crate::watch_code::decode_resolution_debt(bytes)?;
+        }
+        Ok(Self { path, bytes })
+    }
+
+    fn ensure_current(&self) -> anyhow::Result<()> {
+        if crate::watch_code::read_resolution_debt(&self.path)? != self.bytes {
+            return Err(BackgroundIndexInputsChanged("watcher resolution debt changed").into());
+        }
+        Ok(())
+    }
+}
+
+/// Prepare and publish a warm local index independently of an RPC stream.
+/// `validate_claim` fences the scheduler's claim at publication admission.
+pub fn index_directory_in_background(
+    store: &GraphStore,
+    repo_path: &Path,
+    db_path: &Path,
+    opts: &IndexOptions,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    validate_claim: &dyn Fn() -> anyhow::Result<()>,
+) -> Result<IndexResult, anyhow::Error> {
+    anyhow::ensure!(
+        opts.write_gate.is_some(),
+        "automatic index requires a daemon write gate"
+    );
+    anyhow::ensure!(!opts.force, "automatic index uses warm local publication");
+    let background = BackgroundIndex {
+        graph_generation: store.graph_generation(),
+        publication_revision: store.index_publication_revision(),
+        source: Default::default(),
+        validate_claim,
+    };
+    let uid = repo_uid(&opts.instance_id, &opts.repo_url);
+    if store.lookup_repo(&uid)?.is_none() {
+        return Err(BackgroundIndexInputsChanged("repository is no longer indexed").into());
+    }
+    index_directory_impl(store, repo_path, db_path, opts, cancel, Some(&background))
+}
+
 /// Index a directory with an explicit validated source-input ceiling.
 #[allow(clippy::too_many_arguments)]
 pub fn index_directory_with_options_and_limits(
@@ -3523,6 +3595,17 @@ fn index_directory_with_store_inner(
     opts: &IndexOptions,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<IndexResult, anyhow::Error> {
+    index_directory_impl(store, repo_path, db_path, opts, cancel, None)
+}
+
+fn index_directory_impl(
+    store: &GraphStore,
+    repo_path: &Path,
+    db_path: &Path,
+    opts: &IndexOptions,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    background: Option<&BackgroundIndex<'_>>,
+) -> Result<IndexResult, anyhow::Error> {
     // Bind the option fields to the names the body already uses, so this
     // refactor changes the signature without touching the 700-line body.
     let instance_id = opts.instance_id.as_str();
@@ -3533,14 +3616,20 @@ fn index_directory_with_store_inner(
     let limits = opts.limits;
     let r_uid = repo_uid(instance_id, repo_url);
     crate::bare_clone::ensure_repo_root_matches_identity(store, &r_uid, repo_path)?;
-    crate::manifest::prepare_recreated_store_sidecars(store, db_path, instance_id)?;
+    if background.is_none() {
+        crate::manifest::prepare_recreated_store_sidecars(store, db_path, instance_id)?;
+    }
     // A leftover `brain watcher batch` marker must not keep the Q7 ranking
     // exception for the whole parse of a full `index` (hours, live). Rewrite
     // it as an ordinary dirty publication as soon as this run owns the work.
     // Does not reserve a generation — that still happens at the write boundary.
-    reclassify_leftover_watcher_batch_marker(db_path);
+    if background.is_none() {
+        reclassify_leftover_watcher_batch_marker(db_path);
+    }
     let filemeta_path = crate::sidecar_path(db_path, ".filemeta.json");
-    crate::migrate_sidecar(db_path, "filemeta.json", ".filemeta.json");
+    if background.is_none() {
+        crate::migrate_sidecar(db_path, "filemeta.json", ".filemeta.json");
+    }
     // D2: the data instance id is recorded INSIDE the write gate (nw-246/
     // nw-277, `index_into_store_with_write_gate`). A second, ungated call here
     // opened a write transaction before scan and could take the single write
@@ -3550,7 +3639,9 @@ fn index_directory_with_store_inner(
     // stale and, historically, `unwrap_or_default` then discarded every other
     // repository's manifest entry.
     let manifest_cache = crate::manifest::current_manifest_snapshot(store, db_path).ok();
-    crate::manifest::mark_manifest_reconciliation_pending(db_path, "repository index")?;
+    if background.is_none() {
+        crate::manifest::mark_manifest_reconciliation_pending(db_path, "repository index")?;
+    }
     let mut new_filemeta = FileMetaCache::new();
 
     let parsed_cache_path = crate::sidecar_path(db_path, ".parsed_cache.bin");
@@ -3559,9 +3650,13 @@ fn index_directory_with_store_inner(
     let resolution_deps_path = crate::sidecar_path(db_path, ".resolution_deps.bin");
     let mut resolution_deps = crate::resolution_cache::ResolutionDeps::load(&resolution_deps_path);
 
-    let reader = crate::content_reader::FilesystemReader::with_limits(repo_path, limits)
+    let mut reader = crate::content_reader::FilesystemReader::with_limits(repo_path, limits)
         .unskipping(&opts.unskip)
         .excluding(&opts.excludes)?;
+    if let Some(background) = background {
+        observe_automatic_checkout_policy(repo_path, &background.source)?;
+        reader = reader.observing(background.source.clone());
+    }
     // Local filesystem index: the working tree location is `repo_path`.
     // Persisted as `root_path` on the Repo node so consumers never derive
     // a disk path from the identity `url`.
@@ -3573,6 +3668,12 @@ fn index_directory_with_store_inner(
     let write_gate = opts.write_gate.clone();
     let write_label = opts.write_label;
     let acquire_write = || -> Result<Option<crate::WriteLease>, anyhow::Error> {
+        if let (Some(_), Some(gate), Some(cancel)) = (background, write_gate.as_ref(), cancel) {
+            return gate
+                .blocking_lock_cancellable(write_label, cancel)
+                .map(Some)
+                .context("index cancelled");
+        }
         Ok(write_gate
             .as_ref()
             .map(|gate| gate.blocking_lock(write_label)))
@@ -3594,6 +3695,7 @@ fn index_directory_with_store_inner(
             true,
             &FileSystemIndexEpilogueIo,
             cancel,
+            background,
             acquire_write,
         )?
     } else {
@@ -3616,9 +3718,14 @@ fn index_directory_with_store_inner(
             true,
             &FileSystemIndexEpilogueIo,
             cancel,
+            background,
             acquire_write,
         )?
     };
+
+    if result.publication_deferred {
+        return Ok(result);
+    }
 
     // Merge this repo's fresh entries into the shared sidecar and evict
     // parse/resolution cache entries using cross-repo live unions.
@@ -3636,7 +3743,9 @@ fn index_directory_with_store_inner(
     if let Err(e) = parsed_cache.save(&parsed_cache_path) {
         tracing::warn!("failed to save parsed cache: {e}");
     }
-    if let Err(e) = resolution_deps.save(&resolution_deps_path) {
+    if background.is_none()
+        && let Err(e) = resolution_deps.save(&resolution_deps_path)
+    {
         tracing::warn!("failed to save resolution deps: {e}");
     }
 
@@ -3828,6 +3937,7 @@ where
         true,
         epilogue_io,
         cancel,
+        None,
         acquire_write_guard,
     )?;
     Ok(result)
@@ -4202,16 +4312,16 @@ fn infer_cross_repo_call_edges_with(
                 continue;
             };
 
-            let Some(source_symbol) = containing_symbol_for_line(symbols, reference.start_line)
-            else {
+            let source_symbol = match (detect_language(Path::new(rel_path)), reference.start_byte) {
+                (Some(Language::JavaScript | Language::TypeScript), Some(byte)) => {
+                    nestweaver_resolver::exact_symbol_owner(symbols.iter(), byte)
+                }
+                _ => containing_symbol_for_line(symbols, reference.start_line),
+            };
+            let Some(source_symbol) = source_symbol else {
                 continue;
             };
-            let source_uid = symbol_uid(
-                current_repo_uid,
-                rel_path,
-                &source_symbol.name,
-                source_symbol.start_line,
-            );
+            let source_uid = source_symbol.uid(current_repo_uid, rel_path);
 
             // Collect eligible cross-repo candidates, then apply the ubiquity cap.
             let candidates: Vec<&NameTarget> = targets
@@ -4545,18 +4655,27 @@ pub(crate) fn file_member_of_edges(
         .iter()
         .filter_map(|symbol| {
             let named = containers.get(symbol.parent_name.as_deref()?)?;
-            let parent = named
-                .iter()
-                .filter(|container| {
-                    container.start_line <= symbol.start_line
-                        && symbol.start_line <= container.end_line
-                        && !std::ptr::eq(**container, symbol)
-                })
-                .min_by_key(|container| container.end_line - container.start_line)
-                .or_else(|| named.last())?;
+            let candidates = || {
+                named
+                    .iter()
+                    .copied()
+                    .filter(|parent| !std::ptr::eq(*parent, symbol))
+            };
+            let exact_parent = symbol
+                .start_byte
+                .and_then(|byte| nestweaver_resolver::exact_symbol_owner(candidates(), byte));
+            let parent = exact_parent.or_else(|| {
+                candidates()
+                    .filter(|container| {
+                        container.start_line <= symbol.start_line
+                            && symbol.start_line <= container.end_line
+                    })
+                    .min_by_key(|container| container.end_line - container.start_line)
+                    .or_else(|| named.last().copied())
+            })?;
             Some(nestweaver_schema::ResolvedEdge {
-                source_uid: symbol_uid(r_uid, rel_path, &symbol.name, symbol.start_line),
-                target_uid: symbol_uid(r_uid, rel_path, &parent.name, parent.start_line),
+                source_uid: symbol.uid(r_uid, rel_path),
+                target_uid: parent.uid(r_uid, rel_path),
                 edge_type: nestweaver_schema::EdgeType::MemberOf,
                 confidence: 1.0,
                 link_type: None,
@@ -4612,6 +4731,8 @@ struct PrepareIndexResolution<'a> {
     /// Infer CROSS_REPO_LINK edges into other repositories. The code watcher
     /// leaves them to its whole-graph relinker.
     infer_cross_repo: bool,
+    resolve_all: bool,
+    background_timings: bool,
 }
 
 impl IndexResolution {
@@ -4720,7 +4841,7 @@ fn record_resolution_deps(
         .iter()
         .flat_map(|(path, syms, _, _)| {
             syms.iter().map(move |s| {
-                let uid = symbol_uid(r_uid, path, &s.name, s.start_line);
+                let uid = s.uid(r_uid, path);
                 (uid, path.clone())
             })
         })
@@ -4818,6 +4939,8 @@ fn prepare_index_resolution(
         extra_dependents,
         prior_resolver_inputs,
         infer_cross_repo,
+        resolve_all,
+        background_timings,
     } = prep;
 
     let _phase_resolve_span = tracing::info_span!("index_phase_resolve").entered();
@@ -4830,12 +4953,14 @@ fn prepare_index_resolution(
     resolve_pb.enable_steady_tick(std::time::Duration::from_millis(100));
 
     let include_rust = has_rust_root_targets(file_languages.keys().map(String::as_str));
+    let workspace_started = Instant::now();
     let (workspace_ctx, resolver_inputs) = workspace_context_and_resolver_inputs(
         reader,
         file_languages.values().copied(),
         include_rust,
     )?;
 
+    let workspace_ms = workspace_started.elapsed().as_millis();
     // A deletion changes its dependents' export view just as an edit does, so
     // it seeds the dependency expansion too (it is then dropped from the
     // filter: a file that left the tree has nothing to resolve).
@@ -4850,11 +4975,34 @@ fn prepare_index_resolution(
         && file_languages.contains_key("src/main.rs")
         && (changed_or_removed.contains("src/lib.rs")
             || include_rust && resolver_inputs.as_deref() != prior_resolver_inputs);
-    let skip_resolution = !cargo_context_changed
+    let skip_resolution = !resolve_all
+        && !cargo_context_changed
         && changed_or_removed.is_empty()
         && resolution_deps.is_some_and(|rd| !rd.is_empty_for_repo(r_uid));
 
-    let resolve_filter = if cargo_context_changed && files_unchanged > 0 {
+    let resolve_filter = if resolve_all {
+        anyhow::ensure!(
+            resolver_inputs.is_some()
+                || !(include_rust
+                    || file_languages
+                        .values()
+                        .copied()
+                        .any(language_uses_workspace_context)),
+            "resolver configuration inputs are unavailable for watcher debt repair"
+        );
+        let included = include_missing_seeded_importer_parses(
+            reader,
+            parsed_files_for_resolver,
+            &mut type_envs,
+            file_languages,
+            eligible_files,
+        );
+        anyhow::ensure!(
+            included == *eligible_files,
+            "could not hydrate every eligible file for watcher debt repair"
+        );
+        None
+    } else if cargo_context_changed && files_unchanged > 0 {
         // Re-resolve the full view so simultaneous source changes still
         // refresh dependents outside the Cargo workspace languages.
         let affected = file_languages.keys().cloned().collect();
@@ -4993,6 +5141,7 @@ fn prepare_index_resolution(
         tracing::info!("no files changed, skipping resolution");
     }
 
+    let references_started = Instant::now();
     let resolved_edges = if skip_resolution {
         Vec::new()
     } else {
@@ -5006,6 +5155,16 @@ fn prepare_index_resolution(
             Some(file_languages),
         )
     };
+
+    if background_timings {
+        tracing::info!(
+            repo_uid = %r_uid,
+            workspace_ms,
+            resolver_setup_ms = references_started.duration_since(workspace_started).as_millis(),
+            reference_ms = references_started.elapsed().as_millis(),
+            "local reindex resolver stages finished"
+        );
+    }
 
     let insertable_edges: Vec<_> = resolved_edges
         .into_iter()
@@ -5124,6 +5283,7 @@ fn index_into_store(
         true,
         &FileSystemIndexEpilogueIo,
         None,
+        None,
         || Ok::<_, anyhow::Error>(()),
     )
 }
@@ -5166,6 +5326,239 @@ fn bind_filemeta_to_store(
     Ok(bound)
 }
 
+fn verify_automatic_head(root: &Path, expected: &str) -> anyhow::Result<()> {
+    let mut git = crate::git_cmd::git_for_registered_checkout(root);
+    git.args(["rev-parse", "--verify", "HEAD"]);
+    // A loaded machine may delay or hang the subprocess. Treat failure to
+    // confirm HEAD as a deferral instead of holding the writer for the
+    // network Git timeout.
+    let output = crate::git_cmd::run_git_with_timeout(git, std::time::Duration::from_millis(500))
+        .map_err(|_| BackgroundIndexInputsChanged("could not verify Git HEAD promptly"))?;
+    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != expected {
+        return Err(BackgroundIndexInputsChanged("Git HEAD moved").into());
+    }
+    Ok(())
+}
+
+fn observe_automatic_checkout_policy(
+    root: &Path,
+    source: &crate::content_reader::WorktreeObservation,
+) -> anyhow::Result<()> {
+    let dot_git = root.join(".git");
+    // A linked worktree's .git file is a source mapping. An ordinary .git
+    // directory changes during Git's internal lock/rename operations and
+    // contributes no source contents, so fence its relevant files instead.
+    if !std::fs::symlink_metadata(&dot_git).is_ok_and(|metadata| metadata.is_dir()) {
+        source.observe(&dot_git, false);
+    }
+    if dot_git.exists() {
+        // Observe the index too: staged membership distinguishes tracked but
+        // ignored sources from missing committed inputs.
+        for name in ["info/exclude", "config", "config.worktree", "index"] {
+            let path = crate::git_cmd::registered_checkout_git_path(root, name)?;
+            source.observe(&path, true);
+        }
+    }
+    // A concurrently reconfigured global ignore path must invalidate this
+    // discovery just as a change to an existing ignore file does.
+    if let Some(home) = std::env::var_os("HOME") {
+        source.observe(&PathBuf::from(&home).join(".gitconfig"), true);
+        if std::env::var_os("XDG_CONFIG_HOME").is_none() {
+            source.observe(&PathBuf::from(home).join(".config/git/config"), true);
+        }
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        source.observe(&PathBuf::from(config).join("git/config"), true);
+    }
+    for variable in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+        if let Some(config) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+            source.observe(Path::new(&config), true);
+        }
+    }
+    source.observe(Path::new("/etc/gitconfig"), true);
+    if let Some(path) = ignore::gitignore::gitconfig_excludes_path() {
+        source.observe(&path, true);
+    }
+    Ok(())
+}
+
+fn disclose_unobserved_committed_files(
+    reader: &dyn crate::content_reader::ContentReader,
+    indexed_sha: &str,
+    root_path: Option<&str>,
+    present_files: &HashSet<String>,
+    skipped_files: &mut Vec<SkippedFile>,
+) -> anyhow::Result<()> {
+    // The filesystem walk cannot enumerate a tracked source deleted from a
+    // dirty working tree. Disclose that coverage gap on every local index,
+    // including unchanged-HEAD runs through the daemon's full-index funnel.
+    // Directory-only callers may supply synthetic revisions, including full
+    // hexadecimal strings. Require a local Git administrative entry as well
+    // as a full object ID before consulting the committed tree. A failed tree
+    // listing for that repository must not publish a clean coverage report,
+    // but it is disclosed rather than blocking the working-tree index.
+    if root_path.is_some()
+        && matches!(indexed_sha.len(), 40 | 64)
+        && indexed_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && reader.root().join(".git").symlink_metadata().is_ok()
+    {
+        let mut occupied = present_files.clone();
+        occupied.extend(skipped_files.iter().map(|skipped| skipped.path.clone()));
+        match prepare_missing_committed_sources(
+            reader,
+            reader.root(),
+            indexed_sha,
+            &occupied,
+            false,
+        ) {
+            Ok(missing) => {
+                log_unprepared_committed_sources(&missing);
+                for outcome in missing.into_values() {
+                    if let PreparedIncrementalOutcome::PolicySkipped(skipped) = outcome
+                        && skipped.reason_code == SkipReasonCode::ReadError
+                    {
+                        skipped_files.push(skipped);
+                    }
+                }
+            }
+            // An unknown commit is a wrong revision, not a coverage gap:
+            // recording it as indexed would be false. A known commit whose
+            // tree cannot be listed is a damaged object store.
+            Err(error)
+                if crate::git_diff::resolve_registered_commit_ref(reader.root(), indexed_sha)
+                    .is_ok() =>
+            {
+                skipped_files.push(unverified_committed_coverage(&error));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn defer_index_for_unreadable_directory(
+    store: &GraphStore,
+    reader: &dyn crate::content_reader::ContentReader,
+    r_uid: &str,
+    unreadable_dirs: &[PathBuf],
+    skipped_files: &mut Vec<SkippedFile>,
+) -> anyhow::Result<Option<IndexResult>> {
+    // Re-resolving a readable edited caller without its indexed provider
+    // drops both the edge and the dependency needed to retry that caller.
+    // A full replacement has the same problem even without a source edit.
+    // Keep the last publication and cache until the provider can be read.
+    if !unreadable_dirs.is_empty()
+        && store
+            .list_files_by_repo(r_uid)?
+            .iter()
+            .any(|(_, path)| path_under_unreadable_dir(path, unreadable_dirs))
+    {
+        for skipped in skipped_files.iter_mut() {
+            if skipped.reason_code == SkipReasonCode::ReadError
+                && unreadable_dirs
+                    .iter()
+                    .any(|dir| dir == Path::new(&skipped.path))
+            {
+                skipped.reason.push_str(
+                    ". Kept the previous index and deferred the replacement until the directory can be read",
+                );
+            }
+        }
+        return Ok(Some(deferred_index_for_read_error(
+            reader,
+            r_uid,
+            skipped_files,
+        )));
+    }
+    Ok(None)
+}
+
+fn deferred_index_for_read_error(
+    reader: &dyn crate::content_reader::ContentReader,
+    r_uid: &str,
+    skipped_files: &mut Vec<SkippedFile>,
+) -> IndexResult {
+    IndexResult {
+        repo_uid: r_uid.to_owned(),
+        symbols_count: 0,
+        edges_count: 0,
+        files_count: 0,
+        files_unchanged: 0,
+        files_deleted: 0,
+        symbols_deleted: 0,
+        skipped_files: std::mem::take(skipped_files),
+        publication_deferred: true,
+        exclusion_inventory: reader.exclusion_inventory(),
+        contracts_derived: 0,
+        contracts_status: crate::blast_radius::AnalysisStatus::Degraded,
+    }
+}
+
+fn automatic_source_is_incomplete(
+    reader: &dyn crate::content_reader::ContentReader,
+    skips: &[SkippedFile],
+) -> bool {
+    skips.iter().any(|skip| {
+        // A path absent from the working tree is an observable deletion.
+        // An unreadable path or unverifiable commit tree is an unknown input.
+        skip.reason_code == SkipReasonCode::ReadError
+            && !matches!(
+                std::fs::symlink_metadata(reader.root().join(&skip.path)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+    })
+}
+
+struct BackgroundIndexPlan {
+    paths: IndexDeltaPaths,
+    resolution: IndexResolution,
+    expected_head: bool,
+    previous_services: HashSet<String>,
+}
+
+struct IndexDeltaPaths {
+    added: HashSet<String>,
+    removed: HashSet<String>,
+    vanished: Vec<(String, String)>,
+}
+
+impl IndexDeltaPaths {
+    fn collect(
+        store: &GraphStore,
+        r_uid: &str,
+        present: &HashSet<String>,
+        changed: &HashSet<String>,
+        unreadable: &[PathBuf],
+        incremental: bool,
+    ) -> anyhow::Result<Self> {
+        let stored = store
+            .list_files_by_repo(r_uid)
+            .context("list indexed files for repository replacement")?;
+        let paths: HashSet<_> = stored.iter().map(|(_, path)| path.as_str()).collect();
+        let added = changed
+            .iter()
+            .filter(|path| !paths.contains(path.as_str()))
+            .cloned()
+            .collect();
+        let vanished: Vec<_> = if incremental {
+            stored
+                .into_iter()
+                .filter(|(_, path)| {
+                    !present.contains(path) && !path_under_unreadable_dir(path, unreadable)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let removed = vanished.iter().map(|(_, path)| path.clone()).collect();
+        Ok(Self {
+            added,
+            removed,
+            vanished,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn index_into_store_with_write_gate<G, F>(
     reader: &dyn crate::content_reader::ContentReader,
@@ -5183,6 +5576,7 @@ fn index_into_store_with_write_gate<G, F>(
     bump_generation_after_write: bool,
     epilogue_io: &dyn IndexEpilogueIo,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    background: Option<&BackgroundIndex<'_>>,
     mut acquire_write_guard: F,
 ) -> Result<IndexResult, anyhow::Error>
 where
@@ -5194,6 +5588,14 @@ where
     // scan/parse/collection so worker threads can fan out expensive parsing and
     // only serialize LadybugDB writes.
     let r_uid = repo_uid(instance_id, repo_url);
+    let watcher_debt = background
+        .zip(store.db_path())
+        .map(|(background, db_path)| WatcherDebtInput::capture(db_path, &r_uid, &background.source))
+        .transpose()
+        .context("read watcher resolution debt for automatic reindex")?;
+    let repair_watcher_debt = watcher_debt
+        .as_ref()
+        .is_some_and(|debt| debt.bytes.is_some());
     if let Some(root) = root_path {
         crate::bare_clone::ensure_repo_root_matches_identity(store, &r_uid, Path::new(root))?;
     }
@@ -5468,6 +5870,7 @@ where
     // budget is process-wide, shared by every index in the daemon.
     let cpu_throttle = crate::cpu_throttle::CpuThrottle::global();
 
+    let check_content = background.is_some();
     let parse_one = |(path, lang): &(PathBuf, Language)| -> ParseOutcome {
         let display_name = path
             .strip_prefix(repo_path)
@@ -5496,7 +5899,7 @@ where
 
         // Tiered change detection.
         let (source, content_hash, file_meta) =
-            match tiered_change_check(reader, &display_name, cache) {
+            match tiered_change_check(reader, &display_name, cache, check_content) {
                 Ok(ChangeVerdict::Unchanged { refreshed }) => {
                     parse_pb.inc(1);
                     // Check parsed cache: if we have cached symbols for this
@@ -5642,8 +6045,12 @@ where
     // Parse on the dedicated low-priority pool (utility QoS on macOS) so the
     // daemon's query serving on the global pool stays responsive; falls back
     // to the global pool if the dedicated one cannot be built.
-    let outcomes: Vec<ParseOutcome> =
-        crate::parse_pool::install_parse_pool(|| file_entries.par_iter().map(parse_one).collect());
+    let parse_files = || file_entries.par_iter().map(parse_one).collect();
+    let outcomes: Vec<ParseOutcome> = if background.is_some() {
+        crate::parse_pool::install_background_index_pool(parse_files)?
+    } else {
+        crate::parse_pool::install_parse_pool(parse_files)
+    };
 
     parse_pb.finish_and_clear();
     drop(_phase2_span);
@@ -5870,23 +6277,135 @@ where
         )
     };
 
+    let contract_plan_result = if background.is_some() {
+        Ok(contract_plan_result.context("prepare strict contract derivation")?)
+    } else {
+        contract_plan_result
+    };
+
     // nw-812: type environments are CPU-throttled parse-pool work. Build
     // them before taking the write gate so a throttle wait can never hold it.
-    let mut type_envs = build_type_environments(
-        reader,
-        &parsed_files_for_resolver,
-        &file_languages,
-        &ast_bindings_by_file,
-        cpu_throttle,
-        cancel.map(|c| c.as_ref()),
-    )?;
+    let type_env_started = Instant::now();
+    let build_environments = || {
+        build_type_environments(
+            reader,
+            &parsed_files_for_resolver,
+            &file_languages,
+            &ast_bindings_by_file,
+            cpu_throttle,
+            cancel.map(|c| c.as_ref()),
+        )
+    };
+    let mut type_envs = if background.is_some() {
+        crate::parse_pool::install_background_index_pool(build_environments)??
+    } else {
+        build_environments()?
+    };
+    let type_env_ms = type_env_started.elapsed().as_millis();
+    let mut prepared = None;
+    if let Some(background) = background {
+        let expected_head = root_path.is_some()
+            && matches!(indexed_sha.len(), 40 | 64)
+            && indexed_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && reader.root().join(".git").symlink_metadata().is_ok();
+        if expected_head {
+            verify_automatic_head(reader.root(), indexed_sha)?;
+        }
+        if reidentify_old_uid.is_some() {
+            return Err(BackgroundIndexInputsChanged("repository identity changed").into());
+        }
+        disclose_unobserved_committed_files(
+            reader,
+            indexed_sha,
+            root_path,
+            &present_files,
+            &mut skipped_files,
+        )?;
+        if let Some(result) = defer_index_for_unreadable_directory(
+            store,
+            reader,
+            &r_uid,
+            &unreadable_dirs,
+            &mut skipped_files,
+        )? {
+            return Ok(result);
+        }
+        if automatic_source_is_incomplete(reader, &skipped_files) {
+            for skip in &skipped_files {
+                if skip.reason_code == SkipReasonCode::ReadError {
+                    tracing::warn!(repo_uid = %r_uid, path = %skip.path, reason = %skip.reason, "automatic reindex kept the last complete graph");
+                }
+            }
+            return Ok(deferred_index_for_read_error(
+                reader,
+                &r_uid,
+                &mut skipped_files,
+            ));
+        }
+        let paths = IndexDeltaPaths::collect(
+            store,
+            &r_uid,
+            &present_files,
+            &actually_changed_files,
+            &unreadable_dirs,
+            true,
+        )?;
+        let prior_inputs = store.get_repo_resolver_inputs(&r_uid)?;
+        let type_envs = std::mem::take(&mut type_envs);
+        let resolution_started = Instant::now();
+        let resolution = crate::parse_pool::install_background_index_pool(|| {
+            prepare_index_resolution(
+                PrepareIndexResolution {
+                    store,
+                    reader,
+                    r_uid: &r_uid,
+                    parsed_files_for_resolver: &mut parsed_files_for_resolver,
+                    file_languages: &file_languages,
+                    eligible_files: &present_files,
+                    actually_changed_files: &actually_changed_files,
+                    added_files: &paths.added,
+                    removed_files: &paths.removed,
+                    files_unchanged,
+                    resolution_deps: resolution_deps.as_deref(),
+                    extra_dependents: None,
+                    prior_resolver_inputs: prior_inputs.as_deref(),
+                    infer_cross_repo: true,
+                    resolve_all: repair_watcher_debt,
+                    background_timings: true,
+                },
+                type_envs,
+            )
+        })??;
+        if !background.source.is_current(reader.root()) {
+            return Err(
+                BackgroundIndexInputsChanged("working tree changed during preparation").into(),
+            );
+        }
+        let previous_services = store.repo_service_uids(&r_uid)?;
+        tracing::info!(
+            repo_uid = %r_uid,
+            prepare_ms = started.elapsed().as_millis(),
+            type_env_ms,
+            resolver_ms = resolution_started.elapsed().as_millis(),
+            resolved_files = resolution.resolve_filter.as_ref().map_or(file_languages.len(), HashSet::len),
+            "local reindex preparation finished"
+        );
+        prepared = Some(BackgroundIndexPlan {
+            paths,
+            resolution,
+            expected_head,
+            previous_services,
+        });
+    }
     // The write/epilogue phase below runs under the gate and is never
     // throttled; leave it headroom in the window first (still outside it).
     // The reserve stays claimed until this function returns (after the
     // write and epilogue), so concurrent indexes cannot share it.
     let _write_reservation = cpu_throttle.reserve_write_headroom(cancel.map(|c| c.as_ref()));
 
+    let gate_requested = Instant::now();
     let mut write_guard = Some(acquire_write_guard()?);
+    let gate_acquired = Instant::now();
     if let Some(root) = root_path {
         crate::bare_clone::ensure_repo_root_matches_identity(store, &r_uid, Path::new(root))?;
     }
@@ -5901,13 +6420,16 @@ where
     // is, which is here.
     //
     // This is also the funnel the CLI index actually reaches (nw-246).
-    record_data_instance(store, instance_id);
+    if background.is_none() {
+        record_data_instance(store, instance_id);
+    }
 
     let mut contract_plan = match contract_plan_result {
         Ok(plan) => plan,
         Err(error) => {
-            if let Err(marker_error) =
-                store.set_contract_derivation_failed(&r_uid, &error.to_string())
+            if background.is_none()
+                && let Err(marker_error) =
+                    store.set_contract_derivation_failed(&r_uid, &error.to_string())
             {
                 tracing::warn!("recording contract derivation failure failed: {marker_error}");
             }
@@ -5928,95 +6450,103 @@ where
         anyhow::bail!("index cancelled");
     }
 
-    let publication = acquire_index_publication_after_write_gate(
-        store,
-        store.db_path(),
-        "index graph write",
-        epilogue_io,
-        &mut write_guard,
-        acquire_write_guard,
-        || {
-            let mut write_set = PublicationWriteSet {
-                r_uid: &r_uid,
-                repo_url,
-                all_files: &mut all_files,
-                all_symbols: &mut all_symbols,
-                repo_file_edge_pairs: &mut repo_file_edge_pairs,
-                file_symbol_edge_pairs: &mut file_symbol_edge_pairs,
-                parsed_files_for_resolver: &mut parsed_files_for_resolver,
-                ast_bindings_by_file: &mut ast_bindings_by_file,
-                handler_files: &mut handler_files,
-                actually_changed_files: &mut actually_changed_files,
-                present_files: &mut present_files,
-                files_count: &mut files_count,
-                files_unchanged: &mut files_unchanged,
-                symbols_count: &mut symbols_count,
-                new_filemeta: new_filemeta.as_deref_mut(),
-            };
-            rebuild_full_index_write_set_from_disk(
-                reader,
-                store,
-                &mut write_set,
-                &mut file_languages,
-                &mut spec_files,
-                &mut unreadable_dirs,
-                &mut skipped_files,
-                parsed_cache.as_deref_mut(),
-                &mut type_envs,
-                &mut contract_plan,
-                cpu_throttle,
-                cancel.map(|flag| flag.as_ref()),
-            )
-        },
-    )?;
-    let _write_guard = write_guard;
+    let publication = if let Some(background) = background {
+        let Some(lease) = store.try_acquire_index_publication_lease()? else {
+            return Err(BackgroundIndexInputsChanged("another publication is active").into());
+        };
+        if store.graph_generation() != background.graph_generation
+            || store.index_publication_revision() != background.publication_revision.wrapping_add(1)
+            || store.lookup_repo(&r_uid)?.is_none()
+        {
+            return Err(BackgroundIndexInputsChanged("graph changed during preparation").into());
+        }
+        (background.validate_claim)()?;
+        if let Some(debt) = &watcher_debt {
+            debt.ensure_current()?;
+        }
+        if prepared.as_ref().is_some_and(|plan| plan.expected_head) {
+            verify_automatic_head(reader.root(), indexed_sha)?;
+        }
+        if !background.source.is_current(reader.root()) {
+            return Err(
+                BackgroundIndexInputsChanged("working tree changed before publication").into(),
+            );
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            anyhow::bail!("index cancelled");
+        }
+        if let Some(db_path) = store.db_path() {
+            crate::manifest::mark_manifest_reconciliation_pending(
+                db_path,
+                "automatic repository index",
+            )?;
+        }
+        let lease = establish_index_publication_marker_on_lease(
+            lease,
+            store.db_path(),
+            "local reindex publication",
+            epilogue_io,
+        )
+        .map_err(anyhow::Error::from)?;
+        record_data_instance(store, instance_id);
+        lease
+    } else {
+        acquire_index_publication_after_write_gate(
+            store,
+            store.db_path(),
+            "index graph write",
+            epilogue_io,
+            &mut write_guard,
+            acquire_write_guard,
+            || {
+                let mut write_set = PublicationWriteSet {
+                    r_uid: &r_uid,
+                    repo_url,
+                    all_files: &mut all_files,
+                    all_symbols: &mut all_symbols,
+                    repo_file_edge_pairs: &mut repo_file_edge_pairs,
+                    file_symbol_edge_pairs: &mut file_symbol_edge_pairs,
+                    parsed_files_for_resolver: &mut parsed_files_for_resolver,
+                    ast_bindings_by_file: &mut ast_bindings_by_file,
+                    handler_files: &mut handler_files,
+                    actually_changed_files: &mut actually_changed_files,
+                    present_files: &mut present_files,
+                    files_count: &mut files_count,
+                    files_unchanged: &mut files_unchanged,
+                    symbols_count: &mut symbols_count,
+                    new_filemeta: new_filemeta.as_deref_mut(),
+                };
+                rebuild_full_index_write_set_from_disk(
+                    reader,
+                    store,
+                    &mut write_set,
+                    &mut file_languages,
+                    &mut spec_files,
+                    &mut unreadable_dirs,
+                    &mut skipped_files,
+                    parsed_cache.as_deref_mut(),
+                    &mut type_envs,
+                    &mut contract_plan,
+                    cpu_throttle,
+                    cancel.map(|flag| flag.as_ref()),
+                )
+            },
+        )?
+    };
+    let write_guard = write_guard;
     if let Some(root) = root_path {
         crate::bare_clone::ensure_repo_root_matches_identity(store, &r_uid, Path::new(root))?;
     }
     let graph_mutation_attempted = std::cell::Cell::new(false);
     let graph_result = (|| -> Result<IndexResult, anyhow::Error> {
-        // The filesystem walk cannot enumerate a tracked source deleted from a
-        // dirty working tree. Disclose that coverage gap on every local index,
-        // including unchanged-HEAD runs through the daemon's full-index funnel.
-        // Directory-only callers may supply synthetic revisions, including full
-        // hexadecimal strings. Require a local Git administrative entry as well
-        // as a full object ID before consulting the committed tree. A failed tree
-        // listing for that repository must not publish a clean coverage report,
-        // but it is disclosed rather than blocking the working-tree index.
-        if root_path.is_some()
-            && matches!(indexed_sha.len(), 40 | 64)
-            && indexed_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && reader.root().join(".git").symlink_metadata().is_ok()
-        {
-            let mut occupied = present_files.clone();
-            occupied.extend(skipped_files.iter().map(|skipped| skipped.path.clone()));
-            match prepare_missing_committed_sources(
+        if background.is_none() {
+            disclose_unobserved_committed_files(
                 reader,
-                reader.root(),
                 indexed_sha,
-                &occupied,
-                false,
-            ) {
-                Ok(missing) => {
-                    log_unprepared_committed_sources(&missing);
-                    for outcome in missing.into_values() {
-                        if let PreparedIncrementalOutcome::PolicySkipped(skipped) = outcome
-                            && skipped.reason_code == SkipReasonCode::ReadError
-                        {
-                            skipped_files.push(skipped);
-                        }
-                    }
-                }
-                // An unknown commit is a wrong revision, not a coverage gap:
-                // recording it as indexed would be false. A known commit whose
-                // tree cannot be listed is a damaged object store.
-                Err(error)
-                    if crate::git_diff::resolve_commit_ref(reader.root(), indexed_sha).is_ok() =>
-                {
-                    skipped_files.push(unverified_committed_coverage(&error));
-                }
-                Err(error) => return Err(error),
-            }
+                root_path,
+                &present_files,
+                &mut skipped_files,
+            )?;
         }
         skipped_files.extend(contract_plan.skipped_files.iter().cloned());
         skipped_files.sort_by(|left, right| {
@@ -6035,21 +6565,48 @@ where
         // Detected before the parse phase (see above) so the filemeta cache was
         // already bypassed for this pass.
         //
-        // Every graph write from here on (the re-identify prune included)
-        // spans several store transactions. Commit the debt first so a process
-        // killed between them leaves a durable record that this repo's graph
-        // may be partial; the run's last write retires it. An error between
-        // the two also leaves it, deliberately: proving that every earlier
-        // transaction rolled back is harder than one spare full rebuild.
+        // Capture the old proof before marking a multi-transaction write
+        // incomplete. The warm delta instead marks debt inside its graph
+        // transaction so a refused replacement retains the previous proof.
         let prior_resolver_inputs = if root_path.is_some() {
             store.get_repo_resolver_inputs(&r_uid)?
         } else {
             None
         };
-        graph_mutation_attempted.set(true);
-        store
-            .set_repo_publication_incomplete(&r_uid, "index graph write")
-            .context("record publication-incomplete debt")?;
+        let existing_repo = store.lookup_repo(&r_uid).context("lookup_repo")?;
+        if background.is_none()
+            && existing_repo.is_some()
+            && (files_unchanged == 0
+                || !actually_changed_files.is_empty()
+                || reader.strategy_replacement().is_some())
+            && let Some(result) = defer_index_for_unreadable_directory(
+                store,
+                reader,
+                &r_uid,
+                &unreadable_dirs,
+                &mut skipped_files,
+            )?
+        {
+            return Ok(result);
+        }
+        crate::extensions::verify_annotated_symbol_replacements(
+            store,
+            all_symbols
+                .iter()
+                .filter_map(crate::extensions::js_ts_symbol_replacement),
+        )?;
+        // An unreadable directory rules out replacing the entire repository:
+        // the per-file delta below must retain the stored files under it.
+        let force_reindex = background.is_none()
+            && (reader.strategy_replacement().is_some()
+                || existing_repo.is_some() && files_unchanged == 0 && unreadable_dirs.is_empty());
+        let incremental_replacement = !force_reindex && existing_repo.is_some();
+        if !incremental_replacement || reidentify_old_uid.is_some() {
+            graph_mutation_attempted.set(true);
+            store
+                .set_repo_publication_incomplete(&r_uid, "index graph write")
+                .context("record publication-incomplete debt")?;
+        }
         if let Some(old_uid) = &reidentify_old_uid {
             graph_mutation_attempted.set(true);
             tracing::info!(
@@ -6068,11 +6625,6 @@ where
         // Insert the Repo node if it doesn't exist yet. The target SHA is recorded
         // only after every required graph write succeeds, so a later write failure
         // cannot make retry preparation think this commit is already indexed.
-        let existing_repo = store.lookup_repo(&r_uid).context("lookup_repo")?;
-        // Every successful path below performs at least one graph write. Mark the
-        // attempt before the first one so even a partially committed store error
-        // is conservatively finalized.
-        graph_mutation_attempted.set(true);
         if existing_repo.is_none() {
             let repo = Repo {
                 uid: r_uid.clone(),
@@ -6084,7 +6636,8 @@ where
                 root_path: root_path.map(String::from),
             };
             store.insert_repo(&repo).context("insert_repo")?;
-        } else if let (Some(rp), Some(existing)) = (root_path, existing_repo.as_ref())
+        } else if !incremental_replacement
+            && let (Some(rp), Some(existing)) = (root_path, existing_repo.as_ref())
             && existing.root_path.as_deref() != Some(rp)
         {
             // Keep the on-disk location current for pre-existing rows (old DBs
@@ -6094,91 +6647,15 @@ where
                 .context("update_repo_root_path")?;
         }
 
-        // 2b. When re-indexing over an existing store (tiered detection is active
-        //     and some files changed), clean up old File nodes and their symbols
-        //     for files we are about to re-insert.
-        //
-        //     For the incremental path, per-file deletes happen here (the window
-        //     is tiny per-file). For the force re-index path, the bulk delete is
-        //     deferred to step 3 and runs inside the same transaction as the
-        //     insert of files, symbols, AND resolved edges — see
-        //     `bulk_reindex_write` — so concurrent readers never see symbols
-        //     without CALLS while type-env/resolve CPU runs.
-        //
-        //     nw-651: never the whole-repo replacement while a directory was
-        //     unreadable — it would delete that directory's stored files, which
-        //     this run never saw. The per-file branch below re-inserts every
-        //     parsed file just the same and its prune skips those paths.
-        let force_reindex = reader.strategy_replacement().is_some()
-            || existing_repo.is_some() && files_unchanged == 0 && unreadable_dirs.is_empty();
-        // Snapshot before the per-file deletes below. Those deletes remove
-        // the nodes of files we are about to re-insert, so a later listing
-        // cannot tell a recreated file from a modification.
-        let added_files: std::collections::HashSet<String> = match store.list_files_by_repo(&r_uid)
-        {
-            Ok(stored) => {
-                let stored: std::collections::HashSet<String> =
-                    stored.into_iter().map(|(_, path)| path).collect();
-                actually_changed_files
-                    .iter()
-                    .filter(|path| !stored.contains(*path))
-                    .cloned()
-                    .collect()
-            }
-            Err(error) => {
-                tracing::warn!("listing files for unresolved-import re-resolution failed: {error}");
-                std::collections::HashSet::new()
-            }
-        };
+        // Plan additions and removals against the last published graph. The
+        // resolver needs the vanished paths before we open the transaction,
+        // so unchanged importers can be resolved against the new tree.
         // nw-204: this whole-store re-index path deletes symbols too, and used
         // to discard the fact entirely. Accumulate what it removed so the
         // epilogue can tombstone the embeddings of symbols that do not come
         // back — the same treatment the incremental and watcher paths get.
         let mut reindex_deleted_uids: Vec<String> = Vec::new();
         let mut reindex_deleted_files: Vec<String> = Vec::new();
-        let mut removed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if !force_reindex && existing_repo.is_some() {
-            // Incremental: only delete the specific files we're about to re-insert.
-            for file in &all_files {
-                // Remove old symbols belonging to this file.
-                if let Ok(removed) = store.delete_symbols_in_file(&r_uid, &file.path) {
-                    reindex_deleted_uids.extend(removed);
-                    reindex_deleted_files.push(file.path.clone());
-                }
-                // Remove old File node.
-                let _ = store.delete_file_node(&file.uid);
-            }
-            // Prune File/Symbol nodes for files that vanished since the last
-            // index (e.g. a force-push that removed a file). The incremental
-            // branch above only deletes files being re-inserted, so without
-            // this pass removed files would linger. `present_files` covers
-            // Unchanged/CachedParsed/Parsed files — anything in the store but
-            // not present anymore is stale and gets dropped.
-            if let Ok(stored_files) = store.list_files_by_repo(&r_uid) {
-                for (f_uid, path) in &stored_files {
-                    if !present_files.contains(path)
-                        && !path_under_unreadable_dir(path, &unreadable_dirs)
-                    {
-                        if let Ok(removed) = store.delete_symbols_in_file(&r_uid, path) {
-                            reindex_deleted_uids.extend(removed);
-                            reindex_deleted_files.push(path.clone());
-                        }
-                        let _ = store.delete_file_node(f_uid);
-                        removed_files.insert(path.clone());
-                        // nw-055 (P1b): a vanished file is a genuine deletion. Count
-                        // it so the index-time PageRank guard fires on a delete-only
-                        // re-index (files_count == 0) instead of leaving surviving
-                        // nodes' ranks stale.
-                        files_deleted += 1;
-                    }
-                }
-            }
-            // Clear repo-scoped derived nodes (Service, Contract) before
-            // re-insert. `bulk_index_write` plain-CREATEs Service nodes whose UID
-            // is derived deterministically from repo_uid + directory, so an
-            // incremental re-index would otherwise collide on the primary key.
-            let _ = store.clear_repo_derived_nodes(&r_uid);
-        }
 
         // 3-7. Build service groupings and perform all bulk inserts in a single transaction.
         let _phase_write_span = tracing::info_span!("index_phase_write").entered();
@@ -6224,25 +6701,41 @@ where
             .map(|(s, sym)| (s.as_str(), sym.as_str()))
             .collect();
 
-        let resolution = prepare_index_resolution(
-            PrepareIndexResolution {
+        let (paths, resolution, previous_services) = if let Some(plan) = prepared {
+            (plan.paths, plan.resolution, plan.previous_services)
+        } else {
+            let paths = IndexDeltaPaths::collect(
                 store,
-                reader,
-                r_uid: &r_uid,
-                parsed_files_for_resolver: &mut parsed_files_for_resolver,
-                file_languages: &file_languages,
-                eligible_files: &present_files,
-                actually_changed_files: &actually_changed_files,
-                added_files: &added_files,
-                removed_files: &removed_files,
-                files_unchanged,
-                resolution_deps: resolution_deps.as_deref(),
-                extra_dependents: None,
-                prior_resolver_inputs: prior_resolver_inputs.as_deref(),
-                infer_cross_repo: true,
-            },
-            type_envs,
-        )?;
+                &r_uid,
+                &present_files,
+                &actually_changed_files,
+                &unreadable_dirs,
+                incremental_replacement,
+            )?;
+            let resolution = prepare_index_resolution(
+                PrepareIndexResolution {
+                    store,
+                    reader,
+                    r_uid: &r_uid,
+                    parsed_files_for_resolver: &mut parsed_files_for_resolver,
+                    file_languages: &file_languages,
+                    eligible_files: &present_files,
+                    actually_changed_files: &actually_changed_files,
+                    added_files: &paths.added,
+                    removed_files: &paths.removed,
+                    files_unchanged,
+                    resolution_deps: resolution_deps.as_deref(),
+                    extra_dependents: None,
+                    prior_resolver_inputs: prior_resolver_inputs.as_deref(),
+                    infer_cross_repo: true,
+                    resolve_all: false,
+                    background_timings: false,
+                },
+                type_envs,
+            )?;
+            (paths, resolution, HashSet::new())
+        };
+        let vanished_files = paths.vanished;
         let publication_edges = resolution.all_edges();
 
         if force_reindex {
@@ -6277,27 +6770,137 @@ where
             reindex_deleted_uids.extend(removed_symbol_uids);
             reindex_deleted_files.extend(all_files.iter().map(|file| file.path.clone()));
         } else {
-            store
-                .bulk_index_write(
+            if incremental_replacement {
+                GraphStore::validate_repo_replacement_input(
+                    &r_uid,
                     &all_files,
                     &all_symbols,
                     &repo_file_refs,
                     &file_sym_refs,
                     &all_services,
                     &svc_sym_refs,
-                )
-                .context("bulk_index_write")?;
+                )?;
+            }
+            let txn = store.begin_transaction().context("begin index delta")?;
+            if incremental_replacement {
+                GraphStore::set_repo_publication_incomplete_on(&txn, &r_uid, "index graph write")
+                    .context("record publication-incomplete debt")?;
+                let replacements = all_files
+                    .iter()
+                    .map(|file| (file.uid.as_str(), file.path.as_str()))
+                    .chain(
+                        vanished_files
+                            .iter()
+                            .map(|(uid, path)| (uid.as_str(), path.as_str())),
+                    );
+                let removes_started = Instant::now();
+                if background.is_some() {
+                    let (file_uids, file_paths): (Vec<_>, Vec<_>) = replacements.unzip();
+                    reindex_deleted_uids =
+                        GraphStore::delete_repo_file_set_on(&txn, &r_uid, &file_paths, &file_uids)?;
+                    reindex_deleted_files.extend(file_paths.into_iter().map(str::to_owned));
+                    tracing::info!(
+                        repo_uid = %r_uid, files = file_uids.len(),
+                        delete_ms = removes_started.elapsed().as_millis(),
+                        "local reindex file and symbol deletion finished"
+                    );
+                } else {
+                    for (file_uid, path) in replacements {
+                        reindex_deleted_uids
+                            .extend(GraphStore::delete_symbols_in_file_on(&txn, &r_uid, path)?);
+                        reindex_deleted_files.push(path.to_owned());
+                        GraphStore::delete_file_node_on(&txn, file_uid)?;
+                    }
+                }
+                // Contract reconciliation has its own post-commit outcome.
+                // Service nodes, however, use COPY with deterministic IDs.
+                if background.is_none() {
+                    GraphStore::clear_repo_services_on(&txn, &r_uid)?;
+                }
+                files_deleted += vanished_files.len();
+                #[cfg(test)]
+                fail_index_delta_at(IndexDeltaFault::AfterFileRemoval)?;
+            }
+            let bulk_started = Instant::now();
+            all_services.retain(|service| !previous_services.contains(service.uid.as_str()));
+            GraphStore::bulk_index_write_on(
+                &txn,
+                &all_files,
+                &all_symbols,
+                &repo_file_refs,
+                &file_sym_refs,
+                &all_services,
+                &svc_sym_refs,
+            )
+            .context("bulk_index_write")?;
+            let file_write_ms = bulk_started.elapsed().as_millis();
+            let mut edge_write_ms = 0;
+            if background.is_some() {
+                let touched_services: HashSet<_> = reindex_deleted_files
+                    .iter()
+                    .filter_map(|path| path.rsplit_once('/'))
+                    .map(|(dir, _)| service_uid(&r_uid, dir))
+                    .filter(|uid| previous_services.contains(uid))
+                    .collect();
+                let touched_services: Vec<_> =
+                    touched_services.iter().map(String::as_str).collect();
+                GraphStore::delete_empty_repo_services_on(&txn, &r_uid, &touched_services)?;
+            }
             if !resolution.skip_resolution {
+                let edge_deletes_started = Instant::now();
                 if let Some(ref filter) = resolution.resolve_filter {
-                    for file_path in filter {
-                        let _ = store.delete_resolved_edges_for_file(&r_uid, file_path);
+                    if background.is_some() {
+                        let sources: Vec<_> = filter.iter().map(String::as_str).collect();
+                        GraphStore::delete_resolved_edges_for_files_on(&txn, &r_uid, &sources)?;
+                    } else {
+                        for file_path in filter {
+                            GraphStore::delete_resolved_edges_for_file_on(&txn, &r_uid, file_path)?;
+                        }
                     }
                 } else {
-                    let _ = store.delete_resolved_edges_for_repo(&r_uid);
+                    GraphStore::delete_resolved_edges_for_repo_on(&txn, &r_uid)?;
                 }
-                store
-                    .batch_insert_edges(&publication_edges)
+                if background.is_some() {
+                    tracing::info!(
+                        repo_uid = %r_uid, delete_ms = edge_deletes_started.elapsed().as_millis(),
+                        "local reindex edge deletion finished"
+                    );
+                }
+                #[cfg(test)]
+                if incremental_replacement {
+                    fail_index_delta_at(IndexDeltaFault::BeforeEdgeInsertion)?;
+                }
+                let edge_write_started = Instant::now();
+                GraphStore::batch_insert_edges_on(&txn, &publication_edges)
                     .context("batch_insert_edges (resolved)")?;
+                edge_write_ms = edge_write_started.elapsed().as_millis();
+            }
+            if !all_files.is_empty() || !vanished_files.is_empty() {
+                GraphStore::mark_regex_scope_dirty_on(&txn, &r_uid, false)?;
+            }
+            if incremental_replacement {
+                GraphStore::update_repo_source_on(&txn, &r_uid, indexed_sha, root_path)?;
+                GraphStore::set_repo_index_policy_on(
+                    &txn,
+                    &r_uid,
+                    &reader.eligibility_fingerprint(),
+                )
+                .context("persist indexed reader eligibility")?;
+            }
+            // A COMMIT error can be raised while checkpointing durable data.
+            // Finalize conservatively once commit begins, not on a refusal
+            // before it that rolled back the whole delta.
+            graph_mutation_attempted.set(true);
+            let commit_started = Instant::now();
+            store
+                .commit_transaction(&txn)
+                .context("commit index delta")?;
+            if background.is_some() {
+                tracing::info!(
+                    repo_uid = %r_uid, file_write_ms, edge_write_ms,
+                    commit_ms = commit_started.elapsed().as_millis(),
+                    "local reindex bulk write finished"
+                );
             }
         }
         let edges_count = resolution.edges_count();
@@ -6333,7 +6936,26 @@ where
         drop(_phase_write_span);
 
         // Record file-level dependency information for future incremental runs.
-        if let Some(ref mut rd) = resolution_deps {
+        if background.is_some() {
+            if let Some(db_path) = store.db_path() {
+                let path = crate::sidecar_path(db_path, ".resolution_deps.bin");
+                let mut deps = crate::resolution_cache::ResolutionDeps::load(&path);
+                if repair_watcher_debt {
+                    deps.remove_repo(&r_uid);
+                } else {
+                    deps.drop_files_for_repo(&r_uid, &paths.removed);
+                }
+                record_resolution_deps(
+                    &mut deps,
+                    &r_uid,
+                    &parsed_files_for_resolver,
+                    &resolution,
+                    &HashSet::new(),
+                );
+                deps.save(&path)
+                    .context("persist automatic index resolution dependencies")?;
+            }
+        } else if let Some(ref mut rd) = resolution_deps {
             record_resolution_deps(
                 rd,
                 &r_uid,
@@ -6370,10 +6992,10 @@ where
         // result reuses that vocabulary end to end rather than inventing a
         // second way to say the same thing.
         //
-        // The two incremental paths deliberately keep returning Err: their
-        // contract apply shares one transaction with their symbol writes and
-        // SHA update, so a failure there rolls the entire change back and
-        // commits nothing. Failing is honest for them; it is not honest here.
+        // The separate Git-diff index paths apply contracts in their source
+        // transaction and can return Err without committing their changes.
+        // This scan-based path, including its warm delta, has already
+        // committed the source graph and must report contract degradation.
         let contract_apply =
             apply_contract_derivation_checked(&contract_txn, &r_uid, &contract_plan).and_then(
                 |count| {
@@ -6418,12 +7040,14 @@ where
         );
         drop(_phase_contracts_span);
 
-        store
-            .update_repo_sha(&r_uid, indexed_sha)
-            .context("update_repo_sha")?;
-        store
-            .set_repo_index_policy(&r_uid, &reader.eligibility_fingerprint())
-            .context("persist indexed reader eligibility")?;
+        if !incremental_replacement {
+            store
+                .update_repo_sha(&r_uid, indexed_sha)
+                .context("update_repo_sha")?;
+            store
+                .set_repo_index_policy(&r_uid, &reader.eligibility_fingerprint())
+                .context("persist indexed reader eligibility")?;
+        }
         let mut resolver_inputs = None;
         if root_path.is_some()
             && let Some(proof) = resolution.resolver_inputs.as_deref()
@@ -6508,6 +7132,7 @@ where
             files_deleted,
             symbols_deleted,
             skipped_files,
+            publication_deferred: false,
             exclusion_inventory: reader.exclusion_inventory(),
             contracts_derived,
             contracts_status,
@@ -6522,6 +7147,7 @@ where
                 // A recovered owner cannot prove that the preceding owner made
                 // no graph changes. A successful no-op therefore heals that
                 // unknown committed graph as one unified publication.
+                Ok(result) if result.publication_deferred => Ok(result),
                 Ok(result) => finalize_committed_index_for_scope_with_io(
                     publication,
                     store.db_path(),
@@ -6572,7 +7198,9 @@ where
     // reports the outcome as committed-after-cancellation. The rest of the
     // finalizer (pagerank invalidation, failure aggregation, lease release)
     // is unchanged.
-    let finalization = if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+    let finalization = if background.is_none()
+        && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+    {
         finalize_committed_index_for_scope_with_io(
             publication,
             store.db_path(),
@@ -6593,8 +7221,25 @@ where
             bump_generation_after_write,
         )
     };
-    match (graph_result, finalization) {
+    let outcome = match (graph_result, finalization) {
         (Ok(result), Ok(())) => {
+            if let Some(debt) = watcher_debt.as_ref().filter(|debt| debt.bytes.is_some()) {
+                anyhow::ensure!(
+                    result.contracts_status == crate::blast_radius::AnalysisStatus::Complete,
+                    "code graph committed; watcher resolution debt is retained until contract publication succeeds"
+                );
+                debt.ensure_current()?;
+                nestweaver_store::durable_sidecar::remove_file_durable_if_exists(&debt.path)
+                    .context("code graph committed; retire repaired watcher resolution debt")?;
+                if let Some(db_path) = store.db_path() {
+                    crate::index_md::record_code_reconciliation_debt(
+                        db_path,
+                        reader.root(),
+                        Vec::new(),
+                    );
+                }
+                tracing::info!(repo_uid = %r_uid, "automatic reindex repaired watcher resolution debt");
+            }
             // nw-124: stamp WHICH resolver produced this repo's edges. Some
             // resolver fixes change edge shape rather than query behaviour
             // (nw-103's import fan-out), so upgrading the binary leaves already
@@ -6629,7 +7274,19 @@ where
                 "{primary_message}; additionally, mandatory index finalization failed: {finalization}"
             )))
         }
+    };
+    let gate_hold = gate_acquired.elapsed();
+    drop(write_guard);
+    if background.is_some() {
+        tracing::info!(
+            repo_uid = %r_uid,
+            gate_wait_ms = gate_acquired.duration_since(gate_requested).as_millis(),
+            gate_hold_ms = gate_hold.as_millis(),
+            succeeded = outcome.is_ok(),
+            "local reindex publication finished"
+        );
     }
+    outcome
 }
 
 /// Returns true if the given path has a supported language extension.
@@ -6914,34 +7571,31 @@ fn collect_contract_derivation_inputs(
         };
         let rel_path_string = rel_path.to_string_lossy().into_owned();
         if grpc_candidate {
-            all_symbols.extend(parsed.symbols.iter().map(|symbol| {
-                let scope = symbol.scope_chain.as_deref().unwrap_or("");
-                nestweaver_schema::Symbol {
-                    uid: symbol_uid(r_uid, &rel_path_string, &symbol.name, symbol.start_line),
-                    name: symbol.name.clone(),
-                    kind: symbol.kind,
-                    repo_uid: r_uid.to_string(),
-                    file_path: rel_path_string.clone(),
-                    start_line: symbol.start_line,
-                    end_line: symbol.end_line,
-                    signature: symbol.signature.clone(),
-                    summary: None,
-                    content_hash: symbol.content_hash.clone(),
-                    embedding: None,
-                    pagerank_score: None,
-                    is_entry_point: symbol.is_entry_point,
-                    entry_point_kind: symbol.entry_point_kind,
-                    visibility: symbol.visibility,
-                    type_info: symbol.type_info.clone(),
-                    framework_hint: None,
-                    canonical_id: Some(canonical_symbol_id(
-                        repo_url,
-                        &rel_path_string,
-                        &symbol.name,
-                        scope,
-                    )),
-                }
-            }));
+            all_symbols.extend(
+                parsed
+                    .symbols
+                    .iter()
+                    .map(|symbol| nestweaver_schema::Symbol {
+                        uid: symbol.uid(r_uid, &rel_path_string),
+                        name: symbol.name.clone(),
+                        kind: symbol.kind,
+                        repo_uid: r_uid.to_string(),
+                        file_path: rel_path_string.clone(),
+                        start_line: symbol.start_line,
+                        end_line: symbol.end_line,
+                        signature: symbol.signature.clone(),
+                        summary: None,
+                        content_hash: symbol.content_hash.clone(),
+                        embedding: None,
+                        pagerank_score: None,
+                        is_entry_point: symbol.is_entry_point,
+                        entry_point_kind: symbol.entry_point_kind,
+                        visibility: symbol.visibility,
+                        type_info: symbol.type_info.clone(),
+                        framework_hint: None,
+                        canonical_id: Some(symbol.canonical_id(repo_url, &rel_path_string)),
+                    }),
+            );
         }
         if !controller_candidate {
             continue;
@@ -6988,7 +7642,7 @@ fn collect_contract_derivation_inputs(
             .iter()
             .map(|symbol| {
                 (
-                    symbol_uid(r_uid, &rel_path_string, &symbol.name, symbol.start_line),
+                    symbol.uid(r_uid, &rel_path_string),
                     crate::contracts::HandlerSymbol {
                         name: symbol.name.clone(),
                         signature: symbol.signature.clone(),
@@ -7543,6 +8197,25 @@ fn prepare_contract_derivation(
 #[cfg(test)]
 thread_local! {
     static FAIL_CONTRACT_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_INDEX_DELTA: std::cell::Cell<Option<IndexDeltaFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexDeltaFault {
+    AfterFileRemoval,
+    BeforeEdgeInsertion,
+}
+
+#[cfg(test)]
+fn fail_index_delta_at(stage: IndexDeltaFault) -> anyhow::Result<()> {
+    FAIL_INDEX_DELTA.with(|fault| {
+        if fault.get() == Some(stage) {
+            fault.set(None);
+            anyhow::bail!("injected incremental index failure at {stage:?}");
+        }
+        Ok(())
+    })
 }
 
 /// Arm a one-shot injected failure for the next post-write contract apply.
@@ -7780,6 +8453,7 @@ pub struct IncrementalResult {
     /// every save.
     pub deleted_symbol_files: Vec<String>,
     pub fell_back_to_full: bool,
+    pub publication_deferred: bool,
     /// Resolved relationships from a completed fallback full build.
     pub full_edges_count: Option<usize>,
 }
@@ -8549,6 +9223,21 @@ fn incremental_index_with_name_and_io_and_authority(
             ));
         }
     };
+    if let Err(error) = crate::extensions::verify_annotated_symbol_replacements(
+        &store,
+        prepared_symbol_identities(
+            prepared_files.values().chain(missing_committed.values()),
+            &r_uid,
+            repo_url,
+        ),
+    ) {
+        return Err(retire_failed_index_preparation(
+            publication,
+            Some(db_path),
+            epilogue_io,
+            error,
+        ));
+    }
     // Recorded from the post-lease plan: the publication wait can change which
     // files the walk skips. A file both this plan and the change loop skip is
     // one row, because `record_incremental_file_outcome` dedupes by path.
@@ -8884,6 +9573,7 @@ where
         )?;
         Ok(IncrementalResult {
             fell_back_to_full: true,
+            publication_deferred: result.publication_deferred,
             files_added: result.files_count,
             files_skipped: result.skipped_files.len(),
             skipped_files: result.skipped_files,
@@ -9130,6 +9820,21 @@ where
     )?;
     let _write_guard = write_guard;
     crate::bare_clone::ensure_repo_root_matches_identity(store, &r_uid, git_repo_path)?;
+    if let Err(error) = crate::extensions::verify_annotated_symbol_replacements(
+        store,
+        prepared_symbol_identities(
+            prepared_files.values().chain(missing_committed.values()),
+            &r_uid,
+            repo_url,
+        ),
+    ) {
+        return Err(retire_failed_index_preparation(
+            publication,
+            store.db_path(),
+            &FileSystemIndexEpilogueIo,
+            error,
+        ));
+    }
     let txn = store
         .begin_transaction()
         .with_context(|| "begin incremental transaction")?;
@@ -9842,6 +10547,34 @@ fn write_missing_committed_sources_on(
     Ok(())
 }
 
+fn prepared_symbol_identities<'a>(
+    sources: impl Iterator<Item = &'a PreparedIncrementalOutcome> + 'a,
+    repo_uid: &'a str,
+    repo_url: &'a str,
+) -> impl Iterator<Item = (String, nestweaver_schema::SymbolKind, Option<String>)> + 'a {
+    sources
+        .filter_map(|source| match source {
+            PreparedIncrementalOutcome::Ready(file)
+                if matches!(
+                    detect_language(&file.abs_path),
+                    Some(Language::JavaScript | Language::TypeScript)
+                ) =>
+            {
+                Some(file)
+            }
+            _ => None,
+        })
+        .flat_map(move |file| {
+            file.parsed.symbols.iter().map(move |symbol| {
+                (
+                    symbol.uid(repo_uid, &file.rel_str),
+                    symbol.kind,
+                    Some(symbol.canonical_id(repo_url, &file.rel_str)),
+                )
+            })
+        })
+}
+
 fn prepare_incremental_files(
     reader: &dyn crate::content_reader::ContentReader,
     changes: &[crate::git_diff::FileChange],
@@ -9890,7 +10623,7 @@ fn write_prepared_incremental_file_txn(
 ) -> Result<IncrementalFileOutcome, anyhow::Error> {
     use nestweaver_parser::{RawReference, RawSymbol};
     use nestweaver_resolver::resolve_references_with_context;
-    use nestweaver_schema::{File, Symbol, canonical_symbol_id, file_uid, symbol_uid};
+    use nestweaver_schema::{File, Symbol, file_uid};
 
     let abs_path = &prepared.abs_path;
     let rel_str = &prepared.rel_str;
@@ -9916,9 +10649,8 @@ fn write_prepared_incremental_file_txn(
     let mut file_sym_pairs: Vec<(String, String)> = Vec::new();
 
     for raw_sym in &parsed.symbols {
-        let s_uid = symbol_uid(r_uid, rel_str, &raw_sym.name, raw_sym.start_line);
-        let scope_str = raw_sym.scope_chain.as_deref().unwrap_or("");
-        let canonical = canonical_symbol_id(repo_url, rel_str, &raw_sym.name, scope_str);
+        let s_uid = raw_sym.uid(r_uid, rel_str);
+        let canonical = raw_sym.canonical_id(repo_url, rel_str);
         let sym = Symbol {
             uid: s_uid.clone(),
             name: raw_sym.name.clone(),
@@ -11283,6 +12015,8 @@ pub(crate) fn prepare_watcher_batch_resolution(
                     end_line: symbol.end_line,
                     start_byte: None,
                     end_byte: None,
+                    same_line_ordinal: nestweaver_schema::uid::symbol_uid_ordinal(&symbol.uid),
+                    canonical_ordinal: 0,
                     signature: symbol.signature,
                     content_hash: symbol.content_hash,
                     is_entry_point: symbol.is_entry_point,
@@ -11388,6 +12122,8 @@ pub(crate) fn prepare_watcher_batch_resolution(
             extra_dependents: Some(graph_dependents),
             prior_resolver_inputs: None,
             infer_cross_repo: false,
+            resolve_all: false,
+            background_timings: false,
         },
         type_envs,
     )?;
@@ -11399,11 +12135,7 @@ pub(crate) fn prepare_watcher_batch_resolution(
             continue;
         }
         protected_files.insert(path.clone());
-        unverified_uids.extend(
-            symbols
-                .iter()
-                .map(|symbol| symbol_uid(r_uid, path, &symbol.name, symbol.start_line)),
-        );
+        unverified_uids.extend(symbols.iter().map(|symbol| symbol.uid(r_uid, path)));
     }
     protected_uids.extend(unverified_uids.iter().cloned());
     Ok(Some(WatcherBatchResolution {
@@ -11523,7 +12255,7 @@ fn build_reresolve_edges_unlogged(
         };
         file_languages.insert(rel_str.clone(), language);
         for raw_sym in &raw_symbols {
-            let s_uid = symbol_uid(r_uid, rel_str, &raw_sym.name, raw_sym.start_line);
+            let s_uid = raw_sym.uid(r_uid, rel_str);
             uid_to_file.insert(s_uid, rel_str.clone());
         }
         file_data.push((rel_str.clone(), raw_symbols, raw_references));
@@ -11571,6 +12303,8 @@ fn build_reresolve_edges_unlogged(
                 end_line: sym.end_line,
                 start_byte: None,
                 end_byte: None,
+                same_line_ordinal: nestweaver_schema::uid::symbol_uid_ordinal(&sym.uid),
+                canonical_ordinal: 0,
                 signature: sym.signature.clone(),
                 content_hash: sym.content_hash.clone(),
                 is_entry_point: sym.is_entry_point,
@@ -11949,8 +12683,20 @@ fn full_index_fallback(
         true,
         epilogue_io,
         None,
+        None,
         || Ok::<(), anyhow::Error>(()),
     )?;
+
+    if result.publication_deferred {
+        return Ok(IncrementalResult {
+            fell_back_to_full: true,
+            publication_deferred: true,
+            files_skipped: result.skipped_files.len(),
+            skipped_files: result.skipped_files,
+            exclusion_inventory: result.exclusion_inventory,
+            ..Default::default()
+        });
+    }
 
     // Merge this repo's fresh entries into the shared sidecar (preserving
     // other repos' slices) and evict parse/resolution cache entries using the
@@ -12147,6 +12893,8 @@ mod tests {
             end_line,
             start_byte: None,
             end_byte: None,
+            same_line_ordinal: 0,
+            canonical_ordinal: 0,
             signature: String::new(),
             content_hash: String::new(),
             is_entry_point: entry.is_some(),
@@ -13696,6 +14444,154 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_provider_defers_replacement_and_a_normal_retry_keeps_its_caller_edge() {
+        if running_as_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let locked = repo.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(
+            locked.join("provider.ts"),
+            "export function provider() { return 1; }",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("caller.ts"),
+            "import { provider } from './locked/provider';\nexport function caller() { return provider(); }",
+        )
+        .unwrap();
+        let control = repo.join("control.ts");
+        fs::write(&control, "export function beforeEdit() { return 1; }").unwrap();
+        let db = temp.path().join("graph.lbug");
+        let url = "https://example.test/unreadable-provider";
+        let run = |force, revision| {
+            index_directory_with_options_and_limits(
+                &repo,
+                &db,
+                "test",
+                url,
+                revision,
+                force,
+                None,
+                crate::index_limits::IndexLimits::default(),
+            )
+            .unwrap()
+        };
+        let check_graph = |revision, symbol: &str| {
+            let store = GraphStore::open_or_create(&db).unwrap();
+            let indexed = store.lookup_repo(&repo_uid("test", url)).unwrap().unwrap();
+            assert_eq!(indexed.indexed_sha, revision);
+            let control = store.symbols_in_file("control.ts").unwrap();
+            assert_eq!(control[0].name, symbol);
+            let caller = store
+                .symbols_in_file("caller.ts")
+                .unwrap()
+                .into_iter()
+                .find(|s| s.name == "caller")
+                .unwrap();
+            let callees = store.callees_of(&caller.uid).unwrap();
+            assert_eq!(callees.len(), 1, "{callees:?}");
+            assert_eq!(callees[0].file_path, "locked/provider.ts");
+            assert_eq!(callees[0].name, "provider");
+        };
+        run(false, "s0");
+        check_graph("s0", "beforeEdit");
+
+        fs::write(&control, "export function afterEdit() { return 100; }").unwrap();
+        fs::write(
+            repo.join("caller.ts"),
+            "import { provider } from './locked/provider';\nexport function caller() { return provider() + 1; }",
+        )
+        .unwrap();
+        let mode = lock_dir(&locked);
+        for force in [false, true] {
+            let degraded = run(force, "s1");
+            assert!(degraded.publication_deferred);
+            assert!(degraded.skipped_files.iter().any(|skip| {
+                skip.path == "locked" && skip.reason_code == SkipReasonCode::ReadError
+            }));
+            check_graph("s0", "beforeEdit");
+        }
+        drop(mode);
+
+        let recovered = run(false, "s1");
+        assert!(!recovered.publication_deferred);
+        assert_eq!(recovered.files_count, 2);
+        assert!(recovered.skipped_files.is_empty());
+        check_graph("s1", "afterEdit");
+    }
+
+    #[test]
+    fn replacement_keeps_annotated_types_when_a_new_callable_would_take_their_uid() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let source = repo.join("symbols.ts");
+        let db = temp.path().join("graph.lbug");
+        let url = "https://example.test/annotated-types";
+        let run = |revision| {
+            index_directory_with_options_and_limits(
+                &repo,
+                &db,
+                "test",
+                url,
+                revision,
+                true,
+                None,
+                crate::index_limits::IndexLimits::default(),
+            )
+        };
+        fs::write(&source, "type Shared = { tag: string };").unwrap();
+        run("s0").unwrap();
+        let original = {
+            let store = GraphStore::open_or_create(&db).unwrap();
+            store
+                .symbols_in_file("symbols.ts")
+                .unwrap()
+                .into_iter()
+                .find(|symbol| symbol.name == "Shared")
+                .unwrap()
+        };
+        let mut extensions = crate::extensions::ExtensionStore::new();
+        crate::extensions::set_property(
+            &mut extensions,
+            &original.uid,
+            "owner",
+            serde_json::json!("type-only"),
+        );
+        crate::extensions::save_extensions(&db, &extensions).unwrap();
+
+        fs::write(
+            &source,
+            "type Shared = { tag: string }; function Shared() { return 1; }",
+        )
+        .unwrap();
+        let error = run("s1").unwrap_err();
+        assert!(format!("{error:#}").contains("reuse annotated symbol"));
+        let store = GraphStore::open_or_create(&db).unwrap();
+        assert_eq!(
+            store
+                .lookup_repo(&repo_uid("test", url))
+                .unwrap()
+                .unwrap()
+                .indexed_sha,
+            "s0"
+        );
+        let shared = store
+            .symbols_in_file("symbols.ts")
+            .unwrap()
+            .into_iter()
+            .filter(|symbol| symbol.name == "Shared")
+            .collect::<Vec<_>>();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].kind, nestweaver_schema::SymbolKind::TypeAlias);
+        assert_eq!(crate::extensions::load_extensions(&db), extensions);
+    }
+
     /// nw-651 COUNTERWEIGHT: ignore rules win. A gitignored directory is never
     /// descended, so its being unreadable is not a coverage loss and must not
     /// degrade coverage — otherwise every repo with an unreadable ignored
@@ -14480,7 +15376,7 @@ mod tests {
         let reader = MetadataFreeReader {
             root: PathBuf::from("/unused"),
         };
-        let error = match tiered_change_check(&reader, "large.rs", &FileMetaCache::new()) {
+        let error = match tiered_change_check(&reader, "large.rs", &FileMetaCache::new(), false) {
             Err(error) => error,
             Ok(_) => panic!("metadata-free oversized content must be rejected"),
         };
@@ -23531,7 +24427,7 @@ module.exports = { check, plain };\n";
 
         let reader = crate::content_reader::FilesystemReader::new(dir.path());
         let cache = FileMetaCache::new();
-        match tiered_change_check(&reader, "hello.js", &cache).unwrap() {
+        match tiered_change_check(&reader, "hello.js", &cache, false).unwrap() {
             ChangeVerdict::Changed {
                 source,
                 content_hash,
@@ -23572,7 +24468,7 @@ module.exports = { check, plain };\n";
         );
 
         let reader = crate::content_reader::FilesystemReader::new(dir.path());
-        match tiered_change_check(&reader, "hello.js", &cache).unwrap() {
+        match tiered_change_check(&reader, "hello.js", &cache, false).unwrap() {
             ChangeVerdict::Unchanged { .. } => {} // expected
             ChangeVerdict::Changed { .. } => panic!("expected Unchanged for same mtime"),
         }
@@ -23609,7 +24505,7 @@ module.exports = { check, plain };\n";
         );
 
         let reader = crate::content_reader::FilesystemReader::new(dir.path());
-        match tiered_change_check(&reader, "hello.js", &cache).unwrap() {
+        match tiered_change_check(&reader, "hello.js", &cache, false).unwrap() {
             ChangeVerdict::Unchanged { .. } => {} // expected — hash matches, so unchanged
             ChangeVerdict::Changed { .. } => panic!("expected Unchanged when hash matches"),
         }
@@ -23625,7 +24521,7 @@ module.exports = { check, plain };\n";
             },
         );
 
-        match tiered_change_check(&reader, "hello.js", &cache2).unwrap() {
+        match tiered_change_check(&reader, "hello.js", &cache2, false).unwrap() {
             ChangeVerdict::Changed { .. } => {} // expected — hash differs
             ChangeVerdict::Unchanged { .. } => {
                 panic!("expected Changed when hash differs despite same size")
@@ -23652,7 +24548,7 @@ module.exports = { check, plain };\n";
         );
 
         let reader = crate::content_reader::FilesystemReader::new(dir.path());
-        match tiered_change_check(&reader, "hello.js", &cache).unwrap() {
+        match tiered_change_check(&reader, "hello.js", &cache, false).unwrap() {
             ChangeVerdict::Changed {
                 source,
                 content_hash,
@@ -24314,7 +25210,7 @@ module.exports = { check, plain };\n";
             },
         );
 
-        match tiered_change_check(&reader, "hello.js", &cache).unwrap() {
+        match tiered_change_check(&reader, "hello.js", &cache, false).unwrap() {
             ChangeVerdict::Unchanged { refreshed } => {
                 let refreshed = refreshed.expect(
                     "a content match after a moved stat must hand back the observed stat, \
@@ -24343,7 +25239,7 @@ module.exports = { check, plain };\n";
                 content_hash: content_hash_hex(content),
             },
         );
-        match tiered_change_check(&reader, "hello.js", &fresh).unwrap() {
+        match tiered_change_check(&reader, "hello.js", &fresh, false).unwrap() {
             ChangeVerdict::Unchanged { refreshed } => assert!(
                 refreshed.is_none(),
                 "an untouched file short-circuits at Tier 1 with nothing to refresh"
@@ -25231,6 +26127,386 @@ module.exports = { check, plain };\n";
         assert_eq!(delta.nodes_deleted, 1);
         assert_eq!(delta.postings_added, 0);
         assert!(delta.postings_deleted > 0);
+    }
+
+    #[test]
+    fn automatic_index_fences_worktree_edits_and_publishes_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("automatic.lbug");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("empty")).unwrap();
+        fs::write(repo.join("previous.js"), "export function previous() {}").unwrap();
+        let url = "https://example.invalid/automatic-revalidation";
+        let uid = repo_uid("test", url);
+        index_directory(&repo, &db_path, "test", url, "before").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let write_gate = crate::WriteGate::new();
+        let opts = IndexOptions::new("test", url, "after")
+            .write_gate(write_gate.clone(), "test_automatic_index");
+        fs::write(repo.join("previous.js"), "export function next() {}").unwrap();
+
+        // An addition to a directory empty at inventory time changes the
+        // write set. A matching Git HEAD or a scan of known files alone
+        // would miss this race.
+        let error = index_directory_in_background(&store, &repo, &db_path, &opts, None, &|| {
+            assert!(write_gate.holder_snapshot().is_some());
+            assert!(!store.is_index_publication_dirty());
+            assert!(!store.lookup_symbols_by_name("previous").unwrap().is_empty());
+            fs::write(repo.join("empty/new.js"), "export function newSource() {}")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.is::<BackgroundIndexInputsChanged>(), "{error:#}");
+        assert!(!store.is_index_publication_dirty());
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            "before"
+        );
+        assert!(!store.lookup_symbols_by_name("previous").unwrap().is_empty());
+        assert!(store.lookup_symbols_by_name("next").unwrap().is_empty());
+
+        // Simulate a graph admitted by a watcher before any local scanner
+        // populated its parsed-file metadata cache.
+        fs::remove_file(crate::sidecar_path(&db_path, ".filemeta.json")).unwrap();
+        let result =
+            index_directory_in_background(&store, &repo, &db_path, &opts, None, &|| Ok(()))
+                .unwrap();
+        assert_eq!(result.files_unchanged, 0);
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            "after"
+        );
+        assert!(store.lookup_symbols_by_name("previous").unwrap().is_empty());
+        assert!(!store.lookup_symbols_by_name("next").unwrap().is_empty());
+        assert!(
+            !store
+                .lookup_symbols_by_name("newSource")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn automatic_index_repairs_and_retires_only_the_observed_watcher_debt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("watcher-debt.lbug");
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(
+            repo.join("provider.js"),
+            "export function provider() { return 1; }",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("caller.js"),
+            "import { provider } from './provider.js';\nexport function caller() { return provider(); }",
+        )
+        .unwrap();
+        let url = "https://example.invalid/automatic-watcher-debt";
+        let uid = repo_uid("test", url);
+        index_directory(&repo, &db_path, "test", url, "indexed").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let provider = store.lookup_symbols_by_name("provider").unwrap()[0]
+            .uid
+            .clone();
+        assert!(
+            store
+                .callers_of(&provider)
+                .unwrap()
+                .iter()
+                .any(|symbol| symbol.name == "caller")
+        );
+
+        // Model an interrupted bounded watcher replay with current source
+        // hashes but a missing call edge. Its debt is durable across a restart.
+        store
+            .delete_resolved_edges_for_file(&uid, "caller.js")
+            .unwrap();
+        assert!(store.callers_of(&provider).unwrap().is_empty());
+        let debt = crate::watch_code::watcher_resolution_debt_path(&db_path, &uid);
+        fs::write(&debt, br#"["caller.js"]"#).unwrap();
+        for suffix in [".parsed_cache.bin", ".parsed_cache.log"] {
+            match fs::remove_file(crate::sidecar_path(&db_path, suffix)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("remove fixture parse cache: {error}"),
+            }
+        }
+        let opts = IndexOptions::new("test", url, "indexed")
+            .write_gate(crate::WriteGate::new(), "test_automatic_index");
+        let replacement = br#"["caller.js","provider.js"]"#;
+        let error = index_directory_in_background(&store, &repo, &db_path, &opts, None, &|| {
+            fs::write(&debt, replacement)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.is::<BackgroundIndexInputsChanged>(), "{error:#}");
+        assert_eq!(fs::read(&debt).unwrap(), replacement);
+        assert!(!store.is_index_publication_dirty());
+        assert!(store.callers_of(&provider).unwrap().is_empty());
+
+        let repaired =
+            index_directory_in_background(&store, &repo, &db_path, &opts, None, &|| Ok(()))
+                .unwrap();
+        assert_eq!(
+            repaired.files_unchanged, 2,
+            "debt must resolve without replacing the unchanged files"
+        );
+        assert!(
+            !debt.exists(),
+            "successful resolution retires the observed debt"
+        );
+        assert!(
+            store
+                .callers_of(&provider)
+                .unwrap()
+                .iter()
+                .any(|symbol| symbol.name == "caller")
+        );
+    }
+
+    #[test]
+    fn automatic_index_yields_to_unrelated_graph_publication_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("automatic.lbug");
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("source.js"), "export function before() {}").unwrap();
+        let url = "https://example.invalid/automatic-graph-fence";
+        let uid = repo_uid("test", url);
+        index_directory(&repo, &db_path, "test", url, "before").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        fs::write(repo.join("source.js"), "export function after() {}").unwrap();
+        let gate = crate::WriteGate::new();
+        let opts = IndexOptions::new("test", url, "after").write_gate(gate.clone(), "automatic");
+        let held = gate.blocking_lock("unrelated writer");
+        let reindex =
+            || index_directory_in_background(&store, &repo, &db_path, &opts, None, &|| Ok(()));
+        std::thread::scope(|scope| {
+            let automatic = scope.spawn(reindex);
+            let deadline = Instant::now() + std::time::Duration::from_secs(15);
+            while gate.waiting() == 0 && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let finished_preparation = gate.waiting() != 0;
+            let generation_changed = store.try_bump_graph_generation();
+            drop(held);
+            assert!(
+                finished_preparation,
+                "preparation must run while another writer owns the gate"
+            );
+            generation_changed.unwrap();
+            let error = automatic.join().unwrap().unwrap_err();
+            assert!(error.is::<BackgroundIndexInputsChanged>(), "{error:#}");
+        });
+        assert!(!store.is_index_publication_dirty());
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            "before"
+        );
+        reindex().unwrap();
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            "after"
+        );
+    }
+
+    #[test]
+    fn failed_index_delta_preserves_previous_files_edges_and_revision() {
+        assert_index_delta_rollback(false);
+    }
+
+    #[test]
+    fn automatic_index_batched_delta_rolls_back_before_publication() {
+        assert_index_delta_rollback(true);
+    }
+
+    fn assert_index_delta_rollback(background: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.lbug");
+        let repo = dir.path().join("repo");
+        for directory in ["pkg", "untouched", "retired"] {
+            fs::create_dir_all(repo.join(directory)).unwrap();
+        }
+        fs::write(
+            repo.join("untouched/unchanged.js"),
+            "export function alwaysPresent() { return 1; }",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("pkg/provider.js"),
+            "export function previousProvider() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("retired/vanished.js"),
+            "export function vanished() { return 2; }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("app.js"),
+            "import { previousProvider } from './pkg/provider.js';\n\
+             export function caller() { return previousProvider(); }\n",
+        )
+        .unwrap();
+        let url = "https://example.com/nw-1148-delta";
+        let uid = repo_uid("test", url);
+        index_directory(&repo, &db_path, "test", url, "before").unwrap();
+
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let files = store.list_files_by_repo(&uid).unwrap();
+        let services: HashSet<_> = store
+            .list_services(None)
+            .unwrap()
+            .into_iter()
+            .filter(|service| service.repo_uid == uid)
+            .map(|service| service.uid)
+            .collect();
+        assert!(!services.is_empty());
+        assert!(
+            store
+                .files_referencing_file(&uid, "pkg/provider.js")
+                .unwrap()
+                .contains("app.js")
+        );
+        let proof = store.get_repo_resolver_inputs(&uid).unwrap();
+        let policy = store.get_repo_index_policy(&uid).unwrap();
+        store.rebuild_trigram_index().unwrap();
+        assert_eq!(store.pending_regex_scope_count().unwrap(), 0);
+        drop(store);
+        let generation_path = crate::sidecar_path(&db_path, ".generation");
+        let generation = fs::read(&generation_path).unwrap();
+
+        fs::write(
+            repo.join("pkg/provider.js"),
+            "export function previousProvider() { return 123; }\n\
+             export function replacementProvider() { return previousProvider(); }\n",
+        )
+        .unwrap();
+        fs::remove_file(repo.join("retired/vanished.js")).unwrap();
+
+        let reindex = || {
+            if background {
+                let store = GraphStore::open_or_create(&db_path)?;
+                let opts = IndexOptions::new("test", url, "after")
+                    .write_gate(crate::WriteGate::new(), "test_automatic_index");
+                index_directory_in_background(&store, &repo, &db_path, &opts, None, &|| Ok(()))
+            } else {
+                index_directory(&repo, &db_path, "test", url, "after")
+            }
+        };
+        for fault in [
+            IndexDeltaFault::AfterFileRemoval,
+            IndexDeltaFault::BeforeEdgeInsertion,
+        ] {
+            FAIL_INDEX_DELTA.with(|cell| cell.set(Some(fault)));
+            let error = reindex().unwrap_err();
+            assert!(
+                format!("{error:#}").contains(&format!("{fault:?}")),
+                "{error:#}"
+            );
+            let store = GraphStore::open_or_create(&db_path).unwrap();
+            assert_eq!(
+                store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+                "before"
+            );
+            assert_eq!(store.get_repo_resolver_inputs(&uid).unwrap(), proof);
+            assert_eq!(store.get_repo_index_policy(&uid).unwrap(), policy);
+            assert!(!store.repo_publication_incomplete(&uid).unwrap());
+            assert!(!store.is_index_publication_dirty());
+            assert_eq!(fs::read(&generation_path).unwrap(), generation);
+            assert_eq!(store.pending_regex_scope_count().unwrap(), 0);
+            assert_eq!(
+                store
+                    .list_files_by_repo(&uid)
+                    .unwrap()
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+                files.iter().cloned().collect()
+            );
+            assert_eq!(
+                store
+                    .list_services(None)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|service| service.repo_uid == uid)
+                    .map(|service| service.uid)
+                    .collect::<HashSet<_>>(),
+                services
+            );
+            assert!(
+                store
+                    .lookup_symbols_by_name("replacementProvider")
+                    .unwrap()
+                    .is_empty(),
+                "uncommitted symbols must not become queryable"
+            );
+            assert!(
+                !store
+                    .symbols_in_file("retired/vanished.js")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                store
+                    .files_referencing_file(&uid, "pkg/provider.js")
+                    .unwrap()
+                    .contains("app.js")
+            );
+        }
+
+        let retry = reindex().unwrap();
+        assert!(retry.files_unchanged > 0, "retry must stay incremental");
+        assert_eq!(retry.files_deleted, 1);
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            "after"
+        );
+        assert!(!store.repo_publication_incomplete(&uid).unwrap());
+        assert!(
+            store
+                .symbols_in_file("retired/vanished.js")
+                .unwrap()
+                .is_empty()
+        );
+        let updated_symbols = store.symbols_in_file("pkg/provider.js").unwrap();
+        assert!(
+            updated_symbols
+                .iter()
+                .any(|s| s.name == "replacementProvider")
+        );
+        if background {
+            let service_names: HashSet<_> = store
+                .list_services(None)
+                .unwrap()
+                .into_iter()
+                .filter(|service| service.repo_uid == uid)
+                .map(|service| service.name)
+                .collect();
+            assert!(service_names.contains("untouched"));
+            assert!(service_names.contains("pkg"));
+            assert!(!service_names.contains("retired"));
+            let members: Vec<_> = store
+                .symbols_in_service(&service_uid(&uid, "untouched"))
+                .unwrap()
+                .into_iter()
+                .map(|symbol| symbol.name)
+                .collect();
+            assert_eq!(members, ["alwaysPresent"]);
+        }
+        let provider = updated_symbols
+            .iter()
+            .find(|s| s.name == "previousProvider")
+            .unwrap();
+        assert!(
+            store
+                .callers_of(&provider.uid)
+                .unwrap()
+                .iter()
+                .any(|caller| caller.name == "caller"),
+            "the unchanged importer must keep its edge to the replacement"
+        );
     }
 
     #[test]

@@ -12768,9 +12768,8 @@ pub fn brain_status_json(
             continue;
         }
         // Check git HEAD vs indexed SHA — fast (no network), just reads .git/HEAD
-        if let Ok(output) = nestweaver_engine::git_cmd::isolated_git()
+        if let Ok(output) = nestweaver_engine::git_cmd::git_for_registered_checkout(repo_path)
             .args(["rev-parse", "HEAD"])
-            .current_dir(repo_path)
             .output()
             && output.status.success()
         {

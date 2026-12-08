@@ -145,6 +145,25 @@ class MacosWitnessContracts(unittest.TestCase):
         self.assertIn('runs-on: xcode-27', witness)
         self.assertNotIn('macos-witness', job(CI, 'required-ci'))
 
+    def test_local_reindex_replay_is_opt_in_and_uses_the_exact_standard_binary(self):
+        self.assertRegex(CI, r'(?m)^      macos_local_reindex:\n.*\n        type: boolean\n'
+                            r'        default: false$')
+        self.assertRegex(CI, r'(?m)^      macos_xcode_27:\n.*\n        type: boolean\n'
+                            r'        default: false$')
+        metal = job(CI, 'metal-smoke')
+        runner_override = "inputs.macos_local_reindex && inputs.macos_xcode_27 && 'xcode-27' || 'macos-latest'"
+        self.assertIn(runner_override, metal)
+        self.assertIn(runner_override, job(CI, 'npm-install-smoke'))
+        replay_name = 'Replay automatic local reindex on the standard macOS binary'
+        replay = step(metal, replay_name)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.macos_local_reindex",
+                      replay)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"', replay)
+        self.assertIn('--binary "$PWD/staged/standard/nestweaver"', replay)
+        self.assertNotIn('cargo build', replay)
+        self.assertNotIn('continue-on-error', replay)
+        self.assertLess(metal.index('Build Metal-enabled CLI'), metal.index(replay_name))
+
 
 class RuntimeContracts(unittest.TestCase):
     def test_canary_helper_changes_supply_runtime_prerequisites(self):

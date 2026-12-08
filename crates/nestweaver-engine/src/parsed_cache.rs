@@ -83,7 +83,7 @@ use serde::{Deserialize, Serialize};
 ///      local and C/C++ object-like #define symbol repairs; discard earlier facts.
 /// 20 — TS export-clause visibility, C/C++ and Go value reads, C/C++
 ///      macro aliases, and Go/C# explicit generic calls change parser facts.
-const CACHE_VERSION: u32 = 20;
+const CACHE_VERSION: u32 = 22; // Stable JS/TS same-line declaration ownership.
 
 /// A log larger than this (and than the base) is folded into the base.
 const LOG_COMPACT_MIN_BYTES: u64 = 64 * 1024 * 1024;
@@ -489,6 +489,8 @@ mod tests {
                 end_line: 3,
                 start_byte: None,
                 end_byte: None,
+                same_line_ordinal: 0,
+                canonical_ordinal: 0,
                 signature: "fn hello()".into(),
                 content_hash: "abc123".into(),
                 is_entry_point: false,

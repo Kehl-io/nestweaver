@@ -9,7 +9,7 @@ use std::process::Command;
 
 use anyhow::Context;
 
-use crate::git_cmd::{git_net_timeout, run_git_with_timeout};
+use crate::git_cmd::{git_for_registered_checkout, git_net_timeout, run_git_with_timeout};
 
 /// Resolve an untrusted revision string to a commit object ID.
 ///
@@ -21,8 +21,22 @@ pub(crate) fn resolve_commit_ref(
     repo_path: &Path,
     revision: &str,
 ) -> Result<String, anyhow::Error> {
+    resolve_commit_ref_with(Command::new("git"), repo_path, revision)
+}
+
+pub(crate) fn resolve_registered_commit_ref(
+    repo_path: &Path,
+    revision: &str,
+) -> Result<String, anyhow::Error> {
+    resolve_commit_ref_with(git_for_registered_checkout(repo_path), repo_path, revision)
+}
+
+fn resolve_commit_ref_with(
+    mut cmd: Command,
+    repo_path: &Path,
+    revision: &str,
+) -> Result<String, anyhow::Error> {
     let commit_revision = format!("{revision}^{{commit}}");
-    let mut cmd = Command::new("git");
     cmd.arg("rev-parse")
         .arg("--verify")
         .arg("--quiet")
@@ -214,13 +228,10 @@ pub(crate) fn list_commit_paths(
     repo_path: &Path,
     sha: &str,
 ) -> Result<Vec<PathBuf>, anyhow::Error> {
-    let oid = resolve_commit_ref(repo_path, sha).context("resolve git commit for tree listing")?;
-    let mut cmd = Command::new("git");
-    cmd.arg("ls-tree")
-        .arg("-r")
-        .arg("-z")
-        .arg(oid)
-        .current_dir(repo_path);
+    let oid = resolve_registered_commit_ref(repo_path, sha)
+        .context("resolve git commit for tree listing")?;
+    let mut cmd = git_for_registered_checkout(repo_path);
+    cmd.args(["ls-tree", "-r", "-z"]).arg(oid);
     let output = run_git_with_timeout(cmd, git_net_timeout())
         .with_context(|| format!("failed to run git ls-tree in {}", repo_path.display()))?;
     if !output.status.success() {

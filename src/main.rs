@@ -28887,20 +28887,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // Direct-write fallback for test/CI (NESTWEAVER_NO_DAEMON=1).
             out.status(&format!("Indexing {}", repo_path.display()));
 
-            let indexed_sha = nestweaver_engine::git_cmd::isolated_git()
-                .args(["rev-parse", "HEAD"])
-                .current_dir(&repo_path)
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        String::from_utf8(o.stdout)
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
+            let indexed_sha = nestweaver_engine::repo_head::local_head(&repo_path)
                 .unwrap_or_else(|| "local".to_string());
 
             // The direct index path writes the graph AND four sidecars
@@ -28926,6 +28913,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             let (files_count, symbols_count, edges_count);
             let skipped_files;
             let exclusion_inventory;
+            let publication_deferred;
 
             // Per-repo `exclude` globs and `unskip` names from `--config`. The
             // daemon route resolves these from its own loaded config; this is
@@ -28967,11 +28955,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 )
                 .context("index_directory")?;
 
+                publication_deferred = result.publication_deferred;
                 files_count = result.files_count;
                 symbols_count = result.symbols_count;
                 edges_count = Some(result.edges_count);
 
-                if !json {
+                if !json && !publication_deferred {
                     println!(
                         "Indexed {} file(s), {} symbol(s), {} edge(s).",
                         files_count, symbols_count, result.edges_count
@@ -29004,17 +28993,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 )
                 .context("incremental_index")?;
 
+                publication_deferred = inc.publication_deferred;
                 files_count = inc.files_added + inc.files_modified;
                 symbols_count = inc.symbols_added;
                 edges_count = inc.full_edges_count;
                 skipped_files = inc.skipped_files.clone();
                 exclusion_inventory = inc.exclusion_inventory.clone();
 
-                if inc.fell_back_to_full {
+                if !publication_deferred && inc.fell_back_to_full {
                     out.status(
                         "Incremental: prior index missing or incomplete, performed full index.",
                     );
-                } else {
+                } else if !publication_deferred {
                     out.status(&format!(
                         "Incremental: {} added, {} modified, {} deleted, {} renamed, {} skipped.",
                         inc.files_added,
@@ -29051,6 +29041,38 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         file.path, file.reason_code, file.reason
                     ));
                 }
+            }
+
+            if publication_deferred {
+                cross_repo_debt.armed = false;
+                let message =
+                    "Kept the previous index. Restore access to unreadable directories and retry.";
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "coverage_status": "degraded",
+                            "files_processed": files_count,
+                            "symbols_found": symbols_count,
+                            "edges_found": edges_count,
+                            "skipped_count": skipped_files.len(),
+                            "skipped_files": skipped_files,
+                            "exclusion_inventory": exclusion_inventory,
+                            "trigram_refresh": null,
+                            "message": message,
+                        }))?
+                    );
+                } else {
+                    out.status(message);
+                }
+                return Ok((
+                    if fail_on_skip {
+                        EXIT_ERROR
+                    } else {
+                        EXIT_SUCCESS
+                    },
+                    None,
+                ));
             }
 
             // nw-029: PageRank is computed and saved at index time on every path
@@ -38865,7 +38887,10 @@ mod restore_guard_tests {
     /// A target data dir with a db + sidecar, as a live daemon would serve, plus
     /// the pidfile path derived from the db for the isolated runtime dir.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
-        let data_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::Builder::new()
+            .prefix("restore target ")
+            .tempdir()
+            .unwrap();
         let db = data_dir.path().join("graph.lbug");
         std::fs::write(&db, b"db").unwrap();
         let sidecar = data_dir.path().join("graph.lbug.filemeta.json");
@@ -38878,21 +38903,48 @@ mod restore_guard_tests {
         (data_dir, db_path, sidecar, pidfile)
     }
 
+    #[cfg(unix)]
+    fn lock_restore_pidfile(pidfile: &Path) -> std::fs::File {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pidfile)
+            .unwrap();
+        // SAFETY: the file descriptor is valid for the lifetime of the returned file.
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
     /// A restore against a data dir that a live daemon is serving must be
     /// refused before any filesystem mutation, so the live dir is never renamed
     /// aside or deleted out from under the running daemon.
+    #[cfg(unix)]
     #[test]
     fn backup_restore_refuses_live_daemon() {
         let rt = tempfile::tempdir().unwrap();
         let _env = RuntimeDirGuard::set(rt.path());
 
-        let (data_dir, _db, sidecar, pidfile) = fixture();
+        let (data_dir, db, sidecar, pidfile) = fixture();
 
-        // Simulate a live daemon: pidfile holds THIS process's pid (alive).
         std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
+        ensure_no_live_daemon_for_restore(data_dir.path())
+            .expect("a recycled PID in an unlocked file is not a daemon");
+        let lock = lock_restore_pidfile(&pidfile);
         let err = ensure_no_live_daemon_for_restore(data_dir.path())
             .expect_err("restore must refuse while a daemon is live on the target");
-        assert!(err.to_string().contains("daemon"), "err was: {err}");
+        let stop = format!(
+            "nestweaver daemon --db {} stop",
+            shell_quote(&db.to_string_lossy())
+        );
+        assert!(err.to_string().contains(&stop), "err was: {err}");
+        assert!(
+            err.to_string().ends_with(&format!("\n\n{stop}")),
+            "the refusal must end with a standalone shell command: {err}"
+        );
 
         // The guard must not have touched the live data dir.
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
@@ -38902,6 +38954,7 @@ mod restore_guard_tests {
             "no .restoring rename must have happened"
         );
 
+        drop(lock);
         // A dead pid (no such process) must not block a restore.
         std::fs::write(&pidfile, i32::MAX.to_string()).unwrap();
         ensure_no_live_daemon_for_restore(data_dir.path())
@@ -38913,6 +38966,61 @@ mod restore_guard_tests {
             .expect("restore permitted when no daemon is live");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn backup_restore_checks_every_recognized_database_for_a_live_daemon() {
+        let rt = tempfile::tempdir().unwrap();
+        let _env = RuntimeDirGuard::set(rt.path());
+        let (data_dir, _, _, _) = fixture();
+        for filename in ["writer's graph.kuzu", "writer's graph.graphdb"] {
+            let db = data_dir.path().join(filename);
+            drop(nestweaver_store::GraphStore::create(&db).unwrap());
+
+            let instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db);
+            let pidfile = nestweaver_daemon::lifecycle::pidfile_path(&instance);
+            std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
+            std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
+
+            ensure_no_live_daemon_for_restore(data_dir.path())
+                .expect("a stale custom database PID may name an unrelated process");
+            let lock = lock_restore_pidfile(&pidfile);
+            let error = ensure_no_live_daemon_for_restore(data_dir.path()).unwrap_err();
+            let stop = format!(
+                "nestweaver daemon --db {} stop",
+                shell_quote(&nestweaver_store::canonical_db_path(&db).to_string_lossy())
+            );
+            assert!(error.to_string().contains(&stop), "err was: {error}");
+            drop(lock);
+            std::fs::remove_file(pidfile).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_restore_rejects_a_database_outside_the_target_before_daemon_advice() {
+        let rt = tempfile::tempdir().unwrap();
+        let _env = RuntimeDirGuard::set(rt.path());
+        let (target, _, _, _) = fixture();
+        let (sibling, db, _, pidfile) = fixture();
+        std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
+        let _lock = lock_restore_pidfile(&pidfile);
+        std::os::unix::fs::symlink(&db, target.path().join("outside.kuzu")).unwrap();
+        let error = ensure_no_live_daemon_for_restore(target.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("outside the restore namespace"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains(" stop"), "{error}");
+        assert!(sibling.path().join("graph.lbug").exists());
+
+        let alias_root = tempfile::tempdir().unwrap();
+        let alias = alias_root.path().join("target");
+        std::os::unix::fs::symlink(sibling.path(), &alias).unwrap();
+        let error = ensure_no_live_daemon_for_restore(&alias).unwrap_err();
+        assert!(error.to_string().contains("is a symlink"), "{error}");
+        assert!(!error.to_string().contains(" stop"), "{error}");
+    }
+
     /// Restore is destructive, so a present-but-unreadable pidfile must fail
     /// CLOSED: we cannot confirm the daemon is stopped, so refuse rather than
     /// delete a possibly-live daemon's data.
@@ -38921,13 +39029,17 @@ mod restore_guard_tests {
         let rt = tempfile::tempdir().unwrap();
         let _env = RuntimeDirGuard::set(rt.path());
 
-        let (data_dir, _db, sidecar, pidfile) = fixture();
+        let (data_dir, db, sidecar, pidfile) = fixture();
 
         // Garbage, non-numeric pidfile → cannot parse a pid → fail closed.
         std::fs::write(&pidfile, b"not-a-pid\n").unwrap();
         let err = ensure_no_live_daemon_for_restore(data_dir.path())
             .expect_err("restore must refuse when the pidfile cannot be parsed");
-        assert!(err.to_string().contains("pidfile"), "err was: {err}");
+        let status = format!(
+            "nestweaver daemon --db {} status",
+            shell_quote(&db.to_string_lossy())
+        );
+        assert!(err.to_string().contains(&status), "err was: {err}");
 
         // The live data dir must be untouched.
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
