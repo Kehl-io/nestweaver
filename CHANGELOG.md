@@ -1,5 +1,38 @@
 # Changelog
 
+## [12.4.1](https://github.com/Kehl-io/nestweaver/compare/v12.4.0...v12.4.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **backup:** quote database paths in daemon reset guidance ([feb2bbd](https://github.com/Kehl-io/nestweaver/commit/feb2bbde7276641de59354c0c22ba6e7318e6f09))
+* **ci:** isolate the local Git catch-up fixture on macOS ([fcdd81b](https://github.com/Kehl-io/nestweaver/commit/fcdd81ba15f275ae28065d8fcaee43e8a8e8dad3))
+* **daemon:** preserve TLS provider with rustls 0.23.48 ([01f396e](https://github.com/Kehl-io/nestweaver/commit/01f396e35f4c342d707391adacdc241f278432bd))
+* **deps:** update serde_json for RustSec advisories ([31cbff8](https://github.com/Kehl-io/nestweaver/commit/31cbff8ca95f79444a87d6ab609164ced34b90d3))
+* **engine:** preserve index and restore recovery guidance ([07bd958](https://github.com/Kehl-io/nestweaver/commit/07bd95880966981a1b1ce9a9147f9aba4f18246b))
+* **engine:** preserve new symbol identities in remaining graph paths ([e0f25aa](https://github.com/Kehl-io/nestweaver/commit/e0f25aafed01dafe730d0949477b3a29276b9c59))
+* **engine:** preserve symbol annotations and recovery boundaries ([de900b6](https://github.com/Kehl-io/nestweaver/commit/de900b687208b8f1038a52340ae8f934131aa349))
+* **engine:** remove superseded UID imports ([238cd95](https://github.com/Kehl-io/nestweaver/commit/238cd95acc39141a9738c6fd8d97af5016d086ef))
+* **engine:** repair index publication and restore regressions ([804f0ef](https://github.com/Kehl-io/nestweaver/commit/804f0effe87902aa8acc2d78175a912567fce4f5))
+* **index:** bind automatic Git reads to the registered checkout ([e2d8a1e](https://github.com/Kehl-io/nestweaver/commit/e2d8a1eb9a8d28c4a37237cee0637e637fff372f))
+* **index:** catch up local Git revisions without a watcher ([434cb4d](https://github.com/Kehl-io/nestweaver/commit/434cb4d4adf9be8b0c2a68e8dd5943447168e660))
+* **index:** handle newlines in registered Git worktree paths ([a206079](https://github.com/Kehl-io/nestweaver/commit/a2060799d548440097a36c41c6cb0359ade34148))
+* **index:** harden policy and replay observations ([9c0750b](https://github.com/Kehl-io/nestweaver/commit/9c0750b35782a8d6f7ae8a8c7134a30659f4adcd))
+* **index:** keep automatic local reindexing responsive and durable ([94f36ec](https://github.com/Kehl-io/nestweaver/commit/94f36ecac8664f192f40c293a5a3e20412281f28))
+* **index:** preserve restore and service graph compatibility ([90d7020](https://github.com/Kehl-io/nestweaver/commit/90d702029622aca7936825b32bbd96bf98b5fe6e))
+* **index:** reconcile watcher repair debt during automatic catch-up ([f8325ad](https://github.com/Kehl-io/nestweaver/commit/f8325ad5e9a72a4befade72002be74c3a0c09ec2))
+* **index:** revalidate only content-relevant checkout inputs ([a933ac9](https://github.com/Kehl-io/nestweaver/commit/a933ac94cc89665334d8d0f8810f01831a28930e))
+* **index:** scope local Git reads to their checkout ([ed392c5](https://github.com/Kehl-io/nestweaver/commit/ed392c57628246b271fe7431068e8c9966707ba0))
+* **parser:** preserve snapshot compatibility and split export visibility ([f06f835](https://github.com/Kehl-io/nestweaver/commit/f06f835f150bdfaa20a782f1bbd7743769f08814))
+* **restore:** keep the stop command copyable in diagnostics ([c3b9ebe](https://github.com/Kehl-io/nestweaver/commit/c3b9ebefc7a9e885230c7a95e55bb255fcbfed1e))
+* **restore:** print copyable startup recovery commands ([c6ac0d6](https://github.com/Kehl-io/nestweaver/commit/c6ac0d6a7d9d8cc14c46401ce2362e06a4b3f8b5))
+* **watch:** bind Git reads to the watched checkout ([7c0a7f1](https://github.com/Kehl-io/nestweaver/commit/7c0a7f15d99a9d576411304fe47e3474c4683307))
+
+
+### Performance Improvements
+
+* **index:** batch embedding liveness checks after publication ([88b6180](https://github.com/Kehl-io/nestweaver/commit/88b6180b78e30a578c2e5437b353561e7da9ffc1))
+
 ## [12.4.0](https://github.com/Kehl-io/nestweaver/compare/v12.3.1...v12.4.0) (2026-12-06)
 
 
