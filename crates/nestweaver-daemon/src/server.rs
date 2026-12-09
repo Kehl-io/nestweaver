@@ -15176,7 +15176,7 @@ fn build_self_signed_acceptor(
 ) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
     // ACME's directory client and rustls both need an installed default crypto
     // provider; installing ring here is idempotent with the manual/ACME paths.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_crypto_provider().install_default();
 
     // Short-lived (self-signed, interim only); ACME's `drive()` swaps in a
     // trusted cert on the next successful renewal without a restart.
@@ -15191,7 +15191,7 @@ fn build_self_signed_acceptor(
     let key = PrivateKeyDer::from_pem_slice(bundle.server_key_pem.as_bytes())
         .context("parse interim self-signed key PEM")?;
 
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(crate::ring_crypto_provider());
     let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("configure rustls protocol versions for self-signed fallback")?
@@ -18578,7 +18578,7 @@ pub async fn run_server(
         // ACME leaves it `None` (gRPC pre-terminates with the shared acceptor).
         let manual_tls_config = match (&opts.tls_cert, &opts.tls_key) {
             (Some(cert_path), Some(key_path)) => {
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                let _ = crate::ring_crypto_provider().install_default();
 
                 let cert_pem = std::fs::read(cert_path)
                     .with_context(|| format!("read TLS cert: {}", cert_path.display()))?;
@@ -30613,7 +30613,7 @@ repos = ["alpha"]
                 .unwrap();
         // Build the acceptor from the SAME bundle the client trusts so cert
         // verification succeeds (build_self_signed_acceptor mints its own CA).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_crypto_provider().install_default();
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
         let certs = CertificateDer::pem_slice_iter(bundle.server_cert_pem.as_bytes())
@@ -30639,7 +30639,7 @@ repos = ["alpha"]
         for cert in CertificateDer::pem_slice_iter(bundle.ca_cert_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(crate::ring_crypto_provider());
         let client_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

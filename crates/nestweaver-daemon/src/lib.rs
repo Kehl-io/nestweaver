@@ -18,3 +18,9 @@ pub mod webhook;
 pub use lifecycle::*;
 pub use safeguards::*;
 pub use server::*;
+
+/// Keep the daemon's TLS and ACME listeners on the same ring provider.
+#[allow(deprecated)] // rustls 0.23.48 deprecated ring because it lacks post-quantum algorithms.
+fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}

@@ -192,7 +192,7 @@ pub fn build_server_config(
 
     // Use the same explicit provider for the ACME directory client and the
     // public TLS listener, independent of the process-wide rustls default.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_crypto_provider());
     let mut config = AcmeConfig::new_with_crypto_provider([domain], Arc::clone(&provider))
         .cache(AtomicDirCache::new(cache_dir))
         .directory_lets_encrypt(!staging);
