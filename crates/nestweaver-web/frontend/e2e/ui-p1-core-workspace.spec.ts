@@ -452,6 +452,8 @@ async function deliveryEvents(page: Page) {
 }
 
 test("Files scopes repos before symbol limits and rejects an obsolete workspace reply", async ({ page }) => {
+  // Measured at 26.5 s unloaded and 27-43 s under load; CI runs with --retries=0 against the 30 s default.
+  test.setTimeout(60_000);
   await installDeliveryReceipts(page);
   const events = await deliveryEvents(page);
   let filesCommitted = false;
