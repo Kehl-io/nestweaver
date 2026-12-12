@@ -51,10 +51,21 @@ test("labels with uncovered glyphs never reach a remote font resolver (nw-538)",
   await page.setViewportSize({ width: 900, height: 600 });
   await page.goto("/");
 
-  // Wait for the graph canvas, then give troika's text sync a bounded window
-  // to run (it is what would query the resolver for uncovered glyphs).
+  // Positive control: troika requests the label font only once a label
+  // <Text> has mounted, and it checks glyph coverage right after loading it.
+  // Without this the zero-request assertions below could pass vacuously.
   await expect(page.locator("canvas").first()).toBeVisible({ timeout: 60_000 });
-  await page.waitForTimeout(15_000);
+  await expect
+    .poll(() => requests.some((u) => new URL(u).pathname === "/fonts/inter-500.ttf"), {
+      message: "troika never requested the label font, so no label <Text> mounted",
+      timeout: 60_000,
+    })
+    .toBe(true);
+  // Bounded window for the resolver call (if any) that would follow.
+  await page.waitForTimeout(5_000);
+
+  // DOM panes keep the full, unsubstituted name.
+  await expect(page.getByText(LABEL_SYMBOL).first()).toBeVisible();
 
   const resolver = (text: string) =>
     text.includes("cdn.jsdelivr.net") || text.includes("unicode-font-resolver");

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { substituteUncoveredGlyphs } from "./labelGlyphs.ts";
+import { LABEL_GLYPH_RANGES } from "./labelGlyphTable.ts";
 
 test("ASCII is kept", () => {
   assert.equal(substituteUncoveredGlyphs("def weird_name():"), "def weird_name():");
@@ -25,4 +26,8 @@ test("an astral-plane surrogate pair becomes a single placeholder", () => {
 
 test("a lone surrogate is replaced", () => {
   assert.equal(substituteUncoveredGlyphs("a\uD800b"), "a?b");
+});
+
+test("the glyph table has no astral code points (truncateLabel slices by code unit)", () => {
+  for (const [, end] of LABEL_GLYPH_RANGES) assert.ok(end <= 0xffff, `0x${end.toString(16)} is astral`);
 });

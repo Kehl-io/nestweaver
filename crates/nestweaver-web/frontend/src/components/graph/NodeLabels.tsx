@@ -21,6 +21,9 @@ const LABEL_CELL_PX = 100;
 const MEMBER_LABEL_ZOOM = 420; // members labeled when camera z is closer than this
 const LABEL_FONT = "/fonts/inter-500.ttf";
 
+// Slicing by UTF-16 code units is safe only because substituteUncoveredGlyphs
+// runs first and the label font table has no astral code points (guarded by
+// labelGlyphs.test.ts), so no surrogate pair can be split here.
 function truncateLabel(name: string, max = 20): string {
   return name.length > max ? name.slice(0, max) + "…" : name;
 }

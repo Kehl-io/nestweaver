@@ -1246,14 +1246,14 @@ same material.
 ### Graph labels and non-Latin names
 
 Labels drawn on the graph canvas use only the Latin font bundled with the UI,
-and the UI never fetches fonts from another host. A character that font does
-not contain is drawn as `?` on the canvas. That includes Greek, Cyrillic,
-many accented Latin letters outside Latin-1 (such as `ł` or `š`), CJK and
-emoji; each such character becomes one `?`, including characters outside the
-Basic Multilingual Plane. Graph labels therefore show `?` where the detail panels show the full name.
-Everything outside the canvas (the detail panel,
-lists, search results and tables) shows the full, unchanged name, rendered with
-the browser's own fonts.
+and the UI never fetches fonts from another host. Each unsupported character
+(Unicode code point) is drawn as `?` on the canvas. That includes Greek,
+Cyrillic, many accented Latin letters outside Latin-1 (such as `ł` or `š`),
+CJK and emoji, including characters outside the Basic Multilingual Plane. Some
+emoji are built from several code points, so one emoji can show as several `?`.
+Graph labels therefore show `?` where the detail panels show the full name.
+Everything outside the canvas (the detail panel, lists, search results and
+tables) shows the full, unchanged name, rendered with the browser's own fonts.
 
 ## Impact Analysis
 
