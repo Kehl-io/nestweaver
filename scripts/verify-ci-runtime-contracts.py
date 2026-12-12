@@ -391,6 +391,7 @@ class RuntimeContracts(unittest.TestCase):
         browser = job(CI, 'e2e')
         self.assertIn('cargo build --locked', browser)
         self.assertIn('npm run build', step(browser, 'Build frontend for standard browser acceptance'))
+        self.assertIn('npm run test:unit', step(browser, 'Frontend unit tests'))
         self.assertLess(browser.index('Build frontend for standard browser acceptance'),
                         browser.index('Build standard daemon and embedded UI'))
         for forbidden in ('ci-direct-tests', 'NESTWEAVER_NO_DAEMON',

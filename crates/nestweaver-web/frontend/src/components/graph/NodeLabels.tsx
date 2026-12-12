@@ -4,6 +4,7 @@ import { Text } from "@react-three/drei";
 import type { Mesh, MeshBasicMaterial } from "three";
 import { useStore } from "../../stores";
 import type { GraphBuffers } from "../../hooks/useGraphBridge";
+import { substituteUncoveredGlyphs } from "./labelGlyphs";
 
 // Labels are SDF text rendered *inside* the WebGL scene (troika via drei
 // <Text>) instead of DOM overlays — they move pixel-locked with the camera,
@@ -157,7 +158,11 @@ export function NodeLabels({ buffers }: Props) {
       }
 
       const rawLabel = (attrs.label as string) || uid.split(":").pop() || uid;
-      const label = truncateLabel(rawLabel, forceLabel ? 32 : 22);
+      // Canvas text only: DOM panes keep the full name (nw-538).
+      const label = truncateLabel(
+        substituteUncoveredGlyphs(rawLabel),
+        forceLabel ? 32 : 22,
+      );
       const x = buffers.positions[idx * 3];
       const y = buffers.positions[idx * 3 + 1];
       const z = buffers.positions[idx * 3 + 2];

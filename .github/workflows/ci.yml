@@ -1401,6 +1401,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: crates/nestweaver-web/frontend
         run: npm ci
+      - name: Frontend unit tests
+        working-directory: crates/nestweaver-web/frontend
+        run: npm run test:unit
       - name: Compute native dependency cache key
         id: nativekey
         run: |
