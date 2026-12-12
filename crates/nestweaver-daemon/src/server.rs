@@ -17328,6 +17328,11 @@ pub async fn run_server(
     let idle_notify = Arc::new(Notify::new());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
+    // Probe this process's supervision once, off the async workers: the probe
+    // may run `systemctl`, and health/status handlers only read the cached
+    // verdict afterwards.
+    let _ = tokio::task::spawn_blocking(lifecycle::self_supervision).await;
+
     // Load the InstanceConfig once at start if `--config` was supplied so
     // tool dispatch (e.g. F6 `[ranking]` priors in `brain_search`) can apply
     // it without re-parsing the file per RPC.
@@ -17336,10 +17341,6 @@ pub async fn run_server(
     // unreadable, or malformed input is fatal in both UDS and network server
     // modes; otherwise a restart-time file race could silently demote the
     // instance to compiled-default identity and authorization.
-    // Probe this process's supervision once, off the async workers: the probe
-    // may run `systemctl`, and health/status handlers only read the cached
-    // verdict afterwards.
-    let _ = tokio::task::spawn_blocking(lifecycle::self_supervision).await;
     let lifecycle_owner = if lifecycle::is_verified_nestweaver_managed_start() {
         lifecycle::DaemonLifecycleOwner::NestweaverManaged
     } else {

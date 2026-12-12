@@ -323,7 +323,10 @@ service of the calling user's own systemd manager and that manager reports the
 daemon as the unit's main process, with the process generation unchanged across
 the probe. Sitting inside a user service's cgroup is not enough: a daemon
 started directly by the CLI from an unrelated user service inherits that
-cgroup, and is reported as `unknown/unverifiable`. `ad-hoc` means the observed
+cgroup, and is reported as `unknown/unverifiable`. The unit's `ExecStart` must run
+the native `nestweaver` binary directly (or through a shell `exec`): the npm
+launcher is a parent process, so a unit that starts the daemon through it is
+also reported as `unknown/unverifiable`. `ad-hoc` means the observed
 cgroup has no service owner. Unreadable process state, an unreachable user
 manager, a unit whose main process is another process, system services and
 unsupported platforms report `unknown/unverifiable`.
