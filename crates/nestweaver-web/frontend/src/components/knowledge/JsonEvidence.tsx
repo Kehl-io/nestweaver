@@ -105,7 +105,7 @@ export function JsonEvidence({ nodeId, data, metadata }: JsonEvidenceProps) {
           Sanitized preview
         </span>
       </div>
-      <pre className="max-h-48 overflow-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-[10px] leading-4 text-[var(--color-text)]">
+      <pre tabIndex={0} role="region" aria-label="JSON evidence excerpt" className="max-h-48 overflow-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-[10px] leading-4 text-[var(--color-text)]">
         {JSON.stringify(payload, null, 2)}
       </pre>
     </section>

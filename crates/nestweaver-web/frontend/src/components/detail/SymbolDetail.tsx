@@ -59,7 +59,7 @@ export function SymbolDetail({ uid }: SymbolDetailProps) {
           {symbol.file_path}:{symbol.start_line}
         </div>
         {symbol.signature && (
-          <pre className="mb-2 overflow-x-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-xs">
+          <pre tabIndex={0} role="region" aria-label="Symbol signature" className="mb-2 overflow-x-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-xs">
             {symbol.signature}
           </pre>
         )}

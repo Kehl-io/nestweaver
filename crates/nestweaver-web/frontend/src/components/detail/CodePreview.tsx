@@ -153,6 +153,7 @@ export function CodePreview({
       <div
         className="overflow-x-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)]"
         role="region"
+        tabIndex={0}
         aria-label={ariaLabel ?? `Source preview for ${filePath}:${line}`}
       >
         <pre className="text-xs leading-5">

@@ -419,7 +419,7 @@ export function JsonResultView() {
           </button>
         </div>
       </div>
-      <pre className="min-h-0 flex-1 overflow-auto p-3 font-mono text-[11px] leading-5 text-[var(--color-text)]">
+      <pre tabIndex={0} role="region" aria-label="JSON content" className="min-h-0 flex-1 overflow-auto p-3 font-mono text-[11px] leading-5 text-[var(--color-text)]">
         <code>{json}</code>
       </pre>
     </section>
