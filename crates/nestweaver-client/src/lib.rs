@@ -102,12 +102,22 @@ pub fn verify_endpoint_binding(
     db_path: &Path,
     health: &nestweaver_proto::HealthCheckResponse,
 ) -> Result<()> {
+    // A current daemon always sends the fingerprint and withholds the path
+    // from a restricted caller (nw-1098). An older daemon sends only the path.
+    // With neither, nothing proves which database answered: refuse.
+    let fingerprint_matches = if !health.db_path_fingerprint.is_empty() {
+        health.db_path_fingerprint
+            == nestweaver_daemon::lifecycle::database_path_fingerprint(db_path)
+    } else {
+        !health.db_path.is_empty()
+            && nestweaver_daemon::lifecycle::database_path_fingerprint(Path::new(&health.db_path))
+                == nestweaver_daemon::lifecycle::database_path_fingerprint(db_path)
+    };
     anyhow::ensure!(
         health.pid != 0
             && health.instance_id
                 == nestweaver_daemon::lifecycle::instance_id_from_db_path(db_path)
-            && nestweaver_daemon::lifecycle::database_path_fingerprint(Path::new(&health.db_path))
-                == nestweaver_daemon::lifecycle::database_path_fingerprint(db_path),
+            && fingerprint_matches,
         "existing daemon does not verify the selected database/instance/PID identity"
     );
     Ok(())
@@ -4057,5 +4067,51 @@ mod endpoint_binding_tests {
             );
         }
         assert!(!db.exists());
+    }
+
+    /// nw-1098: a restricted caller receives no path, only the fingerprint.
+    #[test]
+    fn binding_accepts_a_fingerprint_without_a_path_and_refuses_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("brain.lbug");
+        let other = dir.path().join("other.lbug");
+        let base = nestweaver_proto::HealthCheckResponse {
+            pid: std::process::id(),
+            instance_id: nestweaver_daemon::lifecycle::instance_id_from_db_path(&db),
+            ..Default::default()
+        };
+        let fingerprint =
+            |path: &Path| nestweaver_daemon::lifecycle::database_path_fingerprint(path);
+
+        let fingerprint_only = nestweaver_proto::HealthCheckResponse {
+            db_path_fingerprint: fingerprint(&db),
+            ..base.clone()
+        };
+        verify_endpoint_binding(&db, &fingerprint_only)
+            .expect("a matching fingerprint with an empty path is accepted");
+
+        let mismatched = nestweaver_proto::HealthCheckResponse {
+            db_path_fingerprint: fingerprint(&other),
+            ..base.clone()
+        };
+        assert!(verify_endpoint_binding(&db, &mismatched).is_err());
+
+        // The fingerprint wins when present: a matching path cannot rescue it.
+        let contradictory = nestweaver_proto::HealthCheckResponse {
+            db_path: db.display().to_string(),
+            db_path_fingerprint: fingerprint(&other),
+            ..base.clone()
+        };
+        assert!(verify_endpoint_binding(&db, &contradictory).is_err());
+
+        // An older daemon sends the path and no fingerprint.
+        let old_daemon = nestweaver_proto::HealthCheckResponse {
+            db_path: db.display().to_string(),
+            ..base.clone()
+        };
+        verify_endpoint_binding(&db, &old_daemon).expect("an old-daemon response still passes");
+
+        // Neither field: nothing proves which database this is.
+        assert!(verify_endpoint_binding(&db, &base).is_err());
     }
 }

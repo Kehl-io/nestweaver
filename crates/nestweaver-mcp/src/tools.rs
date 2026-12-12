@@ -5059,7 +5059,9 @@ pub fn dispatch_cancellable(
     // Tools that do not consult PageRank still succeed during a dirty
     // publication, so the classification is applied to the ERROR rather than
     // used to fail early.
-    result.map_err(|error| classify_index_publication_error(store, error))
+    // A repository-restricted caller must not receive host paths (nw-1098).
+    let redact_host_paths = redacts_host_paths(visible);
+    result.map_err(|error| classify_index_publication_error_for(store, error, redact_host_paths))
 }
 
 /// Completeness preflight shared by MCP and direct CLI. These tools traverse
@@ -5270,6 +5272,27 @@ pub fn wait_out_index_publication(
 /// gives it the identical marker-pid/age/remedy disclosure `hubs`/`bridges`
 /// get, rather than leaving it with the bare, un-actionable `StoreError` text.
 pub fn classify_index_publication_error(store: &GraphStore, error: anyhow::Error) -> anyhow::Error {
+    classify_index_publication_error_for(store, error, false)
+}
+
+/// Whether an index-publication error must hide host paths from this caller:
+/// a repository-restricted caller gets path-free wording (nw-1098).
+fn redacts_host_paths(visible: Option<&nestweaver_engine::authz::VisibleRepos>) -> bool {
+    matches!(
+        visible,
+        Some(nestweaver_engine::authz::VisibleRepos::Only(_))
+    )
+}
+
+/// [`classify_index_publication_error`] with an explicit `redact_host_paths`.
+/// When set, the marker path and the repair or stop command (which embeds the
+/// database path) are replaced by path-free wording; the state, writer pid,
+/// ownership and age are kept (nw-1098).
+pub fn classify_index_publication_error_for(
+    store: &GraphStore,
+    error: anyhow::Error,
+    redact_host_paths: bool,
+) -> anyhow::Error {
     // Covers both fail-closed strings: "PageRank unavailable during dirty
     // index publication" and "graph generation exhausted during index
     // publication".
@@ -5307,14 +5330,28 @@ pub fn classify_index_publication_error(store: &GraphStore, error: anyhow::Error
     };
     let preamble = "This is an index PUBLICATION window, not a dirty git working tree — \
                     editing files in a repo does not cause it.";
+    let marker_text = if redact_host_paths {
+        "the index-publication marker".to_string()
+    } else {
+        status.marker_path.to_string()
+    };
     if status.is_wedged() {
-        let repair = status.repair_command_for(&db_path);
+        let repair = if redact_host_paths {
+            // Same repair, without the host's database path.
+            if status.needs_forced_repair() {
+                "ask the operator to run `nestweaver repair --force` on the daemon host".to_string()
+            } else {
+                "ask the operator to run `nestweaver repair` on the daemon host".to_string()
+            }
+        } else {
+            status.repair_command_for(&db_path)
+        };
         anyhow!(
             "index publication WEDGED: ranked queries are failing closed because {} exists \
              and {writer}; {ownership} (marker age {age}). {preamble} The PageRank and generation sidecars \
              may predate the committed graph, so serving them would return wrong ranks. \
              A HUMAN must recover with (there is no MCP tool for this): {repair}{}",
-            status.marker_path,
+            marker_text,
             if status.writer_reason.as_deref()
                 == Some(nestweaver_store::index_publication::MARKER_REASON_CANCELLED)
             {
@@ -5330,9 +5367,16 @@ pub fn classify_index_publication_error(store: &GraphStore, error: anyhow::Error
             "index publication OWNER INACTIVE: ranked queries are failing closed because {} \
              remains dirty but this daemon holds no in-process publisher lease (marker age {age}). \
              {preamble} The daemon can attempt recovery after its grace period. If it remains \
-             dirty, stop the daemon with `nestweaver daemon --db {} stop`, then retry.{}",
-            status.marker_path,
-            nestweaver_engine::shell_quote(&db_path.to_string_lossy()),
+             dirty, {}, then retry.{}",
+            marker_text,
+            if redact_host_paths {
+                "ask the operator to stop the daemon on the daemon host".to_string()
+            } else {
+                format!(
+                    "stop the daemon with `nestweaver daemon --db {} stop`",
+                    nestweaver_engine::shell_quote(&db_path.to_string_lossy())
+                )
+            },
             if marker.is_deliberately_dirty() {
                 " The publication was left dirty after cancellation and the graph may be incomplete; \
                  follow up with `nestweaver index --repo <path> --force`."
@@ -30192,6 +30236,95 @@ mod cache_dispatch_tests {
             message.contains("not a dirty git working tree"),
             "the message must correct the wrong conclusion the reporter drew: {message}"
         );
+    }
+
+    /// nw-1098: a repository-restricted caller keeps the state, pid and age
+    /// of a wedged publication but never receives the marker path, the
+    /// database path or the `--db` repair command.
+    #[test]
+    fn a_wedged_publication_error_redacts_host_paths_for_restricted_callers() {
+        reset_session();
+        let (_dir, db_path) = index_on_disk();
+        set_current_db_path(db_path.clone());
+        let dead = reaped_child_pid();
+        write_marker(&db_path, dead as u32, None);
+        let store = GraphStore::open(&db_path).unwrap();
+        let marker_path = nestweaver_engine::index_publication::status(&db_path).marker_path;
+        let db_text = db_path.to_string_lossy().into_owned();
+        let fail = || anyhow!("PageRank unavailable during dirty index publication");
+
+        let redacted = format!(
+            "{:#}",
+            classify_index_publication_error_for(&store, fail(), true)
+        );
+        assert!(redacted.contains("WEDGED"), "{redacted}");
+        assert!(redacted.contains(&format!("{dead}")), "{redacted}");
+        assert!(
+            redacted.contains("the index-publication marker"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("nestweaver repair"), "{redacted}");
+        assert!(!redacted.contains(&db_text), "{redacted}");
+        assert!(!redacted.contains(&marker_path), "{redacted}");
+        assert!(!redacted.contains("--db"), "{redacted}");
+
+        // Counterweight: without redaction the operator detail is unchanged.
+        let open = format!(
+            "{:#}",
+            classify_index_publication_error_for(&store, fail(), false)
+        );
+        assert!(open.contains(&marker_path), "{open}");
+        assert!(open.contains("--db"), "{open}");
+        assert!(open.contains(&db_text), "{open}");
+        assert_eq!(
+            open,
+            format!("{:#}", classify_index_publication_error(&store, fail()))
+        );
+    }
+
+    /// nw-1098: the same for the OWNER INACTIVE branch, whose stop command
+    /// embeds the database path.
+    #[test]
+    fn an_owner_inactive_publication_error_redacts_host_paths_for_restricted_callers() {
+        let (_dir, db_path) = index_on_disk();
+        let authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
+        let store = GraphStore::open_or_create_with_authority(&db_path, &authority).unwrap();
+        write_marker(&db_path, std::process::id(), None);
+        let marker_path = nestweaver_engine::index_publication::status(&db_path).marker_path;
+        let db_text = db_path.to_string_lossy().into_owned();
+        let fail = || anyhow!("PageRank unavailable during dirty index publication");
+
+        let open = format!(
+            "{:#}",
+            classify_index_publication_error_for(&store, fail(), false)
+        );
+        assert!(open.contains("OWNER INACTIVE"), "{open}");
+        assert!(open.contains("daemon --db"), "{open}");
+        assert!(open.contains(&marker_path), "{open}");
+
+        let redacted = format!(
+            "{:#}",
+            classify_index_publication_error_for(&store, fail(), true)
+        );
+        assert!(redacted.contains("OWNER INACTIVE"), "{redacted}");
+        assert!(!redacted.contains("--db"), "{redacted}");
+        assert!(!redacted.contains(&db_text), "{redacted}");
+        assert!(!redacted.contains(&marker_path), "{redacted}");
+        assert!(redacted.contains("ask the operator"), "{redacted}");
+    }
+
+    /// nw-1098: only a repository-restricted caller gets path-free
+    /// publication errors; the administrator and an unscoped caller keep the
+    /// operator detail. Pinned at the predicate because both vault and ranked
+    /// tools refuse a restricted caller before any publication check; the
+    /// classifier tests pin the redacted text itself.
+    #[test]
+    fn only_repository_restricted_callers_get_redacted_publication_errors() {
+        use nestweaver_engine::authz::VisibleRepos;
+        let only = VisibleRepos::Only(["repo:visible".to_string()].into_iter().collect());
+        assert!(redacts_host_paths(Some(&only)));
+        assert!(!redacts_host_paths(Some(&VisibleRepos::All)));
+        assert!(!redacts_host_paths(None));
     }
 
     /// note_get reads through a LIVE publication, but an ABANDONED marker (its

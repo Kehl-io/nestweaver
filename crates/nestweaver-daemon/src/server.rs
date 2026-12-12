@@ -9024,10 +9024,11 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
-        // The watcher's kind, target, start time and age say what is being
-        // watched and since when. Under an enabled policy only the
-        // administrator receives them; everyone else gets a constant marker.
-        let hide_watcher_detail = self.state.permission_source.is_enabled()
+        // The watcher's kind, target, start time and age, the database path
+        // and the path-bearing backing-file error are host detail. Under an
+        // enabled policy only the administrator receives them; everyone else
+        // gets a constant marker or an empty field.
+        let restricted = self.state.permission_source.is_enabled()
             && !matches!(
                 request
                     .extensions()
@@ -9048,7 +9049,13 @@ impl NestWeaverDaemon for DaemonService {
             version: env!("CARGO_PKG_VERSION").to_string(),
             resolver_generation: Some(nestweaver_engine::resolver_generation::RESOLVER_GENERATION),
             instance_id: self.state.instance_id.clone(),
-            db_path: self.state.selected_db_path.display().to_string(),
+            // A restricted caller matches its endpoint on the fingerprint and
+            // never receives the host path (nw-1098).
+            db_path: if restricted {
+                String::new()
+            } else {
+                self.state.selected_db_path.display().to_string()
+            },
             uptime_seconds: uptime,
             active_connections: active,
             // The daemon's own PID, so the CLI can cross-check a pidfile
@@ -9056,7 +9063,7 @@ impl NestWeaverDaemon for DaemonService {
             pid: std::process::id(),
             embedding_identity_repair: true,
             watcher: watcher_status(&self.state).map(|watcher| {
-                if hide_watcher_detail {
+                if restricted {
                     withheld_watcher_status()
                 } else {
                     watcher
@@ -9064,12 +9071,21 @@ impl NestWeaverDaemon for DaemonService {
             }),
             supervision: lifecycle::self_supervision().to_string(),
             backing_file_valid: Some(backing_file_error.is_none()),
+            // The store's error text names the database file; a restricted
+            // caller gets a constant (`backing_file_valid` carries the verdict).
             backing_file_error: backing_file_error
-                .map(|error| error.to_string())
+                .map(|error| {
+                    if restricted {
+                        "database backing file failed verification; see the daemon host".to_string()
+                    } else {
+                        error.to_string()
+                    }
+                })
                 .unwrap_or_default(),
             // nw-1013: lets a stdio MCP proxy hide the mutating tools this
             // daemon would refuse anyway.
             read_only: Some(self.state.read_only),
+            db_path_fingerprint: lifecycle::database_path_fingerprint(&self.state.selected_db_path),
         }))
     }
 
@@ -41440,6 +41456,99 @@ external_model = "unavailable-test-model"
                 assert_eq!(watcher.controller_pid, Some(4242));
                 assert!(watcher.id > 0 && watcher.started_unix_seconds > 0);
             }
+        }
+    }
+
+    /// nw-1098: `HealthCheck` withholds the host database path (and the
+    /// path-bearing backing-file error) from a restricted identity but always
+    /// carries the path fingerprint, so a client can still match its endpoint.
+    #[tokio::test]
+    async fn health_check_withholds_the_db_path_for_a_restricted_identity() {
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
+        async fn health_for(
+            service: &DaemonService,
+            identity: Option<Identity>,
+        ) -> HealthCheckResponse {
+            let mut request = Request::new(HealthCheckRequest {});
+            if let Some(identity) = identity {
+                request.extensions_mut().insert(identity);
+            }
+            service
+                .health_check(request)
+                .await
+                .expect("health check")
+                .into_inner()
+        }
+
+        let mut state = test_state_with_writer();
+        let selected = state.selected_db_path.clone();
+        let physical = state.db_path.clone();
+        let expected = lifecycle::database_path_fingerprint(&selected);
+        let restricted_source = Arc::new(StaticConfigPermissionSource::new(
+            [(
+                NW415_TOKEN.to_string(),
+                vec!["repo:nw415-visible".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        Arc::get_mut(&mut state).unwrap().permission_source = restricted_source;
+        let restricted = DaemonService::new(state.clone());
+        let token = || Some(Identity::Token(NW415_TOKEN.to_string()));
+
+        // Healthy: restricted callers (token and unauthenticated) get no path
+        // but keep the fingerprint, instance id, backing verdict and the
+        // nw-1013 read_only probe.
+        for identity in [token(), None] {
+            let health = health_for(&restricted, identity).await;
+            assert_eq!(health.db_path, "");
+            assert_eq!(health.db_path_fingerprint, expected);
+            assert!(!health.instance_id.is_empty());
+            assert_eq!(health.read_only, Some(false));
+            assert_eq!(health.backing_file_valid, Some(true));
+        }
+
+        // Unhealthy backing file: the error text names the path, so a
+        // restricted caller gets a constant instead.
+        std::fs::remove_file(&physical).unwrap();
+        let path_text = physical.display().to_string();
+        for identity in [token(), None] {
+            let health = health_for(&restricted, identity).await;
+            assert_eq!(health.backing_file_valid, Some(false));
+            assert_eq!(
+                health.backing_file_error,
+                "database backing file failed verification; see the daemon host"
+            );
+            assert!(
+                !health.backing_file_error.contains(&path_text),
+                "{}",
+                health.backing_file_error
+            );
+        }
+        // The administrator sees everything.
+        let health = health_for(&restricted, Some(Identity::Admin)).await;
+        assert_eq!(health.db_path, selected.display().to_string());
+        assert_eq!(health.db_path_fingerprint, expected);
+        assert!(health.backing_file_error.contains(&path_text));
+
+        // An install without a policy is unrestricted for every caller.
+        let open_state = test_state_with_writer();
+        let open_selected = open_state.selected_db_path.clone();
+        let open_physical = open_state.db_path.clone();
+        let open = DaemonService::new(open_state);
+        std::fs::remove_file(&open_physical).unwrap();
+        for identity in [None, Some(Identity::Anonymous)] {
+            let health = health_for(&open, identity).await;
+            assert_eq!(health.db_path, open_selected.display().to_string());
+            assert_eq!(
+                health.db_path_fingerprint,
+                lifecycle::database_path_fingerprint(&open_selected)
+            );
+            assert!(
+                health
+                    .backing_file_error
+                    .contains(&open_physical.display().to_string())
+            );
         }
     }
 

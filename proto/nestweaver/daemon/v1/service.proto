@@ -34,6 +34,11 @@ message HealthCheckResponse {
   // every mutating RPC. Absent on older daemons, which clients read as not
   // read-only (nw-1013): a stdio MCP proxy uses it to hide mutating tools.
   optional bool read_only = 14;
+  // Fingerprint of the selected database path (nw-1098). Always set by a
+  // current daemon. `db_path` is empty for a non-admin caller under an
+  // enabled policy, so a client matches the endpoint on this field when it is
+  // non-empty and falls back to `db_path` against an older daemon.
+  string db_path_fingerprint = 15;
 }
 
 message ShutdownRequest {}
