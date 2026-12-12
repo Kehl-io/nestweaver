@@ -23,10 +23,16 @@ export function TagDetail({ uid, kind }: { uid: string; kind: string | null }) {
   useEffect(() => {
     if (!focusAfterMore.current || list.loadingMore) return;
     focusAfterMore.current = false;
-    if (!showLoadMore && !list.error) statusRef.current?.focus();
+    if (showLoadMore || list.error) return;
+    // The control that started the fetch has unmounted, so focus is on <body>.
+    // If the user moved elsewhere meanwhile, leave focus alone.
+    const active = document.activeElement;
+    if (active === null || active === document.body) statusRef.current?.focus();
   }, [list.loadingMore, list.error, showLoadMore]);
   const retryAll = () => {
     if (!tag && preview.error && !preview.notFound) preview.retry();
+    // A failed later page: its Retry button unmounts, so restore focus after.
+    if (list.notes.length > 0) focusAfterMore.current = true;
     list.retry();
   };
   const status =

@@ -30,6 +30,9 @@ interface Options {
   cursorAtTotal?: boolean;
   tagCatalogFailures?: number;
   listFailures?: number;
+  // Fail this many cursor (later-page) reads before serving them.
+  afterFailures?: number;
+  onAfterPage?: (route: Route) => Promise<void>;
   onFirstPage?: (route: Route, attempt: number) => Promise<void>;
 }
 
@@ -38,6 +41,8 @@ async function mock(page: Page, options: Options) {
   let firstPages = 0;
   let catalogFailures = options.tagCatalogFailures ?? 0;
   let listFailures = options.listFailures ?? 0;
+  let afterFailures = options.afterFailures ?? 0;
+  const counts = { tags: 0, firstPages: 0 };
   await page.route("**/api/v1/events", (route) => {
     const body = `retry: 200\n${events.pending}\n`;
     events.pending = "";
@@ -52,6 +57,7 @@ async function mock(page: Page, options: Options) {
     }),
   );
   await page.route("**/api/v1/brain/tags", (route) => {
+    counts.tags += 1;
     if (catalogFailures > 0) {
       catalogFailures -= 1;
       return route.fulfill({ status: 500, json: { error: "internal", message: "catalog unavailable" } });
@@ -64,6 +70,12 @@ async function mock(page: Page, options: Options) {
       return route.fulfill({ json: [], headers: { "x-total-count": "0" } });
     }
     const after = url.searchParams.get("after");
+    if (after === null) counts.firstPages += 1;
+    if (after !== null && afterFailures > 0) {
+      afterFailures -= 1;
+      return route.fulfill({ status: 504, json: { error: "context_timeout", message: "timed out" } });
+    }
+    if (after !== null && options.onAfterPage) await options.onAfterPage(route);
     if (after === null && options.onFirstPage) {
       await options.onFirstPage(route, firstPages++);
       return;
@@ -83,7 +95,7 @@ async function mock(page: Page, options: Options) {
     }
     return route.fulfill({ json: rows, headers });
   });
-  return { events };
+  return { events, counts };
 }
 
 async function openDeepLink(page: Page) {
@@ -163,11 +175,59 @@ test("a first page started before a graph epoch is not joined by the post-epoch 
 });
 
 test("Retry after a failed catalog lookup and list read shows the tag name", async ({ page }) => {
-  await mock(page, { total: 2, pageSize: 2, tagCatalogFailures: 1, listFailures: 1 });
+  const { counts } = await mock(page, { total: 2, pageSize: 2, tagCatalogFailures: 1, listFailures: 1 });
   const detail = await openDeepLink(page);
   await expect(detail.getByRole("alert")).toContainText("could not be loaded");
   await expect(detail.getByRole("heading", { name: "alpha" })).toHaveCount(0);
+  expect(counts).toEqual({ tags: 1, firstPages: 1 });
   await detail.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(detail.getByRole("heading", { name: "alpha" })).toBeVisible();
   await expect(detail.getByRole("list", { name: "Tagged notes" }).getByRole("listitem")).toHaveCount(2);
+  // One Retry click re-runs each lookup exactly once.
+  expect(counts).toEqual({ tags: 2, firstPages: 2 });
+});
+
+test("Retry tag name re-runs only the name lookup when the list loaded", async ({ page }) => {
+  const { counts } = await mock(page, { total: 2, pageSize: 2, tagCatalogFailures: 1 });
+  const detail = await openDeepLink(page);
+  await expect(detail.getByRole("list", { name: "Tagged notes" }).getByRole("listitem")).toHaveCount(2);
+  await expect(detail.getByRole("heading", { name: "alpha" })).toHaveCount(0);
+  const retry = detail.getByRole("button", { name: "Retry tag name" });
+  await expect(retry).toBeVisible();
+  expect(counts.tags).toBe(1);
+  await retry.click();
+  await expect(detail.getByRole("heading", { name: "alpha" })).toBeVisible();
+  expect(counts.tags).toBe(2);
+});
+
+test("focus lands on the status line after Retry loads the last page", async ({ page }) => {
+  await mock(page, { total: 4, pageSize: 2, afterFailures: 1 });
+  const detail = await openDeepLink(page);
+  const list = detail.getByRole("list", { name: "Tagged notes" });
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  await detail.getByRole("button", { name: "Load more" }).click();
+  const retry = detail.getByRole("button", { name: "Retry", exact: true });
+  await expect(retry).toBeVisible();
+  await retry.focus();
+  await retry.click();
+  await expect(list.getByRole("listitem")).toHaveCount(4);
+  await expect(detail.getByTestId("tag-notes-status")).toBeFocused();
+});
+
+test("focus is left alone when the user moved elsewhere before the last page", async ({ page }) => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await mock(page, { total: 4, pageSize: 2, onAfterPage: async () => { await held; } });
+  const detail = await openDeepLink(page);
+  const list = detail.getByRole("list", { name: "Tagged notes" });
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  await detail.getByRole("button", { name: "Load more" }).click();
+  const first = list.getByRole("button", { name: "Tagged note 0000" });
+  await first.focus();
+  await expect(first).toBeFocused();
+  release();
+  await expect(list.getByRole("listitem")).toHaveCount(4);
+  await expect(detail.getByRole("button", { name: "Load more" })).toHaveCount(0);
+  await expect(first).toBeFocused();
+  await expect(detail.getByTestId("tag-notes-status")).not.toBeFocused();
 });
