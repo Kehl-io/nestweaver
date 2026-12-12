@@ -62,6 +62,12 @@ export function MarkdownPreview({ body, headings = [], onWikilink }: MarkdownPre
         }
         return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
       },
+      input(props) {
+        const { type, checked } = props;
+        if (type !== "checkbox") return <input type={type} checked={checked} disabled={props.disabled} />;
+        return <input type="checkbox" checked={checked} disabled
+          aria-label={checked ? "Completed task" : "Open task"} />;
+      },
       code({ children, className }) {
         return <code className={className ?? "rounded bg-[var(--color-surface-alt)] px-1 py-0.5 text-xs"}>{children}</code>;
       },
