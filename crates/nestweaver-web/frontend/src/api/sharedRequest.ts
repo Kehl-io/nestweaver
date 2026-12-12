@@ -51,10 +51,25 @@ export function sharedRequest<T>(
   };
   const result = joined.promise as Promise<T>;
   if (!signal) return result.finally(detach);
-  const onAbort = () => detach();
-  signal.addEventListener("abort", onAbort, { once: true });
-  return result.finally(() => {
-    signal.removeEventListener("abort", onAbort);
-    detach();
+  // Each caller rejects as soon as its own signal aborts, even while others
+  // still share the request.
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      detach();
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    result.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        detach();
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        detach();
+        reject(error);
+      },
+    );
   });
 }
