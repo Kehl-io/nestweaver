@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import type Graph from "graphology";
 import { useStore } from "../../../stores";
-import { ImpactTimeoutError, loadImpactLens } from "../../../api/impactLens";
+import { ImpactTimeoutError, impactTimeoutMessage, loadImpactLens } from "../../../api/impactLens";
 import { workspaceSceneMetadataWithResult } from "../../../api/workspaces";
 import { buildGraphFromImpact } from "../utils/buildGraphFromImpact";
 import { applyElkLayout } from "../utils/elkLayout";
@@ -161,14 +161,14 @@ export function useImpactMode() {
           workspaceSceneMetadataWithResult(
             useStore.getState().selectedWorkspace()?._meta,
             "timed-out",
-            "Impact did not answer within 30 s. This symbol may have many dependents; try a lower depth or a higher confidence. The view reloads when the graph is re-ranked.",
+            impactTimeoutMessage(),
           ),
         );
         notify({
           kind: "warning",
           title: "Impact is taking longer than expected",
           message:
-            "Impact did not answer within 30 s. This symbol may have many dependents; try a lower depth or a higher confidence. The view reloads when the graph is re-ranked.",
+            impactTimeoutMessage(),
         });
         return;
       }

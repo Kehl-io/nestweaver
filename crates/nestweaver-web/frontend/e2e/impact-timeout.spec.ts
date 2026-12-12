@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { IMPACT_TIMEOUT_MS, impactTimeoutMessage } from "../src/api/impactLens";
 
 // nw-1132: a client-side impact timeout must not blame rank computation, since
 // a slow read on a heavily depended-on symbol times out on a settled graph.
@@ -66,10 +67,16 @@ test.describe("Impact timeout wording (nw-1132)", () => {
     await expect(page.getByTestId("graph-panel")).toBeVisible({ timeout: 15_000 });
     // Release the initial-read barrier, then run out the 30 s client timeout.
     await page.clock.fastForward(3_000);
-    await page.clock.fastForward(31_000);
+    await page.clock.fastForward(IMPACT_TIMEOUT_MS + 1_000);
 
     const body = page.locator("body");
-    await expect(body).toContainText("did not answer within 30 s", { timeout: 10_000 });
+    const expected = impactTimeoutMessage();
+    expect(expected).toContain(`${IMPACT_TIMEOUT_MS / 1000} seconds`);
+    await expect(body).toContainText(expected, { timeout: 10_000 });
+    // The toast carries the same text.
+    const toast = page.getByRole("region", { name: "Notifications" });
+    await expect(toast).toContainText("Impact is taking longer than expected");
+    await expect(toast).toContainText(expected);
     await expect(body).not.toContainText("ranks are computing");
   });
 });

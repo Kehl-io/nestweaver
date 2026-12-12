@@ -1440,8 +1440,9 @@ immediately in normal operation.
   single-flight: concurrent first requests block on and share the one
   computation rather than each recomputing.
 - **The impact UI degrades gracefully.** While ranks are computing it shows a
-  loading state with a 30s timeout toast, and auto-refreshes when ranks land via
-  the `pagerank:recomputed` SSE event.
+  loading state and auto-refreshes when ranks land via the `pagerank:recomputed`
+  SSE event. A request that gets no answer within 30s is reported neutrally as
+  a timeout (the read may simply be slow), not as a rank computation.
 
 **Measured cost (release build).** On a 4-repo, ~32.8k-symbol DB, the cold
 lazy compute completed in ~0.19s of total wall time (process start + store open

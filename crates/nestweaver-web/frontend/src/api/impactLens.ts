@@ -82,7 +82,12 @@ export interface ImpactLensOptions {
   limit?: number;
 }
 
-const IMPACT_TIMEOUT_MS = 30_000;
+export const IMPACT_TIMEOUT_MS = 30_000;
+
+/** User-facing text for a client-side impact timeout. */
+export function impactTimeoutMessage(): string {
+  return `Impact did not answer within ${Math.round(IMPACT_TIMEOUT_MS / 1000)} seconds. Symbols with many dependents can take longer.`;
+}
 
 /** Thrown when an impact request exceeds IMPACT_TIMEOUT_MS. */
 export class ImpactTimeoutError extends Error {
