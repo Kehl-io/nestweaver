@@ -53,7 +53,13 @@ async function mockWorkspaces(page: Page, options: CatalogOptions = {}) {
   );
 }
 
-async function open(page: Page, width: number, height: number, catalog: CatalogOptions = {}) {
+async function open(
+  page: Page,
+  width: number,
+  height: number,
+  catalog: CatalogOptions = {},
+  path = "/",
+) {
   await mockWorkspaces(page, catalog);
   await page.setViewportSize({ width, height });
   await page.addInitScript(() => {
@@ -65,7 +71,7 @@ async function open(page: Page, width: number, height: number, catalog: CatalogO
       }),
     );
   });
-  await page.goto("/");
+  await page.goto(path);
   await expect(page.getByTestId("graph-panel")).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId("status-bar")).toBeVisible();
 }
@@ -272,6 +278,52 @@ test.describe("Narrow layout (nw-566)", () => {
       expectPairwiseDisjoint(await childBoxes(page, "status-bar"), width);
       await expectNoOverflow(page, "top-bar");
       await expectNoOverflow(page, "status-bar");
+    });
+  }
+});
+
+// nw-1127: with a symbol selected the breadcrumb collapsed into a stack of
+// one-word lines at 390/414px and the Inspector toggle clipped at 360px.
+test.describe("Narrow layout with a selected symbol (nw-1127)", () => {
+  for (const width of [360, 390, 414]) {
+    test(`${width}px keeps the breadcrumb on one line clear of the toolbar`, async ({ page }) => {
+      await page.route("**/api/v1/search?**", (route) => route.fulfill({ json: [] }));
+      await open(page, width, 844, {}, "/?mode=context&node=sym%3Anarrow%3Agreet&kind=Function");
+      const nav = page.getByRole("navigation", { name: "Scene breadcrumbs" });
+      await expect(nav).toBeVisible();
+      // The selection crumb proves a symbol is selected.
+      await expect(nav.locator("button")).toHaveCount(2);
+      await expect(nav.locator("span.truncate")).toHaveCount(1);
+      await page.evaluate(() =>
+        Promise.race([document.fonts.ready, new Promise((resolve) => setTimeout(resolve, 3000))]),
+      );
+
+      const crumbs = await nav.evaluate((el) =>
+        Array.from(el.children).map((c) => {
+          const r = c.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        }),
+      );
+      const navBox = (await nav.boundingBox())!;
+      // One crumb row is 28px tall (h-7); a stack would be several rows.
+      expect(navBox.height, "breadcrumb is a single row").toBeLessThanOrEqual(30);
+      const toolbar = nav.locator("xpath=ancestor::header[1]");
+      const buttons = await toolbar.getByRole("button").evaluateAll((els) =>
+        els
+          .filter((el) => !el.closest('nav[aria-label="Scene breadcrumbs"]'))
+          .map((el) => {
+            const r = el.getBoundingClientRect();
+            return { x: r.x, y: r.y, width: r.width, height: r.height };
+          }),
+      );
+      expect(buttons.length).toBeGreaterThanOrEqual(6);
+      expectPairwiseDisjoint([...crumbs, ...buttons], width);
+
+      const toggle = page.getByRole("button", { name: "Inspector", exact: true });
+      await expect(toggle).toBeVisible();
+      const toggleBox = (await toggle.boundingBox())!;
+      expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(width);
+      await expectNoOverflow(page, "top-bar");
     });
   }
 });
