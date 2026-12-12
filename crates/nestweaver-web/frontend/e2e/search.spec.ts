@@ -497,7 +497,7 @@ test("focused search buttons own keyboard activation and a focused row still exp
   expect((await read()).active_lens).toEqual(before.active_lens);
 
   await input.focus();
-  const addedUid = (await option.getAttribute("id"))!.replace(/^search-option-/, "");
+  const addedUid = (await option.getAttribute("data-uid"))!;
   expect(seeds()).not.toContain(addedUid);
   await option.getByRole("button", { name: "Add", exact: true }).press("Space");
   await expect(results).toBeVisible();
@@ -506,7 +506,7 @@ test("focused search buttons own keyboard activation and a focused row still exp
 
   await input.fill("releaseB");
   const nextOption = results.getByRole("option").filter({ hasText: "releaseB" }).first();
-  const exploredUid = (await nextOption.getAttribute("id"))!.replace(/^search-option-/, "");
+  const exploredUid = (await nextOption.getAttribute("data-uid"))!;
   await nextOption.press("Shift+Enter");
   await expect(results).toBeVisible();
   await expect(input).toHaveValue("releaseB");
