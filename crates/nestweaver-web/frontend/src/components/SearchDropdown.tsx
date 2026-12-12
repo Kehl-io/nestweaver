@@ -12,6 +12,8 @@ import {
 import { GlassPanel } from "./panels/GlassPanel";
 import { KindBadge } from "./shared/KindBadge";
 
+export const SEARCH_LISTBOX_ID = "search-results-listbox";
+
 interface SearchDropdownProps {
   onSelect: (uid: string, kind: string) => void;
   activeDescendant?: string;
@@ -197,9 +199,9 @@ export function SearchDropdown({ onSelect, activeDescendant }: SearchDropdownPro
 
   return (
     <GlassPanel
+      id={SEARCH_LISTBOX_ID}
       role="listbox"
       aria-label="Search results"
-      aria-activedescendant={activeDescendant}
       className="absolute top-full left-0 right-0 max-sm:left-2 max-sm:right-2 sm:max-[899px]:fixed sm:max-[899px]:top-12 sm:max-[899px]:left-4 sm:max-[899px]:right-4 z-50 mt-1 max-h-80 min-h-[10rem] overflow-y-auto rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] shadow-lg pointer-events-auto"
     >
       {searchAvailability.length > 0 && <div role="status" aria-label="Search availability" className="border-b border-[var(--color-border)] px-3 py-2 text-xs text-[var(--color-text-muted)]">

@@ -7,7 +7,7 @@ import type { SearchHit, SymbolCandidate } from "../api/types";
 import { brainSearchInWorkspace } from "../api/workspaces";
 import { useStore } from "../stores";
 import { PerspectiveSelector } from "./PerspectiveSelector";
-import { SearchDropdown } from "./SearchDropdown";
+import { SearchDropdown, SEARCH_LISTBOX_ID } from "./SearchDropdown";
 import { ScopeSelect } from "./shared/ScopeSelect";
 import { ThemeMenu } from "./shared/ThemeMenu";
 import { WorkspaceSwitcher } from "./workspace/WorkspaceSwitcher";
@@ -55,12 +55,15 @@ export function TopBar() {
   const previousWorkspaceIdRef = useRef<string | null>(null);
   const searchGenerationRef = useRef(0);
   const [prefersDark, setPrefersDark] = useState(false);
+  const [activeOption, setActiveOption] = useState<string | null>(null);
 
   const theme = useStore((s) => s.theme);
   const graphEpoch = useStore((s) => s.graphEpoch);
   const activeWorkspaceId = useStore((s) => s.activeWorkspaceId);
   const searchQuery = useStore((s) => s.searchQuery);
   const searchOpen = useStore((s) => s.searchOpen);
+  const searchResults = useStore((s) => s.searchResults);
+  const brainSearchResults = useStore((s) => s.brainSearchResults);
   const scopeFilter = useStore((s) => s.scopeFilter);
   const modalOpen = useStore((s) => s.llmBarOpen || s.shortcutsOpen);
   const setSearchQuery = useStore((s) => s.setSearchQuery);
@@ -184,6 +187,54 @@ export function TopBar() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [graphEpoch]);
 
+  // A new result set, or a closed popup, leaves no active option behind.
+  useEffect(() => {
+    setActiveOption(null);
+  }, [searchOpen, searchResults, brainSearchResults]);
+
+  function searchOptionIds(): string[] {
+    const listbox = document.getElementById(SEARCH_LISTBOX_ID);
+    if (!listbox) return [];
+    return Array.from(listbox.querySelectorAll<HTMLElement>('[role="option"]'))
+      .map((option) => option.id)
+      .filter(Boolean);
+  }
+
+  function handleInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!searchOpen) {
+        if (searchQuery.trim()) {
+          e.preventDefault();
+          setSearchOpen(true);
+        }
+        return;
+      }
+      const ids = searchOptionIds();
+      if (ids.length === 0) return;
+      e.preventDefault();
+      const current = activeOption ? ids.indexOf(activeOption) : -1;
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      const next =
+        current === -1
+          ? step === 1
+            ? 0
+            : ids.length - 1
+          : (current + step + ids.length) % ids.length;
+      setActiveOption(ids[next]);
+      document.getElementById(ids[next])?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    if (e.key === "Enter" && searchOpen && activeOption) {
+      const uid = activeOption.replace(/^search-option-/, "");
+      const { searchResults: symbols, brainSearchResults: notes } = useStore.getState();
+      const hit = symbols.find((s) => s.uid === uid) ?? notes.find((n) => n.uid === uid);
+      if (!hit) return;
+      e.preventDefault();
+      handleSelect(hit.uid, hit.kind);
+    }
+  }
+
   function handleInputChange(e: React.ChangeEvent<HTMLInputElement>) {
     const q = e.target.value;
     setSearchQuery(q);
@@ -292,13 +343,19 @@ export function TopBar() {
           type="text"
           value={searchQuery}
           onChange={handleInputChange}
+          onKeyDown={handleInputKeyDown}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={searchOpen}
+          aria-controls={searchOpen ? SEARCH_LISTBOX_ID : undefined}
+          aria-activedescendant={searchOpen && activeOption ? activeOption : undefined}
           onFocus={() => {
             if (searchQuery.trim()) setSearchOpen(true);
           }}
           placeholder="Search"
           className="w-full rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] px-2 py-1.5 text-sm outline-none focus:border-[var(--color-graph-selection)] sm:px-3"
         />
-        {searchOpen && <SearchDropdown onSelect={handleSelect} />}
+        {searchOpen && <SearchDropdown onSelect={handleSelect} activeDescendant={activeOption ?? undefined} />}
       </div>
 
       <div className="order-6 shrink-0 sm:order-none sm:contents">

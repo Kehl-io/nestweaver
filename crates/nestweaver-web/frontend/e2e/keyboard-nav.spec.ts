@@ -134,3 +134,140 @@ test.describe("Keyboard navigation (nw-565)", () => {
     await expect(page.getByTestId("search-input")).toBeFocused();
   });
 });
+
+// nw-755: the header search input is a combobox that owns the popup state and
+// the active option; Tab into the options keeps working.
+async function openSearchFixture(page: Page) {
+  const meta = {
+    workspace_id: "all",
+    workspace_type: "all",
+    trust: {
+      data_scope: "local-only",
+      federation: "local-only",
+      freshness: "current",
+      capability: "local-index",
+      result: "complete",
+      source_confidence: "extracted",
+      partial: false,
+      unsupported: [],
+      message: "",
+    },
+    provenance: [{ source: "fixture", detail: "combobox fixture" }],
+    truncation: { truncated: false },
+    continuation: { has_more: false },
+  };
+  const counts = {
+    project_count: 0,
+    repo_count: 1,
+    service_count: 0,
+    vault_count: 0,
+    note_count: 0,
+    symbol_count: 3,
+  };
+  const hit = (n: string) => ({
+    uid: `sym:combobox:${n}`,
+    name: n,
+    kind: "Function",
+    file_path: `src/${n}.rs`,
+    start_line: 1,
+  });
+  await page.route("**/api/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/workspaces") {
+      return route.fulfill({
+        json: {
+          workspaces: [
+            { id: "all", type: "all", label: "All workspaces", uid: "all", counts, _meta: meta },
+          ],
+          _meta: meta,
+        },
+      });
+    }
+    if (url.pathname === "/api/v1/search") {
+      return route.fulfill({ json: [hit("greetOne"), hit("greetTwo")] });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      "nestweaver-ui",
+      JSON.stringify({
+        state: { layoutMode: "panels", representationMode: "graph", viewMode: "graph" },
+        version: 6,
+      }),
+    );
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("graph-panel")).toBeVisible({ timeout: 15_000 });
+  const input = page.getByTestId("search-input");
+  await input.fill("greet");
+  const listbox = page.getByRole("listbox", { name: "Search results" });
+  await expect(listbox.getByRole("option")).toHaveCount(2);
+  return { input, listbox, options: listbox.getByRole("option") };
+}
+
+test.describe("Search combobox (nw-755)", () => {
+  test("the search input announces the popup and closes it on Escape", async ({ page }) => {
+    const { input, listbox } = await openSearchFixture(page);
+    await expect(input).toHaveAttribute("role", "combobox");
+    await expect(input).toHaveAttribute("aria-autocomplete", "list");
+    await expect(input).toHaveAttribute("aria-expanded", "true");
+    const listboxId = await listbox.getAttribute("id");
+    expect(listboxId).toBeTruthy();
+    await expect(input).toHaveAttribute("aria-controls", listboxId!);
+    await expect(listbox).not.toHaveAttribute("aria-activedescendant");
+
+    await page.keyboard.press("Escape");
+    await expect(listbox).toBeHidden();
+    await expect(input).toHaveAttribute("aria-expanded", "false");
+    await expect(input).not.toHaveAttribute("aria-controls");
+  });
+
+  test("ArrowDown and ArrowUp move the active option while focus stays in the input", async ({ page }) => {
+    const { input, options } = await openSearchFixture(page);
+    await expect(input).not.toHaveAttribute("aria-activedescendant");
+
+    await input.press("ArrowDown");
+    const first = await options.nth(0).getAttribute("id");
+    await expect(input).toHaveAttribute("aria-activedescendant", first!);
+    await expect(options.nth(0)).toHaveAttribute("aria-selected", "true");
+    await expect(options.nth(1)).toHaveAttribute("aria-selected", "false");
+    await expect(input).toBeFocused();
+
+    await input.press("ArrowDown");
+    const second = await options.nth(1).getAttribute("id");
+    await expect(input).toHaveAttribute("aria-activedescendant", second!);
+    await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
+    await expect(options.nth(0)).toHaveAttribute("aria-selected", "false");
+
+    await input.press("ArrowUp");
+    await expect(input).toHaveAttribute("aria-activedescendant", first!);
+  });
+
+  test("Enter selects the active option like a click", async ({ page }) => {
+    const { input, listbox, options } = await openSearchFixture(page);
+    await input.press("ArrowDown");
+    await input.press("ArrowDown");
+    const uid = (await options.nth(1).getAttribute("id"))!.replace(/^search-option-/, "");
+    await input.press("Enter");
+    await expect(listbox).toBeHidden();
+    await expect(input).toHaveValue("");
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get("seeds")?.split(",") ?? [])
+      .toEqual([uid]);
+  });
+
+  test("Tab from the input still reaches the first option and Enter activates it", async ({ page }) => {
+    const { input, listbox, options } = await openSearchFixture(page);
+    const uid = (await options.nth(0).getAttribute("id"))!.replace(/^search-option-/, "");
+    await input.focus();
+    await page.keyboard.press("Tab");
+    await expect(options.nth(0)).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(listbox).toBeHidden();
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get("seeds")?.split(",") ?? [])
+      .toEqual([uid]);
+  });
+});
