@@ -727,8 +727,8 @@ for (const code of ["source_not_available", "source_too_large"] as const) {
     await expect(symbols).toHaveCount(2);
     await expect(symbols.getByText("retainedMetadata0", { exact: true })).toBeVisible();
     await expect(details.getByText("2 symbols", { exact: true })).toBeVisible();
-    await expect(details.getByRole("group", { name: "Node actions", exact: true })).toHaveCount(2);
-    await expect(details.getByRole("group", { name: "Node actions", exact: true }).last()).toBeVisible();
+    await expect(details.getByRole("group", { name: "Node actions", exact: true })).toHaveCount(1);
+    await expect(details.getByRole("group", { name: "Node actions", exact: true })).toBeVisible();
     await expect(details).not.toContainText("mustNotPool");
     await expect(details.getByText(code === "source_too_large"
       ? "Source not available: release-journey.js is too large to preview."
@@ -917,8 +917,8 @@ test("unavailable owner picks preserve zero-symbol ambiguity and reject mismatch
   await expect.poll(async () => (await consumerRequests()).details).toBe(beforeAuthorizedPick + 1);
   await expect(details.getByText("2 symbols", { exact: true })).toBeVisible();
   await expect(details.getByText("Picked source cannot be read", { exact: true })).toBeVisible();
-  await expect(details.getByRole("group", { name: "Node actions", exact: true })).toHaveCount(2);
-  await expect(details.getByRole("group", { name: "Node actions", exact: true }).last()).toBeVisible();
+  await expect(details.getByRole("group", { name: "Node actions", exact: true })).toHaveCount(1);
+  await expect(details.getByRole("group", { name: "Node actions", exact: true })).toBeVisible();
   await settledMetadataConsumers(page, consumerRequests, 1);
   const beforeZeroOwnerPickId = Math.max(0, ...(await metadataEvents(page)).map((event) => event.requestId ?? 0));
   await picker.getByRole("button", { name: "Show release-journey.js from repo:zero-symbol-owner", exact: true }).click();
