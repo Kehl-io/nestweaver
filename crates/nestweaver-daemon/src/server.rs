@@ -9067,6 +9067,9 @@ impl NestWeaverDaemon for DaemonService {
             backing_file_error: backing_file_error
                 .map(|error| error.to_string())
                 .unwrap_or_default(),
+            // nw-1013: lets a stdio MCP proxy hide the mutating tools this
+            // daemon would refuse anyway.
+            read_only: Some(self.state.read_only),
         }))
     }
 
@@ -39903,6 +39906,8 @@ external_model = "unavailable-test-model"
         assert_eq!(resp.pid, std::process::id());
         assert_eq!(resp.db_path, physical_path.display().to_string());
         assert!(resp.embedding_identity_repair);
+        // nw-1013: a writable daemon says so explicitly.
+        assert_eq!(resp.read_only, Some(false));
     }
 
     #[tokio::test]
@@ -39939,6 +39944,8 @@ external_model = "unavailable-test-model"
         assert_eq!(state.store.db_path(), Some(physical_path.as_path()));
         assert_eq!(health.backing_file_valid, Some(true));
         assert!(health.backing_file_error.is_empty());
+        // nw-1013: the replica reports itself read-only to stdio proxies.
+        assert_eq!(health.read_only, Some(true));
         state.store.verify_backing_file().unwrap();
 
         // Endpoint identity must not turn backing-file health into an anchor

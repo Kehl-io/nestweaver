@@ -370,8 +370,13 @@ pub fn run_stdio_server_daemon(
         None
     };
 
+    // nw-1013: a read-only snapshot replica refuses every mutating tool, so
+    // the catalogue must not offer them. Asked once: a replica stays one.
+    let read_only = daemon_serves_read_only_replica(&mut grpc_client, &rt);
+
     tracing::info!(
         track_interactions,
+        read_only,
         "brain MCP server ready on stdio (daemon proxy mode)"
     );
 
@@ -381,6 +386,7 @@ pub fn run_stdio_server_daemon(
             frame_value(dispatch_method_daemon_cancellable(
                 &mut grpc_client,
                 &rt,
+                read_only,
                 req,
                 tracker.as_ref(),
                 Some(cancel),
@@ -396,10 +402,53 @@ pub fn run_stdio_server_daemon(
     result
 }
 
+/// How long the one-time read-only probe waits for the daemon's health reply.
+#[cfg(feature = "daemon")]
+const READ_ONLY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// nw-1013. Ask a connected daemon whether it serves a read-only snapshot
+/// replica, so a stdio session can leave the mutating tools out of
+/// `tools/list` the way HTTP MCP already does.
+///
+/// Reads the health reply's `read_only` field. An older daemon omits it and a
+/// failed or slow probe proves nothing, so both read as writable: the
+/// catalogue then lists every tool and a replica still refuses each mutating
+/// call itself. This only narrows what is advertised, never what is allowed.
+#[cfg(feature = "daemon")]
+pub fn daemon_serves_read_only_replica(
+    client: &mut tools::DaemonGrpcClient,
+    rt: &tokio::runtime::Runtime,
+) -> bool {
+    // The timer must be created inside the runtime, so build it in the
+    // future rather than before `block_on`.
+    let reply = rt.block_on(async {
+        tokio::time::timeout(
+            READ_ONLY_PROBE_TIMEOUT,
+            client.health_check(nestweaver_proto::HealthCheckRequest {}),
+        )
+        .await
+    });
+    match reply {
+        Ok(Ok(health)) => health.into_inner().serves_read_only_replica(),
+        Ok(Err(status)) => {
+            tracing::warn!(
+                error = %status.message(),
+                "daemon health probe failed; listing every tool"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!("daemon health probe timed out; listing every tool");
+            false
+        }
+    }
+}
+
 #[cfg(feature = "daemon")]
 fn dispatch_method_daemon_cancellable(
     client: &mut tools::DaemonGrpcClient,
     rt: &tokio::runtime::Runtime,
+    read_only: bool,
     req: &protocol::Request,
     tracker: Option<&nestweaver_engine::InteractionTracker>,
     cancel: Option<&session::CancelFlag>,
@@ -433,7 +482,7 @@ fn dispatch_method_daemon_cancellable(
                 .as_ref()
                 .and_then(|params| params.get("cursor"))
                 .and_then(Value::as_str);
-            match tools::tool_list_page(lite, false, cursor) {
+            match tools::tool_list_page(lite, read_only, cursor) {
                 Ok(page) => Frame::Success(success(id, page)),
                 Err(message) => Frame::Error(error(id, error_code::INVALID_PARAMS, message)),
             }
@@ -1179,6 +1228,175 @@ mod tests {
             }
             Frame::Success(_) => panic!("invalid cursor must fail"),
         }
+    }
+
+    /// A gRPC daemon that answers only `HealthCheck`, with the given reply.
+    /// Any other RPC is unimplemented, so a test that reaches one fails.
+    #[cfg(feature = "daemon")]
+    #[derive(Clone)]
+    struct HealthOnlyDaemon(nestweaver_proto::HealthCheckResponse);
+
+    #[cfg(feature = "daemon")]
+    impl tonic::server::NamedService for HealthOnlyDaemon {
+        const NAME: &'static str = "nestweaver.daemon.v1.NestWeaverDaemon";
+    }
+
+    #[cfg(feature = "daemon")]
+    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for HealthOnlyDaemon {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+        >;
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn call(
+            &mut self,
+            request: tonic::codegen::http::Request<tonic::body::Body>,
+        ) -> Self::Future {
+            struct Health(nestweaver_proto::HealthCheckResponse);
+            impl tonic::server::UnaryService<nestweaver_proto::HealthCheckRequest> for Health {
+                type Response = nestweaver_proto::HealthCheckResponse;
+                type Future =
+                    std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+                fn call(
+                    &mut self,
+                    _: tonic::Request<nestweaver_proto::HealthCheckRequest>,
+                ) -> Self::Future {
+                    std::future::ready(Ok(tonic::Response::new(self.0.clone())))
+                }
+            }
+            let health = self.0.clone();
+            Box::pin(async move {
+                if request.uri().path() == "/nestweaver.daemon.v1.NestWeaverDaemon/HealthCheck" {
+                    Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(Health(health), request)
+                        .await)
+                } else {
+                    Ok(tonic::Status::unimplemented(request.uri().path().to_string()).into_http())
+                }
+            })
+        }
+    }
+
+    /// Serve `health` on a loopback port and return a client connected to it.
+    #[cfg(feature = "daemon")]
+    fn health_only_daemon(
+        rt: &tokio::runtime::Runtime,
+        health: nestweaver_proto::HealthCheckResponse,
+    ) -> tools::DaemonGrpcClient {
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        rt.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                if sender.send(Ok::<_, std::io::Error>(stream)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        rt.spawn(
+            tonic::transport::Server::builder()
+                .add_service(HealthOnlyDaemon(health))
+                .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(receiver)),
+        );
+        let channel = rt
+            .block_on(
+                tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+                    .unwrap()
+                    .connect(),
+            )
+            .unwrap();
+        tools::DaemonGrpcClient::new(channel)
+    }
+
+    /// The tool names a daemon-proxy `tools/list` advertises, after the
+    /// session's one-time read-only probe.
+    #[cfg(feature = "daemon")]
+    fn proxied_tool_names(health: nestweaver_proto::HealthCheckResponse) -> Vec<String> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut client = health_only_daemon(&rt, health);
+        let read_only = daemon_serves_read_only_replica(&mut client, &rt);
+        let req = make_request("tools/list", 1, json!({}));
+        match dispatch_method_daemon_cancellable(&mut client, &rt, read_only, &req, None, None) {
+            Frame::Success(page) => {
+                assert!(page.result.get("nextCursor").is_none(), "one page");
+                page.result["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|tool| tool["name"].as_str().unwrap().to_string())
+                    .collect()
+            }
+            Frame::Error(error) => panic!("tools/list failed: {}", error.error.message),
+        }
+    }
+
+    /// nw-1013: a stdio session proxying to a read-only snapshot replica must
+    /// not offer the mutating tools the replica refuses at call time (HTTP MCP
+    /// already hides them). A writable daemon, and an older daemon that sends
+    /// no `read_only` field, keep the full catalogue.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn daemon_proxy_tools_list_hides_mutating_tools_on_a_read_only_replica() {
+        let replica = proxied_tool_names(nestweaver_proto::HealthCheckResponse {
+            read_only: Some(true),
+            ..Default::default()
+        });
+        for mutator in crate::http::MUTATING_TOOLS {
+            assert!(
+                !replica.iter().any(|name| name == mutator),
+                "a replica proxy advertised {mutator}"
+            );
+        }
+        assert!(replica.iter().any(|name| name == "brain_search"));
+        assert_eq!(
+            replica.len(),
+            tools::tool_list(false, true)["tools"]
+                .as_array()
+                .unwrap()
+                .len()
+        );
+
+        for health in [
+            nestweaver_proto::HealthCheckResponse {
+                read_only: Some(false),
+                ..Default::default()
+            },
+            nestweaver_proto::HealthCheckResponse::default(),
+        ] {
+            let writable = proxied_tool_names(health);
+            for mutator in crate::http::MUTATING_TOOLS {
+                assert!(
+                    writable.iter().any(|name| name == mutator),
+                    "a writable proxy hid {mutator}"
+                );
+            }
+            assert_eq!(
+                writable.len(),
+                replica.len() + crate::http::MUTATING_TOOLS.len()
+            );
+        }
+    }
+
+    /// nw-1013: a probe that cannot reach the daemon proves nothing, so the
+    /// session falls back to the full catalogue instead of failing.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn read_only_probe_of_an_unreachable_daemon_reads_as_writable() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let channel = {
+            let _guard = rt.enter();
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy()
+        };
+        let mut client = tools::DaemonGrpcClient::new(channel);
+        assert!(!daemon_serves_read_only_replica(&mut client, &rt));
     }
 
     #[test]

@@ -4,6 +4,16 @@ pub mod nestweaver_daemon_v1 {
 
 pub use nestweaver_daemon_v1::*;
 
+impl HealthCheckResponse {
+    /// Whether the daemon reports that it serves a read-only snapshot
+    /// replica (nw-1013). An older daemon never sends the field, and its
+    /// absence reads as writable: such a daemon still refuses writes at call
+    /// time if it is a replica, so this only decides what is advertised.
+    pub fn serves_read_only_replica(&self) -> bool {
+        self.read_only.unwrap_or(false)
+    }
+}
+
 impl WatchVaultResponse {
     /// Stable wire reason shared by watch refusal producers and consumers.
     pub const REFUSAL_DUPLICATE_VAULT_NAME: &str = "duplicate_vault_name";
@@ -495,6 +505,42 @@ mod additive_status_contract_tests {
             }
             .encode_to_vec(),
             pre_4_2_embedding_bytes(),
+        );
+    }
+
+    /// nw-1013: a daemon from before the `read_only` health field put only
+    /// fields 1-13 on the wire. Its reply must decode as not read-only, and a
+    /// replica's reply must survive a round trip as read-only.
+    #[test]
+    fn an_old_daemons_health_reply_decodes_as_not_read_only() {
+        let mut old_health = Vec::new();
+        old_health.extend(string_field(1, "12.0.0")); // version
+        old_health.extend(string_field(2, "abcd1234")); // instance_id
+        old_health.extend(varint_field(7, 4242)); // pid
+        old_health.extend(varint_field(11, 1)); // backing_file_valid
+        old_health.extend(varint_field(13, 7)); // resolver_generation
+        let decoded = HealthCheckResponse::decode(old_health.as_slice())
+            .expect("an old HealthCheckResponse must still decode");
+        assert_eq!(decoded.version, "12.0.0");
+        assert_eq!(decoded.pid, 4242);
+        assert_eq!(decoded.read_only, None, "an old daemon sends no field");
+        assert!(!decoded.serves_read_only_replica());
+
+        let replica = HealthCheckResponse {
+            read_only: Some(true),
+            ..Default::default()
+        };
+        let decoded = HealthCheckResponse::decode(replica.encode_to_vec().as_slice())
+            .expect("decode round trip");
+        assert!(decoded.serves_read_only_replica());
+        let writable = HealthCheckResponse {
+            read_only: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            !HealthCheckResponse::decode(writable.encode_to_vec().as_slice())
+                .expect("decode round trip")
+                .serves_read_only_replica()
         );
     }
 

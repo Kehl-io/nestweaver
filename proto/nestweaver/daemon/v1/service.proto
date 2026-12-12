@@ -30,6 +30,10 @@ message HealthCheckResponse {
   // version. Absent on older daemons means unknown, never generation zero.
   // Diagnostic provenance only: skew does not authorize replacing a daemon.
   optional uint32 resolver_generation = 13;
+  // True when this daemon serves a read-only snapshot replica and refuses
+  // every mutating RPC. Absent on older daemons, which clients read as not
+  // read-only (nw-1013): a stdio MCP proxy uses it to hide mutating tools.
+  optional bool read_only = 14;
 }
 
 message ShutdownRequest {}
