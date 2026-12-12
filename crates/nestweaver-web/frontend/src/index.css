@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@source not "../dist";
 
 @theme {
   --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
