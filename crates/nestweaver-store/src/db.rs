@@ -7410,8 +7410,9 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let commits = Arc::new(AtomicUsize::new(0));
         // This is an integrity stress test, not a throughput assertion. Retain
-        // all reads/commits but allow contended CI hosts to finish the workload.
-        let deadline = Instant::now() + Duration::from_secs(180);
+        // all reads/commits but allow contended CI hosts to finish the workload
+        // (about 61 s in CI, about 120 s on a dev box; the deadline is a hang guard).
+        let deadline = Instant::now() + Duration::from_secs(600);
         let reader = {
             let store = Arc::clone(&store);
             let start = Arc::clone(&start);
