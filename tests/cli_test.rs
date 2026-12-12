@@ -2531,8 +2531,12 @@ fn cli_snapshot_build_and_verify() {
 /// Route: stdio `mcp` takes the daemon route here on purpose (the no-daemon
 /// variables are removed), which is the route that used to autostart a second
 /// writable daemon. The replica is a real `daemon run --server --snapshot`.
+/// The same replica also refuses `daemon run` and `daemon start` on the
+/// working copy, each with the replica message, and a direct writable open of
+/// the working copy fails.
+/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
 #[test]
-fn mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemon() {
+fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemon() {
     struct Replica(std::process::Child);
     impl Drop for Replica {
         fn drop(&mut self) {
@@ -2666,15 +2670,59 @@ fn mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemon() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!output.status.success(), "mcp must refuse: {text}");
+    let says_replica_working_copy = |text: &str| {
+        text.contains("snapshot replica's private working copy")
+            && text.contains("not a client path")
+            && text.contains(&anchor.display().to_string())
+    };
     assert!(
-        text.contains("read-only snapshot replica") && text.contains("not a client path"),
-        "the refusal must say the path is a replica working copy: {text}"
-    );
-    assert!(
-        text.contains(&anchor.display().to_string()),
-        "the refusal must name the anchor {}: {text}",
+        says_replica_working_copy(&text),
+        "the refusal must say the path is a replica working copy and name the anchor {}: {text}",
         anchor.display()
     );
+
+    // `daemon run` reaches `run_server`'s own refusal (no client preflight runs
+    // on this route).
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .arg("daemon")
+        .arg("--db")
+        .arg(&working)
+        .arg("run")
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "daemon run must refuse: {text}");
+    assert!(says_replica_working_copy(&text), "daemon run: {text}");
+
+    // `daemon start` refuses before it spawns. Linux only: there it is a plain
+    // background spawn, never a service-manager registration.
+    #[cfg(target_os = "linux")]
+    {
+        let output = nestweaver_cmd()
+            .env_remove("NESTWEAVER_NO_DAEMON")
+            .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+            .arg("daemon")
+            .arg("--db")
+            .arg(&working)
+            .arg("start")
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "daemon start must refuse: {text}");
+        assert!(says_replica_working_copy(&text), "daemon start: {text}");
+    }
     // No second daemon: nothing serves the working copy's instance, and no
     // writable open left its files beside the replica's store.
     let working_instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&working);
@@ -2716,6 +2764,16 @@ fn mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemon() {
             .any(|item| item.title.contains("greet")),
         "replica search found nothing: {found:?}"
     );
+
+    // A direct writable open of the working copy fails while the replica runs,
+    // after it has served reads. A plain `GraphStore::open` checks only the
+    // POSIX lock on the graph file, which the replica re-arms on its lease
+    // after its own read-only opens.
+    assert!(
+        nestweaver_store::GraphStore::open_or_create(&working).is_err(),
+        "a direct writable open of a running replica's working copy must fail"
+    );
+    assert!(!working_dir.join("graph.lbug.extensions.json").exists());
 
     // Normal shutdown releases the working copy.
     assert_eq!(

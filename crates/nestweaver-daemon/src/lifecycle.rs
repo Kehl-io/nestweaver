@@ -1259,8 +1259,9 @@ impl std::fmt::Display for ReplicaWorkingCopyInUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} is the private working copy of a running read-only snapshot replica; it is not \
-             a client path and cannot be opened writable while the replica runs. ",
+            "{} is a snapshot replica's private working copy, held by another process \
+             (normally the running replica); it is not a client path and cannot be opened \
+             writable while it is held. ",
             self.working_copy.display()
         )?;
         match &self.anchor {
@@ -1318,6 +1319,58 @@ pub fn claim_replica_working_copy(working_copy: &Path) -> anyhow::Result<DbWrite
             working_copy.display()
         ),
     }
+}
+
+/// Materialise a replica's working copy without ever leaving it unowned
+/// (nw-1109).
+///
+/// A working copy left at `working_dir` by an earlier run of this replica is
+/// claimed with the ordinary write lease before `materialise` runs and held
+/// while it copies, verifies and swaps in the new copy, so no other process
+/// can open the old copy writable in the meantime and then be left on a tree
+/// the swap removes. A previous copy another process already holds is refused
+/// with the anchor to use. The returned lease owns the new working copy for
+/// the replica's whole life (see [`claim_replica_working_copy`]).
+///
+/// The lease registry admits one claim per canonical path in a process, and
+/// the new copy has the same path as the old one, so the old claim is dropped
+/// immediately before the new copy is claimed. A writer that slips into that
+/// gap holds the new copy, which no swap removes, and the replica's own claim
+/// then fails, so the replica refuses to start rather than share its store.
+pub fn materialise_owned_replica_working_copy<T>(
+    working_dir: &Path,
+    anchor: &Path,
+    materialise: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<(T, DbWriteLease)> {
+    let working_copy = replica_working_graph(working_dir);
+    let previous_copy_lease = if working_copy.is_file() {
+        match nestweaver_store::acquire_existing_db_write_lease(&working_copy) {
+            Ok(lease) => Some(lease),
+            Err(WriteLeaseError::Held) => anyhow::bail!(
+                "another process holds the replica working copy {} open for writing; stop the \
+                 process that opened it (clients must use the replica's anchor {}, never its \
+                 working copy) and start the replica again",
+                working_copy.display(),
+                anchor.display()
+            ),
+            Err(WriteLeaseError::Unavailable(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(WriteLeaseError::Unavailable(error)) => anyhow::bail!(
+                "could not take ownership of the previous replica working copy {}: {error}. \
+                 Refusing to replace a working copy another process could hold open writable.",
+                working_copy.display()
+            ),
+        }
+    } else {
+        None
+    };
+    let materialised = materialise()?;
+    drop(previous_copy_lease);
+    let lease = claim_replica_working_copy(&working_copy)?;
+    Ok((materialised, lease))
 }
 
 /// nw-367. Distinguish a LIVE checkpoint from the debris a crashed one leaves.
@@ -7168,7 +7221,7 @@ mod tests {
                 replica_working_copy_in_use(&working).expect("a held working copy must be refused");
             let message = refusal.to_string();
             assert!(
-                message.contains("read-only snapshot replica")
+                message.contains("snapshot replica's private working copy")
                     && message.contains("not a client path"),
                 "{message}"
             );
@@ -7199,6 +7252,79 @@ mod tests {
         drop(replica.stdin.take());
         assert!(replica.wait().unwrap().success());
         assert_eq!(replica_working_copy_in_use(&working), None);
+        drop(acquire_db_write_lease(&working).unwrap());
+    }
+
+    /// nw-1109: a replica that materialises over the working copy an earlier
+    /// run left behind owns that copy for the whole copy-and-swap (a probe
+    /// followed by an unowned copy left a window for a second writer), refuses
+    /// a previous copy another holder has, and ends owning the new copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_replica_owns_its_previous_working_copy_while_it_materialises_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = canonical_db_path(&dir.path().join("rep1").join("brain.lbug"));
+        let working_dir = replica_working_dir(&anchor, &instance_id_from_db_path(&anchor));
+        let working = replica_working_graph(&working_dir);
+        let materialise_new_copy = || {
+            // Swap a complete new directory in, as the engine's publish does.
+            let staging = dir.path().join("rep1").join("staging");
+            std::fs::create_dir_all(&staging).unwrap();
+            drop(
+                nestweaver_store::GraphStore::open_or_create(&staging.join("graph.lbug")).unwrap(),
+            );
+            if working_dir.exists() {
+                std::fs::remove_dir_all(&working_dir).unwrap();
+            }
+            std::fs::rename(&staging, &working_dir).unwrap();
+        };
+
+        // First start: no previous copy; the new copy is owned once claimed.
+        let ((), lease) = materialise_owned_replica_working_copy(&working_dir, &anchor, || {
+            materialise_new_copy();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            acquire_db_write_lease(&working),
+            Err(WriteLeaseError::Held)
+        ));
+        drop(lease);
+
+        // A previous copy another holder has is refused before anything is
+        // materialised, and the anchor is named.
+        let holder = acquire_db_write_lease(&working).unwrap();
+        let mut materialised = false;
+        let error = materialise_owned_replica_working_copy(&working_dir, &anchor, || {
+            materialised = true;
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(!materialised, "materialised over a held working copy");
+        assert!(
+            error.contains(&format!("anchor {}", anchor.display()))
+                && error.contains("never its working copy"),
+            "{error}"
+        );
+        drop(holder);
+
+        // Restart: the previous copy stays owned while the new one is copied
+        // and swapped in, and the new copy is owned afterwards.
+        let ((), lease) = materialise_owned_replica_working_copy(&working_dir, &anchor, || {
+            assert!(
+                matches!(acquire_db_write_lease(&working), Err(WriteLeaseError::Held)),
+                "the previous working copy was unowned while the new one was materialised"
+            );
+            materialise_new_copy();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            acquire_db_write_lease(&working),
+            Err(WriteLeaseError::Held)
+        ));
+        drop(lease);
         drop(acquire_db_write_lease(&working).unwrap());
     }
 
