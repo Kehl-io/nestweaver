@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "../../api/client";
+import { fetchSource } from "../../api/nodeQueries";
 import { ambiguousCandidates, sourceErrorText } from "../../api/source";
 import { fetchSymbol } from "../../api/symbolQuery";
 import type { SourceResponse } from "../../api/types";
@@ -78,7 +78,7 @@ export function CodePreview({
         }
       }
       if (!current()) return;
-      return api.source(filePath, line, context, { signal: controller.signal }, effectiveRepo);
+      return fetchSource(filePath, line, context, controller.signal, effectiveRepo);
     };
     load()
       .then((data) => {

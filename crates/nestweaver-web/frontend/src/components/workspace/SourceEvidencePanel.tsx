@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FileText, Link2, SearchCode } from "lucide-react";
 import { api } from "../../api/client";
+import { fetchNote } from "../../api/nodeQueries";
 import { isFileSelection, isNoteSelection, isSymbolKind, isTagSelection } from "../../api/kinds";
 import { ambiguousCandidates, sourceErrorText } from "../../api/source";
 import type { NoteDetail, SourceResponse, SymbolCandidate, SymbolDetail } from "../../api/types";
@@ -169,8 +170,7 @@ export function SourceEvidencePanel({
 
     if (isNoteLike(selectedNodeId, selectedNodeKind)) {
       startLoading();
-      api
-        .brainNote(selectedNodeId, { signal: controller.signal })
+      fetchNote(selectedNodeId, controller.signal)
         .then((detail) => {
           if (!isCurrent()) return;
           setNoteDetail(detail);
