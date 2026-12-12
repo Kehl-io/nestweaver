@@ -459,7 +459,7 @@ pub(crate) fn vault_startup_drift(
     instance_id: &str,
     ignore_set: &GlobSet,
     note_limits: crate::index_limits::NoteLimits,
-) -> Result<Vec<PathBuf>, anyhow::Error> {
+) -> Result<VaultStartupDrift, anyhow::Error> {
     let v_uid = vault_uid(instance_id, &vault_root.to_string_lossy());
     let indexed: HashMap<String, Option<String>> = store
         .list_notes(Some(&v_uid))
@@ -475,7 +475,14 @@ pub(crate) fn vault_startup_drift(
         .unindexable_mtimes;
     let mut seen = HashSet::new();
     let mut drift = Vec::new();
-    for rel_path in reader.list_files()? {
+    let files = reader.list_files()?;
+    // Same rule as the full and since routes: read the prune recorder right
+    // after `list_files`. A note under such a directory is retained below
+    // (only a NotFound stat infers a deletion); the caller discloses the
+    // directory (nw-666), so a platform whose watcher subscribes at the root
+    // still says why the notes beneath it are frozen.
+    let unreadable = unreadable_dirs(&reader);
+    for rel_path in files {
         if !is_eligible_vault_note(&rel_path, &reader, ignore_set) {
             continue;
         }
@@ -516,7 +523,18 @@ pub(crate) fn vault_startup_drift(
         }
     }
     drift.sort();
-    Ok(drift)
+    Ok(VaultStartupDrift {
+        paths: drift,
+        unreadable,
+    })
+}
+
+/// What [`vault_startup_drift`] found: the drifted note paths (absolute) and
+/// the vault-relative directories the walk could not read (`.` when unknown).
+#[derive(Debug, Default)]
+pub(crate) struct VaultStartupDrift {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) unreadable: Vec<PathBuf>,
 }
 
 /// Cap on per-file size to avoid pathological inputs (e.g. multi-MB log dumps
@@ -1339,6 +1357,89 @@ pub(crate) fn disclose_unwatchable_vault_dirs(
     });
 }
 
+/// nw-666: how a startup-walk row begins. Also how a later startup walk
+/// recognises (and prunes) the rows an earlier one wrote.
+const STARTUP_UNREADABLE_PREFIX: &str = "could not read directory at startup";
+
+/// nw-666: the rows for the directories the startup drift walk could not read,
+/// for platforms whose watcher subscribes at the vault root and so never
+/// reports them. `unreadable` is vault-relative (`.` when unknown).
+/// `.brainignore` wins, as it does for the walk.
+pub(crate) fn startup_unreadable_dir_rows(
+    ignore_set: &GlobSet,
+    unreadable: &[PathBuf],
+) -> Vec<SkippedFile> {
+    unreadable
+        .iter()
+        .filter_map(|dir| {
+            let rel = dir.to_string_lossy().into_owned();
+            let rel = if rel.is_empty() { ".".to_string() } else { rel };
+            if rel != "." && brainignore_covers_dir(&rel, ignore_set) {
+                return None;
+            }
+            Some(SkippedFile::new(
+                rel,
+                SkipReasonCode::ReadError,
+                format!(
+                    "{STARTUP_UNREADABLE_PREFIX}: permission denied; notes under it were kept as last indexed"
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// nw-666: write the startup walk's unreadable-directory `rows` into the
+/// sidecar for `vault_root`. A row already present for the same
+/// `(path, reason code)` is kept as is, so where the watcher subscription
+/// disclosed the same directory too (Linux) the vault holds exactly one row.
+/// A complete startup walk also prunes this source's earlier rows for
+/// directories it now reads, so a restart after the permission was fixed
+/// clears them.
+pub(crate) fn disclose_startup_unreadable_dirs(
+    db_path: Option<&Path>,
+    vault_root: &Path,
+    rows: &[SkippedFile],
+) {
+    let Some(db_path) = db_path else {
+        return;
+    };
+    let key = vault_sidecar_key(vault_root);
+    update_skipped_notes_sidecar(db_path, |mut sidecar| {
+        {
+            let entry = sidecar.skipped.entry(key).or_default();
+            let before = entry.len();
+            entry.retain(|file| {
+                !file.reason.starts_with(STARTUP_UNREADABLE_PREFIX)
+                    || rows.iter().any(|row| row.path == file.path)
+            });
+            let mut changed = entry.len() != before;
+            for row in rows {
+                if !entry
+                    .iter()
+                    .any(|file| file.path == row.path && file.reason_code == row.reason_code)
+                {
+                    entry.push(row.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                return None;
+            }
+            entry.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        Some(build_skipped_notes_sidecar(
+            sidecar.skipped,
+            sidecar.notes_near_size_limit,
+            sidecar.unindexable_mtimes,
+            sidecar.reconciliation_pending,
+            sidecar.frontmatter_unparsed,
+            sidecar.skipped_truncated,
+            sidecar.near_limit_truncated,
+            None,
+        ))
+    });
+}
+
 /// Find the first link below the vault root without following it, including
 /// when the event names a file beneath a linked directory.
 pub(crate) fn watched_symlink(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -1424,7 +1525,7 @@ pub(crate) const OWED_BATCH_COLLISION: &str = "brain watcher batch stopped part 
 
 /// nw-666: what a row says when a watched note could not be stat-ed (its
 /// directory lost search permission). The note stays indexed and owed.
-pub(crate) const OWED_UNREADABLE_NOTE: &str = "brain watcher could not read the note's directory \
+pub(crate) const OWED_UNREADABLE_NOTE: &str = "brain watcher could not read the note \
      (permission denied or similar); the note is kept and replayed";
 
 /// Record `paths` as owed a replay, saying `subject` is what is owed.
@@ -3062,32 +3163,46 @@ pub(crate) fn refresh_watched_paths(
                 changed.insert(relative);
             }
             Ok(_) => anyhow::bail!("watched note is not a file: {}", path.display()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if stat_error_means_absent(&error) => {
                 files.remove(&relative);
             }
             Err(error) => {
                 // nw-666: do not mark it changed, and drop it from the reader's
-                // listing. The disclosed unreadable-directory row then makes
-                // the since route treat it as "not observed" (kept, never
-                // deleted, never re-read as an affected source), exactly like
-                // a note the full walk could not reach. The path is reported
-                // as not landed so it stays owed. One unreadable note must
-                // not fail the readable notes in the batch.
+                // listing. The disclosed row then makes the since route treat
+                // it as "not observed" (kept, never deleted, never re-read as
+                // an affected source), exactly like a note the full walk could
+                // not reach. The path is reported as not landed so it stays
+                // owed. One unreadable note must not fail the readable notes
+                // in the batch.
                 files.remove(&relative);
                 tracing::warn!(
                     path = %path.display(),
                     error = %error,
                     "watched note could not be stat-ed; retaining it and keeping it owed"
                 );
-                let parent = relative
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map_or_else(|| ".".to_string(), |p| p.to_string_lossy().into_owned());
+                // A permission failure names the first directory on the way
+                // down that refuses search, so its remedy (`chmod`) can work.
+                // Any other kind names the note itself with the error kind;
+                // never "." (that would cover the whole vault) and never a
+                // readable parent.
+                let (row_path, detail) = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    let (dir, note) = first_unsearchable_ancestor(vault_root, &relative);
+                    let detail = match note {
+                        Some(note) => format!("{error}; {note}"),
+                        None => error.to_string(),
+                    };
+                    (dir, detail)
+                } else {
+                    (
+                        relative.to_string_lossy().into_owned(),
+                        format!("{:?}: {error}", error.kind()),
+                    )
+                };
                 symlinks.push(crate::content_reader::SkippedDir {
-                    path: parent,
+                    path: row_path,
                     reason: crate::content_reader::UNREADABLE_DIR_REASON.to_string(),
                     matched_pattern: None,
-                    detail: Some(error.to_string()),
+                    detail: Some(detail),
                 });
                 not_landed.push(path.clone());
             }
@@ -3119,6 +3234,65 @@ pub(crate) fn refresh_watched_paths(
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
         not_landed,
     })
+}
+
+/// Whether a failed `stat` of a watched note proves the path cannot exist
+/// (deletion inferred, nothing owed). Permission failures and transient kinds
+/// prove nothing, so those keep the note and owe it.
+fn stat_error_means_absent(error: &std::io::Error) -> bool {
+    // `ErrorKind::FilesystemLoop` is not stable on the pinned toolchain, so a
+    // symlink loop is recognised by its raw errno.
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) || error.raw_os_error() == Some(libc::ELOOP)
+}
+
+/// The outermost directory on the way to `relative` that refuses a lookup of
+/// the next component (the one to `chmod`), vault-relative, `.` for the vault
+/// root. Falls back to the immediate parent when every step answers.
+fn first_unsearchable_ancestor(
+    vault_root: &Path,
+    relative: &Path,
+) -> (String, Option<&'static str>) {
+    // A vault root (or a directory above it) that refuses search cannot be
+    // fixed with a chmod of ".", so say where the refusal is.
+    if matches!(
+        std::fs::metadata(vault_root),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+    ) {
+        return (
+            ".".to_string(),
+            Some("the vault root, or a directory above it, refuses search"),
+        );
+    }
+    let mut dir = vault_root.to_path_buf();
+    let mut dir_relative = PathBuf::new();
+    for component in relative.components() {
+        let next = dir.join(component);
+        if matches!(
+            std::fs::metadata(&next),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ) {
+            return (
+                if dir_relative.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    dir_relative.to_string_lossy().into_owned()
+                },
+                None,
+            );
+        }
+        dir = next;
+        dir_relative.push(component);
+    }
+    (
+        relative
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| ".".to_string(), |p| p.to_string_lossy().into_owned()),
+        None,
+    )
 }
 
 /// What [`refresh_watched_paths`] produced.
@@ -3307,8 +3481,12 @@ fn index_markdown_since_with_reader_mode(
     let mut oversized_note_uids = HashSet::new();
     // nw-651: the same drain the full index runs, so an unreadable (or
     // pruned) directory is disclosed on this route too.
-    let mut skipped: Vec<SkippedFile> = disclose_vault_prunes(reader, ignore_set);
-    skipped.extend(reader.watcher_disclosures());
+    // The watcher's own rows go first: the stable sort and the per-path dedup
+    // later keep the first row for a path, and the watcher's row for a
+    // directory it could not watch carries the more specific remedy (nw-666).
+    let prunes = disclose_vault_prunes(reader, ignore_set);
+    let mut skipped: Vec<SkippedFile> = reader.watcher_disclosures();
+    skipped.extend(prunes);
     let unreadable = unreadable_dirs(reader);
     let mut notes_near_size_limit: Vec<NearLimitNote> = Vec::new();
     let mut touched_paths: Vec<String> = Vec::new();
@@ -8582,6 +8760,202 @@ mod tests {
             row.reason.contains(".brainignore") && !row.reason.contains("[[repos]]"),
             "a vault must be offered the vault remedy: {}",
             row.reason
+        );
+    }
+
+    /// nw-666: the startup drift walk reports the unreadable directory it
+    /// could not enumerate and infers no deletion from it, so the watcher can
+    /// disclose it on platforms whose subscription never fails on it.
+    #[cfg(unix)]
+    #[test]
+    fn vault_startup_drift_reports_an_unreadable_subdirectory() {
+        if running_as_root() {
+            return;
+        }
+        let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("locked/b.md", "# B\n")]);
+        let (_, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let _restore = lock_dir(&root.join("locked"));
+        let drift = vault_startup_drift(
+            &store,
+            &root,
+            "default",
+            &GlobSet::empty(),
+            crate::index_limits::NoteLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(drift.unreadable, vec![PathBuf::from("locked")]);
+        assert!(
+            !drift.paths.contains(&root.join("locked/b.md")),
+            "no deletion may be inferred: {:?}",
+            drift.paths
+        );
+    }
+
+    fn run_refresh(
+        store: &GraphStore,
+        root: &Path,
+        paths: &[PathBuf],
+        unwatchable: &[SkippedFile],
+    ) -> Result<WatchedRefresh, anyhow::Error> {
+        let lease =
+            || -> Result<Option<Box<dyn crate::watcher::WatchMutationLease>>, anyhow::Error> {
+                Ok(None)
+            };
+        refresh_watched_paths(
+            store,
+            root,
+            "default",
+            "v",
+            paths,
+            &GlobSet::empty(),
+            crate::index_limits::NoteLimits::default(),
+            unwatchable,
+            &lease,
+        )
+    }
+
+    /// T-N666s1 fix list, item 2: the row names the directory that refuses
+    /// search (the one to chmod), not the readable parent of the failing note.
+    #[cfg(unix)]
+    #[test]
+    fn refresh_watched_paths_names_the_first_unsearchable_ancestor() {
+        if running_as_root() {
+            return;
+        }
+        let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("locked/sub/b.md", "# B\n")]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let _restore = lock_dir(&root.join("locked"));
+        run_refresh(&store, &root, &[root.join("locked/sub/b.md")], &[]).unwrap();
+        let rows = load_skipped_notes_sidecar(&db_path).merged_skipped();
+        assert!(
+            rows.iter()
+                .any(|row| row.path == "locked" && row.reason_code == SkipReasonCode::ReadError),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.path == "locked/sub"),
+            "the readable-looking parent must not be named: {rows:?}"
+        );
+    }
+
+    /// T-N666s2 fix list, item 3: a parent that became a plain file (ENOTDIR)
+    /// means the note path cannot exist, so it is a deletion like NotFound:
+    /// the note is dropped, nothing is owed and no row blames the vault.
+    #[cfg(unix)]
+    #[test]
+    fn refresh_watched_paths_infers_a_deletion_when_a_parent_became_a_file() {
+        let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("dir/b.md", "# B\n")]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        // `dir` becomes a plain file: stat of `dir/b.md` fails with ENOTDIR.
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir"), "not a directory").unwrap();
+        let refresh = run_refresh(&store, &root, &[root.join("dir/b.md")], &[]).unwrap();
+        assert!(refresh.not_landed.is_empty(), "{:?}", refresh.not_landed);
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        assert!(
+            !store
+                .list_notes(Some(&v_uid))
+                .unwrap()
+                .iter()
+                .any(|note| note.file_path == "dir/b.md"),
+            "the note cannot exist, so its deletion is inferred"
+        );
+        let rows = load_skipped_notes_sidecar(&db_path).merged_skipped();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.path == "." || row.path.starts_with("dir")),
+            "no row blames the vault or the path: {rows:?}"
+        );
+    }
+
+    /// T-N666s2 fix list, item 3: the stat-error classifier. Kinds that prove
+    /// the path cannot exist infer a deletion; permission and transient kinds
+    /// retain the note and owe it.
+    #[test]
+    fn stat_error_classifier_separates_absent_paths_from_unknown_state() {
+        use std::io::{Error, ErrorKind};
+        let absent = [
+            Error::from(ErrorKind::NotFound),
+            Error::from(ErrorKind::NotADirectory),
+            // `ErrorKind::FilesystemLoop` is not stable on the pinned
+            // toolchain, so a symlink loop is built from its raw errno.
+            Error::from_raw_os_error(libc::ELOOP),
+        ];
+        for error in &absent {
+            assert!(stat_error_means_absent(error), "{error:?}");
+        }
+        let unknown = [
+            Error::from(ErrorKind::PermissionDenied),
+            Error::from(ErrorKind::Interrupted),
+            Error::from(ErrorKind::TimedOut),
+            Error::from(ErrorKind::Other),
+            Error::from_raw_os_error(libc::EIO),
+        ];
+        for error in &unknown {
+            assert!(!stat_error_means_absent(error), "{error:?}");
+        }
+    }
+
+    /// T-N666s2 fix list, item 4: when the vault root (or a directory above
+    /// it) refuses search, the row says so rather than offering a chmod of
+    /// ".".
+    #[cfg(unix)]
+    #[test]
+    fn first_unsearchable_ancestor_names_an_unsearchable_vault_root() {
+        if running_as_root() {
+            return;
+        }
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("vault");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.md"), "# A\n").unwrap();
+        let _restore = lock_dir(outer.path());
+        let (dir, note) = first_unsearchable_ancestor(&root, Path::new("a.md"));
+        assert_eq!(dir, ".");
+        let note = note.expect("a note about the vault root");
+        assert!(note.contains("vault root"), "{note}");
+    }
+
+    /// T-N666s1 fix list, item 4: when the watcher already disclosed the same
+    /// directory as unwatchable, its more specific row survives.
+    #[cfg(unix)]
+    #[test]
+    fn refresh_watched_paths_keeps_the_unwatchable_row_for_the_same_directory() {
+        if running_as_root() {
+            return;
+        }
+        let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("locked/b.md", "# B\n")]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let _restore = lock_dir(&root.join("locked"));
+        let unwatchable = unwatchable_dir_rows(
+            &root,
+            &GlobSet::empty(),
+            &[(
+                root.join("locked"),
+                "Permission denied (os error 13)".into(),
+            )],
+        );
+        run_refresh(&store, &root, &[root.join("locked/b.md")], &unwatchable).unwrap();
+        let rows: Vec<_> = load_skipped_notes_sidecar(&db_path)
+            .merged_skipped()
+            .into_iter()
+            .filter(|row| row.path == "locked")
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].reason.contains("could not watch directory"),
+            "the watcher's remedy must survive: {}",
+            rows[0].reason
         );
     }
 

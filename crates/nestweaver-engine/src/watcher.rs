@@ -335,6 +335,10 @@ pub struct BrainWatcher {
     /// nw-1145: rows for the directories the subscription could not cover,
     /// carried into each batch's own sidecar merge.
     unwatchable_rows: std::sync::Mutex<Vec<nestweaver_parser::SkippedFile>>,
+    /// nw-666: rows for the directories the last complete startup walk could
+    /// not read. Kept here, and merged into `unwatchable_rows()`, so every
+    /// batch re-emits them while the directory stays unreadable.
+    startup_unreadable_rows: std::sync::Mutex<Vec<nestweaver_parser::SkippedFile>>,
 }
 
 impl BrainWatcher {
@@ -562,6 +566,7 @@ impl BrainWatcher {
             #[cfg(test)]
             emulate_inotify_watch: false,
             unwatchable_rows: std::sync::Mutex::new(Vec::new()),
+            startup_unreadable_rows: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -586,11 +591,25 @@ impl BrainWatcher {
                 "brain watcher cannot watch this directory; edits beneath it are not seen live"
             );
         }
+        let rows = crate::index_md::unwatchable_dir_rows(&self.vault_root, &self.ignore_set, &dirs);
+        // Where the subscription itself reports unreadable directories
+        // (inotify), its set is authoritative: a directory it no longer
+        // reports has recovered, so the startup walk's row for it is stale.
+        // Elsewhere the subscription reports none, so those rows stay.
+        #[cfg(test)]
+        let subscription_reports_dirs = cfg!(target_os = "linux") || self.emulate_inotify_watch;
+        #[cfg(not(test))]
+        let subscription_reports_dirs = cfg!(target_os = "linux");
+        if subscription_reports_dirs {
+            self.startup_unreadable_rows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|startup| rows.iter().any(|row| row.path == startup.path));
+        }
         *self
             .unwatchable_rows
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::index_md::unwatchable_dir_rows(&self.vault_root, &self.ignore_set, &dirs);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
         crate::index_md::disclose_unwatchable_vault_dirs(
             store.db_path(),
             &self.vault_root,
@@ -599,11 +618,26 @@ impl BrainWatcher {
         );
     }
 
+    /// The subscription's rows first, then the startup walk's rows for any
+    /// directory the subscription did not already name (the subscription's
+    /// row carries the more specific remedy).
     fn unwatchable_rows(&self) -> Vec<nestweaver_parser::SkippedFile> {
-        self.unwatchable_rows
+        let mut rows = self
+            .unwatchable_rows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        for row in self
+            .startup_unreadable_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            if !rows.iter().any(|existing| existing.path == row.path) {
+                rows.push(row.clone());
+            }
+        }
+        rows
     }
 
     /// Test hook: make the recursive subscription fail the way Linux inotify
@@ -1377,8 +1411,7 @@ impl BrainWatcher {
                         paths.dedup();
                         refresh_debt = Some(SidecarDebt {
                             paths,
-                            error: "a watched note could not be read (unreadable directory)"
-                                .to_string(),
+                            error: "a watched note could not be read".to_string(),
                             kind: DebtKind::UnreadableNote,
                         });
                     }
@@ -1586,7 +1619,27 @@ impl BrainWatcher {
                 &self.instance_id,
                 &self.ignore_set,
                 self.note_limits,
-            ),
+            )
+            .map(|found| {
+                // nw-666: disclose before any early return below (an empty
+                // drift is the common case for a frozen unreadable tree).
+                // Where the watcher subscription already disclosed the same
+                // directory (Linux), the writer keeps that one row.
+                let rows = crate::index_md::startup_unreadable_dir_rows(
+                    &self.ignore_set,
+                    &found.unreadable,
+                );
+                crate::index_md::disclose_startup_unreadable_dirs(
+                    store.db_path(),
+                    &self.vault_root,
+                    &rows,
+                );
+                *self
+                    .startup_unreadable_rows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
+                found.paths
+            }),
         }
         .map(|mut paths| {
             paths.extend(also_replay.iter().cloned());
@@ -1832,7 +1885,8 @@ impl BrainWatcher {
             &self.instance_id,
             &self.ignore_set,
             self.note_limits,
-        )?;
+        )?
+        .paths;
         if drift.is_empty() {
             return Ok(0);
         }
@@ -2846,7 +2900,8 @@ mod tests {
             &watcher.ignore_set,
             watcher.note_limits,
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert_eq!(
             drift,
             vec![
@@ -3606,12 +3661,149 @@ mod tests {
             crate::index_limits::NoteLimits::default(),
         );
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-        let drift = drift.unwrap();
+        let drift = drift.unwrap().paths;
         assert!(
             !drift.contains(&locked.join("Hidden.md")),
             "an unreadable subdirectory must not be replayed as a deletion: {drift:?}"
         );
         assert!(drift.is_empty(), "{drift:?}");
+    }
+
+    /// nw-666: a platform whose subscription never fails on an unreadable
+    /// directory (FSEvents) still discloses it, from the startup drift walk,
+    /// even when the drift is empty. Where the subscription disclosed the
+    /// same directory too (Linux), the vault holds exactly one row for it.
+    #[cfg(unix)]
+    #[test]
+    fn startup_reconciliation_discloses_an_unreadable_directory_exactly_once() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let (_dir, root) = make_vault(&[
+            ("Alpha.md", "# Alpha\n"),
+            ("locked/Hidden.md", "# Hidden\n"),
+        ]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let locked = root.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let watcher = BrainWatcher::new(&db_path, &root, "default", "test");
+            let v_uid = vault_uid("default", &root.to_string_lossy());
+            let rows_for_locked = || {
+                crate::index_md::load_skipped_notes_sidecar(&db_path)
+                    .merged_skipped()
+                    .into_iter()
+                    .filter(|row| {
+                        row.path == "locked"
+                            && row.reason_code == nestweaver_parser::SkipReasonCode::ReadError
+                    })
+                    .count()
+            };
+            // Non-inotify shape: the subscription disclosed nothing.
+            let next = watcher
+                .attempt_reconciliation(&store, None, &v_uid, &None, None, Vec::new(), 0)
+                .unwrap();
+            assert!(next.is_none(), "an empty drift owes nothing");
+            assert_eq!(rows_for_locked(), 1, "the drift walk discloses it");
+            // Linux shape: the subscription row is already there, and a
+            // later reconciliation must not add a second one.
+            let dirs = vec![(
+                locked.clone(),
+                "Permission denied (os error 13)".to_string(),
+            )];
+            watcher.disclose_unwatchable_dirs(&store, &dirs, false);
+            watcher
+                .attempt_reconciliation(&store, None, &v_uid, &None, None, Vec::new(), 0)
+                .unwrap();
+            assert_eq!(rows_for_locked(), 1, "both sources fire: still one row");
+        }));
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// T-N666s2 fix list, items 1, 2 and 5 (non-inotify shape: the
+    /// subscription disclosed nothing). The startup row survives a batch that
+    /// lands another note while the directory stays unreadable, says what
+    /// really happened, and a restart after the permission is fixed clears it.
+    #[cfg(unix)]
+    #[test]
+    fn startup_unreadable_row_survives_a_batch_and_clears_once_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let (_dir, root) = make_vault(&[
+            ("Alpha.md", "# Alpha\n"),
+            ("locked/Hidden.md", "# Hidden\n"),
+        ]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let locked = root.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let watcher = BrainWatcher::new(&db_path, &root, "default", "test");
+            let v_uid = vault_uid("default", &root.to_string_lossy());
+            let rows_for_locked = || {
+                crate::index_md::load_skipped_notes_sidecar(&db_path)
+                    .merged_skipped()
+                    .into_iter()
+                    .filter(|row| {
+                        row.path == "locked"
+                            && row.reason_code == nestweaver_parser::SkipReasonCode::ReadError
+                    })
+                    .collect::<Vec<_>>()
+            };
+            watcher
+                .attempt_reconciliation(&store, None, &v_uid, &None, None, Vec::new(), 0)
+                .unwrap();
+            let rows = rows_for_locked();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert!(
+                rows[0]
+                    .reason
+                    .contains("could not read directory at startup")
+                    && rows[0].reason.contains("kept as last indexed")
+                    && !rows[0].reason.contains("could not watch"),
+                "{}",
+                rows[0].reason
+            );
+
+            // A batch lands another note: the row must survive it.
+            fs::write(root.join("Alpha.md"), "# Alpha\n\nEdited body\n").unwrap();
+            watcher
+                .process_batch(&store, None, &v_uid, vec![root.join("Alpha.md")], &None)
+                .unwrap();
+            assert_eq!(
+                rows_for_locked().len(),
+                1,
+                "the still-unreadable directory keeps its row after a batch"
+            );
+
+            // Permission fixed, watcher restarted: the next startup walk
+            // reads the directory and clears the row.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            let restarted = BrainWatcher::new(&db_path, &root, "default", "test");
+            restarted
+                .attempt_reconciliation(&store, None, &v_uid, &None, None, Vec::new(), 0)
+                .unwrap();
+            assert!(rows_for_locked().is_empty(), "{:?}", rows_for_locked());
+        }));
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     /// nw-653 / nw-287 counterweight: an indexed vault whose scan finds no
@@ -3634,7 +3826,8 @@ mod tests {
             &GlobSet::empty(),
             crate::index_limits::NoteLimits::default(),
         )
-        .unwrap();
+        .unwrap()
+        .paths;
         assert!(drift.is_empty(), "{drift:?}");
     }
 
@@ -4373,6 +4566,7 @@ mod tests {
                 crate::index_limits::NoteLimits::default(),
             )
             .unwrap()
+            .paths
         };
         let first = drift();
         assert_eq!(first, vec![root.join("Beta.md")], "replayed once");
@@ -6548,7 +6742,48 @@ mod tests {
             "the unreadable note stays indexed"
         );
         let still_owed = crate::index_md::vault_owed_note_paths(&fx.db_path, &fx.root);
-        assert_eq!(still_owed, vec![b], "only the unreadable note stays owed");
+        assert_eq!(
+            still_owed,
+            vec![b.clone()],
+            "only the unreadable note stays owed"
+        );
+
+        // Permission returns: the retry replays only `b`, lands it, and the
+        // debt clears (T-N666s1 fix list, item 3).
+        fs::set_permissions(fx.root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let next = watcher
+            .attempt_reconciliation(
+                &fx.store,
+                None,
+                &fx.v_uid,
+                &None,
+                pending.paths.clone(),
+                Vec::new(),
+                1,
+            )
+            .expect("the retry must not fail");
+        assert!(next.is_none(), "the debt must clear once b is readable");
+        assert!(
+            crate::index_md::vault_owed_note_paths(&fx.db_path, &fx.root).is_empty(),
+            "no note is owed any more"
+        );
+        let b_uid = note_uid(&fx.v_uid, "locked/b.md");
+        assert!(
+            fx.store
+                .list_sections_by_vault(&fx.v_uid)
+                .unwrap()
+                .iter()
+                .any(|s| s.note_uid == b_uid && s.text_content.contains("see [[a]]")),
+            "b's sections survive and are rebuilt"
+        );
+        assert!(
+            fx.store
+                .wikilink_sources_to_note(&a_uid)
+                .unwrap()
+                .iter()
+                .any(|row| row.source_note_uid == b_uid),
+            "b's edge to a is rebuilt"
+        );
     }
 
     /// V1 review (Minor 2): a batch stopped part way by a collision was
