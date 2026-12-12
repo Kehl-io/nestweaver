@@ -9062,7 +9062,7 @@ impl NestWeaverDaemon for DaemonService {
                     watcher
                 }
             }),
-            supervision: lifecycle::process_supervision(std::process::id() as i32).to_string(),
+            supervision: lifecycle::self_supervision().to_string(),
             backing_file_valid: Some(backing_file_error.is_none()),
             backing_file_error: backing_file_error
                 .map(|error| error.to_string())
@@ -11864,7 +11864,7 @@ impl NestWeaverDaemon for DaemonService {
             write_holder_seconds,
             search_status: Some(search_status_proto(&search_status)),
             watcher: watcher_status(&self.state),
-            supervision: lifecycle::process_supervision(std::process::id() as i32).to_string(),
+            supervision: lifecycle::self_supervision().to_string(),
             skipped_notes,
             notes_near_size_limit,
             code_links: nestweaver_proto::code_links_from_status_json(&value),
@@ -11931,8 +11931,7 @@ impl NestWeaverDaemon for DaemonService {
             value["last_watcher_failure"] = last_watcher_failure_json(&self.state);
             value["watcher_pid"] =
                 serde_json::json!(watcher_status(&self.state).and_then(|w| w.controller_pid));
-            value["supervision"] =
-                serde_json::json!(lifecycle::process_supervision(std::process::id() as i32));
+            value["supervision"] = serde_json::json!(lifecycle::self_supervision());
             value["server_mode"] = serde_json::json!(self.state.server_mode);
             let rpc_repo = self
                 .state
@@ -17328,6 +17327,11 @@ pub async fn run_server(
 
     let idle_notify = Arc::new(Notify::new());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // Probe this process's supervision once, off the async workers: the probe
+    // may run `systemctl`, and health/status handlers only read the cached
+    // verdict afterwards.
+    let _ = tokio::task::spawn_blocking(lifecycle::self_supervision).await;
 
     // Load the InstanceConfig once at start if `--config` was supplied so
     // tool dispatch (e.g. F6 `[ranking]` priors in `brain_search`) can apply

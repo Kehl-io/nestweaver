@@ -7730,6 +7730,13 @@ mod tests {
 /// Supervision observed from the live process, never from installed unit files.
 /// Linux cgroup membership is read between two process-generation snapshots so
 /// a reused PID cannot supply another process's supervision evidence.
+///
+/// Being inside a user service's cgroup is not enough: a daemon launched
+/// directly by the CLI from within an unrelated user service (a terminal
+/// multiplexer, a remote-control service) inherits that cgroup. `systemd-user`
+/// is reported only when the user manager confirms that the enclosing unit's
+/// main process is this very daemon. When that cannot be established the
+/// answer is `unknown/unverifiable` (nw-1157).
 pub fn process_supervision(pid: i32) -> &'static str {
     #[cfg(target_os = "linux")]
     {
@@ -7743,15 +7750,21 @@ pub fn process_supervision(pid: i32) -> &'static str {
             .ok()
             .and_then(|s| generation(&s));
         let groups = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+        let Ok(groups) = groups else {
+            return "unknown/unverifiable";
+        };
+        // Resolve ownership before the second snapshot so a PID reused while
+        // the user manager is being asked cannot lend its evidence to us.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let verdict = supervision_from_cgroups(&groups, pid, uid, &user_unit_main_pid);
         let after = std::fs::read_to_string(&stat)
             .ok()
             .and_then(|s| generation(&s));
         if before.is_none() || before != after {
             return "unknown/unverifiable";
         }
-        groups
-            .map(|groups| supervision_from_cgroups(&groups))
-            .unwrap_or("unknown/unverifiable")
+        verdict
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -7760,8 +7773,77 @@ pub fn process_supervision(pid: i32) -> &'static str {
     }
 }
 
+static SELF_SUPERVISION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Return the cached verdict, computing it with `probe` only on first use.
+fn cached_verdict(
+    cell: &std::sync::OnceLock<&'static str>,
+    probe: impl FnOnce() -> &'static str,
+) -> &'static str {
+    cell.get_or_init(probe)
+}
+
+/// Supervision of this daemon process, computed once per process: a running
+/// daemon's supervisor cannot change during its life, and the probe may spawn
+/// `systemctl`. The server primes it at startup on a blocking thread
+/// ([`self_supervision`] from a request handler would otherwise block a
+/// runtime worker on first use).
+pub fn self_supervision() -> &'static str {
+    cached_verdict(&SELF_SUPERVISION, || {
+        process_supervision(std::process::id() as i32)
+    })
+}
+
+/// Ask the calling user's systemd manager for a unit's main PID. Any failure
+/// (no `systemctl`, no user manager reachable, timeout, unparsable output) is
+/// `None`: ownership is then unverifiable, never assumed.
 #[cfg(target_os = "linux")]
-fn supervision_from_cgroups(groups: &str) -> &'static str {
+fn user_unit_main_pid(unit: &str) -> Option<i32> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=MainPID",
+            "--value",
+            "--",
+            unit,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    out.trim().parse::<i32>().ok().filter(|main| *main > 0)
+}
+
+/// Classify a process from its `/proc/<pid>/cgroup` text.
+///
+/// `main_pid_of` reports the main PID of a user unit as the user manager sees
+/// it. `systemd-user` requires the innermost service of the user manager's
+/// subtree to belong to `uid` and to name `pid` as its main process.
+#[cfg(target_os = "linux")]
+fn supervision_from_cgroups(
+    groups: &str,
+    pid: i32,
+    uid: u32,
+    main_pid_of: &dyn Fn(&str) -> Option<i32>,
+) -> &'static str {
     let mut observed = false;
     for line in groups.lines() {
         let Some(path) = line.splitn(3, ':').nth(2) else {
@@ -7776,14 +7858,19 @@ fn supervision_from_cgroups(groups: &str) -> &'static str {
             .iter()
             .rev()
             .find(|unit| unit.ends_with(".service") && !unit.starts_with("user@"));
-        if service.is_some() {
-            return if units.contains(&"user.slice")
-                && units
-                    .iter()
-                    .any(|unit| unit.starts_with("user@") && unit.ends_with(".service"))
-            {
+        if let Some(service) = service {
+            let manager = format!("user@{uid}.service");
+            let in_own_user_manager =
+                units.contains(&"user.slice") && units.contains(&manager.as_str());
+            if !in_own_user_manager {
+                return "unknown/unverifiable";
+            }
+            return if main_pid_of(service) == Some(pid) {
                 "systemd-user"
             } else {
+                // The enclosing unit exists but does not run this process as
+                // its main process: it may be a wrapper that supervises it or
+                // an unrelated service that merely hosts a direct launch.
                 "unknown/unverifiable"
             };
         }
@@ -7798,27 +7885,90 @@ fn supervision_from_cgroups(groups: &str) -> &'static str {
 #[cfg(all(test, target_os = "linux"))]
 mod supervision_tests {
     use super::*;
+
+    const OWN_UNIT: &str =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nestweaver.service";
+    const UNRELATED: &str =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/codex-remote-control.service";
+
     #[test]
     fn supervision_requires_live_process_cgroup_evidence() {
+        let own = |unit: &str| (unit == "nestweaver.service").then_some(4242);
         assert_eq!(
-            supervision_from_cgroups(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nestweaver.service"
-            ),
+            supervision_from_cgroups(OWN_UNIT, 4242, 1000, &own),
             "systemd-user"
         );
         assert_eq!(
-            supervision_from_cgroups("0::/user.slice/user-1000.slice/session-2.scope"),
+            supervision_from_cgroups(
+                "0::/user.slice/user-1000.slice/session-2.scope",
+                4242,
+                1000,
+                &own
+            ),
             "ad-hoc"
         );
         assert_eq!(
-            supervision_from_cgroups("0::/system.slice/nestweaver.service"),
+            supervision_from_cgroups("0::/system.slice/nestweaver.service", 4242, 1000, &own),
             "unknown/unverifiable"
         );
         assert_eq!(
-            supervision_from_cgroups("unreadable"),
+            supervision_from_cgroups("unreadable", 4242, 1000, &own),
             "unknown/unverifiable"
         );
         assert_eq!(process_supervision(i32::MAX), "unknown/unverifiable");
+    }
+
+    /// nw-1157: a daemon started directly by the CLI inside an unrelated user
+    /// service inherits that service's cgroup. The service's main process is
+    /// someone else, so the daemon must not be called systemd-supervised.
+    #[test]
+    fn unrelated_user_service_cgroup_is_not_reported_as_supervision() {
+        let unrelated_main = |unit: &str| (unit == "codex-remote-control.service").then_some(77);
+        assert_eq!(
+            supervision_from_cgroups(UNRELATED, 4242, 1000, &unrelated_main),
+            "unknown/unverifiable"
+        );
+    }
+
+    /// nw-1157: the same unit that runs the daemon as its main process is
+    /// verified; the verdict follows the manager's answer, not the unit name.
+    #[test]
+    fn own_user_unit_with_the_daemon_as_main_process_is_verified() {
+        let manager = |unit: &str| (unit == "codex-remote-control.service").then_some(4242);
+        assert_eq!(
+            supervision_from_cgroups(UNRELATED, 4242, 1000, &manager),
+            "systemd-user"
+        );
+    }
+
+    /// nw-1157: the daemon's own verdict is probed once, however often it is read.
+    #[test]
+    fn self_verdict_is_computed_once() {
+        let cell = std::sync::OnceLock::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            "systemd-user"
+        };
+        assert_eq!(cached_verdict(&cell, probe), "systemd-user");
+        assert_eq!(cached_verdict(&cell, probe), "systemd-user");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// nw-1157: no answer from the user manager (no systemctl, no bus, stale
+    /// unit) and a manager belonging to another account are both unverifiable.
+    #[test]
+    fn unavailable_or_foreign_ownership_evidence_is_unverifiable() {
+        let unavailable = |_: &str| None;
+        assert_eq!(
+            supervision_from_cgroups(OWN_UNIT, 4242, 1000, &unavailable),
+            "unknown/unverifiable"
+        );
+        let answers = |_: &str| Some(4242);
+        assert_eq!(
+            supervision_from_cgroups(OWN_UNIT, 4242, 1001, &answers),
+            "unknown/unverifiable"
+        );
     }
 }
 
