@@ -1,0 +1,56 @@
+import { expect, test, type Page } from "@playwright/test";
+
+// nw-1044: a refused or failed perspective delete must not remove the view.
+
+const PERSPECTIVES = [
+  { id: "p-1", name: "view-one", config: { mode: "context" } },
+  { id: "p-2", name: "view-two", config: { mode: "context" } },
+];
+
+// The visible toast lives in the "Notifications" region; the aria-live announcer
+// repeats the same text outside it, so scope to the region to stay unambiguous.
+function toasts(page: Page) {
+  return page.getByRole("region", { name: "Notifications" });
+}
+
+async function openWithDelete(page: Page, status: number, body: unknown) {
+  await page.route("**/api/v1/perspectives", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(PERSPECTIVES) });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.route("**/api/v1/perspectives/p-1", async (route) => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    if (status === 204) return route.fulfill({ status });
+    return route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Perspectives" }).click();
+  const row = page.getByRole("button", { name: "view-one" });
+  await expect(row).toBeVisible();
+  // The delete button is hover-only today.
+  await row.hover();
+  await page.getByTitle("Delete perspective").first().click();
+}
+
+test("perspective delete: a 403 keeps the view and shows the server message", async ({ page }) => {
+  await openWithDelete(page, 403, { error: "read_only_replica", message: "replica is read-only" });
+  await expect(toasts(page).getByText("Delete failed", { exact: true })).toBeVisible();
+  await expect(toasts(page).getByText("replica is read-only", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "view-one" })).toBeVisible();
+});
+
+test("perspective delete: a 204 removes the view", async ({ page }) => {
+  await openWithDelete(page, 204, null);
+  await expect(page.getByRole("button", { name: "view-one" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "view-two" })).toBeVisible();
+  await expect(page.getByText("Delete failed", { exact: true })).toHaveCount(0);
+});
+
+test("perspective delete: a 404 removes the view without an error toast", async ({ page }) => {
+  await openWithDelete(page, 404, { error: "perspective p-1 not found" });
+  await expect(page.getByRole("button", { name: "view-one" })).toHaveCount(0);
+  await expect(page.getByText("Delete failed", { exact: true })).toHaveCount(0);
+});

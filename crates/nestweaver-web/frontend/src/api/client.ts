@@ -65,6 +65,15 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+/** Like `request`, for routes that answer with no body (204 No Content). */
+async function requestVoid(url: string, init?: RequestInit): Promise<void> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ error: res.statusText }));
+    throw apiErrorFromBody(res.status, body, res.statusText);
+  }
+}
+
 function get<T>(url: string, init?: RequestInit): Promise<T> {
   return request<T>(url, init);
 }
@@ -259,6 +268,10 @@ export const api = {
 
   perspectives() {
     return get<Perspective[]>("/api/v1/perspectives");
+  },
+
+  deletePerspective(id: string) {
+    return requestVoid(`/api/v1/perspectives/${encodeURIComponent(id)}`, { method: "DELETE" });
   },
 
   createPerspective(name: string, config: Record<string, unknown>) {
