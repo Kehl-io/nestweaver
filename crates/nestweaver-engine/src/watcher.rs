@@ -218,6 +218,9 @@ pub(crate) enum DebtKind {
     /// V1: another writer held the write transaction past every retry, so
     /// the batch stopped part way; its notes are replayed whole.
     BatchCollision,
+    /// nw-666: a watched note could not be stat-ed (its directory is
+    /// unreadable). The other notes landed; this one is retained and owed.
+    UnreadableNote,
     /// A policy edit invalidated an off-gate batch; replay its exact paths
     /// after loading the new matcher, even if a full refresh raced the save.
     PolicyChanged,
@@ -1365,7 +1368,22 @@ impl BrainWatcher {
             phase_timings.refresh_watched_paths_ms =
                 refresh_watched_paths_started.elapsed().as_millis() as u64;
             let committed_sources = match refreshed {
-                Ok(committed_sources) => Some(committed_sources),
+                Ok(refresh) => {
+                    // nw-666: notes retained without a refresh stay owed, so
+                    // the replay does not clear their debt as landed.
+                    if !refresh.not_landed.is_empty() {
+                        let mut paths = refresh.not_landed;
+                        paths.sort();
+                        paths.dedup();
+                        refresh_debt = Some(SidecarDebt {
+                            paths,
+                            error: "a watched note could not be read (unreadable directory)"
+                                .to_string(),
+                            kind: DebtKind::UnreadableNote,
+                        });
+                    }
+                    Some(refresh.captured)
+                }
                 // V1: another writer held LadybugDB's single write transaction
                 // past every retry. The batch's paths were recorded as owed
                 // before its first write, so it is replayed on the retry
@@ -1744,6 +1762,13 @@ impl BrainWatcher {
                  transaction past every retry; its notes are replayed on the retry backoff \
                  (`nestweaver brain refresh` also heals it)"
             ),
+            DebtKind::UnreadableNote => tracing::warn!(
+                vault = %self.vault_root.display(),
+                error = %debt.error,
+                notes = debt.paths.len(),
+                "BrainWatcher kept notes it could not read owed; the readable notes landed \
+                 and the unreadable ones are retried on the backoff"
+            ),
             DebtKind::PolicyChanged => tracing::info!(
                 vault = %self.vault_root.display(),
                 notes = debt.paths.len(),
@@ -1755,6 +1780,7 @@ impl BrainWatcher {
         let subject = match debt.kind {
             DebtKind::CodeLinks => crate::index_md::OWED_CODE_LINKS,
             DebtKind::BatchCollision => crate::index_md::OWED_BATCH_COLLISION,
+            DebtKind::UnreadableNote => crate::index_md::OWED_UNREADABLE_NOTE,
             DebtKind::PolicyChanged => "brain watcher batch invalidated by an ignore policy change",
         };
         crate::index_md::record_vault_owed_paths(
@@ -6457,6 +6483,72 @@ mod tests {
             !crate::sidecar_path(&fx.db_path, ".index-dirty").exists(),
             "the batch publication is finalized, not abandoned"
         );
+    }
+
+    /// nw-666: one owed note whose directory lost search permission must not
+    /// fail the whole replay. The readable owed note lands and its debt
+    /// clears; the unreadable one stays indexed and stays owed (it was
+    /// never refreshed, so the clear-all arm must not run).
+    #[cfg(unix)]
+    #[test]
+    fn nw_666_an_unreadable_owed_note_stays_owed_while_the_rest_of_the_replay_lands() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let fx = nw_668_fixture(
+            &[("a.md", "# A\n"), ("locked/b.md", "# B\nsee [[a]]\n")],
+            0,
+            &[],
+        );
+        let a = fx.root.join("a.md");
+        let b = fx.root.join("locked/b.md");
+        fs::write(&a, "# A\n\nFresh body text\n").unwrap();
+        crate::index_md::record_vault_reconciliation_debt(
+            Some(&fx.db_path),
+            &fx.root,
+            &[a.clone(), b.clone()],
+            Some("earlier collision"),
+        );
+        let _restore = Restore(fx.root.join("locked"));
+        fs::set_permissions(fx.root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let watcher = BrainWatcher::new(&fx.db_path, &fx.root, "default", "test");
+        let owed = crate::index_md::vault_owed_note_paths(&fx.db_path, &fx.root);
+        assert_eq!(owed.len(), 2, "precondition: both notes are owed");
+        let pending = watcher
+            .attempt_reconciliation(&fx.store, None, &fx.v_uid, &None, Some(Vec::new()), owed, 0)
+            .expect("an unreadable owed note must not fail the replay")
+            .expect("the unreadable note is still owed");
+        assert_eq!(pending.paths, Some(vec![b.clone()]));
+
+        let a_uid = note_uid(&fx.v_uid, "a.md");
+        assert!(
+            fx.store
+                .list_sections_by_vault(&fx.v_uid)
+                .unwrap()
+                .iter()
+                .any(|s| s.note_uid == a_uid && s.text_content.contains("Fresh body text")),
+            "the readable note landed"
+        );
+        assert!(
+            fx.store
+                .list_notes(Some(&fx.v_uid))
+                .unwrap()
+                .iter()
+                .any(|note| note.file_path == "locked/b.md"),
+            "the unreadable note stays indexed"
+        );
+        let still_owed = crate::index_md::vault_owed_note_paths(&fx.db_path, &fx.root);
+        assert_eq!(still_owed, vec![b], "only the unreadable note stays owed");
     }
 
     /// V1 review (Minor 2): a batch stopped part way by a collision was

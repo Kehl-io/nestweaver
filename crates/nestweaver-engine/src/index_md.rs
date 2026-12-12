@@ -1422,6 +1422,11 @@ pub(crate) const OWED_CODE_LINKS: &str = "brain watcher code links not yet writt
 pub(crate) const OWED_BATCH_COLLISION: &str = "brain watcher batch stopped part way (another \
      writer held the write transaction past every retry); the notes are replayed";
 
+/// nw-666: what a row says when a watched note could not be stat-ed (its
+/// directory lost search permission). The note stays indexed and owed.
+pub(crate) const OWED_UNREADABLE_NOTE: &str = "brain watcher could not read the note's directory \
+     (permission denied or similar); the note is kept and replayed";
+
 /// Record `paths` as owed a replay, saying `subject` is what is owed.
 pub(crate) fn record_vault_owed_paths(
     db_path: Option<&Path>,
@@ -2994,6 +2999,12 @@ fn note_source_is_missing(err: &anyhow::Error) -> bool {
 /// vault-relative path) — the exact text parsed and committed — so the
 /// watcher's sidecars mirror the committed representation (nw-668). A note
 /// that was not read (oversized, deleted) has no entry.
+///
+/// nw-666: a path that cannot be stat-ed for any reason other than absence
+/// (typically a directory that lost search permission) no longer fails the
+/// batch. The indexed note is retained, its directory is disclosed through the
+/// reader's prune channel, and the path comes back in
+/// [`WatchedRefresh::not_landed`] so the caller keeps it owed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn refresh_watched_paths(
     store: &GraphStore,
@@ -3005,8 +3016,9 @@ pub(crate) fn refresh_watched_paths(
     note_limits: crate::index_limits::NoteLimits,
     unwatchable: &[SkippedFile],
     lease: &WatchLeaseAcquirer<'_>,
-) -> Result<HashMap<PathBuf, String>, anyhow::Error> {
+) -> Result<WatchedRefresh, anyhow::Error> {
     let v_uid = vault_uid(instance_id, &vault_root.to_string_lossy());
+    let mut not_landed = Vec::new();
     let mut files: HashSet<PathBuf> = store
         .list_notes(Some(&v_uid))?
         .into_iter()
@@ -3054,7 +3066,30 @@ pub(crate) fn refresh_watched_paths(
                 files.remove(&relative);
             }
             Err(error) => {
-                return Err(error).with_context(|| format!("stat watched note {}", path.display()));
+                // nw-666: do not mark it changed, and drop it from the reader's
+                // listing. The disclosed unreadable-directory row then makes
+                // the since route treat it as "not observed" (kept, never
+                // deleted, never re-read as an affected source), exactly like
+                // a note the full walk could not reach. The path is reported
+                // as not landed so it stays owed. One unreadable note must
+                // not fail the readable notes in the batch.
+                files.remove(&relative);
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "watched note could not be stat-ed; retaining it and keeping it owed"
+                );
+                let parent = relative
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map_or_else(|| ".".to_string(), |p| p.to_string_lossy().into_owned());
+                symlinks.push(crate::content_reader::SkippedDir {
+                    path: parent,
+                    reason: crate::content_reader::UNREADABLE_DIR_REASON.to_string(),
+                    matched_pattern: None,
+                    detail: Some(error.to_string()),
+                });
+                not_landed.push(path.clone());
             }
         }
     }
@@ -3077,10 +3112,22 @@ pub(crate) fn refresh_watched_paths(
         None,
     )?;
     forget_symlink_rows(store.db_path(), vault_root, &not_symlinks);
-    Ok(reader
-        .captured
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    Ok(WatchedRefresh {
+        captured: reader
+            .captured
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        not_landed,
+    })
+}
+
+/// What [`refresh_watched_paths`] produced.
+pub(crate) struct WatchedRefresh {
+    /// The text of each changed note as committed, keyed by vault-relative path.
+    pub(crate) captured: HashMap<PathBuf, String>,
+    /// Watched paths retained without being refreshed because they could not
+    /// be stat-ed (nw-666). The caller owes them a replay.
+    pub(crate) not_landed: Vec<PathBuf>,
 }
 
 /// Drain a vault reader's prune recorder into skip rows, for every vault route
@@ -8620,6 +8667,68 @@ mod tests {
             "an unread note is not a deleted one: {kept:?}"
         );
         assert_eq!(result.notes_deleted, 0, "nothing was observed deleted");
+    }
+
+    /// nw-666: one note the watcher cannot stat (its directory lost search
+    /// permission) must not fail the whole batch. The readable note lands, the
+    /// unreadable one stays indexed and is reported as not landed, and its
+    /// directory is disclosed as a ReadError row.
+    #[cfg(unix)]
+    #[test]
+    fn refresh_watched_paths_retains_a_note_under_an_unsearchable_directory_and_lands_the_rest() {
+        if running_as_root() {
+            return;
+        }
+        let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("locked/b.md", "# B\nsee [[a]]\n")]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        assert_eq!(
+            store.list_notes(Some(&v_uid)).unwrap().len(),
+            2,
+            "precondition"
+        );
+
+        fs::write(root.join("a.md"), "# A\n\nEdited body text\n").unwrap();
+        let _restore = lock_dir(&root.join("locked"));
+        let lease =
+            || -> Result<Option<Box<dyn crate::watcher::WatchMutationLease>>, anyhow::Error> {
+                Ok(None)
+            };
+        let refresh = refresh_watched_paths(
+            &store,
+            &root,
+            "default",
+            "v",
+            &[root.join("a.md"), root.join("locked/b.md")],
+            &GlobSet::empty(),
+            crate::index_limits::NoteLimits::default(),
+            &[],
+            &lease,
+        )
+        .expect("an unstat-able note must not fail the batch");
+
+        assert_eq!(refresh.not_landed, vec![root.join("locked/b.md")]);
+        let notes = store.list_notes(Some(&v_uid)).unwrap();
+        assert!(
+            notes.iter().any(|note| note.file_path == "locked/b.md"),
+            "the unreadable note stays indexed: {notes:?}"
+        );
+        let a_uid = note_uid(&v_uid, "a.md");
+        let sections = store.list_sections_by_vault(&v_uid).unwrap();
+        assert!(
+            sections.iter().any(|section| section.note_uid == a_uid
+                && section.text_content.contains("Edited body text")),
+            "the readable note landed: {sections:?}"
+        );
+        let rows = load_skipped_notes_sidecar(&db_path).merged_skipped();
+        assert!(
+            rows.iter()
+                .any(|row| row.path == "locked" && row.reason_code == SkipReasonCode::ReadError),
+            "the directory is disclosed: {rows:?}"
+        );
     }
 
     /// nw-651 on the `--since` route (RefreshVaultSince / the watcher's
