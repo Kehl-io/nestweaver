@@ -1,6 +1,5 @@
 import { useSymbolQuery } from "../../hooks/useSymbolQuery";
 import { useStore } from "../../stores";
-import { NodeActionBar } from "../actions/NodeActionBar";
 import { Collapsible } from "../shared/Collapsible";
 import { KindBadge } from "../shared/KindBadge";
 import { NodeNotFound } from "../shared/NodeNotFound";
@@ -69,12 +68,6 @@ export function SymbolDetail({ uid }: SymbolDetailProps) {
             Refs: {refCount}
           </span>
         </div>
-        <NodeActionBar
-          node={{ uid: symbol.uid, kind: symbol.kind, label: symbol.name }}
-          ids={detail._federation ? ["impact", "copyLink"] : ["open", "explore", "impact", "trace", "path", "related", "ask", "copyLink"]}
-          compact
-          className="mt-3"
-        />
       </div>
 
       {/* Middle: Callers & Callees */}

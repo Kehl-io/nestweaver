@@ -7,7 +7,6 @@ import type {
   UnlinkedMention,
 } from "../../api/types";
 import { useStore } from "../../stores";
-import { NodeActionBar } from "../actions/NodeActionBar";
 import { Collapsible } from "../shared/Collapsible";
 import { KindBadge } from "../shared/KindBadge";
 import { MarkdownPreview } from "./MarkdownPreview";
@@ -135,12 +134,6 @@ export function NoteDetail({ uid }: NoteDetailProps) {
           <span>{headings.length} headings</span>
           <span>PageRank: {note.pagerank_score.toFixed(4)}</span>
         </div>
-        <NodeActionBar
-          node={{ uid: note.uid, kind: "note", label: note.title }}
-          ids={detail._federation ? ["copyLink"] : ["open", "explore", "related", "path", "ask", "copyLink"]}
-          compact
-          className="mt-3"
-        />
       </div>
 
       {/* Middle: Outline & References */}

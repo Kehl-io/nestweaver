@@ -3,7 +3,6 @@ import { api } from "../../api/client";
 import { ambiguousCandidates, sourceErrorText, unavailableSourceOwner } from "../../api/source";
 import type { SourceResponse, SymbolCandidate } from "../../api/types";
 import { useStore } from "../../stores";
-import { NodeActionBar } from "../actions/NodeActionBar";
 import { KindBadge } from "../shared/KindBadge";
 import { CodePreview } from "./CodePreview";
 import { RepoPicker } from "./RepoPicker";
@@ -180,12 +179,6 @@ export function FileDetail({ path }: FileDetailProps) {
         <div className="flex gap-4 text-xs text-[var(--color-text-muted)]">
           <span>{symbols.length} symbols</span>
         </div>
-        <NodeActionBar
-          node={{ uid: path, kind: "file", label: name }}
-          ids={["open", "explore", "related", "copyLink"]}
-          compact
-          className="mt-3"
-        />
       </div>
 
       {symbols.length > 0 && (
