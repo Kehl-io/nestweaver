@@ -29437,6 +29437,16 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // writer is actively extending is not this guard's
                     // business.
                     let refuse_if_wal_unreadable = || -> anyhow::Result<()> {
+                        // nw-1109: never start a second daemon on a running
+                        // replica's private working copy.
+                        if let Some(refusal) =
+                            nestweaver_daemon::lifecycle::replica_working_copy_in_use(&db_path)
+                        {
+                            return Err(anyhow::Error::new(refusal).context(format!(
+                                "refusing to start a daemon against the database at {}",
+                                db_path.display()
+                            )));
+                        }
                         if let Some(error) =
                             nestweaver_daemon::lifecycle::db_wal_unreadable(&db_path)
                         {

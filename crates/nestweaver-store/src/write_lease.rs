@@ -416,7 +416,12 @@ impl DbWriteLease {
     /// descriptor in this process closed. POSIX record locks are process-wide,
     /// so a failed engine open can release `_db_file`'s lock before recovery
     /// inspects or moves crash artifacts.
-    pub(crate) fn rearm_legacy_writer_exclusion(&self) -> Result<(), WriteLeaseError> {
+    ///
+    /// Public for a holder that opens the store without lending it this
+    /// authority (a snapshot replica opens its working copy read-only, nw-1109):
+    /// such a holder must re-arm after its last open so a plain writable open
+    /// in another process, which checks only this lock, is still refused.
+    pub fn rearm_legacy_writer_exclusion(&self) -> Result<(), WriteLeaseError> {
         lock_posix_write_nonblocking(&self._db_file)
     }
 }

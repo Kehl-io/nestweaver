@@ -2523,6 +2523,277 @@ fn cli_snapshot_build_and_verify() {
         .stderr(contains("colon"));
 }
 
+/// nw-1109: a running snapshot replica owns its private working copy. Pointing
+/// stdio `mcp` at `replica-work-*/graph.lbug` is refused with the anchor to use,
+/// and no second daemon is started on the replica's store; the replica keeps
+/// serving reads and releases the working copy when it shuts down.
+///
+/// Route: stdio `mcp` takes the daemon route here on purpose (the no-daemon
+/// variables are removed), which is the route that used to autostart a second
+/// writable daemon. The replica is a real `daemon run --server --snapshot`.
+/// The same replica also refuses `daemon run` and `daemon start` on the
+/// working copy, each with the replica message, and a direct writable open of
+/// the working copy fails.
+/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
+#[test]
+fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemon() {
+    struct Replica(std::process::Child);
+    impl Drop for Replica {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    let origin = dir.path().join("origin.lbug");
+    let snapshot_dir = dir.path().join("snap1");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@test.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        StdCommand::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+    }
+    std::fs::write(
+        repo_dir.join("main.js"),
+        "function greet(name) { return name; }",
+    )
+    .unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "init"]] {
+        StdCommand::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+    }
+    nestweaver_cmd()
+        .args(["index", "--repo"])
+        .arg(&repo_dir)
+        .arg("--db")
+        .arg(&origin)
+        .assert()
+        .success();
+    // A local build indexes through an autostarted daemon, and a raw snapshot
+    // refuses a database a daemon is serving. Stop it (a no-op on the direct
+    // route).
+    let _ = nestweaver_cmd()
+        .arg("daemon")
+        .arg("--db")
+        .arg(&origin)
+        .arg("stop")
+        .output()
+        .unwrap();
+    nestweaver_cmd()
+        .args(["snapshot", "build", "--db"])
+        .arg(&origin)
+        .arg("--output")
+        .arg(&snapshot_dir)
+        .assert()
+        .success();
+
+    let replica_dir = dir.path().join("rep1");
+    let anchor = replica_dir.join("brain.lbug");
+    let port_file = dir.path().join("replica.port");
+    let replica_log = std::fs::File::create(dir.path().join("replica.stderr")).unwrap();
+    let mut replica = Replica(
+        StdCommand::new(assert_cmd::cargo::cargo_bin("nestweaver"))
+            .arg("daemon")
+            .arg("--db")
+            .arg(&anchor)
+            .args(["run", "--server", "--bind", "127.0.0.1:0", "--snapshot"])
+            .arg(&snapshot_dir)
+            .arg("--port-file")
+            .arg(&port_file)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(replica_log)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let grpc_port = loop {
+        if let Some(port) = std::fs::read_to_string(&port_file)
+            .ok()
+            .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok())
+        {
+            break port;
+        }
+        if let Some(status) = replica.0.try_wait().unwrap() {
+            panic!(
+                "replica exited before serving ({status}): {}",
+                std::fs::read_to_string(dir.path().join("replica.stderr")).unwrap_or_default()
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replica never wrote its port file: {}",
+            std::fs::read_to_string(dir.path().join("replica.stderr")).unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let working_dir = std::fs::read_dir(&replica_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("replica-work-"))
+        })
+        .expect("the replica materialised a private working copy");
+    let working = working_dir.join("graph.lbug");
+    assert!(working.is_file());
+    let anchor = std::fs::canonicalize(&replica_dir)
+        .unwrap()
+        .join("brain.lbug");
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"nw-1109","version":"0"}}}"#;
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .arg("mcp")
+        .arg("--db")
+        .arg(&working)
+        .write_stdin(format!("{init}\n"))
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "mcp must refuse: {text}");
+    let says_replica_working_copy = |text: &str| {
+        text.contains("snapshot replica's private working copy")
+            && text.contains("not a client path")
+            && text.contains(&anchor.display().to_string())
+    };
+    assert!(
+        says_replica_working_copy(&text),
+        "the refusal must say the path is a replica working copy and name the anchor {}: {text}",
+        anchor.display()
+    );
+
+    // `daemon run` reaches `run_server`'s own refusal (no client preflight runs
+    // on this route).
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .arg("daemon")
+        .arg("--db")
+        .arg(&working)
+        .arg("run")
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "daemon run must refuse: {text}");
+    assert!(says_replica_working_copy(&text), "daemon run: {text}");
+
+    // `daemon start` refuses before it spawns. Linux only: there it is a plain
+    // background spawn, never a service-manager registration.
+    #[cfg(target_os = "linux")]
+    {
+        let output = nestweaver_cmd()
+            .env_remove("NESTWEAVER_NO_DAEMON")
+            .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+            .arg("daemon")
+            .arg("--db")
+            .arg(&working)
+            .arg("start")
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "daemon start must refuse: {text}");
+        assert!(says_replica_working_copy(&text), "daemon start: {text}");
+    }
+    // No second daemon: nothing serves the working copy's instance, and no
+    // writable open left its files beside the replica's store.
+    let working_instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&working);
+    assert_eq!(
+        nestweaver_daemon::lifecycle::accepting_daemon_socket(&working_instance),
+        None,
+        "a daemon was started on the replica working copy"
+    );
+    assert!(!working_dir.join("publications").exists());
+    assert!(!working_dir.join("graph.lbug.extensions.json").exists());
+
+    // The replica still serves reads from its snapshot.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let found = rt.block_on(async {
+        let mut client =
+            nestweaver_proto::nest_weaver_daemon_client::NestWeaverDaemonClient::connect(format!(
+                "http://127.0.0.1:{grpc_port}"
+            ))
+            .await
+            .unwrap();
+        client
+            .search(nestweaver_proto::BrainSearchRequest {
+                query: "greet".to_string(),
+                limit: 5,
+                response_format: None,
+                include_bodies: false,
+                prf: false,
+                rerank: false,
+                root: None,
+            })
+            .await
+            .expect("a replica read")
+            .into_inner()
+    });
+    assert!(
+        found
+            .results
+            .iter()
+            .any(|item| item.title.contains("greet")),
+        "replica search found nothing: {found:?}"
+    );
+
+    // A direct writable open of the working copy fails while the replica runs,
+    // after it has served reads. A plain `GraphStore::open` checks only the
+    // POSIX lock on the graph file, which the replica re-arms on its lease
+    // after its own read-only opens.
+    assert!(
+        nestweaver_store::GraphStore::open_or_create(&working).is_err(),
+        "a direct writable open of a running replica's working copy must fail"
+    );
+    assert!(!working_dir.join("graph.lbug.extensions.json").exists());
+
+    // Normal shutdown releases the working copy.
+    assert_eq!(
+        unsafe { libc::kill(replica.0.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while replica.0.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replica did not shut down"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        nestweaver_daemon::lifecycle::replica_working_copy_in_use(&working),
+        None
+    );
+}
+
 #[test]
 fn cli_snapshot_push_succeeds() {
     let dir = tempfile::tempdir().unwrap();

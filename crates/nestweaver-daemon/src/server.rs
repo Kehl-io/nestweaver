@@ -15071,11 +15071,7 @@ fn bind_addr_is_loopback(bind_addr: &str) -> bool {
 /// materialization — so the second boot never truncates a live sibling's copy.
 /// (Horizontal scale is still separate hosts/containers.)
 fn replica_working_dir(db_path: &Path, instance_id: &str) -> PathBuf {
-    let name = format!("replica-work-{instance_id}");
-    db_path
-        .parent()
-        .map(|p| p.join(&name))
-        .unwrap_or_else(|| PathBuf::from(name))
+    lifecycle::replica_working_dir(db_path, instance_id)
 }
 
 /// Claim the exclusive per-instance lock — the pidfile flock that makes an
@@ -16978,6 +16974,14 @@ pub async fn run_server(
         .as_ref()
         .and_then(|options| options.snapshot.as_ref())
         .is_some();
+    // nw-1109: a live snapshot replica owns its private working copy. Refuse
+    // a second daemon for that path before the publication root or any other
+    // file beside the replica's store is created, and name the anchor to use.
+    if !snapshot_replica
+        && let Some(refusal) = lifecycle::replica_working_copy_in_use(&requested_db_path)
+    {
+        return Err(anyhow::Error::new(refusal));
+    }
     let publication_root_lock = (!snapshot_replica)
         .then(|| nestweaver_engine::publication::PublicationRootLock::acquire(&publication_root))
         .transpose()?;
@@ -17102,6 +17106,11 @@ pub async fn run_server(
         Some(match lifecycle::acquire_db_write_lease(&db_path) {
             Ok(lease) => Arc::new(lease),
             Err(lifecycle::WriteLeaseError::Held) => {
+                // nw-1109: the holder may be the replica serving this path as
+                // its working copy (a race with the check above).
+                if let Some(refusal) = lifecycle::ReplicaWorkingCopyInUse::for_path(&db_path) {
+                    return Err(anyhow::Error::new(refusal));
+                }
                 anyhow::bail!(
                     "another process holds the write lease for {}. Stop it before starting a \
                      daemon — two writers against this store risk corruption — unless a \
@@ -17144,6 +17153,8 @@ pub async fn run_server(
         .and_then(|o| o.snapshot.as_ref())
         .is_some();
     let mut snapshot_receipt = None;
+    // Held for the daemon's whole life; see `claim_replica_working_copy`.
+    let mut replica_working_copy_lease = None;
     let db_path = if let Some(snapshot_dir) = server_opts.as_ref().and_then(|o| o.snapshot.clone())
     {
         let schema_hash = instance_cfg
@@ -17156,15 +17167,29 @@ pub async fn run_server(
         // co-located replicas (distinct `--db` under one parent) never share a
         // mutable path and clobber each other's materialized copy.
         let working_dir = replica_working_dir(&db_path, &instance_id);
+        // nw-1109: the replica owns its working copy for its whole life,
+        // including while it re-materialises over the copy an earlier run left
+        // behind: that previous copy is claimed (or refused, when another
+        // process holds it) before the snapshot is copied, and held until the
+        // swapped-in copy is claimed. The ordinary write lease, held until
+        // this function returns, makes a second daemon or a direct writable
+        // open of `replica-work-*/graph.lbug` refuse. The store below is still
+        // opened read-only.
         tracing::info!(snapshot = %snapshot_dir.display(), "booting as read-only snapshot replica");
-        let receipt = nestweaver_engine::snapshot::materialize_replica_snapshot(
-            &snapshot_dir,
-            &working_dir,
-            env!("CARGO_PKG_VERSION"),
-            schema_hash.as_deref(),
-            embedding_model,
-        )
-        .with_context(|| format!("failed to materialize snapshot {}", snapshot_dir.display()))?;
+        let (receipt, working_copy_lease) =
+            lifecycle::materialise_owned_replica_working_copy(&working_dir, &db_path, || {
+                nestweaver_engine::snapshot::materialize_replica_snapshot(
+                    &snapshot_dir,
+                    &working_dir,
+                    env!("CARGO_PKG_VERSION"),
+                    schema_hash.as_deref(),
+                    embedding_model,
+                )
+                .with_context(|| {
+                    format!("failed to materialize snapshot {}", snapshot_dir.display())
+                })
+            })?;
+        replica_working_copy_lease = Some(working_copy_lease);
         let path = receipt.db_path().to_path_buf();
         snapshot_receipt = Some(receipt);
         path
@@ -17266,6 +17291,27 @@ pub async fn run_server(
             &db_path,
             logical_instance,
         )?;
+    }
+    // nw-1109: the replica's read-only opens above (format checks, the engine
+    // open, binding the snapshot receipt) open and close descriptors on its
+    // working copy, and closing any of them drops this process's POSIX record
+    // lock on it: the half of the lease a plain writable open in another
+    // process checks. Re-arm it on the lease the replica holds, after the last
+    // of them, so a direct writable open of the working copy is refused.
+    if let Some(lease) = replica_working_copy_lease.as_ref() {
+        match lease.rearm_legacy_writer_exclusion() {
+            Ok(()) => {}
+            Err(lifecycle::WriteLeaseError::Held) => anyhow::bail!(
+                "another process took the write lock on the replica working copy {} while \
+                 the replica opened it; stop that process (clients must use the replica's \
+                 anchor, never its working copy) and start the replica again",
+                db_path.display()
+            ),
+            Err(lifecycle::WriteLeaseError::Unavailable(error)) => anyhow::bail!(
+                "could not re-assert ownership of the replica working copy {}: {error}",
+                db_path.display()
+            ),
+        }
     }
     let store_open_ms = boot_started.elapsed().as_millis() as u64;
 
