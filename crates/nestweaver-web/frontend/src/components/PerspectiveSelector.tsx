@@ -119,8 +119,11 @@ export function PerspectiveSelector() {
         // 404: already deleted elsewhere, so the view is gone either way.
         if (!(error instanceof ApiError && error.status === 404)) throw error;
       }
-      setPerspectives(perspectives.filter((p) => p.id !== id));
-      if (activePerspectiveId === id) {
+      // Read the store at resolve time: a list captured when the handler was
+      // created would restore views deleted while this request was in flight.
+      const current = useStore.getState();
+      setPerspectives(current.perspectives.filter((p) => p.id !== id));
+      if (current.activePerspectiveId === id) {
         setActivePerspectiveId(null);
       }
     } catch (error) {
