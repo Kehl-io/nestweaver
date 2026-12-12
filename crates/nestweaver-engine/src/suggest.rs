@@ -261,7 +261,10 @@ pub fn suggest_links(
 
     // ── Signal 1: Manifest dependencies (high confidence) ────────────────────
     let mut manifest_links: Vec<SuggestedLink> = Vec::new();
-    let manifest_uids: Vec<&String> = manifests.keys().collect();
+    // HashMap key order is randomised per process: sort so equal-confidence
+    // links come out in a stable order (nw-1053).
+    let mut manifest_uids: Vec<&String> = manifests.keys().collect();
+    manifest_uids.sort();
     for uid_a in &manifest_uids {
         let manifest_a = &manifests[*uid_a];
         for uid_b in &manifest_uids {
@@ -331,7 +334,8 @@ pub fn suggest_links(
     // Use the smaller of 30% of repos or 3.
     let idf_max = (repos.len() as f64 * 0.3).ceil().max(3.0) as usize;
 
-    let repo_uids: Vec<String> = repo_symbols.keys().cloned().collect();
+    let mut repo_uids: Vec<String> = repo_symbols.keys().cloned().collect();
+    repo_uids.sort();
     let mut name_links: Vec<SuggestedLink> = Vec::new();
 
     for i in 0..repo_uids.len() {
@@ -406,6 +410,10 @@ pub fn suggest_links(
     }
 
     // Manifest-based links first, then name-based.
+    // Each group is ordered by (from, to) so the output is stable for equal
+    // confidence; the sort is stable, so ties keep their emission order.
+    manifest_links.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    name_links.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
     let mut suggested_links = manifest_links;
     suggested_links.extend(name_links);
 
@@ -1088,6 +1096,54 @@ mod tests {
             matches!(link.confidence, Confidence::High),
             "manifest link should be High confidence"
         );
+    }
+
+    #[test]
+    fn suggest_links_order_is_independent_of_map_iteration_order() {
+        let store = GraphStore::in_memory().unwrap();
+        for (uid, name) in [
+            ("r0", "lib"),
+            ("r1", "app-a"),
+            ("r2", "app-b"),
+            ("r3", "app-c"),
+            ("r4", "app-d"),
+        ] {
+            store
+                .insert_repo(&make_repo(uid, &format!("https://github.com/myorg/{name}")))
+                .unwrap();
+        }
+        // Each fresh HashMap gets its own random seed, so iteration order
+        // differs between the maps built here.
+        let build = |rev: bool| {
+            let mut uids = vec!["r0", "r1", "r2", "r3", "r4"];
+            if rev {
+                uids.reverse();
+            }
+            let mut m = HashMap::new();
+            for uid in uids {
+                let info = if uid == "r0" {
+                    ManifestInfo {
+                        package_name: Some("core-lib".to_string()),
+                        ..Default::default()
+                    }
+                } else {
+                    ManifestInfo {
+                        package_name: Some(format!("pkg-{uid}")),
+                        dependencies: vec!["core-lib".to_string()],
+                        ..Default::default()
+                    }
+                };
+                m.insert(uid.to_string(), info);
+            }
+            m
+        };
+        let render =
+            |m: &HashMap<String, ManifestInfo>| format!("{:?}", suggest_links(&store, m).unwrap());
+        let first = render(&build(false));
+        assert_eq!(first.matches("package-dependency").count(), 4);
+        for i in 0..40 {
+            assert_eq!(first, render(&build(i % 2 == 0)), "run {i} differs");
+        }
     }
 
     fn two_repo_store() -> GraphStore {
