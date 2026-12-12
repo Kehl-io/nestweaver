@@ -47,7 +47,15 @@ endpoint identity remains bound to the selected path.
 Reads such as `brain status` and `brain search` can use that anchor while the
 verified replica is running. With no live local endpoint, an absent anchor
 uses configured upstreams or reports a missing database; it never starts a
-daemon that creates an empty store.
+daemon that creates an empty store. Stdio `nestweaver mcp --db <anchor>`
+proxies to the running replica when the anchor file exists.
+
+Never point a client at the replica's working copy
+(`replica-work-<id>/graph.lbug` beside the anchor). The replica holds that
+copy's write lease for its whole life, so `mcp`, autostart and
+`daemon start` refuse it while the replica runs and name the anchor to use
+instead, and a direct writable open fails. The working copy is rebuilt from
+the snapshot each time the replica starts.
 
 Snapshot replicas require a resolver generation record. Rebuild an older
 snapshot on its origin with `nestweaver snapshot build` before serving it.

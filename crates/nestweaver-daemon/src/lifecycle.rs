@@ -1182,6 +1182,144 @@ pub fn db_frozen_checkpoint_applied(db_path: &Path) -> Option<nestweaver_store::
     }
 }
 
+// ── Snapshot replica working copy (nw-1109) ─────────────────────────────────
+//
+// A snapshot replica is addressed by its anchor (the `--db` it was started
+// with) and serves a private working copy materialised next to it at
+// `<anchor parent>/replica-work-<instance id>/graph.lbug`. The working copy is
+// owned by the replica for the replica's whole life: the replica holds the
+// ordinary database write lease on it, so no second daemon or direct writer
+// can open it writable. Everything that knows the working-copy layout lives in
+// this section, so callers ask "is this a replica's working copy, and whose?"
+// here instead of re-deriving the path shape.
+
+/// Directory-name prefix of a replica's private working directory.
+const REPLICA_WORKING_DIR_PREFIX: &str = "replica-work-";
+/// File name of the materialised graph inside a replica working directory.
+const REPLICA_WORKING_GRAPH_FILE: &str = "graph.lbug";
+
+/// The private working directory of the replica anchored at `anchor_db`.
+///
+/// Keyed on the anchor's instance id so two co-located replicas (distinct
+/// `--db` under one parent) never share a mutable path.
+pub fn replica_working_dir(anchor_db: &Path, instance_id: &str) -> PathBuf {
+    let name = format!("{REPLICA_WORKING_DIR_PREFIX}{instance_id}");
+    anchor_db
+        .parent()
+        .map(|parent| parent.join(&name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// The materialised graph inside a replica working directory.
+pub fn replica_working_graph(working_dir: &Path) -> PathBuf {
+    working_dir.join(REPLICA_WORKING_GRAPH_FILE)
+}
+
+/// The anchor instance id when `db_path` is shaped like a replica working
+/// copy (`.../replica-work-<8 hex>/graph.lbug`). Shape only: it says nothing
+/// about whether a replica is running.
+pub fn replica_working_copy_instance(db_path: &Path) -> Option<String> {
+    let db_path = canonical_db_path(db_path);
+    if db_path.file_name()? != REPLICA_WORKING_GRAPH_FILE {
+        return None;
+    }
+    let directory = db_path.parent()?.file_name()?.to_str()?;
+    let instance = directory.strip_prefix(REPLICA_WORKING_DIR_PREFIX)?;
+    (instance.len() == 8
+        && instance
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| instance.to_string())
+}
+
+/// Refusal for a client or daemon that names a live replica's working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaWorkingCopyInUse {
+    /// The working copy that was named.
+    pub working_copy: PathBuf,
+    /// The replica's anchor, when its daemon recorded one.
+    pub anchor: Option<PathBuf>,
+}
+
+impl ReplicaWorkingCopyInUse {
+    /// Describe `working_copy` as a replica working copy, naming the anchor
+    /// from the replica daemon's own metadata record when there is one.
+    /// `None` when the path is not shaped like a working copy.
+    pub fn for_path(working_copy: &Path) -> Option<Self> {
+        let instance = replica_working_copy_instance(working_copy)?;
+        let anchor = read_daemon_meta(&log_dir(&instance)).map(|meta| meta.db);
+        Some(Self {
+            working_copy: working_copy.to_path_buf(),
+            anchor,
+        })
+    }
+}
+
+impl std::fmt::Display for ReplicaWorkingCopyInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is the private working copy of a running read-only snapshot replica; it is not \
+             a client path and cannot be opened writable while the replica runs. ",
+            self.working_copy.display()
+        )?;
+        match &self.anchor {
+            Some(anchor) => write!(
+                f,
+                "Use the replica's anchor {} (the --db it was started with) or its HTTP endpoint",
+                anchor.display()
+            ),
+            None => f.write_str(
+                "Use the replica's anchor (the --db it was started with) or its HTTP endpoint",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplicaWorkingCopyInUse {}
+
+/// Is `db_path` the working copy of a replica that holds it right now?
+///
+/// The autostart and `daemon start` preflights and a daemon's own boot ask
+/// this before anything opens or creates files beside the database, so a
+/// mistaken `--db <replica-work-…/graph.lbug>` is refused with the anchor to
+/// use instead of a second writable daemon on the replica's store. A working
+/// copy whose replica has stopped is an ordinary file again and is not refused.
+pub fn replica_working_copy_in_use(db_path: &Path) -> Option<ReplicaWorkingCopyInUse> {
+    replica_working_copy_instance(db_path)?;
+    if !db_path.is_file() {
+        return None;
+    }
+    (nestweaver_store::write_lease_state(db_path) == nestweaver_store::WriteLeaseState::Held)
+        .then(|| ReplicaWorkingCopyInUse::for_path(db_path))
+        .flatten()
+}
+
+/// Take ownership of a freshly materialised replica working copy for the
+/// replica's whole life (nw-1109).
+///
+/// This is the ordinary database write lease, the same claim a writable
+/// daemon holds on its database: while it is held, a second daemon for the
+/// working copy refuses to start and a direct writable open fails. The replica
+/// itself still opens the store read-only. Dropping the lease (normal shutdown
+/// or process exit) releases the working copy.
+pub fn claim_replica_working_copy(working_copy: &Path) -> anyhow::Result<DbWriteLease> {
+    match nestweaver_store::acquire_existing_db_write_lease(working_copy) {
+        Ok(lease) => Ok(lease),
+        Err(WriteLeaseError::Held) => anyhow::bail!(
+            "another process holds the replica working copy {} open for writing; stop the \
+             process that opened it (clients must use the replica's anchor, never its \
+             working copy) and start the replica again",
+            working_copy.display()
+        ),
+        Err(WriteLeaseError::Unavailable(error)) => anyhow::bail!(
+            "could not take ownership of the replica working copy {}: {error}. Refusing to \
+             serve a working copy another process could open writable.",
+            working_copy.display()
+        ),
+    }
+}
+
 /// nw-367. Distinguish a LIVE checkpoint from the debris a crashed one leaves.
 ///
 /// The engine raises one message —
@@ -6945,6 +7083,123 @@ mod tests {
             db_write_lock(&dir.path().join("typo.lbug")),
             DbWriteLock::Free
         );
+    }
+
+    /// nw-1109: a running snapshot replica owns its private working copy.
+    /// A child process plays the replica exactly as `run_server` does (claim
+    /// the working copy, then open it read-only and read); the parent plays a
+    /// client, a second daemon and a direct writer pointed at the working copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_replica_working_copy_refuses_a_second_writer_until_the_replica_exits() {
+        const HOLDER: &str = "NW_TEST_REPLICA_WORKING_COPY_HOLDER";
+        if let Some(working) = std::env::var_os(HOLDER) {
+            let working = PathBuf::from(working);
+            let lease = claim_replica_working_copy(&working).unwrap();
+            let store =
+                nestweaver_store::GraphStore::open_read_only_without_migration(&working).unwrap();
+            store.list_repos(None).unwrap();
+            let mut ready = working.clone().into_os_string();
+            ready.push(".replica-ready");
+            std::fs::write(PathBuf::from(ready), b"").unwrap();
+            // Serve until the parent closes stdin, then shut down normally.
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+            drop(store);
+            drop(lease);
+            // SAFETY: test-only child exits without running the harness.
+            unsafe { libc::_exit(0) };
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let anchor = canonical_db_path(&dir.path().join("rep1").join("brain.lbug"));
+        let instance = instance_id_from_db_path(&anchor);
+        let working_dir = replica_working_dir(&anchor, &instance);
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let working = replica_working_graph(&working_dir);
+        drop(nestweaver_store::GraphStore::open_or_create(&working).unwrap());
+        assert_eq!(
+            replica_working_copy_instance(&working).as_deref(),
+            Some(instance.as_str())
+        );
+        assert_eq!(replica_working_copy_instance(&anchor), None);
+        // A working copy no replica holds is an ordinary file.
+        assert_eq!(replica_working_copy_in_use(&working), None);
+
+        // Control: an independent replica beside it has its own working copy.
+        let other_anchor = canonical_db_path(&dir.path().join("rep1").join("other.lbug"));
+        let other_dir =
+            replica_working_dir(&other_anchor, &instance_id_from_db_path(&other_anchor));
+        assert_ne!(other_dir, working_dir);
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other = replica_working_graph(&other_dir);
+        drop(nestweaver_store::GraphStore::open_or_create(&other).unwrap());
+
+        let mut replica = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lifecycle::tests::a_replica_working_copy_refuses_a_second_writer_until_the_replica_exits",
+            ])
+            .env(HOLDER, &working)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ready = working.clone().into_os_string();
+        ready.push(".replica-ready");
+        let ready = PathBuf::from(ready);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ready.exists() {
+            if let Some(status) = replica.try_wait().unwrap() {
+                panic!("replica child exited before claiming its working copy: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "replica child never claimed its working copy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            // A client (autostart, `daemon start`, a daemon's own boot) is
+            // refused before anything is spawned, and told the anchor.
+            let refusal =
+                replica_working_copy_in_use(&working).expect("a held working copy must be refused");
+            let message = refusal.to_string();
+            assert!(
+                message.contains("read-only snapshot replica")
+                    && message.contains("not a client path"),
+                "{message}"
+            );
+            // With the replica daemon's metadata record, the anchor is named.
+            let state_dir = log_dir(&instance);
+            std::fs::create_dir_all(&state_dir).unwrap();
+            write_daemon_meta(&state_dir, &anchor, None, None).unwrap();
+            let message = replica_working_copy_in_use(&working)
+                .expect("still held")
+                .to_string();
+            assert!(
+                message.contains(&format!("anchor {}", anchor.display())),
+                "{message}"
+            );
+        });
+
+        // A second daemon's lease claim and a direct writable open both fail.
+        assert!(matches!(
+            acquire_db_write_lease(&working),
+            Err(WriteLeaseError::Held)
+        ));
+        assert!(nestweaver_store::GraphStore::open_or_create(&working).is_err());
+        // The independent replica's working copy is not affected.
+        assert_eq!(replica_working_copy_in_use(&other), None);
+        drop(acquire_db_write_lease(&other).unwrap());
+
+        // Normal replica shutdown releases the working copy.
+        drop(replica.stdin.take());
+        assert!(replica.wait().unwrap().success());
+        assert_eq!(replica_working_copy_in_use(&working), None);
+        drop(acquire_db_write_lease(&working).unwrap());
     }
 
     /// nw-729: supervision must not depend on which spelling of a database a

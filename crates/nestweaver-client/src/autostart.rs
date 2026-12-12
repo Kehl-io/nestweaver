@@ -679,6 +679,15 @@ fn ensure_daemon_with_spawn_lock_impl(
     // database that does not exist yet, and a probe that fails for any other
     // reason all still spawn. See `db_wal_unreadable` for why each exclusion is
     // load-bearing rather than an oversight.
+    // nw-1109: a running snapshot replica owns its private working copy. A
+    // client pointed at `replica-work-*/graph.lbug` gets the anchor to use,
+    // and no second, writable daemon is spawned for the replica's store.
+    if let Some(refusal) = nestweaver_daemon::lifecycle::replica_working_copy_in_use(db_path) {
+        return Err(anyhow::Error::new(refusal).context(format!(
+            "refusing to start a daemon against the database at {}",
+            db_path.display()
+        )));
+    }
     if let Some(error) = nestweaver_daemon::lifecycle::db_wal_unreadable(db_path) {
         return Err(anyhow::Error::new(error).context(format!(
             "refusing to start a daemon against the database at {}",
