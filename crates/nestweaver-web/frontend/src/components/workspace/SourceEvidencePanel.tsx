@@ -351,7 +351,7 @@ export function SourceEvidencePanel({
               </span>
             </div>
             {symbol.signature && (
-              <pre className="mb-2 overflow-x-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-[11px] text-[var(--color-text)]">
+              <pre tabIndex={0} role="region" aria-label="Evidence signature" className="mb-2 overflow-x-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-[11px] text-[var(--color-text)]">
                 <code>{symbol.signature}</code>
               </pre>
             )}
@@ -406,7 +406,7 @@ export function SourceEvidencePanel({
               <FileText className="h-3.5 w-3.5" />
               <span className="min-w-0 truncate">{note.file_path}</span>
             </div>
-            <pre className="max-h-[28rem] overflow-auto whitespace-pre-wrap rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-3 text-xs leading-5 text-[var(--color-text)]">
+            <pre tabIndex={0} role="region" aria-label="Note excerpt" className="max-h-[28rem] overflow-auto whitespace-pre-wrap rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-3 text-xs leading-5 text-[var(--color-text)]">
               {noteSnippet(noteDetail.body)}
             </pre>
             {noteDetail.headings.length > 0 && (
