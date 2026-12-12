@@ -2047,8 +2047,25 @@ fn publish_consolidation_destination(
     let mut input = std::fs::File::open(&source).map_err(|error| {
         anyhow::anyhow!("open consolidation source {}: {error}", source.display())
     })?;
+    // A move keeps the note's modification time and permissions (nw-1086); a
+    // fresh temp file would otherwise get "now" and the process umask. This is
+    // best effort: a filesystem that cannot carry the metadata must not make
+    // consolidation newly fail.
+    let source_metadata = match input.metadata() {
+        Ok(metadata) => Some(metadata),
+        Err(error) => {
+            tracing::debug!(path = %source.display(), %error, "consolidation source metadata unavailable");
+            None
+        }
+    };
     nestweaver_store::durable_sidecar::atomic_replace_file(&destination, |output| {
-        std::io::copy(&mut input, output).map(|_| ())
+        std::io::copy(&mut input, output)?;
+        if let Some(metadata) = &source_metadata
+            && let Err(error) = apply_source_metadata(output, metadata)
+        {
+            tracing::debug!(path = %source.display(), %error, "consolidation metadata not preserved");
+        }
+        Ok(())
     })
     .map_err(|error| {
         anyhow::anyhow!(
@@ -2057,6 +2074,18 @@ fn publish_consolidation_destination(
         )
     })?;
     validate_journal_file(&destination, journal)
+}
+
+fn apply_source_metadata(
+    output: &std::fs::File,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::FORCE_METADATA_FAILURE.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("injected metadata failure"));
+    }
+    output.set_permissions(metadata.permissions())?;
+    output.set_modified(metadata.modified()?)
 }
 
 fn validate_journal_file(path: &Path, journal: &ConsolidationJournal) -> Result<()> {
@@ -3388,6 +3417,87 @@ mod tests {
             ConsolidationPhase::SourceRemoved
         );
         assert!(root.join(&journal.destination_path).exists());
+    }
+
+    thread_local! {
+        pub(super) static FORCE_METADATA_FAILURE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn consolidate_still_succeeds_when_metadata_cannot_be_preserved() {
+        let (_dir, root) = make_vault(&[
+            ("_logs/2025-01-01.md", "# Log\n\nBody.\n"),
+            ("_ideas/idea-a.md", "See [[_logs/2025-01-01]].\n"),
+            ("_ideas/idea-b.md", "See [[_logs/2025-01-01]].\n"),
+            ("_ideas/idea-c.md", "See [[_logs/2025-01-01]].\n"),
+        ]);
+        let (_res, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        FORCE_METADATA_FAILURE.with(|flag| flag.set(true));
+        let result = memory_consolidate(&store, true, 4_000_000_000.0);
+        FORCE_METADATA_FAILURE.with(|flag| flag.set(false));
+        let manifest = result.unwrap();
+        assert!(manifest.applied, "warnings: {:?}", manifest.warnings);
+        assert!(!root.join("_logs/2025-01-01.md").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("_ideas/2025-01-01.md")).unwrap(),
+            "# Log\n\nBody.\n"
+        );
+    }
+
+    #[test]
+    fn consolidate_keeps_moved_note_mtime_and_mode() {
+        let (_dir, root) = make_vault(&[
+            ("_logs/2025-01-01.md", "# Log\n\nKeep my metadata.\n"),
+            ("_ideas/idea-a.md", "See [[_logs/2025-01-01]].\n"),
+            ("_ideas/idea-b.md", "See [[_logs/2025-01-01]].\n"),
+            ("_ideas/idea-c.md", "See [[_logs/2025-01-01]].\n"),
+        ]);
+        let source = root.join("_logs/2025-01-01.md");
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o664)).unwrap();
+            // Rewritten linking notes keep their own mode (existing behaviour).
+            fs::set_permissions(
+                root.join("_ideas/idea-a.md"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        let (_res, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+
+        let manifest = memory_consolidate(&store, true, 4_000_000_000.0).unwrap();
+        assert!(manifest.applied, "warnings: {:?}", manifest.warnings);
+        assert!(!source.exists());
+
+        let destination = root.join("_ideas/2025-01-01.md");
+        let modified = fs::metadata(&destination).unwrap().modified().unwrap();
+        let drift = modified
+            .duration_since(past)
+            .unwrap_or_else(|error| error.duration());
+        assert!(drift.as_secs() < 1, "mtime drifted by {drift:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&destination), 0o664);
+            assert_eq!(mode(&root.join("_ideas/idea-a.md")), 0o600);
+        }
+        // A rewritten linking note legitimately gets a new mtime.
+        let rewritten = fs::metadata(root.join("_ideas/idea-a.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(rewritten > past);
     }
 
     #[test]
