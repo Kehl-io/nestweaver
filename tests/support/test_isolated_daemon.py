@@ -222,6 +222,40 @@ class FixtureSafetyTests(unittest.TestCase):
         self.assertFalse(classify('/usr/bin/nestweaver', ['nestweaver', '--config', 'daemon', 'run']))
         self.assertFalse(IsolatedDaemon.is_temp_rooted('nestweaver daemon --db /tmp/not-registered run'))
 
+    def test_deleted_executable_link_is_still_classified(self):
+        # nw-847: /proc/<pid>/exe of a replaced or unlinked binary ends in " (deleted)".
+        proc_executable = IsolatedDaemon.proc_executable
+        self.assertEqual(proc_executable("/opt/nw/nestweaver (deleted)"), ("/opt/nw/nestweaver", True))
+        self.assertEqual(proc_executable("/opt/nw/nestweaver"), ("/opt/nw/nestweaver", False))
+        self.assertEqual(proc_executable("/opt/nw/nestweaver (deleted) (deleted)"),
+                         ("/opt/nw/nestweaver (deleted)", True))
+        self.assertTrue(IsolatedDaemon.daemon_argv(
+            *proc_executable("/opt/nw/nestweaver (deleted)")[:1],
+            ["nestweaver", "daemon", "--db", "/srv/x", "run"]))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc inventory")
+    def test_live_deleted_executable_stays_in_inventory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            executable = root / "nestweaver"
+            shutil.copy2("/bin/sh", executable)
+            # The shell reads ./daemon as its script; no exec keeps the shell as the process.
+            (root / "daemon").write_text("sleep 30\n:\n")
+            child = subprocess.Popen([str(executable), "daemon", "run"], cwd=root,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                executable.unlink()
+                self.assertTrue(os.readlink(f"/proc/{child.pid}/exe").endswith(" (deleted)"))
+                found = IsolatedDaemon.daemons()
+                self.assertIn(str(child.pid), found)
+                self.assertEqual(found[str(child.pid)]["exe"], str(executable))
+                self.assertTrue(found[str(child.pid)]["exe_deleted"])
+            finally:
+                # The child leads its own new session, so this group holds only it and its sleep.
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=10)
+
     def test_inventory_detects_pid_reuse_by_birth(self):
         fixture = self.make_fixture()
         fixture.initial_daemons = {'42': {'exe':'/usr/bin/nestweaver', 'argv':['nestweaver','daemon','run','--db','/srv/prod'], 'birth':'100'}}
