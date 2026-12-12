@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import { api } from "../api/client";
+import { ApiError } from "../api/errors";
 import type { Perspective } from "../api/types";
 import { useStore } from "../stores";
 
@@ -112,9 +113,12 @@ export function PerspectiveSelector() {
 
   async function deletePerspective(id: string) {
     try {
-      await fetch(`/api/v1/perspectives/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      });
+      try {
+        await api.deletePerspective(id);
+      } catch (error) {
+        // 404: already deleted elsewhere, so the view is gone either way.
+        if (!(error instanceof ApiError && error.status === 404)) throw error;
+      }
       setPerspectives(perspectives.filter((p) => p.id !== id));
       if (activePerspectiveId === id) {
         setActivePerspectiveId(null);
