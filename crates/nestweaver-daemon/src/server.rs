@@ -33518,6 +33518,9 @@ credential_method = "gh"
                 fallback_used: false,
             });
         let service = DaemonService::new(state);
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
 
         let response = service
             .brain_status(Request::new(BrainStatusRequest {}))
@@ -33585,6 +33588,9 @@ credential_method = "gh"
             !state.indexing_active.load(Ordering::Relaxed),
             "queue worker stays idle"
         );
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
         let typed = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
@@ -34083,7 +34089,11 @@ credential_method = "gh"
         let mut state = test_state_with_writer();
         Arc::get_mut(&mut state).unwrap().effective_config =
             configured_provenance(&noncanonical).unwrap();
-        let response = DaemonService::new(state)
+        let service = DaemonService::new(state);
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
+        let response = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
             .expect("typed brain status")
@@ -35285,6 +35295,9 @@ external_model = "external-model"
             .health_check(Request::new(HealthCheckRequest {}))
             .await
             .expect("a non-semantic RPC must remain usable while a repair is downloading");
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
         let status = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
@@ -36309,6 +36322,9 @@ accelerator = "cpu"
             .health_check(Request::new(HealthCheckRequest {}))
             .await
             .expect("a non-semantic RPC must remain usable");
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
         let typed = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
@@ -36380,7 +36396,11 @@ external_model = "unavailable-test-model"
         assert!(model.is_none(), "failed probe must not publish a model");
 
         // The daemon state remains usable after the failed probe.
-        let typed = DaemonService::new(state)
+        let service = DaemonService::new(state);
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
+        let typed = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
             .expect("status handler must remain healthy")
@@ -36936,6 +36956,9 @@ external_model = "unavailable-test-model"
             .unwrap()
             .into_inner();
         assert!(preview.result_json.contains("private-canary"));
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
         assert!(
             service
                 .brain_status(nw415_request(BrainStatusRequest {}, Identity::Admin))
