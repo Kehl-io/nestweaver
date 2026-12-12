@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, apiErrorFromBody } from "../api/errors";
 import { isFileSelection, isNoteSelection, isTagSelection } from "../api/kinds";
 import { clearTagCatalog, lookupTag } from "./tagCatalog";
+import { fetchNote, fetchSource } from "../api/nodeQueries";
 import { fetchSymbol, isNotFoundError } from "../api/symbolQuery";
 import { useStore } from "../stores";
 import { useSymbolQueryGeneration } from "./useSymbolQuery";
@@ -41,10 +42,6 @@ async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T> {
     throw apiErrorFromBody(response.status, body, response.statusText);
   }
   return response.json() as Promise<T>;
-}
-
-function noteUrl(uid: string): string {
-  return `/api/v1/brain/note/${encodeURIComponent(uid)}`;
 }
 
 function symbolsInFileUrl(path: string): string {
@@ -122,7 +119,7 @@ export function useNodePreview(
     const fetchData = async () => {
       try {
         if (isNote) {
-          const detail = await fetchJson<NoteDetail>(noteUrl(nodeId), controller.signal);
+          const detail = await fetchNote(nodeId, controller.signal);
           const result: PreviewData = { type: "note", detail };
           if (isCurrent()) { cacheSet(nodeId, result); setData(result); }
         } else if (isTag) {
@@ -174,14 +171,12 @@ export function useNodePreview(
           }
           let sourceLines: string[] = [];
           try {
-            const source = await fetchJson<SourceResponse>(
-              sourceUrl(
-                detail.symbol.file_path,
-                detail.symbol.start_line,
-                5,
-                detail.symbol.repo_uid,
-              ),
+            const source = await fetchSource(
+              detail.symbol.file_path,
+              detail.symbol.start_line,
+              5,
               controller.signal,
+              detail.symbol.repo_uid,
             );
             sourceLines = source.lines ?? [];
           } catch (sourceError) {

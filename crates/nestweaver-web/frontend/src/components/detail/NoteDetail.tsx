@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
+import { fetchNote } from "../../api/nodeQueries";
 import type {
   BacklinkRow,
   NoteDetail as NoteDetailType,
@@ -46,7 +47,7 @@ export function NoteDetail({ uid }: NoteDetailProps) {
 
     const init = { signal: controller.signal };
     Promise.all([
-      api.brainNote(uid, init),
+      fetchNote(uid, controller.signal),
       api.brainBacklinks(uid, 1000, init).catch(() => [] as BacklinkRow[]),
       api.brainUnlinkedMentions(uid, init).catch(() => [] as UnlinkedMention[]),
     ])
