@@ -288,6 +288,13 @@ class RuntimeContracts(unittest.TestCase):
         self.assertLess(metal.index('Standard Metal artifact daemon acceptance'),
                         metal.index('--workspace --lib --features metal,ci-direct-tests'))
 
+    def test_macos_clippy_step_is_blocking(self):
+        # nw-1005: the Linux Clippy job cannot see cfg(target_os = "macos")
+        # code, so this step is its only gate. It must not revert to advisory.
+        clippy = step(job(CI, 'metal-smoke'), 'Clippy (macOS-gated code)')
+        self.assertIn('-- -D warnings', clippy)
+        self.assertNotIn('::warning title=macOS Clippy', clippy)
+
     def test_metal_cache_cannot_publish_failed_or_cancelled_builds(self):
         metal = job(CI, 'metal-smoke')
         cache = re.search(r'        id: metal-cache\n(.*?)(?=^      - |\Z)',
