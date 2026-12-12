@@ -9,6 +9,9 @@ coverage limits. Its impact and affected-test reports help a reviewer choose
 what to inspect and test. They do not establish that a change is safe, prove
 dead code, or replace human ownership and review.
 
+NestWeaver is listed in the official MCP Registry as `io.github.Kehl-io/nestweaver`;
+see [Official MCP Registry](mcp-registry.md) for the listing and install path.
+
 Cross-repository blast radius alone is not a unique differentiator:
 
 | Primary source checked | What it supports | Comparison limit |
