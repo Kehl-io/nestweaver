@@ -41,33 +41,31 @@ async function openPerspectives(page: Page, readOnly: boolean) {
   });
   await page.goto("/");
   await page.getByRole("button", { name: "Perspectives" }).click();
-  const row = page.getByRole("button", { name: "view-one" });
+  const row = page.getByRole("button", { name: "view-one", exact: true });
   await expect(row).toBeVisible();
   return { writes, row };
 }
 
 test("perspectives on a read-only replica: Save and Delete are disabled with the reason", async ({ page }) => {
-  const { writes, row } = await openPerspectives(page, true);
+  const { writes } = await openPerspectives(page, true);
 
   const save = page.getByRole("button", { name: "Save current view" });
   await expect(save).toBeDisabled();
   await expect(save).toHaveAttribute("title", READ_ONLY_MESSAGE);
 
-  // The delete button is hover-only today.
-  await row.hover();
-  const remove = page.getByRole("button", { name: "Delete perspective" });
+  const remove = page.getByRole("button", { name: "Delete perspective view-one", exact: true });
   await expect(remove).toBeDisabled();
   await expect(remove).toHaveAttribute("title", READ_ONLY_MESSAGE);
 
   await remove.click({ force: true });
   await save.click({ force: true });
-  await expect(page.getByRole("button", { name: "view-one" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "view-one", exact: true })).toBeVisible();
   await expect(page.getByPlaceholder("Name...")).toHaveCount(0);
   expect(writes).toEqual([]);
 });
 
 test("perspectives on a writable server: Save and Delete work", async ({ page }) => {
-  const { writes, row } = await openPerspectives(page, false);
+  const { writes } = await openPerspectives(page, false);
 
   const save = page.getByRole("button", { name: "Save current view" });
   await expect(save).toBeEnabled();
@@ -78,10 +76,9 @@ test("perspectives on a writable server: Save and Delete work", async ({ page })
 
   // Saving closes the popover; the toggle now names the active view.
   await page.getByRole("button", { name: "view-new" }).click();
-  await row.hover();
-  const remove = page.getByTitle("Delete perspective").first();
+  const remove = page.getByRole("button", { name: "Delete perspective view-one", exact: true });
   await expect(remove).toBeEnabled();
   await remove.click();
-  await expect(page.getByRole("button", { name: "view-one" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "view-one", exact: true })).toHaveCount(0);
   expect(writes).toEqual(["POST", "DELETE"]);
 });

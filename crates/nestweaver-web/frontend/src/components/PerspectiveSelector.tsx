@@ -204,11 +204,11 @@ export function PerspectiveSelector() {
                 type="button"
                 onClick={() => deletePerspective(p.id)}
                 disabled={readOnly}
-                aria-label="Delete perspective"
-                className="mr-2 hidden px-1 text-xs text-[var(--color-text-muted)] hover:text-red-400 group-hover:inline-block disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-[var(--color-text-muted)]"
+                aria-label={`Delete perspective ${p.name}`}
+                className="mr-2 px-1 text-xs text-[var(--color-text-muted)] opacity-60 hover:text-red-400 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-[var(--color-text-muted)]"
                 title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : "Delete perspective"}
               >
-                X
+                <span aria-hidden="true">×</span>
               </button>
             </div>
           ))}
