@@ -14173,6 +14173,51 @@ fn mcp_invalid_config_answers_initialize_with_a_jsonrpc_error() {
     );
 }
 
+/// nw-1085 counterweight: the stdio MCP arm looks for a verified replica
+/// before refusing an anchor with no database file. With no replica and no
+/// file it must still answer the client's request with the typed
+/// `database not found` error, create no file and start no daemon.
+///
+/// Route: the daemon route (the one that gained the replica probe) locally;
+/// under `ci-direct-tests` the CLI bypasses the daemon and the unchanged gate
+/// answers, so the assertions hold on both.
+#[test]
+fn mcp_on_a_missing_database_without_a_replica_refuses_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("missing.lbug");
+    let instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db);
+    let initialize = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n";
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .args(["mcp", "--db"])
+        .arg(&db)
+        .write_stdin(initialize)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let frame: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(frame["id"], 7, "{frame}");
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("database not found"),
+        "{frame}"
+    );
+    assert!(!db.exists(), "no database may be created");
+    assert!(
+        !nestweaver_daemon::lifecycle::pidfile_path(&instance).exists(),
+        "no daemon may be started"
+    );
+    assert!(
+        nestweaver_daemon::lifecycle::daemon_socket_candidates(&instance)
+            .iter()
+            .all(|path| !path.exists())
+    );
+}
+
 /// nw-612: a stdio `mcp` session that sends `tools/list` before `initialize`
 /// gets JSON-RPC -32600, and the same session still serves `tools/list` once
 /// `initialize` has succeeded.

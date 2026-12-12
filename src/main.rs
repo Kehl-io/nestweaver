@@ -25833,13 +25833,45 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 lite,
                 !use_daemon_mcp,
             )?;
-            if let Err(error) = require_openable_db(&db_path) {
+            // nw-1085: an anchor with no database file can still name a live
+            // verified snapshot replica. Look for exactly that (attach only,
+            // never autostart) before the `database not found` gate; with no
+            // such endpoint the gate below refuses as before, so a typo'd
+            // `--db` still starts nothing and creates nothing (nw-087).
+            let mut replica_attach = None;
+            if use_daemon_mcp && matches!(selected_existing_database(&db_path), Ok(None)) {
+                let rt = tokio::runtime::Runtime::new()
+                    .context("create tokio runtime for replica attach")?;
+                let cwd = std::env::current_dir().unwrap_or_default();
+                match cli::daemon_rpc::attach_stdio_to_verified_replica(
+                    &rt,
+                    &db_path,
+                    config.as_deref().map(std::path::Path::new),
+                    &cwd,
+                ) {
+                    Ok(Some(hybrid)) => replica_attach = Some((hybrid, rt)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("Error: {error:#}");
+                        let _ = nestweaver_mcp::answer_stdio_boot_failure(format!("{error:#}"));
+                        return Ok((EXIT_ERROR, None));
+                    }
+                }
+            }
+            if replica_attach.is_none()
+                && let Err(error) = require_openable_db(&db_path)
+            {
                 eprintln!("Error: {error:#}");
                 let _ = nestweaver_mcp::answer_stdio_boot_failure(format!("{error:#}"));
                 return Ok((EXIT_ERROR, None));
             }
             if let Some(ref allowed) = tool_allowlist {
                 nestweaver_mcp::tools::set_allowed_tools(allowed.clone());
+            }
+            if let Some((hybrid, rt)) = replica_attach {
+                run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path)
+                    .context("mcp server (verified replica)")?;
+                return Ok((EXIT_SUCCESS, None));
             }
             if use_daemon_mcp {
                 let rt = tokio::runtime::Runtime::new()
