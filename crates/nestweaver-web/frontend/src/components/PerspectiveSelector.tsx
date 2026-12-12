@@ -116,7 +116,19 @@ export function PerspectiveSelector() {
     setOpen(false);
   }
 
+  function notifyReadOnly(title: string) {
+    useStore.getState().notify({
+      kind: "warning",
+      title,
+      message: READ_ONLY_PERSPECTIVE_MESSAGE,
+    });
+  }
+
   async function deletePerspective(id: string) {
+    if (readOnly) {
+      notifyReadOnly("Delete failed");
+      return;
+    }
     try {
       try {
         await api.deletePerspective(id);
@@ -142,7 +154,15 @@ export function PerspectiveSelector() {
 
   async function saveCurrentView() {
     const name = newName.trim();
-    if (!name || readOnly) return;
+    if (readOnly) {
+      // The replica flag can arrive after the input opened: say why nothing
+      // was saved and close the input rather than returning silently.
+      notifyReadOnly("Save failed");
+      setNewName("");
+      setSaving(false);
+      return;
+    }
+    if (!name) return;
 
     try {
       const p = await api.createPerspective(name, {
@@ -203,9 +223,13 @@ export function PerspectiveSelector() {
               <button
                 type="button"
                 onClick={() => deletePerspective(p.id)}
-                disabled={readOnly}
-                aria-label={`Delete perspective ${p.name}`}
-                className="mr-2 px-1 text-xs text-[var(--color-text-muted)] opacity-60 hover:text-red-400 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-[var(--color-text-muted)]"
+                aria-disabled={readOnly}
+                aria-label={
+                  readOnly
+                    ? `Delete perspective ${p.name}, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}`
+                    : `Delete perspective ${p.name}`
+                }
+                className="mr-2 px-1 text-xs text-[var(--color-text-muted)] opacity-60 hover:text-red-400 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:text-[var(--color-text-muted)]"
                 title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : "Delete perspective"}
               >
                 <span aria-hidden="true">×</span>
@@ -234,9 +258,12 @@ export function PerspectiveSelector() {
                 <button
                   type="button"
                   onClick={saveCurrentView}
-                  disabled={readOnly}
+                  aria-disabled={readOnly}
+                  aria-label={
+                    readOnly ? `Save, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}` : undefined
+                  }
                   title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : undefined}
-                  className="rounded bg-[var(--color-graph-selection)] px-2 py-1 text-xs text-white opacity-90 hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="rounded bg-[var(--color-graph-selection)] px-2 py-1 text-xs text-white opacity-90 hover:opacity-100 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                 >
                   Save
                 </button>
@@ -244,10 +271,21 @@ export function PerspectiveSelector() {
             ) : (
               <button
                 type="button"
-                onClick={() => setSaving(true)}
-                disabled={readOnly}
+                onClick={() => {
+                  if (readOnly) {
+                    notifyReadOnly("Save failed");
+                    return;
+                  }
+                  setSaving(true);
+                }}
+                aria-disabled={readOnly}
+                aria-label={
+                  readOnly
+                    ? `Save current view, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}`
+                    : undefined
+                }
                 title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : undefined}
-                className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-graph-selection)] hover:bg-[var(--color-surface-alt)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+                className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-graph-selection)] hover:bg-[var(--color-surface-alt)] aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:bg-transparent"
               >
                 Save current view
               </button>

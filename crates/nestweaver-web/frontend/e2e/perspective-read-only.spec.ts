@@ -46,21 +46,32 @@ async function openPerspectives(page: Page, readOnly: boolean) {
   return { writes, row };
 }
 
-test("perspectives on a read-only replica: Save and Delete are disabled with the reason", async ({ page }) => {
-  const { writes } = await openPerspectives(page, true);
+test("perspectives on a read-only replica: Save and Delete are aria-disabled, say why, and write nothing", async ({ page }) => {
+  const { writes, row } = await openPerspectives(page, true);
+  const toasts = page.getByRole("region", { name: "Notifications" });
 
-  const save = page.getByRole("button", { name: "Save current view" });
-  await expect(save).toBeDisabled();
-  await expect(save).toHaveAttribute("title", READ_ONLY_MESSAGE);
+  // aria-disabled keeps the control focusable; the reason is in its name.
+  const save = page.getByRole("button", { name: `Save current view, unavailable: ${READ_ONLY_MESSAGE}` });
+  await expect(save).toHaveAttribute("aria-disabled", "true");
+  await save.focus();
+  await expect(save).toBeFocused();
 
-  const remove = page.getByRole("button", { name: "Delete perspective view-one", exact: true });
-  await expect(remove).toBeDisabled();
-  await expect(remove).toHaveAttribute("title", READ_ONLY_MESSAGE);
+  const remove = page.getByRole("button", {
+    name: `Delete perspective view-one, unavailable: ${READ_ONLY_MESSAGE}`,
+    exact: true,
+  });
+  await expect(remove).toHaveAttribute("aria-disabled", "true");
 
-  await remove.click({ force: true });
-  await save.click({ force: true });
-  await expect(page.getByRole("button", { name: "view-one", exact: true })).toBeVisible();
+  // Activation explains itself with a toast and performs no write.
+  await save.click({ force: true }); // aria-disabled fails Playwright actionability
+  await expect(toasts.getByText(READ_ONLY_MESSAGE, { exact: true })).toBeVisible();
   await expect(page.getByPlaceholder("Name...")).toHaveCount(0);
+  await remove.click({ force: true });
+  await expect(toasts.getByText("Delete failed", { exact: true })).toBeVisible();
+
+  // Settle, then check no request was sent and the view is still listed.
+  await page.waitForTimeout(500);
+  await expect(row).toBeVisible();
   expect(writes).toEqual([]);
 });
 
