@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import type Graph from "graphology";
 import { useStore } from "../../../stores";
-import { ImpactTimeoutError, loadImpactLens } from "../../../api/impactLens";
+import { ImpactTimeoutError, impactTimeoutMessage, loadImpactLens } from "../../../api/impactLens";
 import { workspaceSceneMetadataWithResult } from "../../../api/workspaces";
 import { buildGraphFromImpact } from "../utils/buildGraphFromImpact";
 import { applyElkLayout } from "../utils/elkLayout";
@@ -154,20 +154,21 @@ export function useImpactMode() {
       if (!ownsImpactPresentation()) return;
 
       if (err instanceof ImpactTimeoutError) {
-        // The backend is likely still computing ranks for a freshly indexed
-        // workspace; the debounced pagerank:recomputed SSE will retry us.
+        // The client gave up waiting. That can be a slow read on a heavily
+        // depended-on symbol as well as a rank recompute, so do not assert a
+        // cause; a pagerank:recomputed SSE still reloads the view.
         setSceneMetadata(
           workspaceSceneMetadataWithResult(
             useStore.getState().selectedWorkspace()?._meta,
             "timed-out",
-            "Impact timed out while ranks are computing. It will refresh automatically when ready.",
+            impactTimeoutMessage(),
           ),
         );
         notify({
           kind: "warning",
           title: "Impact is taking longer than expected",
           message:
-            "The graph may be computing ranks for a freshly indexed workspace. It will refresh automatically when ready.",
+            impactTimeoutMessage(),
         });
         return;
       }
