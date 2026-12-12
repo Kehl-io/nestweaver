@@ -37,6 +37,11 @@ pub(super) struct StatusSnapshots {
     entries: std::sync::Mutex<Vec<Entry>>,
     changed: tokio::sync::Notify,
     refresh: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Test seam: count refresh dispatches and optionally fail them.
+    #[cfg(test)]
+    dispatch_attempts: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    fail_dispatch: AtomicBool,
 }
 
 fn capture_blocked(state: &DaemonState) -> bool {
@@ -260,7 +265,9 @@ impl DaemonService {
         // A new principal/argument frame never borrows another caller's cache.
         // Missing observations while indexing fail quickly rather than queue
         // graph reads behind a native transaction.
-        self.kick_status_refresh();
+        // True once a pass that began after this key was registered has been
+        // started; if such a pass ends without filling the key, stop waiting.
+        let mut own_pass_started = self.kick_status_refresh();
         let observation = match observation {
             Some(value) => value,
             None if capture_blocked(&self.state) => {
@@ -303,7 +310,19 @@ impl DaemonService {
                             "brain status observation is being refreshed; retry shortly",
                         ));
                     }
-                    self.kick_status_refresh();
+                    // A pass that started before this key existed cannot fill it,
+                    // so re-kick at most once, after that pass has ended. A pass
+                    // started after registration that ended without filling the
+                    // key (a failed or fenced read) is final: fail promptly
+                    // rather than re-reading a failing store until the deadline.
+                    if !self.refresh_running() {
+                        if own_pass_started {
+                            return Err(Status::unavailable(
+                                "brain status observation is being refreshed; retry shortly",
+                            ));
+                        }
+                        own_pass_started = self.kick_status_refresh();
+                    }
                     wait.set(self.state.status_snapshots.changed.notified());
                     wait.as_mut().enable();
                     // A bounded slice also covers a wake missed between the
@@ -365,9 +384,10 @@ impl DaemonService {
         Ok(value)
     }
 
-    fn kick_status_refresh(&self) {
+    /// Returns true when this call started a new refresh pass.
+    fn kick_status_refresh(&self) -> bool {
         if self.state.shutdown_started.load(Ordering::Acquire) || capture_blocked(&self.state) {
-            return;
+            return false;
         }
         let mut task = self
             .state
@@ -376,7 +396,7 @@ impl DaemonService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if task.as_ref().is_some_and(|task| !task.is_finished()) {
-            return;
+            return false;
         }
         if !self
             .state
@@ -392,7 +412,7 @@ impl DaemonService {
                     .is_none_or(|observation| needs_refresh(&self.state, observation))
             })
         {
-            return;
+            return false;
         }
         let state = self.state.clone();
         *task = Some(tokio::spawn(async move {
@@ -400,80 +420,96 @@ impl DaemonService {
                 .refresh_status_observations()
                 .await;
         }));
+        true
+    }
+
+    fn refresh_running(&self) -> bool {
+        self.state
+            .status_snapshots
+            .refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     async fn refresh_status_observations(&self) {
-        // Keys admitted while this pass runs are picked up by the next round.
-        let mut attempted: Vec<Key> = Vec::new();
-        'rounds: loop {
-            let keys: Vec<_> = self
-                .state
-                .status_snapshots
-                .entries
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|e| {
-                    e.observation
-                        .as_ref()
-                        .is_none_or(|o| needs_refresh(&self.state, o))
-                })
-                .filter(|e| !attempted.contains(&e.key))
-                .map(|e| e.key.clone())
-                .collect();
-            if keys.is_empty() {
+        let keys: Vec<_> = self
+            .state
+            .status_snapshots
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|e| {
+                e.observation
+                    .as_ref()
+                    .is_none_or(|o| needs_refresh(&self.state, o))
+            })
+            .map(|e| e.key.clone())
+            .collect();
+        for key in keys {
+            if self.state.shutdown_started.load(Ordering::Acquire) || capture_blocked(&self.state) {
                 break;
             }
-            for key in keys {
-                attempted.push(key.clone());
-                if self.state.shutdown_started.load(Ordering::Acquire)
-                    || capture_blocked(&self.state)
-                {
-                    break 'rounds;
+            let before = fence(&self.state);
+            let args = match serde_json::from_str(&key.args) {
+                Ok(args) => args,
+                Err(_) => continue,
+            };
+            // Exactly one lifecycle-owned refresh at a time; inner dispatch
+            // supplies all MCP thread-local context and graph annotations.
+            #[cfg(test)]
+            self.state
+                .status_snapshots
+                .dispatch_attempts
+                .fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            let injected = self
+                .state
+                .status_snapshots
+                .fail_dispatch
+                .load(Ordering::Acquire);
+            #[cfg(not(test))]
+            let injected = false;
+            let result = if injected {
+                Err(Status::internal("injected status dispatch failure"))
+            } else {
+                self.dispatch_tool_json_inner(
+                    "brain_status",
+                    args,
+                    Arc::new(AtomicBool::new(false)),
+                    nestweaver_engine::authz::VisibleRepos::All,
+                    key.profile,
+                )
+                .await
+            };
+            if let Ok(value) = result {
+                if capture_blocked(&self.state) || fence(&self.state) != before {
+                    continue;
                 }
-                let before = fence(&self.state);
-                let args = match serde_json::from_str(&key.args) {
-                    Ok(args) => args,
-                    Err(_) => continue,
+                let observation = Observation {
+                    value,
+                    generation: before.0,
+                    publication: before.1,
+                    captured: std::time::Instant::now(),
+                    captured_unix_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis(),
                 };
-                // Exactly one lifecycle-owned refresh at a time; inner dispatch
-                // supplies all MCP thread-local context and graph annotations.
-                let result = self
-                    .dispatch_tool_json_inner(
-                        "brain_status",
-                        args,
-                        Arc::new(AtomicBool::new(false)),
-                        nestweaver_engine::authz::VisibleRepos::All,
-                        key.profile,
-                    )
-                    .await;
-                if let Ok(value) = result {
-                    if capture_blocked(&self.state) || fence(&self.state) != before {
-                        continue;
-                    }
-                    let observation = Observation {
-                        value,
-                        generation: before.0,
-                        publication: before.1,
-                        captured: std::time::Instant::now(),
-                        captured_unix_ms: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis(),
-                    };
-                    if let Some(entry) = self
-                        .state
-                        .status_snapshots
-                        .entries
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter_mut()
-                        .find(|e| e.key == key)
-                    {
-                        entry.observation = Some(observation);
-                    }
-                    self.state.status_snapshots.changed.notify_waiters();
+                if let Some(entry) = self
+                    .state
+                    .status_snapshots
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter_mut()
+                    .find(|e| e.key == key)
+                {
+                    entry.observation = Some(observation);
                 }
+                self.state.status_snapshots.changed.notify_waiters();
             }
         }
     }
@@ -632,6 +668,35 @@ mod tests {
         state.shutdown_started.store(true, Ordering::Release);
         drain_status_refresh(&state).await;
         response.expect("a key added mid-refresh gets its first observation");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_refresh_is_not_retried_back_to_back_for_the_whole_wait() {
+        let state = super::super::startup_helper_tests::test_state_with_writer();
+        state
+            .status_snapshots
+            .fail_dispatch
+            .store(true, Ordering::Release);
+        let started = std::time::Instant::now();
+        let response = DaemonService::new(state.clone())
+            .brain_status_json(token_request("failing"))
+            .await;
+        let elapsed = started.elapsed();
+        state.shutdown_started.store(true, Ordering::Release);
+        drain_status_refresh(&state).await;
+        assert_eq!(response.unwrap_err().code(), tonic::Code::Unavailable);
+        let attempts = state
+            .status_snapshots
+            .dispatch_attempts
+            .load(Ordering::Acquire);
+        assert!(
+            (1..=2).contains(&attempts),
+            "a failing pass is retried at most once per waiter, saw {attempts} attempts"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "a pass that ended without filling the key returns promptly, took {elapsed:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
