@@ -939,6 +939,8 @@ fn update_skipped_notes_sidecar(
 /// file — which it would parse as EMPTY and could write back.
 fn persist_skipped_notes_sidecar(db_path: &Path, sidecar: &SkippedNotesSidecar) {
     let path = crate::sidecar_path(db_path, SKIPPED_NOTES_SIDECAR_SUFFIX);
+    #[cfg(test)]
+    sidecar_persist_probe::record(&path);
     match serde_json::to_vec_pretty(sidecar) {
         Ok(json) => {
             if let Err(error) =
@@ -954,6 +956,34 @@ fn persist_skipped_notes_sidecar(db_path: &Path, sidecar: &SkippedNotesSidecar) 
             }
         }
         Err(error) => tracing::warn!("failed to serialize skipped-notes sidecar: {error}"),
+    }
+}
+
+/// Test probe: how many times each sidecar file was replaced in this process.
+#[cfg(test)]
+pub(crate) mod sidecar_persist_probe {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static COUNTS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+
+    pub(super) fn record(path: &Path) {
+        let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        *counts
+            .get_or_insert_with(HashMap::new)
+            .entry(path.to_path_buf())
+            .or_default() += 1;
+    }
+
+    pub(crate) fn count(db_path: &Path) -> usize {
+        let path = crate::sidecar_path(db_path, super::SKIPPED_NOTES_SIDECAR_SUFFIX);
+        let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        counts
+            .as_ref()
+            .and_then(|map| map.get(&path))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -1221,24 +1251,15 @@ pub(crate) fn record_vault_reconciliation_debt(
     replace_reconciliation_debt(db_path, vault_root.to_string_lossy().into_owned(), owed);
 }
 
-/// nw-651 on Linux: disclose the vault directories the brain watcher could
-/// not subscribe to (see `watch_tree`) as the SAME unreadable-directory row
-/// the vault walk writes (`disclose_pruned_dir`), merged into `skipped` for
-/// `vault_root`. inotify cannot watch exactly the directories the walk cannot
-/// read, so this is the row the next refresh re-derives anyway; writing it at
-/// startup means it is disclosed even when no batch runs. A walk that reads
-/// the directory again drops it like any other walk row (`is_walk_row`).
-/// `.brainignore` wins, as it does for the walk.
-pub(crate) fn disclose_unwatchable_vault_dirs(
-    db_path: Option<&Path>,
+/// The skipped-notes rows for directories the watcher could not subscribe to.
+/// One builder for the startup disclosure and for the batch merge (nw-1145),
+/// so the two can never word the same row differently.
+pub(crate) fn unwatchable_dir_rows(
     vault_root: &Path,
     ignore_set: &GlobSet,
     dirs: &[(PathBuf, String)],
-) {
-    let Some(db_path) = db_path else {
-        return;
-    };
-    let rows: Vec<SkippedFile> = dirs
+) -> Vec<SkippedFile> {
+    dirs
         .iter()
         .filter_map(|(dir, detail)| {
             if detail == crate::watch_tree::WATCH_LIMIT_DETAIL {
@@ -1264,11 +1285,33 @@ pub(crate) fn disclose_unwatchable_vault_dirs(
             Some(SkippedFile::new(rel, SkipReasonCode::ReadError,
                 format!("vault watcher could not watch directory ({detail}); edits beneath it are not seen live; {remedy} and restart the watcher")))
         })
-        .collect();
+        .collect()
+}
+
+/// nw-651 on Linux: disclose the vault directories the brain watcher could
+/// not subscribe to (see `watch_tree`) as the SAME unreadable-directory row
+/// the vault walk writes (`disclose_pruned_dir`), merged into `skipped` for
+/// `vault_root`. inotify cannot watch exactly the directories the walk cannot
+/// read, so this is the row the next refresh re-derives anyway; writing it at
+/// startup means it is disclosed even when no batch runs. A walk that reads
+/// the directory again drops it like any other walk row (`is_walk_row`).
+/// `.brainignore` wins, as it does for the walk.
+pub(crate) fn disclose_unwatchable_vault_dirs(
+    db_path: Option<&Path>,
+    vault_root: &Path,
+    ignore_set: &GlobSet,
+    dirs: &[(PathBuf, String)],
+) {
+    let Some(db_path) = db_path else {
+        return;
+    };
+    let rows = unwatchable_dir_rows(vault_root, ignore_set, dirs);
     let key = vault_sidecar_key(vault_root);
     update_skipped_notes_sidecar(db_path, |mut sidecar| {
         {
             let entry = sidecar.skipped.entry(key).or_default();
+            let mut before = entry.clone();
+            before.sort_by(|a, b| a.path.cmp(&b.path));
             entry.retain(|file| {
                 !file
                     .reason
@@ -1277,6 +1320,11 @@ pub(crate) fn disclose_unwatchable_vault_dirs(
             });
             entry.extend(rows.iter().cloned());
             entry.sort_by(|a, b| a.path.cmp(&b.path));
+            // nw-1145: the batch merge already wrote these rows; replacing
+            // the whole sidecar (two fsyncs) to say the same thing is waste.
+            if serde_json::to_value(&*entry).ok() == serde_json::to_value(&before).ok() {
+                return None;
+            }
         }
         Some(build_skipped_notes_sidecar(
             sidecar.skipped,
@@ -2801,6 +2849,9 @@ struct WatchedNoteReader {
     /// Symlink events: not followed, disclosed through the same prune
     /// channel the full walk uses.
     symlinks: Vec<crate::content_reader::SkippedDir>,
+    /// nw-1145: rows for directories the watcher cannot subscribe to, written
+    /// back by the batch's own merge (see `ContentReader::watcher_disclosures`).
+    unwatchable: Vec<SkippedFile>,
     /// nw-668: the text of every CHANGED note exactly as this refresh read,
     /// parsed and committed it, keyed by vault-relative path. The watcher's
     /// cross-domain scan runs over this rather than re-reading the file: a
@@ -2849,6 +2900,9 @@ impl ContentReader for WatchedNoteReader {
     }
     fn skipped_dirs(&self) -> Vec<crate::content_reader::SkippedDir> {
         self.symlinks.clone()
+    }
+    fn watcher_disclosures(&self) -> Vec<SkippedFile> {
+        self.unwatchable.clone()
     }
 }
 
@@ -2949,6 +3003,7 @@ pub(crate) fn refresh_watched_paths(
     paths: &[PathBuf],
     ignore_set: &GlobSet,
     note_limits: crate::index_limits::NoteLimits,
+    unwatchable: &[SkippedFile],
     lease: &WatchLeaseAcquirer<'_>,
 ) -> Result<HashMap<PathBuf, String>, anyhow::Error> {
     let v_uid = vault_uid(instance_id, &vault_root.to_string_lossy());
@@ -3008,6 +3063,7 @@ pub(crate) fn refresh_watched_paths(
         files: files.into_iter().collect(),
         changed,
         symlinks,
+        unwatchable: unwatchable.to_vec(),
         captured: std::sync::Mutex::new(HashMap::new()),
     };
     index_markdown_since_with_reader_mode(
@@ -3205,6 +3261,7 @@ fn index_markdown_since_with_reader_mode(
     // nw-651: the same drain the full index runs, so an unreadable (or
     // pruned) directory is disclosed on this route too.
     let mut skipped: Vec<SkippedFile> = disclose_vault_prunes(reader, ignore_set);
+    skipped.extend(reader.watcher_disclosures());
     let unreadable = unreadable_dirs(reader);
     let mut notes_near_size_limit: Vec<NearLimitNote> = Vec::new();
     let mut touched_paths: Vec<String> = Vec::new();
@@ -10836,6 +10893,36 @@ sub b body
                 .iter()
                 .any(|row| row.path == "linked-dir"),
             "the sidecar carries the disclosure: {sidecar:?}"
+        );
+    }
+
+    #[test]
+    fn unchanged_unwatchable_disclosure_does_not_replace_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        fs::create_dir_all(root.join("locked")).unwrap();
+        let db = dir.path().join("brain.lbug");
+        let ignore = globset::GlobSetBuilder::new().build().unwrap();
+        let dirs = vec![(root.join("locked"), "Permission denied".to_string())];
+        let replaces = || sidecar_persist_probe::count(&db);
+
+        disclose_unwatchable_vault_dirs(Some(&db), &root, &ignore, &dirs);
+        assert_eq!(replaces(), 1, "the first disclosure writes the row");
+        let path = crate::sidecar_path(&db, SKIPPED_NOTES_SIDECAR_SUFFIX);
+        let written = fs::read(&path).unwrap();
+
+        disclose_unwatchable_vault_dirs(Some(&db), &root, &ignore, &dirs);
+        assert_eq!(replaces(), 1, "the same set leaves the file alone");
+        assert_eq!(fs::read(&path).unwrap(), written);
+
+        let changed = vec![(root.join("locked"), "Input/output error".to_string())];
+        disclose_unwatchable_vault_dirs(Some(&db), &root, &ignore, &changed);
+        assert_eq!(replaces(), 2, "a changed detail replaces the file");
+        let rows = load_skipped_notes_sidecar(&db).merged_skipped();
+        assert!(
+            rows.iter()
+                .any(|row| row.path == "locked" && row.reason.contains("Input/output error")),
+            "{rows:?}"
         );
     }
 

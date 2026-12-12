@@ -329,6 +329,9 @@ pub struct BrainWatcher {
     /// Test seam: subscribe as inotify would fail on an unreadable subtree.
     #[cfg(test)]
     emulate_inotify_watch: bool,
+    /// nw-1145: rows for the directories the subscription could not cover,
+    /// carried into each batch's own sidecar merge.
+    unwatchable_rows: std::sync::Mutex<Vec<nestweaver_parser::SkippedFile>>,
 }
 
 impl BrainWatcher {
@@ -555,6 +558,7 @@ impl BrainWatcher {
             sidecar_scan_probe: None,
             #[cfg(test)]
             emulate_inotify_watch: false,
+            unwatchable_rows: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -578,12 +582,24 @@ impl BrainWatcher {
                 "brain watcher cannot watch this directory; edits beneath it are not seen live"
             );
         }
+        *self
+            .unwatchable_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::index_md::unwatchable_dir_rows(&self.vault_root, &self.ignore_set, &dirs);
         crate::index_md::disclose_unwatchable_vault_dirs(
             store.db_path(),
             &self.vault_root,
             &self.ignore_set,
             &dirs,
         );
+    }
+
+    fn unwatchable_rows(&self) -> Vec<nestweaver_parser::SkippedFile> {
+        self.unwatchable_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Test hook: make the recursive subscription fail the way Linux inotify
@@ -1341,6 +1357,7 @@ impl BrainWatcher {
                 &graph_paths,
                 &self.ignore_set,
                 self.note_limits,
+                &self.unwatchable_rows(),
                 &|| self.try_acquire_batch_lease(true, "watch_vault_batch"),
             );
             phase_timings.refresh_watched_paths_ms =
@@ -3255,6 +3272,75 @@ mod tests {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    /// nw-1145: a vault with a permanently unwatchable directory must not pay
+    /// extra skipped-notes replaces (two fsyncs each) after a note batch. The
+    /// batch's own merge writes the row back, so the same batch costs the same
+    /// number of replaces as in a vault with nothing unwatchable.
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn brain_watcher_pays_no_extra_skipped_notes_replace_per_note_batch_while_a_directory_is_unwatchable()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let _guard = serial_watcher_test();
+        // Replaces caused by one ordinary note batch, once the watcher is idle.
+        let replaces_per_note_batch = |locked: bool| -> usize {
+            let (_dir, root) = make_vault(&[
+                ("Alpha.md", "# Alpha\n"),
+                ("docs/Guide.md", "# Guide\n"),
+                ("locked/Hidden.md", "# Hidden\n"),
+            ]);
+            let db_dir = tempfile::tempdir().unwrap();
+            let db_path = db_dir.path().join("brain.lbug");
+            crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+            let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
+            let v_uid = vault_uid("default", &root.to_string_lossy());
+            let dir = root.join("locked");
+            if locked {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut cost = 0;
+                with_live_brain_watcher(&db_path, &root, &store, 100, || {
+                    if locked {
+                        poll_until("the unwatchable directory to be disclosed", || {
+                            vault_disclosed(&db_path, "locked")
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    let probe = crate::index_md::sidecar_persist_probe::count;
+                    let baseline = probe(&db_path);
+                    fs::write(root.join("docs/Fresh.md"), "# Fresh\n").unwrap();
+                    poll_until("a note in a watched directory", || {
+                        vault_has_note(&store, &v_uid, "docs/Fresh.md")
+                    });
+                    // Let a redundant trailing replace show up.
+                    std::thread::sleep(Duration::from_millis(1500));
+                    cost = probe(&db_path) - baseline;
+                    if locked {
+                        assert!(
+                            vault_disclosed(&db_path, "locked"),
+                            "the row is present after the batch"
+                        );
+                    }
+                });
+                cost
+            }));
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+            outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        };
+        let control = replaces_per_note_batch(false);
+        assert!(control >= 1, "a note batch replaces the file at least once");
+        assert_eq!(
+            replaces_per_note_batch(true),
+            control,
+            "an unwatchable directory adds no replace to a note batch"
+        );
     }
 
     /// notify 9 sends the error for a directory it cannot watch right after
@@ -6295,6 +6381,7 @@ mod tests {
                 &paths,
                 &watcher.ignore_set,
                 watcher.note_limits,
+                &[],
                 &lease,
             );
             // Under CI load the holder thread can be scheduled late enough
