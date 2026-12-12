@@ -39075,6 +39075,30 @@ mod restore_guard_tests {
         );
     }
 
+    /// A relative path with a space and an apostrophe yields commands naming the
+    /// cwd-joined absolute path, quoted so a shell reads it back as one word.
+    /// The cwd is never changed (process-global); absoluteness plus the join
+    /// proves the command does not depend on the working directory.
+    #[test]
+    fn restore_remedy_commands_name_the_absolute_path_and_round_trip() {
+        let relative = Path::new("operator's data/graph.lbug");
+        let absolute = std::env::current_dir().unwrap().join(relative);
+        let quoted = shell_quote(&absolute.to_string_lossy());
+        let unquote = |q: &str| q[1..q.len() - 1].replace(r"'\''", "'");
+        assert_eq!(unquote(&quoted), absolute.to_string_lossy());
+
+        let status = cli::backup::restored_status_command(relative);
+        let stop = cli::backup::restored_stop_command(relative);
+        assert_eq!(status, format!("nestweaver daemon --db {quoted} status"));
+        assert_eq!(stop, format!("nestweaver daemon --db {quoted} stop"));
+
+        let refusal = cli::backup::RestoreOwnershipUnconfirmed::for_test(status.clone());
+        assert!(
+            refusal.to_string().ends_with(&format!("\n\n{status}")),
+            "{refusal}"
+        );
+    }
+
     /// Every file under `dir`, by relative path and exact bytes. Used to pin
     /// "the refusal mutated NOTHING" rather than spot-checking two files.
     fn dir_fingerprint(dir: &Path) -> Vec<(String, Vec<u8>)> {

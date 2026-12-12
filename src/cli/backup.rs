@@ -305,10 +305,19 @@ pub(crate) fn restored_daemon_db_path(path: &Path) -> std::io::Result<PathBuf> {
 
 /// The copyable `status` command for `db`, resolved exactly as startup does.
 /// Falls back to the path as given only when the working directory is unusable.
-fn restored_status_command(db: &Path) -> String {
+pub(crate) fn restored_status_command(db: &Path) -> String {
     let resolved = restored_daemon_db_path(db).unwrap_or_else(|_| db.to_path_buf());
     format!(
         "nestweaver daemon --db {} status",
+        shell_quote(&resolved.to_string_lossy())
+    )
+}
+
+/// The copyable `stop` command for `db`, resolved exactly as startup does.
+pub(crate) fn restored_stop_command(db: &Path) -> String {
+    let resolved = restored_daemon_db_path(db).unwrap_or_else(|_| db.to_path_buf());
+    format!(
+        "nestweaver daemon --db {} stop",
         shell_quote(&resolved.to_string_lossy())
     )
 }
@@ -569,10 +578,21 @@ pub(crate) struct RestoreOwnershipUnconfirmed {
     status_command: String,
 }
 
+#[cfg(test)]
+impl RestoreOwnershipUnconfirmed {
+    pub(crate) fn for_test(status_command: String) -> Self {
+        Self {
+            pidfile: "pidfile".into(),
+            action: "parsed",
+            detail: String::new(),
+            status_command,
+        }
+    }
+}
+
 fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
     let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(db);
     let pidfile = nestweaver_daemon::lifecycle::pidfile_path(&instance_id);
-    let quoted_db = shell_quote(&db.to_string_lossy());
     let status_command = restored_status_command(db);
 
     match std::fs::read_to_string(&pidfile) {
@@ -610,8 +630,11 @@ fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
             {
                 Err(LiveRestoreDaemon {
                     pid,
-                    database: db.display().to_string(),
-                    stop_command: format!("nestweaver daemon --db {quoted_db} stop"),
+                    database: restored_daemon_db_path(db)
+                        .unwrap_or_else(|_| db.to_path_buf())
+                        .display()
+                        .to_string(),
+                    stop_command: restored_stop_command(db),
                 }
                 .into())
             }
