@@ -16343,10 +16343,12 @@ fn daemon_restart_start_args(
     idle_timeout: u64,
     restart_config: &nestweaver_client::RestartConfig,
 ) -> Vec<std::ffi::OsString> {
+    // nw-1076: one `--db=<path>` word, so a leading dash survives.
+    let mut db_arg = std::ffi::OsString::from("--db=");
+    db_arg.push(db_path);
     let mut args = vec![
         "daemon".into(),
-        "--db".into(),
-        db_path.as_os_str().to_owned(),
+        db_arg,
         "start".into(),
         "--idle-timeout".into(),
         idle_timeout.to_string().into(),
@@ -18497,9 +18499,12 @@ fn macos_temp_daemon_command(
     idle_timeout: u64,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
+    // One `--db=<path>` word so a dash-leading path is not read as a flag.
+    let mut db_arg = std::ffi::OsString::from("--db=");
+    db_arg.push(db_path);
     command
-        .args(["daemon", "--db"])
-        .arg(db_path)
+        .arg("daemon")
+        .arg(db_arg)
         .arg("run")
         .arg("--idle-timeout")
         .arg(idle_timeout.to_string());
@@ -19917,12 +19922,21 @@ fn render_daemon_gc_report(
             report.unidentified.len()
         );
     } else {
+        // nw-1114: count instances, as kept/spared/unidentified do; one
+        // instance can occupy up to three directories.
+        let removed_instances = report
+            .removed
+            .iter()
+            .map(|(_, instance)| instance.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         push_line!(
             out,
-            "{} {} orphaned daemon director(ies), reclaiming {} \
+            "{} {} instance(s) ({} director(ies)), reclaiming {} \
              ({} state, {} runtime, {} socket-fallback); \
              kept {}, spared {}, {} unidentified.",
             if dry_run { "Would remove" } else { "Removed" },
+            removed_instances,
             report.removed.len(),
             format_bytes(report.reclaimed_bytes),
             count_in(nestweaver_daemon::lifecycle::GcRoot::PersistentState),
@@ -19968,6 +19982,9 @@ fn render_daemon_gc_report(
             "  spared (spawn handshake active): {}",
             report.spared_spawnlock.len()
         );
+        for instance in &report.spared_spawnlock {
+            push_line!(out, "    {instance}");
+        }
     }
     if !report.spared_pidfile_lock.is_empty() {
         push_line!(
@@ -19975,6 +19992,9 @@ fn render_daemon_gc_report(
             "  spared (pidfile lock held): {}",
             report.spared_pidfile_lock.len()
         );
+        for instance in &report.spared_pidfile_lock {
+            push_line!(out, "    {instance}");
+        }
     }
     // nw-088 leg (1). These are ALREADY counted in `spared` and, usually,
     // `spared_pidfile_lock` above — this line adds the one fact those could
@@ -20005,6 +20025,9 @@ fn render_daemon_gc_report(
             "  spared (database lock state unreadable — spared conservatively): {}",
             report.spared_database_unreadable.len()
         );
+        for instance in &report.spared_database_unreadable {
+            push_line!(out, "    {instance}");
+        }
     }
     // Surfaced rather than folded into "kept": these are
     // instances the sweep could not identify, so they will
@@ -20115,7 +20138,21 @@ fn render_agent_gc_items(plan: &nestweaver_daemon::launchd::AgentGcPlan) -> Stri
 fn render_daemon_gc_items(plan: &nestweaver_daemon::lifecycle::DaemonGcPlan) -> String {
     use nestweaver_daemon::lifecycle::{DaemonGcDisposition, GcRoot};
     let mut out = String::new();
-    for item in plan.items() {
+    // nw-1078: its own lead-in, so no earlier heading adopts the list, and the
+    // entries a person acts on (would remove) come first.
+    if plan.items().is_empty() {
+        return out;
+    }
+    push_line!(out, "  per instance:");
+    let rank = |disposition: DaemonGcDisposition| match disposition {
+        DaemonGcDisposition::Remove => 0,
+        DaemonGcDisposition::Spare => 1,
+        DaemonGcDisposition::Unidentified => 2,
+        DaemonGcDisposition::Keep => 3,
+    };
+    let mut items: Vec<_> = plan.items().iter().collect();
+    items.sort_by_key(|item| rank(item.disposition()));
+    for item in items {
         let verb = match item.disposition() {
             DaemonGcDisposition::Remove if item.pidfile_lock_checked_at_apply() => {
                 "would remove unless locked"
@@ -20181,12 +20218,20 @@ fn render_daemon_gc_plan_preview(plan: &nestweaver_daemon::lifecycle::DaemonGcPl
         );
     }
     out.push_str(&render_daemon_gc_items(plan));
-    push_line!(
-        out,
-        "  not predicted: a spawn handshake, a pidfile lock or an ownership change; the real \
-         run takes the spawn handshake and probes both locks immediately before deleting each \
-         instance, and spares it if anything holds it."
-    );
+    // nw-1114: the caveat is about what the real run may still spare, so it
+    // only makes sense when the plan has something to remove.
+    if plan
+        .items()
+        .iter()
+        .any(|item| item.disposition() == nestweaver_daemon::lifecycle::DaemonGcDisposition::Remove)
+    {
+        push_line!(
+            out,
+            "  not predicted: a spawn handshake, a pidfile lock or an ownership change; the real \
+             run takes the spawn handshake and probes both locks immediately before deleting each \
+             instance, and spares it if anything holds it."
+        );
+    }
     out
 }
 
@@ -20212,7 +20257,11 @@ fn run_daemon_gc(
     }
     if dry_run {
         print!("{}", render_daemon_gc_dry_run(db.as_deref())?);
-        print_authority_gc(db.as_deref(), true, None)?;
+        // nw-1114: the same contract as the real run: a registry the sweep
+        // refuses is a warning, not a failed preview.
+        if let Some(warning) = authority_gc_warning(db.as_deref(), true, None) {
+            eprintln!("warning: {warning}");
+        }
         return Ok((EXIT_SUCCESS, None));
     }
     #[cfg(target_os = "macos")]
@@ -20235,7 +20284,7 @@ fn run_daemon_gc(
     }
     .context("sweep orphaned daemon directories")?;
     print!("{}", render_daemon_gc_report(&report, false));
-    if let Some(warning) = authority_gc_warning(db.as_deref(), None) {
+    if let Some(warning) = authority_gc_warning(db.as_deref(), false, None) {
         eprintln!("warning: {warning}");
     }
     Ok((EXIT_SUCCESS, None))
@@ -20244,8 +20293,12 @@ fn run_daemon_gc(
 /// The registry sweep as the last step of a full `daemon gc`: a failure (an
 /// unsafe registry root, an unreadable directory) is a warning, not a gc
 /// failure, because the launch-agent and directory sweeps already succeeded.
-fn authority_gc_warning(db: Option<&Path>, registry: Option<&Path>) -> Option<String> {
-    print_authority_gc(db, false, registry)
+fn authority_gc_warning(
+    db: Option<&Path>,
+    dry_run: bool,
+    registry: Option<&Path>,
+) -> Option<String> {
+    print_authority_gc(db, dry_run, registry)
         .err()
         .map(|error| format!("authority registry not swept: {error:#}"))
 }
@@ -20318,10 +20371,7 @@ mod daemon_gc_preview_tests {
         let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
         let text = render_daemon_gc_plan_preview(&plan);
 
-        assert!(
-            text.contains("Would remove 1 orphaned daemon director(ies)"),
-            "{text}"
-        );
+        assert!(text.contains("Would remove 1 instance(s)"), "{text}");
         assert!(text.contains("would remove: aaaaaaaa ("), "{text}");
         assert!(
             text.contains("keep: bbbbbbbb (database still present)"),
@@ -20338,6 +20388,164 @@ mod daemon_gc_preview_tests {
             roots.state.join("aaaaaaaa").exists(),
             "a dry run removes nothing"
         );
+    }
+
+    /// nw-1114. The summary counts instances (and says how many directories
+    /// they occupy), and every spared proof line names its instances, so the
+    /// totals can be checked against the lines. One instance holding two locks
+    /// appears under both, once each.
+    #[test]
+    fn daemon_gc_report_counts_instances_and_names_every_spared_one() {
+        use nestweaver_daemon::lifecycle::{DaemonGcReport, GcRoot};
+        let report = DaemonGcReport {
+            removed: vec![
+                (GcRoot::PersistentState, "rrrrrrr1".into()),
+                (GcRoot::RuntimeDir, "rrrrrrr1".into()),
+                (GcRoot::PersistentState, "rrrrrrr2".into()),
+            ],
+            kept: vec!["kkkkkkkk".into()],
+            spared: vec![
+                "bothlock".into(),
+                "pidonly1".into(),
+                "spawn001".into(),
+                "unread01".into(),
+            ],
+            spared_database_unreadable: vec!["unread01".into()],
+            spared_database_write_lock: vec![("bothlock".into(), Some(5))],
+            spared_pidfile_lock: vec!["bothlock".into(), "pidonly1".into()],
+            spared_spawnlock: vec!["spawn001".into()],
+            ..DaemonGcReport::default()
+        };
+        let text = render_daemon_gc_report(&report, false);
+        assert!(text.contains("Removed 2 instance(s)"), "{text}");
+        assert!(text.contains("3 director"), "{text}");
+        assert!(text.contains("spared 4"), "{text}");
+        let section = |heading: &str| -> Vec<String> {
+            text.lines()
+                .skip_while(|line| !line.contains(heading))
+                .skip(1)
+                .take_while(|line| line.starts_with("    "))
+                .map(|line| line.trim().to_string())
+                .collect()
+        };
+        let pidfile = section("spared (pidfile lock held): 2");
+        assert_eq!(pidfile.len(), 2, "{text}");
+        assert!(
+            pidfile.iter().any(|line| line.starts_with("bothlock")),
+            "{text}"
+        );
+        assert!(
+            pidfile.iter().any(|line| line.starts_with("pidonly1")),
+            "{text}"
+        );
+        let spawn = section("spared (spawn handshake active): 1");
+        assert_eq!(spawn.len(), 1, "{text}");
+        assert!(spawn[0].starts_with("spawn001"), "{text}");
+        let write = section("spared (database write lock held): 1");
+        assert_eq!(write.len(), 1, "{text}");
+        assert!(write[0].starts_with("bothlock"), "{text}");
+        let unreadable = section("spared (database lock state unreadable");
+        assert_eq!(unreadable.len(), 1, "{text}");
+        assert!(unreadable[0].starts_with("unread01"), "{text}");
+        // Every spared instance is named under some proof line.
+        for instance in &report.spared {
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with("    ") && line.trim().starts_with(instance)),
+                "spared instance {instance} is not named: {text}"
+            );
+        }
+    }
+
+    /// nw-1114. The "not predicted" footer belongs to a plan that has
+    /// something to remove; a dry run with nothing to remove does not print it.
+    #[test]
+    fn daemon_gc_dry_run_prints_no_not_predicted_footer_without_candidates() {
+        let scratch = tempfile::tempdir().unwrap();
+        let roots = DaemonGcRoots {
+            state: scratch.path().join("state"),
+            runtime: Some(scratch.path().join("runtime")),
+            socket_fallback: scratch.path().join("fallback"),
+        };
+        std::fs::create_dir_all(&roots.state).unwrap();
+        let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+        let text = render_daemon_gc_plan_preview(&plan);
+        assert!(!text.contains("not predicted"), "{text}");
+    }
+
+    /// nw-1078 (folded into nw-1114). The per-instance list has its own
+    /// lead-in, groups the entries a person acts on first, and the
+    /// `left alone` heading is not followed by keep or would-remove lines.
+    #[test]
+    fn daemon_gc_dry_run_groups_the_instance_list_by_decision() {
+        let scratch = tempfile::tempdir().unwrap();
+        let roots = DaemonGcRoots {
+            state: scratch.path().join("state"),
+            runtime: Some(scratch.path().join("runtime")),
+            socket_fallback: scratch.path().join("fallback"),
+        };
+        for (id, boot) in [
+            ("aaaaaaaa", Some("/bin/sh")),
+            ("bbbbbbbb", Some("/nonexistent-root-31337/brain.lbug")),
+            ("cccccccc", None),
+        ] {
+            let dir = roots.state.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(db) = boot {
+                std::fs::write(
+                    dir.join("daemon.log"),
+                    format!("[daemon] starting for {db} (instance label-{id})\n"),
+                )
+                .unwrap();
+            }
+        }
+        let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+        let text = render_daemon_gc_plan_preview(&plan);
+        assert!(text.contains("per instance:"), "{text}");
+        let remove = text
+            .find("would remove: bbbbbbbb")
+            .expect("would remove line");
+        let keep = text.find("keep: aaaaaaaa").expect("keep line");
+        assert!(
+            remove < keep,
+            "would-remove group comes before keep: {text}"
+        );
+        // Entries are grouped by decision: the ranks of the `    <verb>:` lines
+        // never decrease (would remove, spare, unidentified, keep).
+        let rank_of = |line: &str| -> Option<u8> {
+            let entry = line.strip_prefix("    ")?;
+            if entry.starts_with(' ') {
+                return None;
+            }
+            [
+                ("would remove", 0),
+                ("spare:", 1),
+                ("unidentified:", 2),
+                ("keep:", 3),
+            ]
+            .into_iter()
+            .find(|(verb, _)| entry.starts_with(verb))
+            .map(|(_, rank)| rank)
+        };
+        let ranks: Vec<u8> = text.lines().filter_map(rank_of).collect();
+        assert_eq!(ranks.len(), 3, "{text}");
+        assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]), "{text}");
+        // The `left alone` heading is a summary line above the list: its own
+        // lead-in sits between it and the first entry, so it never adopts one.
+        let lines: Vec<&str> = text.lines().collect();
+        let heading = lines
+            .iter()
+            .position(|line| line.contains("left alone (database not identifiable"))
+            .expect("left alone heading");
+        let lead_in = lines
+            .iter()
+            .position(|line| line.trim() == "per instance:")
+            .expect("per instance lead-in");
+        let first_entry = lines
+            .iter()
+            .position(|line| rank_of(line).is_some())
+            .expect("an entry");
+        assert!(heading < lead_in && lead_in < first_entry, "{text}");
     }
 
     /// nw-785. An instance that only the pidfile lock can decide is printed as
@@ -20472,7 +20680,7 @@ mod authority_gc_warning_tests {
         use std::os::unix::fs::PermissionsExt;
         let registry = tempfile::tempdir().unwrap();
         std::fs::set_permissions(registry.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let warning = authority_gc_warning(None, Some(registry.path()))
+        let warning = authority_gc_warning(None, false, Some(registry.path()))
             .expect("an unsafe registry must be reported");
         assert!(
             warning.contains("authority registry not swept"),
@@ -20481,7 +20689,10 @@ mod authority_gc_warning_tests {
         assert!(warning.contains("private owner directory"), "{warning}");
 
         std::fs::set_permissions(registry.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(authority_gc_warning(None, Some(registry.path())), None);
+        assert_eq!(
+            authority_gc_warning(None, false, Some(registry.path())),
+            None
+        );
     }
 }
 
@@ -29809,6 +30020,16 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             config.as_deref(),
                         )?
                     };
+                    // nw-1112: the daemon writes its soft config warnings only to
+                    // its own log; show them to the person running the command.
+                    // A client autostart has no terminal to show them on.
+                    if !client_autostart {
+                        for warning in
+                            nestweaver_client::soft_config_warnings(&requested_start_config)
+                        {
+                            eprintln!("{warning}");
+                        }
+                    }
                     // Discard the record BEFORE spawning, not after attestation.
                     // The child `daemon run` resolves intent itself, so a record
                     // still on disk when it boots would make it come up
@@ -29937,6 +30158,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             let index_cpu_percent = std::env::var("NESTWEAVER_INDEX_CPU_PERCENT")
                                 .ok()
                                 .filter(|v| v.trim().parse::<u32>().is_ok());
+                            // Same reason for the explicit index timeout
+                            // (nw-1024); the generator keeps only a positive
+                            // integer.
+                            let index_timeout_secs =
+                                std::env::var("NESTWEAVER_INDEX_TIMEOUT_SECS").ok();
                             let config_abs = config.as_deref().map(abs_for_daemon);
                             // The resolved config the agent will boot with —
                             // may come from the persisted record, not the CLI.
@@ -30193,12 +30419,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                     }
                                 }
                             }
-                            let plist = nestweaver_daemon::launchd::generate_plist_with_config(
+                            let plist = nestweaver_daemon::launchd::generate_plist_with_env(
                                 &instance_id,
                                 &binary_path,
                                 &db_path_abs,
                                 &log_file,
-                                index_cpu_percent.as_deref(),
+                                nestweaver_daemon::launchd::BakedEnv {
+                                    index_cpu_percent: index_cpu_percent.as_deref(),
+                                    index_timeout_secs: index_timeout_secs.as_deref(),
+                                },
                                 effective_config_abs.as_deref(),
                                 start_at_login,
                             );
@@ -31713,6 +31942,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     idle_timeout,
                     config,
                 } => {
+                    // nw-1112: the soft config warnings come from the start
+                    // half, a `daemon start` child that shares this stderr.
                     let runtime = tokio::runtime::Runtime::new()
                         .context("failed to create daemon restart runtime")?;
                     runtime.block_on(restart_live_daemon_preserving_config(
@@ -38736,8 +38967,7 @@ mod abs_for_daemon_tests {
             args,
             [
                 "daemon",
-                "--db",
-                "/tmp/brain.lbug",
+                "--db=/tmp/brain.lbug",
                 "start",
                 "--idle-timeout",
                 "123",
@@ -38755,8 +38985,7 @@ mod abs_for_daemon_tests {
             args,
             [
                 "daemon",
-                "--db",
-                "/tmp/brain.lbug",
+                "--db=/tmp/brain.lbug",
                 "start",
                 "--idle-timeout",
                 "123",
@@ -38765,13 +38994,29 @@ mod abs_for_daemon_tests {
         );
     }
 
+    /// nw-1076: a database name that starts with a dash must reach the
+    /// replacement daemon as one `--db=<path>` word.
+    #[test]
+    fn restart_passes_a_dash_leading_db_as_one_word() {
+        let args = daemon_restart_start_args(
+            std::path::Path::new("-dash.lbug"),
+            123,
+            &nestweaver_client::RestartConfig::CompiledDefaults,
+        );
+        assert!(args.iter().any(|arg| arg == "--db=-dash.lbug"), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg == "-dash.lbug" || arg == "--db"),
+            "{args:?}"
+        );
+    }
+
     #[test]
     fn restart_explicit_override_is_the_spawned_config_decision() {
         let args = restart_args(&nestweaver_client::RestartConfig::Configured(
             "/explicit/override.toml".into(),
         ));
-        assert_eq!(args[6], "--config");
-        assert_eq!(args[7], "/explicit/override.toml");
+        assert_eq!(args[5], "--config");
+        assert_eq!(args[6], "/explicit/override.toml");
     }
 
     #[test]

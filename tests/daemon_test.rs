@@ -1084,6 +1084,178 @@ fn daemon_start_stop() {
         .stdout(contains("not running"));
 }
 
+/// nw-1112: the two warn-only config problems (weights that do not sum to
+/// 1.0, a duplicate repository name) reach the terminal of whoever runs
+/// `daemon start` or `daemon restart --config`, not only the daemon log.
+#[test]
+fn daemon_start_and_restart_show_soft_config_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("warn").join("test.lbug");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    // No pre-built database: `daemon start` creates it, and no earlier command
+    // may autostart a daemon bound to compiled defaults.
+    let _guard = DaemonGuard::new(&db_path);
+
+    let write_config = |name: &str, repos: &str, extra: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+instance_id = "warn-{id}"
+{repos}
+[snapshot_storage]
+backend = "local"
+path = "{snap}"
+
+[workspace]
+backend = "local"
+path = "{work}"
+
+[inference]
+endpoint = "http://localhost:11434"
+embedding_model = "nomic-embed-text"
+summary_model = "qwen2.5-coder:7b"
+
+[git]
+credential_method = "gh"
+{extra}"#,
+                id = name.trim_end_matches(".toml"),
+                snap = dir.path().join("snapshots").display(),
+                work = dir.path().join("workspace").display(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let weights = write_config(
+        "weights.toml",
+        "repos = []\n",
+        "\n[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
+    );
+    let duplicate = write_config(
+        "duplicate.toml",
+        "",
+        &format!(
+            "\n[[repos]]\nurl = \"{a}\"\nname = \"same\"\n\n[[repos]]\nurl = \"{b}\"\nname = \"same\"\n",
+            a = dir.path().join("repo-a").display(),
+            b = dir.path().join("repo-b").display(),
+        ),
+    );
+
+    daemon_action_cmd(&db_path, "start")
+        .arg("--config")
+        .arg(&weights)
+        .assert()
+        .success()
+        .stderr(contains("must sum to 1.0"));
+    daemon_action_cmd(&db_path, "stop").assert().success();
+
+    let start = daemon_action_cmd(&db_path, "start")
+        .arg("--config")
+        .arg(&duplicate)
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&start.get_output().stderr).into_owned();
+    assert_eq!(
+        stderr.matches("duplicate [[repos]] name").count(),
+        1,
+        "start prints the warning once: {stderr}"
+    );
+    assert!(
+        stderr.contains("warning: config "),
+        "the prefix names a config, not a --config flag: {stderr}"
+    );
+    daemon_action_cmd(&db_path, "stop").assert().success();
+
+    // A client autostart has no terminal to show warnings on, so it prints none.
+    let autostart = daemon_action_cmd(&db_path, "start")
+        .arg("--client-autostart")
+        .arg("--config")
+        .arg(&weights)
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&autostart.get_output().stderr).into_owned();
+    assert!(
+        !stderr.contains("must sum to 1.0"),
+        "client autostart stays silent: {stderr}"
+    );
+    daemon_action_cmd(&db_path, "stop").assert().success();
+
+    // A bare start reuses the persisted config; the warning still names it.
+    daemon_action_cmd(&db_path, "start")
+        .arg("--config")
+        .arg(&weights)
+        .assert()
+        .success();
+    daemon_action_cmd(&db_path, "stop").assert().success();
+    let persisted = daemon_action_cmd(&db_path, "start").assert().success();
+    let stderr = String::from_utf8_lossy(&persisted.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("warning: config ") && stderr.contains("must sum to 1.0"),
+        "a persisted-config start prints the warning: {stderr}"
+    );
+
+    let restart = daemon_action_cmd(&db_path, "restart")
+        .arg("--config")
+        .arg(&weights)
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&restart.get_output().stderr).into_owned();
+    assert_eq!(
+        stderr.matches("must sum to 1.0").count(),
+        1,
+        "restart prints the warning once: {stderr}"
+    );
+}
+
+/// nw-1076: a database path that starts with a dash survives autostart. The
+/// spawned `daemon start` receives it as `--db=<path>`; as a separate word the
+/// child parsed it as a flag cluster and exited 64.
+#[cfg(unix)]
+#[test]
+fn autostart_accepts_a_database_name_that_starts_with_a_dash() {
+    struct Stop {
+        cwd: std::path::PathBuf,
+        home: std::path::PathBuf,
+    }
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let mut stop = daemon_cmd();
+            stop.current_dir(&self.cwd)
+                .args(["daemon", "--db=-dash.lbug", "stop"]);
+            isolate_nestweaver_cmd(&mut stop, &self.home);
+            report_stop_failure(stop_daemon_checked_with(stop));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    let work = dir.path().join("work");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    write_test_repo(&repo_dir);
+    let _stop = Stop {
+        cwd: work.clone(),
+        home: home.clone(),
+    };
+
+    let mut index = daemon_cmd();
+    isolate_nestweaver_cmd(&mut index, &home);
+    index
+        .current_dir(&work)
+        .args(["index", "--repo"])
+        .arg(&repo_dir)
+        .arg("--db=-dash.lbug")
+        .assert()
+        .success();
+    assert!(
+        work.join("-dash.lbug").exists(),
+        "the database must be created in the working directory"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn live_daemon_status_pipe_to_head_exits_quietly() {
@@ -5890,7 +6062,7 @@ fn gc_spares_running_daemon_reaps_orphans_and_stop_leaves_nothing() {
         .args(["daemon", "gc"])
         .assert()
         .success()
-        .stdout(contains("Removed 3 orphaned daemon director"))
+        .stdout(contains("Removed 1 instance(s) (3 director(ies))"))
         .stdout(contains("spared (database write lock held): 1"))
         .stdout(contains("spared (pidfile lock held): 1"));
 

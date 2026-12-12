@@ -263,6 +263,8 @@ The plist now sets `ExitTimeOut` to the drain ceiling + 60 — strictly later th
 `nestweaver daemon start` to regenerate an existing plist** — an
 already-installed agent keeps the old 20s behaviour until regenerated.
 
+The same applies to `NESTWEAVER_INDEX_TIMEOUT_SECS` (and `NESTWEAVER_INDEX_CPU_PERCENT`): launchd gives the daemon no shell environment, so each is baked into the plist only if it is set to a valid value (a positive whole number of seconds for the timeout) when `nestweaver daemon start` runs. Export it first, then run `daemon start` (or `daemon restart`) to regenerate the plist. The reinstall prints each changed value (for example `NESTWEAVER_INDEX_TIMEOUT_SECS: 1800 -> (none)`). Running `daemon start` again in a shell where the variable is not set removes it from the plist.
+
 > **Unverified.** `crates/nestweaver-daemon/src/lib.rs` declares the module as
 > `#[cfg(target_os = "macos")] pub mod launchd;`, so none of this compiles on
 > Linux: `cargo check --all-targets`, `cargo clippy` and

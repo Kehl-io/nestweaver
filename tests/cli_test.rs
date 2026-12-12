@@ -7408,6 +7408,63 @@ fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
     );
 }
 
+/// nw-1114. A registry root that is not private is a warning for the real
+/// `daemon gc` (exit 0), and the dry run previews the same sweep, so it warns
+/// the same way and exits 0 rather than failing.
+///
+/// Route: the CLI binary directly (`daemon gc` never goes through the daemon).
+/// Every root, `HOME` and the registry are scratch. Debug builds only: a
+/// release build ignores `NESTWEAVER_AUTHORITY_DIR`.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn daemon_gc_dry_run_warns_about_a_non_private_registry_and_exits_zero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let state = scratch.path().join("state");
+    let runtime = scratch.path().join("runtime");
+    let fallback = scratch.path().join("fallback");
+    let home = scratch.path().join("home");
+    let authority = scratch.path().join("authority");
+    for dir in [&state, &runtime, &fallback, &home, &authority] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::set_permissions(&authority, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let run = |extra: &[&str]| {
+        let mut args = vec!["daemon", "gc"];
+        args.extend_from_slice(extra);
+        nestweaver_cmd()
+            .args(args)
+            .env_remove("NESTWEAVER_DB")
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("NESTWEAVER_SOCK_FALLBACK_DIR", &fallback)
+            .env("NESTWEAVER_AUTHORITY_DIR", &authority)
+            .output()
+            .expect("daemon gc must run")
+    };
+    let dry = run(&["--dry-run"]);
+    let real = run(&[]);
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    let real_err = String::from_utf8_lossy(&real.stderr);
+    assert!(real.status.success(), "real run: {real_err}");
+    assert!(
+        real_err.contains("authority registry not swept"),
+        "the real run warns: {real_err}"
+    );
+    assert!(
+        dry.status.success(),
+        "the dry run must exit 0 like the real run; stderr: {dry_err}"
+    );
+    assert!(
+        dry_err.contains("authority registry not swept"),
+        "the dry run carries the same warning: {dry_err}"
+    );
+}
+
 /// nw-246 (second hole), direct route: the ambiguity refusal must be
 /// REACHABLE.
 ///

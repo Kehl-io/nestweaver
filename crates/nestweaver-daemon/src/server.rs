@@ -2948,7 +2948,7 @@ fn load_daemon_instance_config(
                 let provenance = configured_provenance(path)?;
                 for warning in &warnings {
                     eprintln!(
-                        "[daemon] warning: --config {}: {warning} (`nestweaver config validate` \
+                        "[daemon] warning: config {}: {warning} (`nestweaver config validate` \
                          rejects this; the daemon starts anyway)",
                         path.display()
                     );

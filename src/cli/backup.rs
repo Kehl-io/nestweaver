@@ -333,9 +333,12 @@ fn start_restored_daemon(path: &Path) -> anyhow::Result<u32> {
         .enable_all()
         .build()
         .context("create runtime for restored daemon readiness")?;
+    // nw-1076: one `--db=<path>` word, so a leading dash survives.
+    let mut db_arg = std::ffi::OsString::from("--db=");
+    db_arg.push(&db);
     let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["daemon", "--db"])
-        .arg(&db)
+        .arg("daemon")
+        .arg(db_arg)
         .arg("run")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

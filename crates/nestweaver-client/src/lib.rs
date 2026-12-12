@@ -529,6 +529,25 @@ fn ensure_config_can_start(config: &RestartConfig) -> Result<()> {
     Ok(())
 }
 
+/// The warn-only problems (weights that do not sum to 1.0, a duplicate
+/// repository name) of the config a daemon start or restart will boot with,
+/// each as a ready-to-print line. The spawned daemon only writes them to its
+/// own log, so the command that starts it shows them here (nw-1112). Empty for
+/// compiled defaults, and when the config cannot be read: refusing a bad
+/// config is the start path's own job.
+pub fn soft_config_warnings(config: &RestartConfig) -> Vec<String> {
+    let RestartConfig::Configured(path) = config else {
+        return Vec::new();
+    };
+    match nestweaver_engine::InstanceConfig::from_file_validated(path) {
+        Ok((_, warnings)) => warnings
+            .into_iter()
+            .map(|warning| format!("warning: config {}: {warning}", path.display()))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// The select-then-ensure sequence `prepare_restart_for` runs before any
 /// shutdown, as one function so production and its test cannot drift apart.
 fn select_restartable_config(
