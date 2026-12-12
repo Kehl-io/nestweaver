@@ -1112,6 +1112,15 @@ mod tests {
                 .insert_repo(&make_repo(uid, &format!("https://github.com/myorg/{name}")))
                 .unwrap();
         }
+        // Identically named symbols in three repos produce shared-types links,
+        // whose from/to direction depends on the order of the repo uids.
+        for repo in ["r2", "r3", "r4"] {
+            for name in ["syncSpecificData", "processSpecificJob"] {
+                store
+                    .insert_symbol(&make_symbol(&format!("{repo}-{name}"), name, repo))
+                    .unwrap();
+            }
+        }
         // Each fresh HashMap gets its own random seed, so iteration order
         // differs between the maps built here.
         let build = |rev: bool| {
@@ -1141,6 +1150,13 @@ mod tests {
             |m: &HashMap<String, ManifestInfo>| format!("{:?}", suggest_links(&store, m).unwrap());
         let first = render(&build(false));
         assert_eq!(first.matches("package-dependency").count(), 4);
+        assert_eq!(first.matches("shared-types").count(), 3);
+        assert!(
+            first.contains("from: \"app-b\", to: \"app-c\"")
+                && first.contains("from: \"app-b\", to: \"app-d\"")
+                && first.contains("from: \"app-c\", to: \"app-d\""),
+            "shared-types links run from the lower uid to the higher: {first}"
+        );
         for i in 0..40 {
             assert_eq!(first, render(&build(i % 2 == 0)), "run {i} differs");
         }
