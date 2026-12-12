@@ -39040,11 +39040,63 @@ mod restore_guard_tests {
             shell_quote(&db.to_string_lossy())
         );
         assert!(err.to_string().contains(&status), "err was: {err}");
+        assert!(
+            err.to_string().ends_with(&format!("\n\n{status}")),
+            "the refusal must end with a standalone, unwrapped command: {err}"
+        );
+        assert!(
+            err.downcast_ref::<cli::backup::RestoreOwnershipUnconfirmed>()
+                .is_some(),
+            "the CLI prints this typed refusal verbatim, outside the renderer: {err}"
+        );
 
         // The live data dir must be untouched.
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
         assert!(sidecar.exists(), "sidecar untouched");
         assert!(!data_dir.path().with_extension("restoring").exists());
+    }
+
+    /// The `status` remedy must name the database exactly as startup resolves
+    /// it, so the printed command works from any working directory.
+    #[test]
+    fn restored_daemon_db_path_is_absolute_and_quotes_round_trip() {
+        let relative = Path::new("operator's data/graph.lbug");
+        let resolved = cli::backup::restored_daemon_db_path(relative).unwrap();
+        assert!(resolved.is_absolute(), "got {}", resolved.display());
+        assert_eq!(
+            resolved,
+            std::env::current_dir().unwrap().join(relative),
+            "resolution must match start_restored_daemon (absolute, no symlink resolution)"
+        );
+        let quoted = shell_quote(&resolved.to_string_lossy());
+        assert!(
+            quoted.starts_with('\''),
+            "apostrophe must force quoting: {quoted}"
+        );
+    }
+
+    /// A relative path with a space and an apostrophe yields commands naming the
+    /// cwd-joined absolute path, quoted so a shell reads it back as one word.
+    /// The cwd is never changed (process-global); absoluteness plus the join
+    /// proves the command does not depend on the working directory.
+    #[test]
+    fn restore_remedy_commands_name_the_absolute_path_and_round_trip() {
+        let relative = Path::new("operator's data/graph.lbug");
+        let absolute = std::env::current_dir().unwrap().join(relative);
+        let quoted = shell_quote(&absolute.to_string_lossy());
+        let unquote = |q: &str| q[1..q.len() - 1].replace(r"'\''", "'");
+        assert_eq!(unquote(&quoted), absolute.to_string_lossy());
+
+        let status = cli::backup::restored_status_command(relative);
+        let stop = cli::backup::restored_stop_command(relative);
+        assert_eq!(status, format!("nestweaver daemon --db {quoted} status"));
+        assert_eq!(stop, format!("nestweaver daemon --db {quoted} stop"));
+
+        let refusal = cli::backup::RestoreOwnershipUnconfirmed::for_test(status.clone());
+        assert!(
+            refusal.to_string().ends_with(&format!("\n\n{status}")),
+            "{refusal}"
+        );
     }
 
     /// Every file under `dir`, by relative path and exact bytes. Used to pin
