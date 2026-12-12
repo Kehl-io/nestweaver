@@ -76,10 +76,41 @@ test("perspective delete: reachable by keyboard without hover and named after it
   // Never hovered: it is rendered, not display:none.
   expect(await remove.evaluate((el) => getComputedStyle(el).display)).not.toBe("none");
 
+  // At rest it is fully opaque and a comfortable touch target.
+  expect(await remove.evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+  const box = await remove.boundingBox();
+  expect(box?.width ?? 0).toBeGreaterThanOrEqual(24);
+  expect(box?.height ?? 0).toBeGreaterThanOrEqual(24);
+
   await restore.focus();
   await page.keyboard.press("Tab");
   await expect(remove).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(restore).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "view-two", exact: true })).toBeVisible();
+  const next = page.getByRole("button", { name: "view-two", exact: true });
+  await expect(next).toBeVisible();
+  // Focus moves to the next row's restore button rather than falling to <body>.
+  await expect(next).toBeFocused();
+});
+
+test("perspective delete: deleting the last row focuses the previous row, then the toggle", async ({ page }) => {
+  await page.route("**/api/v1/perspectives", async (route) => {
+    if (route.request().method() === "GET") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(PERSPECTIVES) });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.route("**/api/v1/perspectives/*", async (route) => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Perspectives" }).click();
+  await page.getByRole("button", { name: "Delete perspective view-two", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "view-one", exact: true })).toBeFocused();
+  await page.getByRole("button", { name: "Delete perspective view-one", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "Perspectives" })).toBeFocused();
 });
