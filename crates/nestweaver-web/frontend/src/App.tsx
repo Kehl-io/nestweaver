@@ -99,6 +99,7 @@ function AppContent() {
       >
         Skip to graph
       </a>
+      <h1 className="sr-only">NestWeaver</h1>
       <TopBar />
       {isZen ? (
         // Zen mode: graph takes full area, with a compact evidence path for the selected node.
