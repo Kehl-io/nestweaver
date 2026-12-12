@@ -39040,11 +39040,39 @@ mod restore_guard_tests {
             shell_quote(&db.to_string_lossy())
         );
         assert!(err.to_string().contains(&status), "err was: {err}");
+        assert!(
+            err.to_string().ends_with(&format!("\n\n{status}")),
+            "the refusal must end with a standalone, unwrapped command: {err}"
+        );
+        assert!(
+            err.downcast_ref::<cli::backup::RestoreOwnershipUnconfirmed>()
+                .is_some(),
+            "the CLI prints this typed refusal verbatim, outside the renderer: {err}"
+        );
 
         // The live data dir must be untouched.
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
         assert!(sidecar.exists(), "sidecar untouched");
         assert!(!data_dir.path().with_extension("restoring").exists());
+    }
+
+    /// The `status` remedy must name the database exactly as startup resolves
+    /// it, so the printed command works from any working directory.
+    #[test]
+    fn restored_daemon_db_path_is_absolute_and_quotes_round_trip() {
+        let relative = Path::new("operator's data/graph.lbug");
+        let resolved = cli::backup::restored_daemon_db_path(relative).unwrap();
+        assert!(resolved.is_absolute(), "got {}", resolved.display());
+        assert_eq!(
+            resolved,
+            std::env::current_dir().unwrap().join(relative),
+            "resolution must match start_restored_daemon (absolute, no symlink resolution)"
+        );
+        let quoted = shell_quote(&resolved.to_string_lossy());
+        assert!(
+            quoted.starts_with('\''),
+            "apostrophe must force quoting: {quoted}"
+        );
     }
 
     /// Every file under `dir`, by relative path and exact bytes. Used to pin

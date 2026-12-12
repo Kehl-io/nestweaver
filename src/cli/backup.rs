@@ -206,9 +206,13 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
             // A pure read, run FIRST so that this refusal — the one that can
             // name the daemon and its pid — mutates nothing whatsoever.
             if let Err(error) = ensure_no_live_daemon_for_restore(&data_dir) {
+                // Keep literal whitespace in the shell command intact.
+                // Miette wraps diagnostic bodies and adds a gutter.
                 if let Some(refusal) = error.downcast_ref::<LiveRestoreDaemon>() {
-                    // Keep literal whitespace in the shell command intact.
-                    // Miette wraps diagnostic bodies and adds a gutter.
+                    eprint_best_effort(refusal)?;
+                    return Ok(EXIT_ERROR);
+                }
+                if let Some(refusal) = error.downcast_ref::<RestoreOwnershipUnconfirmed>() {
                     eprint_best_effort(refusal)?;
                     return Ok(EXIT_ERROR);
                 }
@@ -271,11 +275,11 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
                     Err(error) => {
                         // Keep both status and any command in the error chain
                         // free of the diagnostic renderer's wrapping and gutter.
-                        let quoted_db = shell_quote(&db.to_string_lossy());
+                        let status_command = restored_status_command(db);
                         eprint_best_effort(format_args!(
                             "backup restored to {}; daemon startup was not confirmed. \
                              Check the daemon status before retrying startup:\n\n\
-                             nestweaver daemon --db {quoted_db} status",
+                             {status_command}",
                             data_dir.display()
                         ))?;
                         for cause in error.chain() {
@@ -292,8 +296,25 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
     }
 }
 
+/// The database path `daemon` lifecycle commands act on for a restored
+/// database. Startup and every `status` remedy must share this resolution, so a
+/// relative `--data-dir` names the same database from any working directory.
+pub(crate) fn restored_daemon_db_path(path: &Path) -> std::io::Result<PathBuf> {
+    Ok(daemon_lifecycle_db_path(&std::path::absolute(path)?))
+}
+
+/// The copyable `status` command for `db`, resolved exactly as startup does.
+/// Falls back to the path as given only when the working directory is unusable.
+fn restored_status_command(db: &Path) -> String {
+    let resolved = restored_daemon_db_path(db).unwrap_or_else(|_| db.to_path_buf());
+    format!(
+        "nestweaver daemon --db {} status",
+        shell_quote(&resolved.to_string_lossy())
+    )
+}
+
 fn start_restored_daemon(path: &Path) -> anyhow::Result<u32> {
-    let db = daemon_lifecycle_db_path(&std::path::absolute(path)?);
+    let db = restored_daemon_db_path(path)?;
     let expected_config = nestweaver_client::RestartConfig::for_automatic_cold_start(&db, None)?;
     let timeout = nestweaver_client::autostart::daemon_boot_timeout_for(&db);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -532,22 +553,40 @@ struct LiveRestoreDaemon {
     stop_command: String,
 }
 
+/// A pidfile that cannot be read or parsed: ownership cannot be established,
+/// so the restore refuses. The `status` command ends the message on its own
+/// line so the caller can print it without diagnostic wrapping.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a pidfile exists at {pidfile} but could not be {action} to confirm the daemon is stopped{detail} \
+     — refusing a destructive restore. Check the daemon status to verify ownership \
+     before retrying:\n\n{status_command}"
+)]
+pub(crate) struct RestoreOwnershipUnconfirmed {
+    pidfile: String,
+    action: &'static str,
+    detail: String,
+    status_command: String,
+}
+
 fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
     let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(db);
     let pidfile = nestweaver_daemon::lifecycle::pidfile_path(&instance_id);
     let quoted_db = shell_quote(&db.to_string_lossy());
+    let status_command = restored_status_command(db);
 
     match std::fs::read_to_string(&pidfile) {
         // No pidfile → nothing claims this data dir → permit.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         // Present but unreadable → cannot confirm the daemon is stopped, and
         // restore is destructive → fail closed.
-        Err(e) => anyhow::bail!(
-            "a pidfile exists at {} but could not be read to confirm the daemon is stopped \
-             ({e}) — refusing a destructive restore. Check \
-             `nestweaver daemon --db {quoted_db} status` to verify ownership before retrying.",
-            pidfile.display(),
-        ),
+        Err(e) => Err(RestoreOwnershipUnconfirmed {
+            pidfile: pidfile.display().to_string(),
+            action: "read",
+            detail: format!(" ({e})"),
+            status_command,
+        }
+        .into()),
         // Present but EMPTY → claims no PID at all, which is the same fact as
         // an absent pidfile → permit. `retract_failed_start_pidfile` leaves
         // exactly this after a failed start; refusing here would tell the
@@ -556,12 +595,13 @@ fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
         Ok(contents) if contents.trim().is_empty() => Ok(()),
         Ok(contents) => match contents.trim().parse::<i32>() {
             // Present but garbage (non-numeric) → cannot confirm → fail closed.
-            Err(_) => anyhow::bail!(
-                "a pidfile exists at {} but could not be parsed to confirm the daemon is \
-                 stopped — refusing a destructive restore. Check \
-                 `nestweaver daemon --db {quoted_db} status` to verify ownership before retrying.",
-                pidfile.display(),
-            ),
+            Err(_) => Err(RestoreOwnershipUnconfirmed {
+                pidfile: pidfile.display().to_string(),
+                action: "parsed",
+                detail: String::new(),
+                status_command,
+            }
+            .into()),
             // A recycled PID in an unlocked file supplies no daemon evidence.
             // The exclusive database and namespace leases still guard cutover.
             Ok(pid)
