@@ -2878,6 +2878,97 @@ fn daemon_mcp_attaches_to_a_verified_replica_whose_anchor_has_no_file() {
     );
 }
 
+/// nw-1106: commands pointed at a running replica's file-less anchor must not
+/// answer `db_not_found`. `list-repos` (a plain read) lists the replica's
+/// repositories; the commands that write, or need a local database file, name
+/// the read-only replica instead. With no daemon and no file the typed
+/// `db_not_found` and its remedy are unchanged.
+///
+/// Route: the daemon route on every build (the no-daemon variables are
+/// removed), against the real `daemon run --server --snapshot` fixture.
+/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
+#[test]
+fn daemon_replica_anchor_commands_name_the_read_only_replica_not_db_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_replica, replica_dir, _grpc_port, _working_dir) = spawn_snapshot_replica(dir.path());
+    let anchor = std::fs::canonicalize(&replica_dir)
+        .unwrap()
+        .join("brain.lbug");
+    assert!(!anchor.exists(), "the anchor must have no database file");
+    let run = |args: &[&str]| {
+        let output = nestweaver_cmd()
+            .env_remove("NESTWEAVER_NO_DAEMON")
+            .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+            .args(args)
+            .arg("--db")
+            .arg(&anchor)
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.success(), text)
+    };
+
+    let (ok, text) = run(&["list-repos"]);
+    assert!(ok, "list-repos must read from the replica: {text}");
+    assert!(
+        text.contains("Instance:") && !text.contains("db_not_found"),
+        "list-repos must list the replica's repositories: {text}"
+    );
+
+    let archive = dir.path().join("out.tar").display().to_string();
+    let refusals: [Vec<&str>; 6] = [
+        vec!["remove-repo", "repo"],
+        vec!["prune-stale"],
+        vec!["compact-embeddings"],
+        vec!["embed"],
+        vec!["brain", "reindex-search"],
+        vec!["backup", "save", archive.as_str()],
+    ];
+    for args in refusals {
+        let (ok, text) = run(&args);
+        assert!(!ok, "{args:?} must be refused on a replica anchor: {text}");
+        assert!(
+            text.contains("read-only snapshot replica"),
+            "{args:?} must name the read-only replica: {text}"
+        );
+        assert!(
+            text.contains("nestweaver::read_only_replica_anchor"),
+            "{args:?} must carry the stable replica-anchor code: {text}"
+        );
+        assert!(
+            !text.contains("list-repos"),
+            "{args:?} must not advise the command that is refused: {text}"
+        );
+        assert!(
+            !text.contains("db_not_found") && !text.contains("nestweaver index --repo"),
+            "{args:?} must not answer db_not_found or its remedy: {text}"
+        );
+    }
+    assert!(!anchor.exists(), "no database file may be created");
+
+    // Unchanged: no daemon and no file is still `db_not_found` with its remedy.
+    let missing = dir.path().join("no-daemon").join("brain.lbug");
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .args(["list-repos", "--db"])
+        .arg(&missing)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("db_not_found") && text.contains("nestweaver index --repo"),
+        "a missing database with no daemon keeps its typed diagnostic: {text}"
+    );
+}
+
 #[test]
 fn cli_snapshot_push_succeeds() {
     let dir = tempfile::tempdir().unwrap();

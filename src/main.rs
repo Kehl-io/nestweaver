@@ -521,6 +521,23 @@ enum CliDiagnostic {
     )]
     DatabaseNotFound { path: String },
 
+    /// nw-1106. The anchor of a running read-only snapshot replica has no
+    /// database file by design, so `db_not_found` and its remedy (`index`,
+    /// which the replica refuses) are both wrong for it. The help names only
+    /// reads that work on the anchor, never the command that just failed.
+    #[error(
+        "{path} is served by a read-only snapshot replica and has no database file, so this \
+         command cannot run on it"
+    )]
+    #[diagnostic(
+        code(nestweaver::read_only_replica_anchor),
+        help(
+            "Read with `nestweaver brain status`, `nestweaver brain search` or the HTTP API. \
+             To change data, index the origin database and build a new snapshot."
+        )
+    )]
+    ReadOnlyReplicaAnchor { path: String },
+
     #[error("Repository path does not exist: {path}")]
     #[diagnostic(
         code(nestweaver::repo_not_found),
@@ -1175,6 +1192,23 @@ mod query_database_diagnostic_tests {
     }
 
     #[test]
+    fn a_read_only_replica_anchor_refusal_keeps_a_json_envelope() {
+        // nw-1106: the refusal replaced `db_not_found`, which `--json` callers
+        // received as an envelope; the typed refusal must not print nothing.
+        let report = into_diagnostic(anyhow::Error::new(CliDiagnostic::ReadOnlyReplicaAnchor {
+            path: "/replica/anchor.lbug".into(),
+        }));
+        let json = db_problem_json_envelope(false, &report).unwrap();
+        assert_eq!(json["code"], "nestweaver::read_only_replica_anchor");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("/replica/anchor.lbug")
+        );
+    }
+
+    #[test]
     fn inner_store_path_is_authoritative_over_any_outer_query_identity() {
         for outer in [
             QueryDatabaseIdentity::Local(PathBuf::from("/outer/query.lbug"), "RPC failed".into()),
@@ -1512,6 +1546,10 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
             // nw-974. Raised directly by `pr-impact` before any database work.
             CliDiagnostic::NotAGitRepository { path } => {
                 CliDiagnostic::NotAGitRepository { path: path.clone() }.into()
+            }
+            // nw-1106. Raised directly when a replica anchor has no file.
+            CliDiagnostic::ReadOnlyReplicaAnchor { path } => {
+                CliDiagnostic::ReadOnlyReplicaAnchor { path: path.clone() }.into()
             }
             // Every other variant is currently produced BY this function rather
             // than raised as an error, so there is nothing to pass through.
@@ -16765,9 +16803,67 @@ fn repo_matches_resolved_target(repo: &nestweaver_schema::Repo, target: &Resolve
 /// phrased so `into_diagnostic` maps it to `CliDiagnostic::DatabaseNotFound`.
 fn require_existing_db(db_path: &std::path::Path) -> anyhow::Result<()> {
     if selected_existing_database(db_path)?.is_none() {
-        anyhow::bail!("database not found at {}", db_path.display());
+        return Err(database_not_found_error(db_path));
     }
     Ok(())
+}
+
+/// Whether `db_path` is the file-less anchor of a live, verified, read-only
+/// snapshot replica (nw-1106). Looks only at an already-running endpoint:
+/// nothing is started, restarted or created. `false` whenever the anchor has a
+/// database, no daemon socket exists, or the endpoint fails verification or is
+/// not a read-only replica.
+fn anchor_served_by_read_only_replica(db_path: &Path) -> bool {
+    /// Bound on the attach. The attach's own first health check has no
+    /// timeout, and a daemon that holds the socket but never answers must not
+    /// turn an immediate `db_not_found` into an unbounded wait.
+    const ATTACH_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+    if !matches!(selected_existing_database(db_path), Ok(None)) || !daemon_socket_present(db_path) {
+        return false;
+    }
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return false;
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let Ok(effective) = nestweaver_client::RestartConfig::for_automatic_cold_start(db_path, None)
+    else {
+        return false;
+    };
+    // The timer is created inside the runtime, as `block_on_bounded` does; the
+    // client must outlive the attach, so the runtime is kept rather than
+    // using that helper, which drops its runtime on return.
+    let attached = rt.block_on(async {
+        tokio::time::timeout(
+            ATTACH_BOUND,
+            nestweaver_client::hybrid::HybridClient::connect_existing_verified_read(
+                db_path,
+                effective.as_path(),
+                &cwd,
+            ),
+        )
+        .await
+    });
+    match attached {
+        Ok(Ok(Some(mut hybrid))) => {
+            nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt)
+        }
+        _ => false,
+    }
+}
+
+/// The refusal for an anchor with no database file. When a verified read-only
+/// replica serves the anchor the file is absent by design, so the typed
+/// `database not found` diagnostic (whose remedy, `index`, the replica itself
+/// refuses) is replaced by a typed diagnostic that says what is serving the
+/// path.
+fn database_not_found_error(db_path: &Path) -> anyhow::Error {
+    if anchor_served_by_read_only_replica(db_path) {
+        return anyhow::Error::new(CliDiagnostic::ReadOnlyReplicaAnchor {
+            path: db_path.display().to_string(),
+        });
+    }
+    anyhow::anyhow!("database not found at {}", db_path.display())
 }
 
 /// The file that holds the database `db_path` names, or `None` when there is
@@ -16862,9 +16958,11 @@ fn db_problem_json_envelope(
 ) -> Option<serde_json::Value> {
     let typed = admission_refused;
     let code = report.code().map(|code| code.to_string());
-    let db_code = code
-        .as_deref()
-        .is_some_and(|code| code.starts_with("nestweaver::db_") || code == "nestweaver::empty_db");
+    let db_code = code.as_deref().is_some_and(|code| {
+        code.starts_with("nestweaver::db_")
+            || code == "nestweaver::empty_db"
+            || code == "nestweaver::read_only_replica_anchor"
+    });
     if !typed && !db_code {
         return None;
     }
@@ -16885,7 +16983,7 @@ fn argv_requests_json() -> bool {
 
 fn require_openable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
     let Some(selected) = selected_existing_database(db_path)? else {
-        anyhow::bail!("database not found at {}", db_path.display());
+        return Err(database_not_found_error(db_path));
     };
     let db_path = selected.as_path();
     if db_path.is_dir() {
@@ -20641,7 +20739,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // nw-087: read-only command — fail `db_not_found` on a
             // missing --db before any daemon/store connect could create one.
             let db_path = resolve_db_with_config(db, config_opt.as_deref())?;
-            require_existing_db(&db_path)?;
+            // nw-1106: a verified read-only replica serves this read from an
+            // anchor with no file; `try_hybrid_json_rpc_checked` routes it.
+            if !(use_daemon && anchor_served_by_read_only_replica(&db_path)) {
+                require_existing_db(&db_path)?;
+            }
             // ── daemon guard ──────────────────────────────────────
             if use_daemon {
                 let mut args = serde_json::json!({});
@@ -32428,6 +32530,7 @@ mod cli_help_contract_tests {
     fn classify_is_total(diagnostic: &CliDiagnostic) -> &'static str {
         match diagnostic {
             CliDiagnostic::DatabaseNotFound { .. } => "db_not_found",
+            CliDiagnostic::ReadOnlyReplicaAnchor { .. } => "read_only_replica_anchor",
             CliDiagnostic::RepoPathNotFound { .. } => "repo_not_found",
             CliDiagnostic::RepoPathNotADirectory { .. } => "repo_not_a_directory",
             CliDiagnostic::EmptyDatabase => "empty_db",
@@ -32455,6 +32558,14 @@ mod cli_help_contract_tests {
                 CliDiagnostic::DatabaseNotFound { path: sample("d") },
                 Clears::Never,
                 WriteRemedy::Allowed,
+                Remedy::Invocation,
+            ),
+            // nw-1106: the anchor has no file by design; the help names reads
+            // that work there, and `index` is not prescribed.
+            (
+                CliDiagnostic::ReadOnlyReplicaAnchor { path: sample("d") },
+                Clears::Never,
+                WriteRemedy::Barred,
                 Remedy::Invocation,
             ),
             (
@@ -32705,7 +32816,7 @@ mod cli_help_contract_tests {
         // this equality is what then forces it into the inventory too.
         assert_eq!(
             inventory.len(),
-            16,
+            17,
             "a `CliDiagnostic` variant was added or removed without \
              classifying it here"
         );

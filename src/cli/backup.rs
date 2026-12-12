@@ -17,6 +17,9 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
         } => {
             let db_path = resolve_db_with_config_allowing_legacy_engine(db, config.as_deref())?;
             if !db_path.exists() {
+                if anchor_served_by_read_only_replica(&db_path) {
+                    return Err(database_not_found_error(&db_path));
+                }
                 anyhow::bail!(
                     "database not found at {}; run 'nestweaver index' first",
                     db_path.display()
