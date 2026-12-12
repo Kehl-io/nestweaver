@@ -3785,14 +3785,26 @@ impl GraphStore {
 
     /// Returns all Symbol nodes and code-level edges for clustering.
     pub fn load_code_symbols_and_edges(&self) -> Result<CodeGraph, StoreError> {
+        self.load_code_symbols_and_edges_hooked(|| {})
+    }
+
+    /// [`Self::load_code_symbols_and_edges`] with `after_query` called each
+    /// time a query returns and before its rows are walked. Production passes
+    /// a no-op; a test uses it to let a read deadline lapse mid-load.
+    pub(crate) fn load_code_symbols_and_edges_hooked(
+        &self,
+        mut after_query: impl FnMut(),
+    ) -> Result<CodeGraph, StoreError> {
         let conn = self.conn()?;
 
         let q = "MATCH (s:Symbol) RETURN s.uid, s.name, s.file_path, s.kind, s.repo_uid";
         let result = conn
             .query(q)
             .map_err(|e| StoreError::Query(e.to_string()))?;
+        after_query();
         let mut symbols = Vec::new();
         for row in result {
+            GraphStore::check_read_deadline()?;
             let uid = extract_string(&row, 0)?;
             let name = extract_string(&row, 1)?;
             let file_path = extract_string(&row, 2)?;
@@ -3815,16 +3827,25 @@ impl GraphStore {
         for et in &edge_types {
             let q =
                 format!("MATCH (a:Symbol)-[r:{et}]->(b:Symbol) RETURN a.uid, b.uid, r.confidence");
+            GraphStore::check_read_deadline()?;
             let result = match conn.query(&q) {
                 Ok(r) => r,
                 Err(e) => {
+                    // An engine timeout or interrupt is not a missing table:
+                    // surface it instead of returning a partial edge list.
+                    GraphStore::check_read_deadline()?;
+                    if e.to_string().to_lowercase().contains("interrupt") {
+                        return Err(StoreError::Cancelled(crate::CancelReason::Timeout));
+                    }
                     tracing::trace!(
                         "load_code_symbols_and_edges: edge type {et} skipped (table may not exist): {e}"
                     );
                     continue;
                 }
             };
+            after_query();
             for row in result {
+                GraphStore::check_read_deadline()?;
                 let src = extract_string(&row, 0)?;
                 let dst = extract_string(&row, 1)?;
                 let confidence = extract_f64(&row, 2)?;

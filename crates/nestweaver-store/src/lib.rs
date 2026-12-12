@@ -144,6 +144,60 @@ mod tests {
     }
 
     #[test]
+    fn load_code_symbols_and_edges_honours_the_read_deadline() {
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_symbol(&make_symbol("s1", "alpha", "repo", "src/a.rs"))
+            .unwrap();
+        store
+            .insert_symbol(&make_symbol("s2", "beta", "repo", "src/a.rs"))
+            .unwrap();
+        let (symbols, _) = store.load_code_symbols_and_edges().unwrap();
+        assert_eq!(symbols.len(), 2, "no scope: the load is unchanged");
+
+        let enough = store.with_read_deadline(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || store.load_code_symbols_and_edges(),
+        );
+        assert_eq!(enough.unwrap().0.len(), 2);
+
+        let expired = store.with_read_deadline(std::time::Instant::now(), || {
+            store.load_code_symbols_and_edges()
+        });
+        assert!(matches!(
+            expired,
+            Err(crate::StoreError::Cancelled(crate::CancelReason::Timeout))
+        ));
+
+        // A deadline that lapses after a query has returned, while rows are
+        // still being walked, must stop the load: once after the symbol
+        // query (symbol loop) and once after the first edge query (edge loop).
+        // Before nw-1037 the edge-type arm also swallowed the engine's
+        // timeout as "table may not exist" and returned partial data.
+        for lapse_at_query in [1usize, 2] {
+            let mut queries = 0usize;
+            let lapsed = store.with_read_deadline(
+                std::time::Instant::now() + std::time::Duration::from_millis(200),
+                || {
+                    store.load_code_symbols_and_edges_hooked(|| {
+                        queries += 1;
+                        if queries == lapse_at_query {
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                        }
+                    })
+                },
+            );
+            assert!(
+                matches!(
+                    lapsed,
+                    Err(crate::StoreError::Cancelled(crate::CancelReason::Timeout))
+                ),
+                "deadline lapsing after query {lapse_at_query} must cancel the load"
+            );
+        }
+    }
+
+    #[test]
     fn vault_cascade_outcome_distinguishes_noop_empty_and_tag_only_deletions() {
         let store = GraphStore::in_memory().unwrap();
 
