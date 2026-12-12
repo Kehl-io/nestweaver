@@ -3659,6 +3659,37 @@ fn normalize_stale_check(value: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+/// nw-1115. The stderr warnings for a normalized `stale-check` document.
+///
+/// A generation-stale row that never recorded an indexed commit (or reads
+/// `incomplete`) is an interrupted first index, not an old resolver: it gets
+/// the incomplete-index note and a plain `index` remedy. Rows with an indexed
+/// commit keep the resolver note and its `--force` remedy.
+fn stale_check_warnings(normalized: &serde_json::Value) -> Vec<String> {
+    let rows = normalized["repos"].as_array().cloned().unwrap_or_default();
+    let (mut unfinished, mut resolver) = (Vec::new(), Vec::new());
+    for row in rows
+        .iter()
+        .filter(|r| r["resolver_stale"].as_bool().unwrap_or(false))
+    {
+        let Some(url) = row["url"].as_str().map(String::from) else {
+            continue;
+        };
+        let never_indexed = row["indexed_sha"].as_str().is_some_and(str::is_empty)
+            || row["status"].as_str() == Some("incomplete");
+        if never_indexed {
+            unfinished.push(url);
+        } else {
+            resolver.push(url);
+        }
+    }
+    let total = normalized["repo_count"].as_u64().map(|n| n as usize);
+    nestweaver_engine::resolver_generation::staleness_note_for(&resolver, total)
+        .into_iter()
+        .chain(nestweaver_engine::resolver_generation::incomplete_index_note(&unfinished, total))
+        .collect()
+}
+
 /// Render a `stale_check` tool payload (from either route) and return the
 /// exit code: `EXIT_NEEDS_REINDEX` when any repo needs re-indexing.
 fn render_stale_check(value: &serde_json::Value, json: bool) -> anyhow::Result<i32> {
@@ -3691,18 +3722,7 @@ fn render_stale_check(value: &serde_json::Value, json: bool) -> anyhow::Result<i
     // nw-370: the remedy, on stderr in BOTH modes — the same channel and the
     // same renderer `hubs`/`bridges` use. A `--json` gate reads
     // `resolver_stale_repos`; stdout stays pure JSON either way.
-    let resolver_stale_names: Vec<String> = normalized["resolver_stale_repos"]
-        .as_array()
-        .map(|urls| {
-            urls.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(note) = nestweaver_engine::resolver_generation::staleness_note_for(
-        &resolver_stale_names,
-        normalized["repo_count"].as_u64().map(|n| n as usize),
-    ) {
+    for note in stale_check_warnings(&normalized) {
         eprintln!("warning: {note}");
     }
     // Stale-check is a freshness gate — exit non-zero when stale.
@@ -3865,6 +3885,69 @@ mod stale_check_tests {
             stale_check_row_line(&row("outdated_resolver", false, head(), json!(0))),
             format!("  [OLD-RESOLVER] {base}  (edges built by an older resolver — re-index)")
         );
+    }
+
+    /// nw-1115. An interrupted first index (no indexed commit, or status
+    /// `incomplete`) must not be described as a resolver problem or told to
+    /// `--force`; a repo with an indexed commit and an old generation keeps
+    /// both.
+    #[test]
+    fn stale_check_warning_separates_an_interrupted_first_index_from_an_old_resolver() {
+        let document = |rows: serde_json::Value| {
+            normalize_stale_check(
+                &json!({"repo_count": 2, "any_needs_reindex": true, "repos": rows}),
+            )
+        };
+        let interrupted = json!({"uid": "a", "url": "https://example.test/a", "indexed_sha": "",
+            "status": "incomplete", "is_stale": false, "needs_reindex": true,
+            "resolver_stale": true});
+        let old_resolver = json!({"uid": "b", "url": "https://example.test/b",
+            "indexed_sha": "abcdef0123", "status": "outdated_resolver", "is_stale": false,
+            "needs_reindex": true, "resolver_stale": true});
+
+        let only_interrupted = stale_check_warnings(&document(json!([interrupted])));
+        let text = only_interrupted.join("\n");
+        assert!(!text.contains("incompatible with this resolver"), "{text}");
+        assert!(!text.contains("--force"), "{text}");
+        assert!(text.contains("incomplete"), "{text}");
+
+        // An interrupted RE-index: the repo has an indexed commit and an old
+        // generation, but its status is `incomplete`. Same note, no `--force`,
+        // and wording that is true for a repo with a partly searchable graph.
+        let interrupted_reindex = json!({"uid": "c", "url": "https://example.test/c",
+            "indexed_sha": "abcdef0123", "status": "incomplete", "is_stale": false,
+            "needs_reindex": true, "resolver_stale": true});
+        let reindex = stale_check_warnings(&document(json!([interrupted_reindex])));
+        assert_eq!(reindex.len(), 1, "{reindex:?}");
+        assert!(
+            reindex[0].contains("indexing did not finish"),
+            "{reindex:?}"
+        );
+        assert!(
+            !reindex[0].contains("incompatible with this resolver"),
+            "{reindex:?}"
+        );
+        assert!(!reindex[0].contains("--force"), "{reindex:?}");
+        assert!(!reindex[0].contains("first index"), "{reindex:?}");
+        assert!(
+            !reindex[0].contains("not a resolver problem"),
+            "{reindex:?}"
+        );
+        assert!(
+            reindex[0].contains("nestweaver index --repo <path>"),
+            "{reindex:?}"
+        );
+
+        let only_old = stale_check_warnings(&document(json!([old_resolver])));
+        assert_eq!(only_old.len(), 1, "{only_old:?}");
+        assert!(
+            only_old[0].contains("incompatible with this resolver"),
+            "{only_old:?}"
+        );
+        assert!(only_old[0].contains("--force"), "{only_old:?}");
+
+        let both = stale_check_warnings(&document(json!([interrupted, old_resolver])));
+        assert_eq!(both.len(), 2, "{both:?}");
     }
 
     #[test]

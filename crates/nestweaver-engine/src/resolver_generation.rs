@@ -1066,6 +1066,29 @@ pub fn staleness_note_for(stale: &[String], total: Option<usize>) -> Option<Stri
     ))
 }
 
+/// nw-1115. Caveat for repositories whose index did not finish.
+///
+/// Such a repository is generation-stale only because its generation entry is
+/// recorded when an index completes: an interrupted first index has none and
+/// reads as generation 0, and an interrupted re-index may still carry an old
+/// one. The cause is an unfinished run, not the resolver, and the incremental
+/// path completes it, so a plain `index` suffices (unlike
+/// [`staleness_note_for`], whose `--force` remedy is for a repository already
+/// at HEAD).
+pub fn incomplete_index_note(unfinished: &[String], total: Option<usize>) -> Option<String> {
+    if unfinished.is_empty() {
+        return None;
+    }
+    let scope = match total {
+        Some(total) => format!("{} of {total} repo(s) have", unfinished.len()),
+        None => format!("{} repo(s) are known to have", unfinished.len()),
+    };
+    Some(format!(
+        "{scope} an incomplete index: indexing did not finish, so results may be missing \
+         or empty. Run `nestweaver index --repo <path>` to complete it."
+    ))
+}
+
 /// Why `dead-code` REFUSES on a generation-stale graph instead of warning.
 ///
 /// nw-372. Every other resolver-generation surface discloses and then prints
