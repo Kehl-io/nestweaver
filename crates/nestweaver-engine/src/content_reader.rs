@@ -227,6 +227,14 @@ pub trait ContentReader: Send + Sync {
         Vec::new()
     }
 
+    /// nw-1145: rows a live watcher already knows (directories it cannot
+    /// subscribe to) that the vault merge must write back in its own update,
+    /// because the merge drops every walk row and an incremental batch does
+    /// not walk. Only the incremental watcher reader returns any.
+    fn watcher_disclosures(&self) -> Vec<nestweaver_parser::SkippedFile> {
+        Vec::new()
+    }
+
     /// The `SKIP_DIRS` names this reader's repo has re-admitted via
     /// `[[repos]] unskip`.
     ///
