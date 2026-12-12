@@ -144,6 +144,85 @@ mod tests {
     }
 
     #[test]
+    fn load_code_symbols_and_edges_honours_the_read_deadline() {
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_symbol(&make_symbol("s1", "alpha", "repo", "src/a.rs"))
+            .unwrap();
+        store
+            .insert_symbol(&make_symbol("s2", "beta", "repo", "src/a.rs"))
+            .unwrap();
+        store
+            .insert_edge(&ResolvedEdge {
+                source_uid: "s1".to_string(),
+                target_uid: "s2".to_string(),
+                edge_type: EdgeType::Calls,
+                confidence: 0.9,
+                link_type: None,
+                evidence: Vec::new(),
+            })
+            .unwrap();
+        // An edge of the last-queried type: lapsing after its query leaves
+        // only the per-row check in the edge loop to cancel the load.
+        store
+            .insert_edge(&ResolvedEdge {
+                source_uid: "s1".to_string(),
+                target_uid: "s2".to_string(),
+                edge_type: EdgeType::MemberOf,
+                confidence: 0.9,
+                link_type: None,
+                evidence: Vec::new(),
+            })
+            .unwrap();
+        let (symbols, edges) = store.load_code_symbols_and_edges().unwrap();
+        assert_eq!(symbols.len(), 2, "no scope: the load is unchanged");
+        assert_eq!(edges.len(), 2, "the Calls and MemberOf edges are loaded");
+
+        let enough = store.with_read_deadline(
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || store.load_code_symbols_and_edges(),
+        );
+        assert_eq!(enough.unwrap().0.len(), 2);
+
+        let expired = store.with_read_deadline(std::time::Instant::now(), || {
+            store.load_code_symbols_and_edges()
+        });
+        assert!(matches!(
+            expired,
+            Err(crate::StoreError::Cancelled(crate::CancelReason::Timeout))
+        ));
+
+        // A deadline that lapses after a query has returned, while rows are
+        // still being walked, must stop the load: once after the symbol
+        // query (symbol loop) and once after the last edge query, when no
+        // later per-query check remains (edge row loop).
+        // Before nw-1037 the edge-type arm also swallowed the engine's
+        // timeout as "table may not exist" and returned partial data.
+        let last_query = 1 + nestweaver_schema::ALL_SYMBOL_EDGE_TYPES.len();
+        for lapse_at_query in [1usize, last_query] {
+            let mut queries = 0usize;
+            let lapsed = store.with_read_deadline(
+                std::time::Instant::now() + std::time::Duration::from_millis(200),
+                || {
+                    store.load_code_symbols_and_edges_hooked(|| {
+                        queries += 1;
+                        if queries == lapse_at_query {
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                        }
+                    })
+                },
+            );
+            assert!(
+                matches!(
+                    lapsed,
+                    Err(crate::StoreError::Cancelled(crate::CancelReason::Timeout))
+                ),
+                "deadline lapsing after query {lapse_at_query} must cancel the load"
+            );
+        }
+    }
+
+    #[test]
     fn vault_cascade_outcome_distinguishes_noop_empty_and_tag_only_deletions() {
         let store = GraphStore::in_memory().unwrap();
 
