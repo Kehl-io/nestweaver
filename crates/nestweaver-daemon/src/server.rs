@@ -222,6 +222,23 @@ fn grpc_status_bound_layer() -> tower::util::MapResponseLayer<GrpcResponseMap> {
     tower::util::MapResponseLayer::new(bound_grpc_response::<tonic::body::Body> as GrpcResponseMap)
 }
 
+/// An `InvalidArgument` status stamped with the `tool-arguments-invalid` code
+/// (nw-660), for the typed handlers that validate their own arguments instead
+/// of going through the schema validator. The CLI maps exactly that stamp to
+/// the usage exit code, so a hand-written refusal exits like a schema one.
+fn invalid_tool_arguments_status(message: impl Into<String>) -> Status {
+    let mut status = Status::invalid_argument(message.into());
+    if let Ok(value) =
+        nestweaver_mcp::tools::TOOL_ARGUMENTS_INVALID_CODE.parse::<MetadataValue<_>>()
+    {
+        status.metadata_mut().insert(
+            nestweaver_engine::node_scope::NW_ERROR_CODE_METADATA_KEY,
+            value,
+        );
+    }
+    status
+}
+
 fn dispatch_err_to_status_unbounded(tool_name: &str, e: anyhow::Error) -> Status {
     if e.chain().any(|cause| {
         cause.is::<nestweaver_mcp::tools::RepositoryScopeRefused>()
@@ -236,16 +253,7 @@ fn dispatch_err_to_status_unbounded(tool_name: &str, e: anyhow::Error) -> Status
     if e.chain()
         .any(|cause| cause.is::<nestweaver_mcp::tools::ToolArgumentsInvalid>())
     {
-        let mut status = Status::invalid_argument(format!("tool {tool_name} failed: {e}"));
-        if let Ok(value) =
-            nestweaver_mcp::tools::TOOL_ARGUMENTS_INVALID_CODE.parse::<MetadataValue<_>>()
-        {
-            status.metadata_mut().insert(
-                nestweaver_engine::node_scope::NW_ERROR_CODE_METADATA_KEY,
-                value,
-            );
-        }
-        return status;
+        return invalid_tool_arguments_status(format!("tool {tool_name} failed: {e}"));
     }
     if let Some(reason) = e
         .downcast_ref::<nestweaver_store::StoreError>()
@@ -12350,7 +12358,7 @@ impl NestWeaverDaemon for DaemonService {
         // request must answer InvalidArgument at once, not "busy" after the
         // bounded wait, and must not count as an active write in the drain.
         let args: serde_json::Value = serde_json::from_str(&req.args_json).map_err(|e| {
-            Status::invalid_argument(format!(
+            invalid_tool_arguments_status(format!(
                 "tool set_extension failed: invalid JSON in args_json: {e}"
             ))
         })?;
@@ -12358,21 +12366,23 @@ impl NestWeaverDaemon for DaemonService {
             .get("uid")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                Status::invalid_argument("tool set_extension failed: 'uid' must be a string")
+                invalid_tool_arguments_status("tool set_extension failed: 'uid' must be a string")
             })?
             .to_string();
         let key = args
             .get("key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                Status::invalid_argument("tool set_extension failed: 'key' must be a string")
+                invalid_tool_arguments_status("tool set_extension failed: 'key' must be a string")
             })?
             .to_string();
         let value = args.get("value").cloned().ok_or_else(|| {
-            Status::invalid_argument("tool set_extension failed: 'value' is required")
+            invalid_tool_arguments_status("tool set_extension failed: 'value' is required")
         })?;
         nestweaver_engine::extensions::validate_extension_write(&uid, &key, &value).map_err(
-            |problem| Status::invalid_argument(format!("tool set_extension failed: {problem}")),
+            |problem| {
+                invalid_tool_arguments_status(format!("tool set_extension failed: {problem}"))
+            },
         )?;
 
         self.run_metadata_mutation("set_extension", move || {
@@ -12424,26 +12434,26 @@ impl NestWeaverDaemon for DaemonService {
 
         // Validated before the write gate, like set_extension.
         let args: serde_json::Value = serde_json::from_str(&req.args_json).map_err(|e| {
-            Status::invalid_argument(format!(
+            invalid_tool_arguments_status(format!(
                 "tool unset_extension failed: invalid JSON in args_json: {e}"
             ))
         })?;
         // Exactly one of `uid` and `uid_digest` addresses the entry.
         let target =
             nestweaver_engine::extensions::UnsetTarget::from_args(&args).map_err(|problem| {
-                Status::invalid_argument(format!("tool unset_extension failed: {problem}"))
+                invalid_tool_arguments_status(format!("tool unset_extension failed: {problem}"))
             })?;
         let key = args
             .get("key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                Status::invalid_argument("tool unset_extension failed: 'key' must be a string")
+                invalid_tool_arguments_status("tool unset_extension failed: 'key' must be a string")
             })?
             .to_string();
         // No UID length check here, on purpose: removing an oversized
         // entry written before the limit existed must stay possible.
         nestweaver_engine::extensions::refuse_reserved_extension_key(&key).map_err(|problem| {
-            Status::invalid_argument(format!("tool unset_extension failed: {problem}"))
+            invalid_tool_arguments_status(format!("tool unset_extension failed: {problem}"))
         })?;
 
         self.run_metadata_mutation("unset_extension", move || {
@@ -38167,6 +38177,41 @@ external_model = "unavailable-test-model"
         });
         req.extensions_mut().insert(crate::auth::IsAdmin(true));
         service.set_extension(req).await.expect("an ordinary set");
+    }
+
+    /// nw-1074: the handler's own validation refusals carry the
+    /// `tool-arguments-invalid` stamp, so the CLI exits with the usage code
+    /// for them like it does for a schema violation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extension_validation_refusals_carry_the_invalid_arguments_stamp() {
+        let state = test_state_with_writer();
+        let service = DaemonService::new(state.clone());
+        let stamp = |status: &Status| {
+            status
+                .metadata()
+                .get(nestweaver_engine::node_scope::NW_ERROR_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let expected = Some(nestweaver_mcp::tools::TOOL_ARGUMENTS_INVALID_CODE.to_string());
+        for args in [
+            serde_json::json!({ "uid": "", "key": "owner", "value": 1 }),
+            serde_json::json!({ "uid": "sym:x", "key": "last_indexed_at", "value": 1 }),
+        ] {
+            let status = service
+                .set_extension(admin_json_request(args))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+            assert_eq!(stamp(&status), expected, "{status:?}");
+        }
+        let status = service
+            .unset_extension(admin_json_request(
+                serde_json::json!({ "uid": "sym:x", "key": "last_indexed_at" }),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(stamp(&status), expected, "{status:?}");
     }
 
     fn admin_json_request(args: serde_json::Value) -> Request<JsonRequest> {

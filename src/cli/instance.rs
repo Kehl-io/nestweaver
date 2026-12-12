@@ -276,6 +276,11 @@ pub(crate) fn run_instance(command: InstanceCommands, use_daemon: bool) -> anyho
                     if purge_graph {
                         eprintln!("Note: {e}; continuing with graph purge");
                         false
+                    } else if e.is::<nestweaver_engine::registry::InstanceNotFound>() {
+                        // Same class as `remove-repo`, `remove-project` and
+                        // `brain remove` naming something that is not there.
+                        eprintln!("Error: {e}");
+                        return Ok(EXIT_NOT_FOUND);
                     } else {
                         return Err(e);
                     }

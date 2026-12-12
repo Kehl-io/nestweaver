@@ -9229,6 +9229,137 @@ fn extensions_unset_separates_nothing_to_remove_from_success() {
     );
 }
 
+// ── nw-1074 / nw-1012: missing or blank arguments exit 64, unknown targets 2 ──
+
+fn exit_code_of(args: &[&str]) -> (Option<i32>, String) {
+    let output = nestweaver_cmd().args(args).output().unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[test]
+fn hooks_without_an_action_is_a_usage_error() {
+    assert_eq!(exit_code_of(&["hooks"]).0, Some(64));
+}
+
+#[test]
+fn investigate_expand_without_targets_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let db = db.display().to_string();
+    assert_eq!(
+        exit_code_of(&["investigate-expand", "x", "--db", &db]).0,
+        Some(64)
+    );
+    // Counterweight: with targets the usage check passes (the lookup then
+    // answers on its own terms, never as a usage error).
+    assert_ne!(
+        exit_code_of(&["investigate-expand", "x", "--targets", "uid", "--db", &db]).0,
+        Some(64)
+    );
+}
+
+#[test]
+fn instance_remove_of_an_unknown_id_is_not_found_and_an_existing_one_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_home = dir.path().join("config");
+    std::fs::create_dir_all(config_home.join("nestweaver")).unwrap();
+    let registry = config_home.join("nestweaver").join("registry.json");
+    std::fs::write(
+        &registry,
+        r#"{"instances":[{"id":"present","config_path":"/unused","snapshot_path":null}]}"#,
+    )
+    .unwrap();
+    let run = |id: &str| {
+        nestweaver_cmd()
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("HOME", dir.path())
+            .args(["instance", "remove", id])
+            .output()
+            .unwrap()
+    };
+    let missing = run("nope");
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("not found in registry"),
+        "{missing:?}"
+    );
+    let present = run("present");
+    assert_eq!(present.status.code(), Some(0), "{present:?}");
+}
+
+#[test]
+fn extensions_set_with_a_refused_argument_is_a_usage_error_before_any_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let db = db.display().to_string();
+    let (code, stderr) = exit_code_of(&["extensions", "set", "", "k", "1", "--db", &db]);
+    assert_eq!(code, Some(64), "{stderr}");
+    assert!(!stderr.contains("RPC failed"), "{stderr}");
+    let (code, stderr) = exit_code_of(&[
+        "extensions",
+        "set",
+        "sym:a",
+        "last_indexed_at",
+        "1",
+        "--db",
+        &db,
+    ]);
+    assert_eq!(code, Some(64), "{stderr}");
+    assert!(!stderr.contains("RPC failed"), "{stderr}");
+}
+
+/// nw-1012: a blank positional selector is a usage error on every command that
+/// used to resolve it to the first candidate, to "not found", or to an
+/// internal error. `cluster "a"` is the counterweight (still resolves).
+#[test]
+fn blank_positional_selectors_are_usage_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let db = db.display().to_string();
+    for args in [
+        vec!["cluster", ""],
+        vec!["cluster", "   "],
+        vec!["remove-project", ""],
+        vec!["service-summary", ""],
+        vec!["remove-repo", ""],
+        vec!["ranking", "rank", ""],
+        vec!["ranking", "explain", ""],
+        vec!["extensions", "unset", "", "k"],
+        vec!["extensions", "unset", "sym:a", ""],
+        vec!["extensions", "set", "", "k", "1"],
+        vec!["cross-repo-contracts", ""],
+    ] {
+        let mut full = args.clone();
+        full.extend(["--db", &db]);
+        let (code, stderr) = exit_code_of(&full);
+        assert_eq!(code, Some(64), "{args:?}: {stderr}");
+    }
+    assert_ne!(exit_code_of(&["cluster", "a", "--db", &db]).0, Some(64));
+}
+
+/// nw-1012: an admission refusal under `--json` carries its own code, the
+/// shipped `nestweaver::db_unusable`.
+#[test]
+fn json_envelope_for_a_non_database_file_carries_the_admission_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "this is not a database, just some prose\n").unwrap();
+    let output = nestweaver_cmd()
+        .args(["symbol", "x", "--json", "--db"])
+        .arg(&notes)
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("a JSON envelope on stdout");
+    assert_eq!(envelope["code"], "nestweaver::db_unusable", "{envelope}");
+}
+
 // ── nw-295: `--since` was never parsed ────────────────────────────────────
 //
 // `since` went straight into `WHERE n.modified_at >= $since`. `modified_at` is
@@ -9814,6 +9945,63 @@ fn a_diagnostic_phrase_survives_a_narrow_render() {
         "{}",
         String::from_utf8_lossy(&ambient.stderr)
     );
+}
+
+/// nw-1072: a report written to a pipe is not hard-wrapped, so a long path and
+/// the `nestweaver <command>` remedy stay in one piece for whatever reads the
+/// pipe. Fails while the handler wraps at miette's default 80 columns.
+#[test]
+fn a_piped_error_report_keeps_a_long_path_and_remedy_on_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir
+        .path()
+        .join("a-deliberately-long-directory-name-to-pass-eighty-columns")
+        .join("does-not-exist-with-a-long-enough-name.lbug");
+
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_DIAGNOSTIC_WIDTH")
+        .args(["hubs", "--db"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        raw.contains(&missing.display().to_string()),
+        "the path must stay on one line: {raw}"
+    );
+    assert!(
+        raw.contains("`nestweaver index --repo <path>`"),
+        "the remedy must stay in one piece: {raw}"
+    );
+}
+
+/// nw-1072: `--no-color` and `--plain` turn colour off in clap's own usage
+/// errors, not just in tracing. `CLICOLOR_FORCE` makes clap colour a pipe, so
+/// the test needs no terminal; the control proves the colour is really there.
+#[test]
+fn no_color_and_plain_flags_remove_colour_from_usage_errors() {
+    let run = |extra: &[&str]| {
+        let output = nestweaver_cmd()
+            .env("CLICOLOR_FORCE", "1")
+            .env_remove("NO_COLOR")
+            .args(extra)
+            .args(["search", "--bogus"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(64));
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+    assert!(
+        run(&[]).contains('\x1b'),
+        "control: a forced-colour usage error carries escapes"
+    );
+    for flag in ["--no-color", "--plain"] {
+        let before = run(&[flag]);
+        assert!(
+            !before.contains('\x1b'),
+            "{flag} before the command: {before:?}"
+        );
+    }
 }
 
 /// nw-259(a). A token-budget cut must not tell the caller it hit `--limit`.

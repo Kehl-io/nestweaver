@@ -538,6 +538,19 @@ enum CliDiagnostic {
     )]
     ReadOnlyReplicaAnchor { path: String },
 
+    /// nw-1012. `--db` names something that is not a usable database (a
+    /// directory, an unreadable file, a file whose header is not `LBUG`, a
+    /// device). Its own code so a `--json` consumer can tell a refusal that can
+    /// never succeed from a generic failure it might retry. The code is
+    /// `nestweaver::db_unusable`, the `--json` envelope code these refusals
+    /// have always carried, so scripts matching it keep working.
+    #[error("{message}")]
+    #[diagnostic(
+        code(nestweaver::db_unusable),
+        help("Point --db at a NestWeaver database file you can read.")
+    )]
+    DatabaseAdmissionRefused { message: String },
+
     #[error("Repository path does not exist: {path}")]
     #[diagnostic(
         code(nestweaver::repo_not_found),
@@ -1512,6 +1525,17 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
     //
     // Above the typed-store branch because it is more specific: this is the
     // CLI's own verdict, not an inference about someone else's error.
+    // nw-1012. A database admission refusal is a plain string error raised at
+    // several sites; give every one of them its own code here.
+    if err.chain().any(|cause| {
+        cause.is::<DbAdmissionRefused>()
+            || cause.is::<nestweaver_engine::publication::SpecialDatabaseAnchor>()
+    }) {
+        return CliDiagnostic::DatabaseAdmissionRefused {
+            message: redact_build_paths(&format!("{err:#}")),
+        }
+        .into();
+    }
     if let Some(diagnostic) = err.downcast_ref::<CliDiagnostic>() {
         return match diagnostic {
             CliDiagnostic::ExportScopeUnsupported { format, scope } => {
@@ -1550,6 +1574,12 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
             // nw-1106. Raised directly when a replica anchor has no file.
             CliDiagnostic::ReadOnlyReplicaAnchor { path } => {
                 CliDiagnostic::ReadOnlyReplicaAnchor { path: path.clone() }.into()
+            }
+            CliDiagnostic::DatabaseAdmissionRefused { message } => {
+                CliDiagnostic::DatabaseAdmissionRefused {
+                    message: message.clone(),
+                }
+                .into()
             }
             // Every other variant is currently produced BY this function rather
             // than raised as an error, so there is nothing to pass through.
@@ -3295,6 +3325,17 @@ fn parse_query_intent(value: &str) -> Result<String, String> {
 fn parse_non_blank_seed(value: &str) -> Result<String, String> {
     if value.trim().is_empty() {
         Err("an empty symbol name, UID or seed is not allowed".to_string())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+/// A positional name, selector or key: blank is a usage error (exit 64), not a
+/// lookup that matches the first candidate (`cluster ""`), fails as "not found"
+/// (2) or reaches the daemon and fails as an internal error (1) (nw-1012).
+fn parse_non_blank_value(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("must not be empty or only whitespace".to_string())
     } else {
         Ok(value.to_string())
     }
@@ -7962,6 +8003,7 @@ enum Commands {
     RemoveRepo {
         /// Repo name, remote URL, filesystem path, file:// URL, or UID —
         /// including the exact `URL:` and UID lines `list-repos` prints
+        #[arg(value_parser = parse_non_blank_value)]
         target: String,
         #[arg(
             long,
@@ -7975,6 +8017,7 @@ enum Commands {
     )]
     RemoveProject {
         /// Project name or UID
+        #[arg(value_parser = parse_non_blank_value)]
         target: String,
         #[arg(
             long,
@@ -8132,6 +8175,7 @@ enum Commands {
     /// Show a service summary with entry points
     ServiceSummary {
         /// Service name or UID to look up
+        #[arg(value_parser = parse_non_blank_value)]
         name: String,
         #[arg(long, help = "Filter by instance ID")]
         instance: Option<String>,
@@ -9297,6 +9341,7 @@ enum Commands {
     )]
     Cluster {
         /// Cluster ID (number) or name prefix
+        #[arg(value_parser = parse_non_blank_value)]
         id_or_name: String,
         #[arg(long, help = "Output as JSON")]
         json: bool,
@@ -9570,6 +9615,7 @@ enum Commands {
         bundle_id: String,
         #[arg(
             long,
+            required = true,
             value_delimiter = ',',
             help = "Comma-separated asset_ids (from the map) or node uids to expand"
         )]
@@ -10201,7 +10247,8 @@ enum Commands {
     /// as CI. Advisory by design: it never blocks the push (fail-open) unless you
     /// install with `--strict`, and it stays silent on a trivial change.
     #[command(
-        after_help = "Examples:\n  nestweaver hooks --install\n  nestweaver hooks --install --strict\n  nestweaver hooks --uninstall"
+        after_help = "Examples:\n  nestweaver hooks --install\n  nestweaver hooks --install --strict\n  nestweaver hooks --uninstall",
+        group(clap::ArgGroup::new("hook_action").required(true).args(["install", "uninstall"]))
     )]
     Hooks {
         /// Install the pre-push hook in the current git repo
@@ -10642,6 +10689,7 @@ enum RankingCommands {
     /// the last matching glob rule (last-match-wins), and prints the math.
     Explain {
         /// UID of the node to explain (e.g. `sym:...`, `note:...`).
+        #[arg(value_parser = parse_non_blank_value)]
         uid: String,
         #[arg(long, help = "Output as JSON")]
         json: bool,
@@ -10665,6 +10713,7 @@ enum RankingCommands {
     /// `<db>.gitactivity.json` sidecar is loaded for the symbol's file.
     Rank {
         /// UID or name of the symbol to explain.
+        #[arg(value_parser = parse_non_blank_value)]
         uid: String,
         #[arg(long, help = "Output as JSON")]
         json: bool,
@@ -10762,8 +10811,10 @@ enum ExtensionCommands {
     /// Set one annotation through the daemon write gate. VALUE must be JSON.
     Set {
         /// Node UID.
+        #[arg(value_parser = parse_non_blank_value)]
         uid: String,
         /// Property key to set.
+        #[arg(value_parser = parse_non_blank_value)]
         key: String,
         /// JSON value; quote strings as JSON (for example '"reviewed"').
         #[arg(
@@ -10813,8 +10864,10 @@ enum ExtensionCommands {
     // why the command exists; it is not what it does.
     Unset {
         /// Node UID.
+        #[arg(value_parser = parse_non_blank_value)]
         uid: String,
         /// Property key to remove.
+        #[arg(value_parser = parse_non_blank_value)]
         key: String,
         #[arg(
             long,
@@ -16968,6 +17021,8 @@ fn db_problem_json_envelope(
     }
     Some(serde_json::json!({
         "error": "database unavailable",
+        // `into_diagnostic` gives every admission refusal its own code, and a
+        // database code is the only other way in, so a code is always present.
         "code": code.unwrap_or_else(|| "nestweaver::db_unusable".to_string()),
         "message": report.to_string(),
     }))
@@ -18992,52 +19047,192 @@ fn diagnostic_width() -> Option<usize> {
         .filter(|width| *width > 0)
 }
 
-/// Long names of every hidden argument in the command tree that is not also
-/// visible somewhere (nw-975).
-fn hidden_long_args(root: &clap::Command) -> std::collections::HashSet<String> {
-    let mut hidden = std::collections::HashSet::new();
-    let mut visible = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    while let Some(command) = stack.pop() {
+/// Whether the command line asked for `--no-color` or `--plain` (before any
+/// `--`), read without clap so it is known before parsing and for usage errors.
+fn argv_requests_no_color() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--no-color" || arg == "--plain")
+}
+
+/// How the error-report handler is configured (nw-1072): colour off under
+/// `--no-color`, `--plain` or `NO_COLOR`, on for a terminal, and otherwise left
+/// to miette's own detection (which keeps `FORCE_COLOR` working). Reports are
+/// never hard-wrapped when stderr is not a terminal, so a long path or a
+/// `nestweaver <command>` remedy stays in one piece for whatever reads the
+/// pipe; `NESTWEAVER_DIAGNOSTIC_WIDTH` still pins a width and wins.
+fn diagnostic_handler_opts(
+    stderr_is_terminal: bool,
+    no_color_flag: bool,
+    no_color_env: bool,
+    width: Option<usize>,
+) -> miette::MietteHandlerOpts {
+    let mut opts = miette::MietteHandlerOpts::new();
+    if no_color_flag || no_color_env {
+        opts = opts.color(false);
+    } else if stderr_is_terminal {
+        opts = opts.color(true);
+    }
+    match width {
+        Some(width) => opts = opts.width(width),
+        None if !stderr_is_terminal => opts = opts.wrap_lines(false),
+        None => {}
+    }
+    opts
+}
+
+/// Every hidden long flag in the command tree as (command path, long name),
+/// the path being the space-joined subcommand names below the root (empty for
+/// the root itself). Test-only: it pins the set of hidden flags (nw-1010).
+#[cfg(test)]
+fn hidden_command_args(root: &clap::Command) -> std::collections::BTreeSet<(String, String)> {
+    let mut hidden = std::collections::BTreeSet::new();
+    let mut stack = vec![(String::new(), root)];
+    while let Some((path, command)) = stack.pop() {
         for arg in command.get_arguments() {
-            let Some(long) = arg.get_long() else { continue };
-            if arg.is_hide_set() {
-                hidden.insert(long.to_string());
-            } else {
-                visible.insert(long.to_string());
+            if let Some(long) = arg.get_long()
+                && arg.is_hide_set()
+            {
+                hidden.insert((path.clone(), long.to_string()));
             }
         }
-        stack.extend(command.get_subcommands());
+        for sub in command.get_subcommands() {
+            let sub_path = if path.is_empty() {
+                sub.get_name().to_string()
+            } else {
+                format!("{path} {}", sub.get_name())
+            };
+            stack.push((sub_path, sub));
+        }
     }
-    hidden.retain(|long| !visible.contains(long));
     hidden
 }
 
-/// Drop clap's "similar argument exists" suggestion when it names a hidden
+/// The command chain (root first) a clap error was raised for, read from the
+/// `Usage: <bin> <sub> <sub> ...` line clap attaches to it. Falls back to the
+/// root alone when the usage is missing or names nothing.
+fn error_command_chain<'a>(root: &'a clap::Command, error: &clap::Error) -> Vec<&'a clap::Command> {
+    use clap::error::{ContextKind, ContextValue};
+    let mut chain = vec![root];
+    let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) else {
+        return chain;
+    };
+    let usage = usage.to_string();
+    let words = usage
+        .trim_start()
+        .trim_start_matches("Usage:")
+        .split_whitespace()
+        // The first word is the binary name.
+        .skip(1);
+    for word in words {
+        let Some(current) = chain.last().copied() else {
+            break;
+        };
+        match current.find_subcommand(word) {
+            Some(sub) => chain.push(sub),
+            None => break,
+        }
+    }
+    chain
+}
+
+/// Whether `command` or an ancestor declares a hidden `--long`, nearest first
+/// (a global flag is declared once, on an ancestor).
+fn hidden_long_on(chain: &[&clap::Command], long: &str) -> bool {
+    chain
+        .iter()
+        .rev()
+        .find_map(|command| {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(long))
+                .map(|arg| arg.is_hide_set())
+        })
+        .unwrap_or(false)
+}
+
+/// Drop clap's "similar argument exists" suggestions when they name a hidden
 /// flag, so unknown-argument errors do not advertise CI-only options (nw-975).
+/// Covers both forms clap builds: the same-command `SuggestedArg`, and the
+/// sibling-subcommand tip `'<sub> --<flag>' exists` (nw-1010). Hiddenness is
+/// judged on the command the suggestion points at, not on the whole tree.
 fn strip_hidden_arg_suggestion(error: &mut clap::Error) {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     if error.kind() != ErrorKind::UnknownArgument {
         return;
     }
-    let Some(ContextValue::String(suggested)) = error.get(ContextKind::SuggestedArg) else {
+    let root = Cli::command();
+    let chain = error_command_chain(&root, error);
+
+    let drop_same_command = match error.get(ContextKind::SuggestedArg) {
+        Some(ContextValue::String(suggested)) => {
+            hidden_long_on(&chain, suggested.trim_start_matches('-'))
+        }
+        _ => false,
+    };
+    if drop_same_command {
+        error.remove(ContextKind::SuggestedArg);
+    }
+
+    let Some(ContextValue::StyledStrs(tips)) = error.get(ContextKind::Suggested) else {
         return;
     };
-    let long = suggested.trim_start_matches('-').to_string();
-    if hidden_long_args(&Cli::command()).contains(&long) {
-        error.remove(ContextKind::SuggestedArg);
+    let current = chain.last().copied().unwrap_or(&root);
+    let kept: Vec<_> = tips
+        .iter()
+        .filter(|tip| {
+            let text = tip.to_string();
+            let Some(inner) = text
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix("' exists"))
+            else {
+                return true;
+            };
+            let Some((sub, flag)) = inner.split_once(' ') else {
+                return true;
+            };
+            let Some(long) = flag.strip_prefix("--") else {
+                return true;
+            };
+            let Some(sub) = current.find_subcommand(sub) else {
+                return true;
+            };
+            !hidden_long_on(&[sub], long)
+        })
+        .cloned()
+        .collect();
+    if kept.len() != tips.len() {
+        if kept.is_empty() {
+            error.remove(ContextKind::Suggested);
+        } else {
+            error.insert(ContextKind::Suggested, ContextValue::StyledStrs(kept));
+        }
     }
 }
 
 fn main() {
     // Install miette as the global error/panic report handler for rich
     // diagnostics (colours, help text, error codes) on supported terminals.
+    //
+    // `--no-color`/`--plain` are recorded from the raw argument list first: the
+    // handler is built per report, and a usage error is printed before clap's
+    // parsed flags exist.
+    if argv_requests_no_color() {
+        CLI_NO_COLOR.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     miette::set_hook(Box::new(|_| {
-        let mut opts = miette::MietteHandlerOpts::new();
-        if let Some(width) = diagnostic_width() {
-            opts = opts.width(width);
-        }
-        Box::new(opts.build())
+        use std::io::IsTerminal;
+        Box::new(
+            diagnostic_handler_opts(
+                std::io::stderr().is_terminal(),
+                CLI_NO_COLOR.load(std::sync::atomic::Ordering::Relaxed),
+                // no-color.org: "present and not an empty string".
+                std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
+                diagnostic_width(),
+            )
+            .build(),
+        )
     }))
     .ok();
 
@@ -19054,7 +19249,18 @@ fn main() {
     // other exit statuses that random programs may already return". `--help`
     // and `--version` still exit 0 — they are successful requests, and clap
     // already prints them to stdout.
-    let cli = match Cli::try_parse() {
+    let parsed = if argv_requests_no_color() {
+        // clap picks its colour before it knows `--no-color` exists, so a usage
+        // error would still be coloured on a terminal. Parse with colour off.
+        use clap::FromArgMatches;
+        Cli::command()
+            .color(clap::ColorChoice::Never)
+            .try_get_matches()
+            .and_then(|matches| Cli::from_arg_matches(&matches))
+    } else {
+        Cli::try_parse()
+    };
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(mut error) => {
             strip_hidden_arg_suggestion(&mut error);
@@ -20554,6 +20760,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     config,
                 },
         } => {
+            // nw-1074: the daemon runs the same checks, but a refusal that is
+            // knowable from the arguments alone is a usage error here, with no
+            // RPC (and no daemon) needed to learn it.
+            if let Err(problem) =
+                nestweaver_engine::extensions::validate_extension_write(&uid, &key, &value)
+            {
+                eprintln!("Error: {problem}");
+                return Ok((EXIT_USAGE, None));
+            }
             let db_path = resolve_db_with_config(db, config.as_deref())?;
             require_existing_db(&db_path)?;
             let rt = tokio::runtime::Runtime::new()?;
@@ -32531,6 +32746,7 @@ mod cli_help_contract_tests {
         match diagnostic {
             CliDiagnostic::DatabaseNotFound { .. } => "db_not_found",
             CliDiagnostic::ReadOnlyReplicaAnchor { .. } => "read_only_replica_anchor",
+            CliDiagnostic::DatabaseAdmissionRefused { .. } => "db_unusable",
             CliDiagnostic::RepoPathNotFound { .. } => "repo_not_found",
             CliDiagnostic::RepoPathNotADirectory { .. } => "repo_not_a_directory",
             CliDiagnostic::EmptyDatabase => "empty_db",
@@ -32567,6 +32783,19 @@ mod cli_help_contract_tests {
                 Clears::Never,
                 WriteRemedy::Barred,
                 Remedy::Invocation,
+            ),
+            // nw-1012: the path is not a database and never will be one; the
+            // fix is a different `--db`, which the caller already writes.
+            (
+                CliDiagnostic::DatabaseAdmissionRefused {
+                    message: sample("m"),
+                },
+                Clears::Never,
+                WriteRemedy::Barred,
+                Remedy::Instruction(
+                    "the fix is to pass a different --db, which is a change to \
+                     the invocation the caller is already writing",
+                ),
             ),
             (
                 CliDiagnostic::RepoPathNotFound { path: sample("r") },
@@ -32816,7 +33045,7 @@ mod cli_help_contract_tests {
         // this equality is what then forces it into the inventory too.
         assert_eq!(
             inventory.len(),
-            17,
+            18,
             "a `CliDiagnostic` variant was added or removed without \
              classifying it here"
         );
@@ -32845,9 +33074,15 @@ mod cli_help_contract_tests {
     #[test]
     fn hidden_arg_suggestion_is_stripped_for_hidden_flags_only() {
         on_big_stack(|| {
-            let hidden = hidden_long_args(&Cli::command());
-            assert!(hidden.contains("no-daemon"), "{hidden:?}");
-            assert!(!hidden.contains("verbose"), "{hidden:?}");
+            let hidden = hidden_command_args(&Cli::command());
+            assert!(
+                hidden.contains(&(String::new(), "no-daemon".to_string())),
+                "{hidden:?}"
+            );
+            assert!(
+                !hidden.iter().any(|(_, long)| long == "verbose"),
+                "{hidden:?}"
+            );
 
             let mut error = Cli::try_parse_from(["nestweaver", "--no-daem"])
                 .err()
@@ -32865,6 +33100,141 @@ mod cli_help_contract_tests {
             assert_eq!(before, visible.to_string());
             assert!(before.contains("--verbose"), "{before}");
         });
+    }
+
+    fn rendered_unknown_argument(args: &[&str]) -> String {
+        let mut error = Cli::try_parse_from(args).err().expect("parse error");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        strip_hidden_arg_suggestion(&mut error);
+        error.to_string()
+    }
+
+    /// nw-1010: the sibling-subcommand tip (`'run --idle-timeout' exists`) and
+    /// the same-command tip must not name a flag hidden on the command they
+    /// point at, even when the same name is visible on another command.
+    #[test]
+    fn hidden_flag_is_not_advertised_by_a_sibling_tip_or_a_per_command_suggestion() {
+        on_big_stack(|| {
+            // Sibling tip: typo at the `daemon` level, `run` named later.
+            let sibling =
+                rendered_unknown_argument(&["nestweaver", "daemon", "--idle-timeou", "run"]);
+            assert!(!sibling.contains("idle-timeout"), "{sibling}");
+            // Sibling tip at the top level.
+            let top = rendered_unknown_argument(&["nestweaver", "--allow-writs", "setup"]);
+            assert!(!top.contains("allow-writes"), "{top}");
+            // Same-command suggestion: `--idle-timeout` is hidden on `daemon
+            // run` but visible on `daemon start`.
+            let same =
+                rendered_unknown_argument(&["nestweaver", "daemon", "run", "--idle-timeoux"]);
+            assert!(!same.contains("idle-timeout"), "{same}");
+        });
+    }
+
+    /// nw-1010 counterweights: a visible flag keeps its tip, on a sibling and on
+    /// the command itself.
+    #[test]
+    fn visible_flag_suggestions_survive_the_hidden_flag_filter() {
+        on_big_stack(|| {
+            let sibling = rendered_unknown_argument(&["nestweaver", "daemon", "--dry-ru", "gc"]);
+            assert!(sibling.contains("gc --dry-run"), "{sibling}");
+            let same =
+                rendered_unknown_argument(&["nestweaver", "daemon", "start", "--idle-timeoux"]);
+            assert!(same.contains("--idle-timeout"), "{same}");
+        });
+    }
+
+    /// nw-1010: the set of hidden flags is pinned, so a new hidden flag is a
+    /// conscious addition that gets a suggestion test, not a silent leak.
+    #[test]
+    fn hidden_flags_are_pinned() {
+        on_big_stack(|| {
+            let mut hidden: Vec<String> = hidden_command_args(&Cli::command())
+                .into_iter()
+                .map(|(path, long)| format!("{path}|{long}"))
+                .collect();
+            // Only built with the `release-fixture-hooks` feature.
+            hidden.retain(|entry| entry != "daemon run|release-fixture-control");
+            assert_eq!(
+                hidden,
+                [
+                    "|no-daemon",
+                    "daemon gc|authority-registry",
+                    "daemon run|idle-timeout",
+                    "daemon start|client-autostart",
+                    "daemon start|track-interactions",
+                    "mcp|allow-mcp-add-sources",
+                    "setup|allow-writes",
+                ]
+            );
+        });
+    }
+
+    /// nw-1072: the error-report handler is configured from the terminal state,
+    /// the flags and `NO_COLOR`; rendered here so no pty is needed.
+    fn render_with(opts: miette::MietteHandlerOpts, diagnostic: &dyn miette::Diagnostic) -> String {
+        use miette::ReportHandler;
+        struct Render<'a>(miette::MietteHandler, &'a dyn miette::Diagnostic);
+        impl std::fmt::Debug for Render<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.debug(self.1, f)
+            }
+        }
+        format!("{:?}", Render(opts.build(), diagnostic))
+    }
+
+    #[test]
+    fn error_report_colour_follows_flags_env_and_terminal() {
+        let diagnostic = CliDiagnostic::DatabaseNotFound {
+            path: "/nonexistent.lbug".to_string(),
+        };
+        let has_esc = |tty, flag, env| {
+            render_with(diagnostic_handler_opts(tty, flag, env, None), &diagnostic).contains('\x1b')
+        };
+        assert!(has_esc(true, false, false), "a terminal gets colour");
+        assert!(!has_esc(true, true, false), "--no-color / --plain");
+        assert!(!has_esc(true, false, true), "NO_COLOR");
+        assert!(!has_esc(false, false, false), "a pipe gets no colour");
+    }
+
+    #[test]
+    fn error_report_is_not_wrapped_off_a_terminal_unless_a_width_is_pinned() {
+        let path = format!("/{}/{}.lbug", "very-long-directory-name".repeat(4), "db");
+        let diagnostic = CliDiagnostic::DatabaseNotFound { path: path.clone() };
+        let piped = render_with(
+            diagnostic_handler_opts(false, false, false, None),
+            &diagnostic,
+        );
+        assert!(piped.contains(&path), "path split across lines:\n{piped}");
+        assert!(
+            piped.contains("`nestweaver index --repo <path>`"),
+            "remedy split across lines:\n{piped}"
+        );
+        // Counterweight: a pinned width still wraps.
+        let narrow = render_with(
+            diagnostic_handler_opts(false, false, false, Some(40)),
+            &diagnostic,
+        );
+        assert!(
+            !narrow.contains(&path),
+            "width 40 must still wrap:\n{narrow}"
+        );
+    }
+
+    /// nw-1012: an admission refusal carries its own code in the `--json`
+    /// envelope, not the generic `nestweaver::error`, and that code is the
+    /// shipped `nestweaver::db_unusable`.
+    #[test]
+    fn an_admission_refusal_has_its_own_envelope_code() {
+        let error = anyhow::Error::new(DbAdmissionRefused("x is not a database".to_string()));
+        let report = into_diagnostic(error);
+        let envelope = db_problem_json_envelope(true, &report).expect("a db problem envelope");
+        assert_eq!(envelope["code"], "nestweaver::db_unusable");
+        assert!(
+            envelope["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("x is not a database")),
+            "{envelope}"
+        );
     }
 
     /// Walk the whole clap tree, returning (help gaps, commands seen, args seen).
