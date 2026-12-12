@@ -277,7 +277,7 @@ fn start_daemon(db_path: &Path) {
         Duration::from_secs(10),
         Duration::from_millis(25),
         || std::os::unix::net::UnixStream::connect(&socket).map(drop),
-        || stop_daemon(db_path),
+        || stop_daemon_noting_failure(db_path),
     );
     let Err(last_error) = readiness else {
         return;
@@ -418,9 +418,182 @@ fn bin_path() -> std::path::PathBuf {
     assert_cmd::cargo::cargo_bin("nestweaver")
 }
 
-/// Stop the daemon for a given DB path, ignoring errors (best-effort cleanup).
+/// Run a prepared `daemon stop` command and report a failure instead of
+/// discarding it. Exit 0 is success, including for a daemon that is not
+/// running; a non-zero exit, a signal (a panic exits 101) or a command that
+/// cannot be spawned is an `Err` carrying the captured stderr (nw-1043).
+fn stop_daemon_checked_with(mut stop: Command) -> Result<(), String> {
+    let output = stop
+        .output()
+        .map_err(|error| format!("`daemon stop` could not run: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "`daemon stop` failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    ))
+}
+
+/// Stop the daemon for a given DB path and surface any failure.
+fn stop_daemon_checked(db_path: &Path) -> Result<(), String> {
+    stop_daemon_checked_with(daemon_action_cmd(db_path, "stop"))
+}
+
+/// Fail the test for a stop failure, unless the test is already failing: a
+/// panic inside `drop` during unwinding aborts the process and hides the
+/// original failure, so then the stop failure is only printed.
+fn report_stop_failure(result: Result<(), String>) {
+    if let Err(message) = stop_failure_verdict(
+        result,
+        std::thread::panicking(),
+        &mut std::io::stderr().lock(),
+    ) {
+        panic!("{message}");
+    }
+}
+
+/// The decision behind [`report_stop_failure`]: a stop failure is written to
+/// `notice`; it also becomes an `Err` (the panic message) unless the thread is
+/// already panicking.
+fn stop_failure_verdict(
+    result: Result<(), String>,
+    already_panicking: bool,
+    notice: &mut dyn Write,
+) -> Result<(), String> {
+    let Err(failure) = result else {
+        return Ok(());
+    };
+    if already_panicking {
+        let _ = writeln!(
+            notice,
+            "cleanup could not stop the daemon (test already failing): {failure}"
+        );
+        Ok(())
+    } else {
+        Err(format!("cleanup could not stop the daemon: {failure}"))
+    }
+}
+
+/// Stop the daemon for a given DB path; a failed stop fails the test.
 fn stop_daemon(db_path: &Path) {
-    let _ = daemon_action_cmd(db_path, "stop").ok();
+    report_stop_failure(stop_daemon_checked(db_path));
+}
+
+/// Stop for a path that is already reporting its own failure (a readiness
+/// timeout): print a stop failure rather than replace that message.
+fn stop_daemon_noting_failure(db_path: &Path) {
+    note_stop_failure(stop_daemon_checked(db_path));
+}
+
+/// Print (never panic on) a stop failure; see [`stop_daemon_noting_failure`].
+fn note_stop_failure(result: Result<(), String>) {
+    if let Err(failure) = result {
+        eprintln!("cleanup could not stop the daemon: {failure}");
+    }
+}
+
+/// A stand-in `nestweaver` for the stop helper: `sh <script>` so no freshly
+/// written file is exec'd (avoids a text-file-busy race between test threads).
+fn fake_stop_command(dir: &Path, script: &str) -> Command {
+    let path = dir.join("fake-nestweaver.sh");
+    std::fs::write(&path, script).unwrap();
+    let mut cmd = Command::new("sh");
+    cmd.arg(&path);
+    cmd
+}
+
+#[test]
+fn a_failing_daemon_stop_fails_the_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let crashing = fake_stop_command(
+        dir.path(),
+        "echo 'there is no reactor running' >&2\nexit 101\n",
+    );
+    let error = stop_daemon_checked_with(crashing).expect_err("exit 101 must be an error");
+    assert!(error.contains("there is no reactor running"), "{error}");
+    assert!(error.contains("101"), "{error}");
+
+    let unrunnable = Command::new("/nonexistent/nestweaver-fake");
+    let error = stop_daemon_checked_with(unrunnable).expect_err("a spawn failure must be an error");
+    assert!(error.contains("could not run"), "{error}");
+}
+
+#[test]
+fn a_stop_of_a_stopped_daemon_is_not_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let stopped = fake_stop_command(dir.path(), "echo 'daemon is not running'\nexit 0\n");
+    stop_daemon_checked_with(stopped).expect("exit 0 with `not running` must stay Ok");
+
+    // The real binary against a database that never had a daemon.
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let db_path = scratch.path().join("never-started.lbug");
+    let mut stop = daemon_action_cmd(&db_path, "stop");
+    isolate_nestweaver_cmd(&mut stop, &home);
+    stop_daemon_checked_with(stop).expect("stopping a daemon that never ran must stay Ok");
+}
+
+#[test]
+fn a_panicking_test_with_a_failing_guard_stop_keeps_the_body_panic() {
+    // The verdict: not panicking -> the stop failure fails the test.
+    let mut notice = Vec::new();
+    let verdict = stop_failure_verdict(Err("stop crashed".into()), false, &mut notice);
+    assert_eq!(
+        verdict,
+        Err("cleanup could not stop the daemon: stop crashed".to_string())
+    );
+    // Already panicking -> print to the notice sink and do not panic again.
+    let mut notice = Vec::new();
+    assert_eq!(
+        stop_failure_verdict(Err("stop crashed".into()), true, &mut notice),
+        Ok(())
+    );
+    let notice = String::from_utf8(notice).unwrap();
+    assert!(notice.contains("stop crashed"), "{notice}");
+    assert!(notice.contains("already failing"), "{notice}");
+    assert_eq!(stop_failure_verdict(Ok(()), true, &mut Vec::new()), Ok(()));
+
+    // A real guard whose stop fails, dropped while the body panics: the
+    // original panic message survives and the process does not abort.
+    struct FailingStopGuard(std::path::PathBuf);
+    impl Drop for FailingStopGuard {
+        fn drop(&mut self) {
+            report_stop_failure(stop_daemon_checked_with(fake_stop_command(
+                &self.0,
+                "echo 'stop crashed' >&2\nexit 101\n",
+            )));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let caught = std::panic::catch_unwind(move || {
+        let _guard = FailingStopGuard(path);
+        panic!("the test body failed first");
+    })
+    .expect_err("the body panics");
+    let message = caught
+        .downcast_ref::<&str>()
+        .map(|message| message.to_string())
+        .or_else(|| caught.downcast_ref::<String>().cloned())
+        .unwrap();
+    assert_eq!(message, "the test body failed first");
+
+    // Not panicking: the same guard fails the test with the stop failure.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let caught = std::panic::catch_unwind(move || {
+        let _guard = FailingStopGuard(path);
+    })
+    .expect_err("a clean body with a failing stop must fail");
+    let message = caught
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| caught.downcast_ref::<&str>().map(|m| m.to_string()))
+        .unwrap();
+    assert!(message.contains("stop crashed"), "{message}");
 }
 
 /// RAII guard that stops the daemon on drop — ensures cleanup even on panic.
@@ -463,7 +636,7 @@ impl Drop for IsolatedDaemonGuard {
     fn drop(&mut self) {
         let mut stop = daemon_action_cmd(&self.db_path, "stop");
         isolate_nestweaver_cmd(&mut stop, &self.home);
-        let _ = stop.ok();
+        report_stop_failure(stop_daemon_checked_with(stop));
     }
 }
 
@@ -472,6 +645,7 @@ struct LaunchdTestGuard {
     db_path: std::path::PathBuf,
     root: std::path::PathBuf,
     instance_id: String,
+    cleaned: std::cell::Cell<bool>,
 }
 
 #[cfg(target_os = "macos")]
@@ -481,15 +655,23 @@ impl LaunchdTestGuard {
             db_path: db_path.to_path_buf(),
             root: root.to_path_buf(),
             instance_id: nestweaver_daemon::instance_id_from_db_path(db_path),
+            cleaned: std::cell::Cell::new(false),
         }
     }
 
     fn cleanup(&self) {
-        stop_daemon(&self.db_path);
+        // Idempotent: an explicit call followed by Drop must not stop twice.
+        if self.cleaned.replace(true) {
+            return;
+        }
+        // Finish every cleanup step first so a failed stop leaves no files
+        // behind, then fail the test (or only print when already failing).
+        let stopped = stop_daemon_checked(&self.db_path);
         let _ = nestweaver_daemon::launchd::stop_and_uninstall(&self.instance_id);
         let _ = std::fs::remove_dir_all(nestweaver_daemon::runtime_dir(&self.instance_id));
         let _ = std::fs::remove_dir_all(nestweaver_daemon::log_dir(&self.instance_id));
         let _ = std::fs::remove_dir_all(&self.root);
+        report_stop_failure(stopped);
     }
 }
 
@@ -1063,9 +1245,8 @@ fn daemon_normal_fork_start_hands_off_pidfile_lock_and_cleans_up() {
         || std::os::unix::net::UnixStream::connect(&socket).map(drop),
         || {
             let mut stop = normal_daemon_cmd();
-            let _ = stop
-                .args(["daemon", "--db", &db_path.display().to_string(), "stop"])
-                .output();
+            stop.args(["daemon", "--db", &db_path.display().to_string(), "stop"]);
+            note_stop_failure(stop_daemon_checked_with(stop));
         },
     )
     .expect("normal daemon start must leave a live child accepting connections");
@@ -1175,7 +1356,7 @@ credential_method = "gh"
         Duration::from_secs(10),
         Duration::from_millis(25),
         || std::os::unix::net::UnixStream::connect(&socket).map(drop),
-        || stop_daemon(&db_path),
+        || stop_daemon_noting_failure(&db_path),
     )
     .expect("temporary daemon child must accept connections");
 
@@ -1218,7 +1399,8 @@ fn macos_temp_start_reports_child_failure_promptly() {
     let blocked_parent = dir.path().join("not-a-directory");
     std::fs::write(&blocked_parent, "regular file").unwrap();
     let db_path = blocked_parent.join("test.lbug");
-    let _guard = DaemonGuard::new(&db_path);
+    // No DaemonGuard: the parent is a file, so no daemon can start here, and a
+    // checked `daemon stop` against it is refused (nw-1043).
 
     let instance_id = nestweaver_daemon::instance_id_from_db_path(&db_path);
     let pidfile = nestweaver_daemon::pidfile_path(&instance_id);
@@ -5675,7 +5857,7 @@ fn gc_spares_running_daemon_reaps_orphans_and_stop_leaves_nothing() {
         Duration::from_millis(50),
         || std::os::unix::net::UnixStream::connect(&sock).map(drop),
         || {
-            let _ = scratch_cmd("stop").ok();
+            note_stop_failure(stop_daemon_checked_with(scratch_cmd("stop")));
         },
     );
     assert!(
@@ -5780,9 +5962,8 @@ fn daemon_gc_db_scopes_to_that_instance_and_spares_a_live_daemon() {
         || {
             let mut stop = daemon_cmd();
             isolate(&mut stop);
-            let _ = stop
-                .args(["daemon", "--db", &db_path.display().to_string(), "stop"])
-                .ok();
+            stop.args(["daemon", "--db", &db_path.display().to_string(), "stop"]);
+            note_stop_failure(stop_daemon_checked_with(stop));
         },
     );
     assert!(readiness.is_ok(), "daemon never came up: {readiness:?}");
@@ -7351,7 +7532,7 @@ fn daemon_autostart_does_not_claim_stale_cleanup_when_pidfile_flock_is_live() {
 
     let mut stop = daemon_action_cmd(&db_path, "stop");
     isolate_nestweaver_cmd(&mut stop, &home);
-    let _ = stop.ok();
+    report_stop_failure(stop_daemon_checked_with(stop));
 }
 
 /// Unlinking and rewriting the pidfile pathname replaces the inode. The live
@@ -7403,7 +7584,7 @@ fn daemon_autostart_does_not_claim_stale_cleanup_after_pidfile_inode_replacement
 
     let mut stop = daemon_action_cmd(&db_path, "stop");
     isolate_nestweaver_cmd(&mut stop, &home);
-    let _ = stop.ok();
+    report_stop_failure(stop_daemon_checked_with(stop));
 }
 
 /// nw-528 regression test: alternating queries across TWO isolated temp
@@ -7550,11 +7731,11 @@ fn daemon_autostart_keeps_both_daemons_alive_when_alternating_temp_dbs() {
     let mut stop_a = daemon_action_cmd(&db_a, "stop");
     isolate_nestweaver_cmd(&mut stop_a, &home);
     stop_a.env("NESTWEAVER_EPHEMERAL_IDLE_TIMEOUT_SECS", "120");
-    let _ = stop_a.ok();
+    report_stop_failure(stop_daemon_checked_with(stop_a));
     let mut stop_b = daemon_action_cmd(&db_b, "stop");
     isolate_nestweaver_cmd(&mut stop_b, &home);
     stop_b.env("NESTWEAVER_EPHEMERAL_IDLE_TIMEOUT_SECS", "120");
-    let _ = stop_b.ok();
+    report_stop_failure(stop_daemon_checked_with(stop_b));
 }
 
 /// A pidfile naming a dead process must be reaped for real (or the log must
@@ -7630,7 +7811,7 @@ fn daemon_autostart_reaps_dead_pidfile_without_wal_corrupt() {
 
     let mut stop = daemon_action_cmd(&db_path, "stop");
     isolate_nestweaver_cmd(&mut stop, &home);
-    let _ = stop.ok();
+    report_stop_failure(stop_daemon_checked_with(stop));
 }
 
 // ─── nw-690: summary / generate-guide route through a live daemon ───────────
@@ -7730,7 +7911,7 @@ fn generate_guide_with_config_and_rules_is_served_by_the_daemon_with_direct_pari
         Duration::from_secs(10),
         Duration::from_millis(25),
         || std::os::unix::net::UnixStream::connect(&socket).map(drop),
-        || stop_daemon(&db_path),
+        || stop_daemon_noting_failure(&db_path),
     )
     .expect("daemon started with --config must accept connections");
     let mut routed = daemon_cmd();
@@ -8151,7 +8332,7 @@ fn generate_guide_with_config_never_reaches_a_configured_upstream() {
         Duration::from_secs(10),
         Duration::from_millis(25),
         || std::os::unix::net::UnixStream::connect(&socket).map(drop),
-        || stop_daemon(&db_path),
+        || stop_daemon_noting_failure(&db_path),
     )
     .expect("daemon started with --config must accept connections");
     // Let any connection the daemon itself opens at boot settle first.

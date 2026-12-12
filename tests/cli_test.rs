@@ -17045,9 +17045,27 @@ impl ExistingDbCliFixture {
             .unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         for name in [
-            "home", "config", "cache", "data", "state", "run", "sock", "cwd",
+            "home",
+            "config",
+            "cache",
+            "data",
+            "state",
+            "run",
+            "sock",
+            "cwd",
+            "authority",
         ] {
             std::fs::create_dir(root.join(name)).unwrap();
+        }
+        // The registry refuses an authority directory that is not private.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join("authority"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
         }
         let db = root.join("target.lbug");
         let config = root.join("instance.toml");
@@ -17089,6 +17107,11 @@ impl ExistingDbCliFixture {
         ] {
             cmd.env(key, root.join(folder));
         }
+        // The scrub above also removed the redirect cargo injects through
+        // `.cargo/config.toml`; without it the CLI child and the daemon it
+        // autostarts write records into the account registry (nw-1141). Point
+        // it inside the fixture so the records vanish with it.
+        cmd.env("NESTWEAVER_AUTHORITY_DIR", root.join("authority"));
         cmd.current_dir(root.join("cwd"))
             .env("NESTWEAVER_DIAGNOSTIC_WIDTH", "1000")
             .env("NESTWEAVER_DAEMON_BOOT_TIMEOUT_SECS", "10")
@@ -17164,6 +17187,19 @@ impl ExistingDbCliFixture {
     }
 }
 
+/// Whether a process command line is a daemon owned by the fixture rooted at
+/// `root`. Linux autostart forks in-process and keeps the `daemon --db <db>
+/// start --client-autostart` arguments, while macOS spawns `daemon run`, so
+/// both verbs count. The unique fixture root is always required.
+fn is_fixture_daemon_command(root: &str, command: &str) -> bool {
+    command.contains(root)
+        && command.contains("nestweaver")
+        && command.contains("daemon")
+        && command
+            .split_whitespace()
+            .any(|word| word == "run" || word == "start")
+}
+
 impl Drop for ExistingDbCliFixture {
     fn drop(&mut self) {
         // Only reap a process whose command proves ownership of this unique
@@ -17186,26 +17222,18 @@ impl Drop for ExistingDbCliFixture {
             let Some((pid, command)) = line.split_once(char::is_whitespace) else {
                 continue;
             };
-            if pid.parse::<u32>().is_ok()
-                && command.contains(root.as_ref())
-                && command.contains("nestweaver")
-                && command.contains("daemon")
-                && command.split_whitespace().any(|word| word == "run")
-            {
+            if pid.parse::<u32>().is_ok() && is_fixture_daemon_command(root.as_ref(), command) {
                 let _ = StdCommand::new("kill").args(["-TERM", pid]).status();
             }
         }
         // Wait for a graceful owned shutdown before removing its graph.
         // Preserve evidence rather than unlink files from a still-live daemon.
-        for _ in 0..20 {
+        for _ in 0..100 {
             let output = StdCommand::new("ps").args(["-axo", "command="]).output();
             let alive = output.as_ref().map_or(true, |out| {
-                String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                    line.contains(root.as_ref())
-                        && line.contains("nestweaver")
-                        && line.contains("daemon")
-                        && line.split_whitespace().any(|word| word == "run")
-                })
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|line| is_fixture_daemon_command(root.as_ref(), line))
             });
             if !alive {
                 return;
@@ -17216,6 +17244,97 @@ impl Drop for ExistingDbCliFixture {
             eprintln!("preserved owned daemon fixture: {}", dir.keep().display());
         }
     }
+}
+
+// nw-1141: the fixture scrubs `NESTWEAVER_*` from its children, which used to
+// drop the authority redirect cargo injects and let records reach the account
+// registry.
+#[test]
+fn existing_db_fixture_command_keeps_authority_records_inside_the_fixture() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap().to_path_buf();
+    let command = fixture.command();
+    let authority = command
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new("NESTWEAVER_AUTHORITY_DIR"))
+        .and_then(|(_, value)| value)
+        .expect("the fixture command must carry NESTWEAVER_AUTHORITY_DIR");
+    let authority = std::path::Path::new(authority);
+    assert!(
+        authority.starts_with(&root) && authority.is_dir(),
+        "authority dir {} must be an existing directory inside the fixture root {}",
+        authority.display(),
+        root.display()
+    );
+}
+
+#[test]
+fn existing_db_fixture_reaper_matches_start_and_run_daemons_of_its_own_root_only() {
+    let root = "/tmp/nw-cli-abc123";
+    // Linux autostart keeps the `start --client-autostart` arguments.
+    assert!(is_fixture_daemon_command(
+        root,
+        "nestweaver daemon --db /tmp/nw-cli-abc123/target.lbug start --client-autostart"
+    ));
+    // macOS spawns `daemon run`.
+    assert!(is_fixture_daemon_command(
+        root,
+        "/x/nestweaver daemon --db /tmp/nw-cli-abc123/target.lbug run"
+    ));
+    // Another fixture, a non-daemon command and a non-nestweaver process stay alone.
+    assert!(!is_fixture_daemon_command(
+        root,
+        "nestweaver daemon --db /tmp/nw-cli-zzz999/target.lbug start --client-autostart"
+    ));
+    assert!(!is_fixture_daemon_command(
+        root,
+        "nestweaver brain add /tmp/nw-cli-abc123/vault --db /tmp/nw-cli-abc123/target.lbug"
+    ));
+    assert!(!is_fixture_daemon_command(
+        root,
+        "tail -f /tmp/nw-cli-abc123/nestweaver-daemon.log restart"
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn existing_db_fixture_autostart_writes_only_inside_its_root_and_is_reaped() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap().to_path_buf();
+    let authority = root.join("authority");
+    fixture
+        .command()
+        .args(["daemon", "--db"])
+        .arg(&fixture.db)
+        .arg("start")
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success();
+    let records = std::fs::read_dir(&authority).unwrap().count();
+    assert!(
+        records > 0,
+        "the daemon start must record its authority inside {}",
+        authority.display()
+    );
+    let root_text = root.to_string_lossy().into_owned();
+    let alive = |root_text: &str| {
+        let ps = StdCommand::new("ps")
+            .args(["-axo", "command="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .any(|line| is_fixture_daemon_command(root_text, line))
+    };
+    assert!(
+        alive(&root_text),
+        "the started daemon must be visible to the reaper before the fixture drops"
+    );
+    drop(fixture);
+    assert!(
+        !alive(&root_text),
+        "dropping the fixture must reap the daemon it started"
+    );
 }
 
 #[test]
