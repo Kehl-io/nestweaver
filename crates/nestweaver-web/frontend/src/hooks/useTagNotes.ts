@@ -10,8 +10,10 @@ import { useStore } from "../stores";
 // retry or a later selection reads again.
 const inflight = new Map<string, Promise<NotesPage>>();
 
-function fetchTagPage(tagUid: string, after: string | null): Promise<NotesPage> {
-  const key = `${tagUid}\n${after ?? ""}`;
+// The graph epoch is part of the key: a request started before a re-index must
+// not be joined by one asked after it.
+function fetchTagPage(tagUid: string, after: string | null, epoch: number): Promise<NotesPage> {
+  const key = `${epoch}\n${tagUid}\n${after ?? ""}`;
   const existing = inflight.get(key);
   if (existing) return existing;
   const request = api.brainNotesForTagPage(tagUid, after ?? undefined).finally(() => {
@@ -62,7 +64,7 @@ export function useTagNotes(tagUid: string): TagNotesState & { loadMore: () => v
   useEffect(() => {
     const mine = ++generation.current;
     setState(INITIAL);
-    fetchTagPage(tagUid, null).then(
+    fetchTagPage(tagUid, null, graphEpoch).then(
       (page) => {
         if (generation.current !== mine) return;
         setState({ ...INITIAL, notes: page.notes, total: page.total, nextAfter: page.nextAfter, loading: false });
@@ -83,7 +85,7 @@ export function useTagNotes(tagUid: string): TagNotesState & { loadMore: () => v
     const mine = generation.current;
     const after = current.nextAfter;
     setState({ ...current, loadingMore: true, error: null });
-    fetchTagPage(tagUid, after).then(
+    fetchTagPage(tagUid, after, graphEpoch).then(
       (page) => {
         if (generation.current !== mine) return;
         const seen = new Set(stateRef.current.notes.map((note) => note.uid));
@@ -101,7 +103,7 @@ export function useTagNotes(tagUid: string): TagNotesState & { loadMore: () => v
         setState({ ...stateRef.current, loadingMore: false, error: messageOf(error) });
       },
     );
-  }, [tagUid]);
+  }, [tagUid, graphEpoch]);
 
   const retry = useCallback(() => {
     if (stateRef.current.notes.length === 0) setAttempt((n) => n + 1);

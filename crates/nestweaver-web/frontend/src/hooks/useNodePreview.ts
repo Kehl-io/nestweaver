@@ -1,5 +1,5 @@
 import { fetchAfterInitialGraphBaseline } from "../sse/initialReadBarrier";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, apiErrorFromBody } from "../api/errors";
 import { isFileSelection, isNoteSelection, isTagSelection } from "../api/kinds";
 import { clearTagCatalog, lookupTag } from "./tagCatalog";
@@ -60,7 +60,8 @@ function sourceUrl(file: string, line?: number, context?: number, repo?: string)
 export function useNodePreview(
   nodeId: string | null,
   nodeKind: string | null,
-): { data: PreviewData; loading: boolean; error: string | null; notFound: boolean } {
+): { data: PreviewData; loading: boolean; error: string | null; notFound: boolean; retry: () => void } {
+  const [attempt, setAttempt] = useState(0);
   const [data, setData] = useState<PreviewData>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -203,7 +204,8 @@ export function useNodePreview(
 
     fetchData();
     return () => controller.abort();
-  }, [nodeId, nodeKind, symbolGeneration, graphEpoch, workspaceId]);
+  }, [nodeId, nodeKind, symbolGeneration, graphEpoch, workspaceId, attempt]);
 
-  return { data, loading, error, notFound };
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  return { data, loading, error, notFound, retry };
 }
