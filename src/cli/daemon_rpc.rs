@@ -1195,6 +1195,10 @@ pub(crate) fn process_hybrid_mcp_envelope(
 /// socket, which would turn an exit of the replica into a writable daemon.
 /// The verified-read client has no per-call deadline of its own and starts no
 /// idle-timeout-bearing process, so it suits a long-lived session.
+///
+/// The endpoint is verified once, at attach. If the replica is lost, the
+/// client's channel re-dials the same socket path on the next call without
+/// re-verifying, so a later daemon on that path would be reached unverified.
 pub(crate) fn attach_stdio_to_verified_replica(
     rt: &tokio::runtime::Runtime,
     db_path: &Path,

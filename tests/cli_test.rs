@@ -2523,32 +2523,26 @@ fn cli_snapshot_build_and_verify() {
         .stderr(contains("colon"));
 }
 
-/// nw-1109: a running snapshot replica owns its private working copy. Pointing
-/// stdio `mcp` at `replica-work-*/graph.lbug` is refused with the anchor to use,
-/// and no second daemon is started on the replica's store; the replica keeps
-/// serving reads and releases the working copy when it shuts down.
-///
-/// Route: stdio `mcp` takes the daemon route here on purpose (the no-daemon
-/// variables are removed), which is the route that used to autostart a second
-/// writable daemon. The replica is a real `daemon run --server --snapshot`.
-/// The same replica also refuses `daemon run` and `daemon start` on the
-/// working copy, each with the replica message, and a direct writable open of
-/// the working copy fails.
-/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
-#[test]
-fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemon() {
-    struct Replica(std::process::Child);
-    impl Drop for Replica {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+/// Kills and reaps a spawned replica when dropped.
+struct SnapshotReplica(std::process::Child);
+impl Drop for SnapshotReplica {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let repo_dir = dir.path().join("repo");
-    let origin = dir.path().join("origin.lbug");
-    let snapshot_dir = dir.path().join("snap1");
+/// Indexes a one-file repo, builds a snapshot of it, and starts a real
+/// `daemon run --server --snapshot` replica whose anchor (`rep1/brain.lbug`)
+/// has no database file. Returns the replica guard, the anchor's directory,
+/// the replica's gRPC port and its private working-copy directory. `dir` is a
+/// scratch directory owned by the caller.
+fn spawn_snapshot_replica(
+    dir: &std::path::Path,
+) -> (SnapshotReplica, std::path::PathBuf, u16, std::path::PathBuf) {
+    let repo_dir = dir.join("repo");
+    let origin = dir.join("origin.lbug");
+    let snapshot_dir = dir.join("snap1");
     std::fs::create_dir_all(&repo_dir).unwrap();
     for args in [
         &["init"][..],
@@ -2598,11 +2592,11 @@ fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemo
         .assert()
         .success();
 
-    let replica_dir = dir.path().join("rep1");
+    let replica_dir = dir.join("rep1");
     let anchor = replica_dir.join("brain.lbug");
-    let port_file = dir.path().join("replica.port");
-    let replica_log = std::fs::File::create(dir.path().join("replica.stderr")).unwrap();
-    let mut replica = Replica(
+    let port_file = dir.join("replica.port");
+    let replica_log = std::fs::File::create(dir.join("replica.stderr")).unwrap();
+    let mut replica = SnapshotReplica(
         StdCommand::new(assert_cmd::cargo::cargo_bin("nestweaver"))
             .arg("daemon")
             .arg("--db")
@@ -2628,13 +2622,13 @@ fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemo
         if let Some(status) = replica.0.try_wait().unwrap() {
             panic!(
                 "replica exited before serving ({status}): {}",
-                std::fs::read_to_string(dir.path().join("replica.stderr")).unwrap_or_default()
+                std::fs::read_to_string(dir.join("replica.stderr")).unwrap_or_default()
             );
         }
         assert!(
             std::time::Instant::now() < deadline,
             "replica never wrote its port file: {}",
-            std::fs::read_to_string(dir.path().join("replica.stderr")).unwrap_or_default()
+            std::fs::read_to_string(dir.join("replica.stderr")).unwrap_or_default()
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
@@ -2647,6 +2641,25 @@ fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemo
                 .is_some_and(|name| name.starts_with("replica-work-"))
         })
         .expect("the replica materialised a private working copy");
+    (replica, replica_dir, grpc_port, working_dir)
+}
+
+/// nw-1109: a running snapshot replica owns its private working copy. Pointing
+/// stdio `mcp` at `replica-work-*/graph.lbug` is refused with the anchor to use,
+/// and no second daemon is started on the replica's store; the replica keeps
+/// serving reads and releases the working copy when it shuts down.
+///
+/// Route: stdio `mcp` takes the daemon route here on purpose (the no-daemon
+/// variables are removed), which is the route that used to autostart a second
+/// writable daemon. The replica is a real `daemon run --server --snapshot`.
+/// The same replica also refuses `daemon run` and `daemon start` on the
+/// working copy, each with the replica message, and a direct writable open of
+/// the working copy fails.
+/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
+#[test]
+fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut replica, replica_dir, grpc_port, working_dir) = spawn_snapshot_replica(dir.path());
     let working = working_dir.join("graph.lbug");
     assert!(working.is_file());
     let anchor = std::fs::canonicalize(&replica_dir)
@@ -2791,6 +2804,77 @@ fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemo
     assert_eq!(
         nestweaver_daemon::lifecycle::replica_working_copy_in_use(&working),
         None
+    );
+}
+
+/// nw-1085: stdio `mcp --db <anchor>` attaches to a verified read-only replica
+/// whose anchor path has no database file. It answers `initialize` and a
+/// `brain_search` call from the replica, creates no anchor file and starts no
+/// second daemon.
+///
+/// Route: the daemon route on every build (the no-daemon variables are
+/// removed), so the replica probe in the `Commands::Mcp` arm runs. The replica
+/// is the real `daemon run --server --snapshot` fixture shared with the
+/// nw-1109 test above.
+/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
+#[test]
+fn daemon_mcp_attaches_to_a_verified_replica_whose_anchor_has_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_replica, replica_dir, _grpc_port, _working_dir) = spawn_snapshot_replica(dir.path());
+    let anchor = std::fs::canonicalize(&replica_dir)
+        .unwrap()
+        .join("brain.lbug");
+    assert!(!anchor.exists(), "the anchor must have no database file");
+    let instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&anchor);
+    let sockets_before: Vec<_> = nestweaver_daemon::lifecycle::daemon_socket_candidates(&instance)
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"nw-1085","version":"0"}}}"#;
+    let search = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"brain_search","arguments":{"query":"greet"}}}"#;
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .arg("mcp")
+        .arg("--db")
+        .arg(&anchor)
+        .write_stdin(format!("{init}\n{search}\n"))
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let frame = |id: u64| {
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|frame| frame["id"] == id)
+            .unwrap_or_else(|| panic!("no frame with id {id} in: {stdout}\nstderr: {stderr}"))
+    };
+    let init_frame = frame(1);
+    assert!(
+        init_frame.get("error").is_none() && init_frame["result"].is_object(),
+        "initialize must succeed: {init_frame}"
+    );
+    let search_frame = frame(2);
+    assert!(
+        search_frame.get("error").is_none(),
+        "brain_search must not error: {search_frame}"
+    );
+    assert_ne!(search_frame["result"]["isError"], true, "{search_frame}");
+    assert!(
+        search_frame["result"].to_string().contains("greet"),
+        "the replica's search result must contain the indexed symbol: {search_frame}"
+    );
+    assert!(!anchor.exists(), "no database file may be created");
+    let sockets_after: Vec<_> = nestweaver_daemon::lifecycle::daemon_socket_candidates(&instance)
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
+    assert_eq!(
+        sockets_before, sockets_after,
+        "the attach must not start a daemon"
     );
 }
 
@@ -14236,9 +14320,8 @@ fn mcp_invalid_config_answers_initialize_with_a_jsonrpc_error() {
 /// file it must still answer the client's request with the typed
 /// `database not found` error, create no file and start no daemon.
 ///
-/// Route: the daemon route (the one that gained the replica probe) locally;
-/// under `ci-direct-tests` the CLI bypasses the daemon and the unchanged gate
-/// answers, so the assertions hold on both.
+/// Route: the daemon route on every build (the no-daemon variables are
+/// removed), so the replica probe runs and finds no endpoint.
 #[test]
 fn mcp_on_a_missing_database_without_a_replica_refuses_and_starts_nothing() {
     let dir = tempfile::tempdir().unwrap();
