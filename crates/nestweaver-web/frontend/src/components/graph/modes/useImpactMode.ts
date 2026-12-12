@@ -154,20 +154,21 @@ export function useImpactMode() {
       if (!ownsImpactPresentation()) return;
 
       if (err instanceof ImpactTimeoutError) {
-        // The backend is likely still computing ranks for a freshly indexed
-        // workspace; the debounced pagerank:recomputed SSE will retry us.
+        // The client gave up waiting. That can be a slow read on a heavily
+        // depended-on symbol as well as a rank recompute, so do not assert a
+        // cause; a pagerank:recomputed SSE still reloads the view.
         setSceneMetadata(
           workspaceSceneMetadataWithResult(
             useStore.getState().selectedWorkspace()?._meta,
             "timed-out",
-            "Impact timed out while ranks are computing. It will refresh automatically when ready.",
+            "Impact did not answer within 30 s. This symbol may have many dependents; try a lower depth or a higher confidence. The view reloads when the graph is re-ranked.",
           ),
         );
         notify({
           kind: "warning",
           title: "Impact is taking longer than expected",
           message:
-            "The graph may be computing ranks for a freshly indexed workspace. It will refresh automatically when ready.",
+            "Impact did not answer within 30 s. This symbol may have many dependents; try a lower depth or a higher confidence. The view reloads when the graph is re-ranked.",
         });
         return;
       }
