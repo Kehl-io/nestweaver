@@ -1669,9 +1669,18 @@ mod replica_existing_read_tests {
         query_error: Arc<Mutex<Option<tonic::Status>>>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
+        // Last field, so it is released after Drop has removed the runtime
+        // dir. The fixture resolves its pidfile, socket and config binding
+        // from `XDG_RUNTIME_DIR`, which `RuntimeDirGuard` tests in this binary
+        // change process-wide; holding the shared lock keeps every path the
+        // test reads in the same runtime dir.
+        _runtime_env: std::sync::MutexGuard<'static, ()>,
     }
     impl Replica {
         fn new() -> Self {
+            let runtime_env = crate::XDG_RUNTIME_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let dir = tempfile::tempdir().unwrap();
             let anchor = dir.path().join("absent-replica-anchor.lbug");
             let backing = dir.path().join("materialized.lbug");
@@ -1782,6 +1791,7 @@ mod replica_existing_read_tests {
                 query_error,
                 stop: Some(stop),
                 thread: Some(thread),
+                _runtime_env: runtime_env,
             }
         }
         fn stop(&mut self) {
