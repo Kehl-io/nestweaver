@@ -348,11 +348,22 @@ export function NotesTab() {
                   </div>
                 ) : (
                   <ul>
-                    {vaultNotes.map((note) => (
+                    {vaultNotes.map((note) => {
+                      const folder = note.file_path?.split("/").slice(-2, -1)[0] ?? "";
+                      return (
                       <li key={note.uid}>
                         <button
                           type="button"
                           data-note-uid={note.uid}
+                          // Title and folder are separate in the name; the
+                          // visible spans alone would read "Open TasksTasks".
+                          aria-label={
+                            folder
+                              ? `${note.title}, in folder ${folder}, ${note.note_kind}${
+                                  note.word_count > 0 ? `, ${note.word_count}w` : ""
+                                }`
+                              : undefined
+                          }
                           onClick={() => {
                             exploreNode(note.uid, "note");
                           }}
@@ -360,9 +371,10 @@ export function NotesTab() {
                         >
                           <span className="min-w-0 flex-1 truncate text-xs text-[var(--color-text)]">
                             {note.title}
-                            {note.file_path && (
+                            {folder && (
                               <span className="ml-1 text-[10px] text-[var(--color-text-muted)]">
-                                {note.file_path.split("/").slice(-2, -1)[0] || ""}
+                                <span className="sr-only">, in folder </span>
+                                {folder}
                               </span>
                             )}
                           </span>
@@ -374,7 +386,8 @@ export function NotesTab() {
                           )}
                         </button>
                       </li>
-                    ))}
+                      );
+                    })}
                   </ul>
                 )}
                 <div
