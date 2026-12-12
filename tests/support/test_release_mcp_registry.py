@@ -43,7 +43,7 @@ class OwnedStdioTests(unittest.TestCase):
             try:
                 with self.assertRaises(subprocess.TimeoutExpired) as failure:
                     run_owned_stdio([sys.executable, str(wrapper), str(child), str(stopped)],
-                                    cwd=root, env=os.environ.copy(), input='', timeout=.5)
+                                    cwd=root, env=os.environ.copy(), input='', timeout=3)
                 self.assertIn('wrapper-ready', failure.exception.stdout)
                 self.assertIn('native-ready', failure.exception.stdout)
                 self.assertTrue(stopped.is_file(), 'native child must receive owned group termination')
@@ -68,9 +68,12 @@ class OwnedStdioTests(unittest.TestCase):
             wrapper = root / 'wrapper.cjs'
             wrapper.write_text('require("child_process").spawn(process.argv[2],process.argv.slice(3),{stdio:"inherit"});\n'
                                'setTimeout(()=>process.exit(0),100);\n')
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaises(subprocess.TimeoutExpired) as failure:
                 run_owned_stdio([node, str(wrapper), sys.executable, str(child), str(stopped)],
-                                cwd=root, env=os.environ.copy(), input='', timeout=.5)
+                                cwd=root, env=os.environ.copy(), input='', timeout=3)
+            # native-ready is printed after the SIGTERM handler is installed, so a
+            # missing `stopped` now means cleanup failed, not a slow start.
+            self.assertIn('native-ready', failure.exception.stdout)
             self.assertTrue(stopped.is_file())
 
     def test_uncooperative_native_is_killed_after_bounded_grace(self):
