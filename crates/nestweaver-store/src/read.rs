@@ -3798,9 +3798,13 @@ impl GraphStore {
         let conn = self.conn()?;
 
         let q = "MATCH (s:Symbol) RETURN s.uid, s.name, s.file_path, s.kind, s.repo_uid";
-        let result = conn
-            .query(q)
-            .map_err(|e| StoreError::Query(e.to_string()))?;
+        let result = conn.query(q).map_err(|e| {
+            // An engine timeout surfaces as a query error: classify it first.
+            if let Err(cancelled) = GraphStore::check_read_deadline() {
+                return cancelled;
+            }
+            StoreError::Query(e.to_string())
+        })?;
         after_query();
         let mut symbols = Vec::new();
         for row in result {
@@ -3834,9 +3838,6 @@ impl GraphStore {
                     // An engine timeout or interrupt is not a missing table:
                     // surface it instead of returning a partial edge list.
                     GraphStore::check_read_deadline()?;
-                    if e.to_string().to_lowercase().contains("interrupt") {
-                        return Err(StoreError::Cancelled(crate::CancelReason::Timeout));
-                    }
                     tracing::trace!(
                         "load_code_symbols_and_edges: edge type {et} skipped (table may not exist): {e}"
                     );
