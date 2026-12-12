@@ -59,8 +59,10 @@ async function open(
   height: number,
   catalog: CatalogOptions = {},
   path = "/",
+  setup?: () => Promise<void>,
 ) {
   await mockWorkspaces(page, catalog);
+  await setup?.();
   await page.setViewportSize({ width, height });
   await page.addInitScript(() => {
     window.localStorage.setItem(
@@ -283,17 +285,67 @@ test.describe("Narrow layout (nw-566)", () => {
 });
 
 // nw-1127: with a symbol selected the breadcrumb collapsed into a stack of
-// one-word lines at 390/414px and the Inspector toggle clipped at 360px.
+// one-word lines at 390/414px, the Inspector toggle clipped at 360px and the
+// last mode tab started past the 360px edge.
+const SELECTED_SYMBOL_PATH = "/?mode=context&node=sym%3Anarrow%3Agreet&kind=Function";
+
+// Resolve the deep-linked symbol so the selection crumb shows its real name
+// ("greet") instead of the "Not found" a missing mock would produce.
+async function mockSelectedSymbol(page: Page, requests: string[] = []) {
+  const symbol = {
+    uid: "sym:narrow:greet",
+    name: "greet",
+    kind: "Function",
+    repo_uid: "repo:narrow",
+    file_path: "src/lib.rs",
+    start_line: 3,
+    signature: "fn greet()",
+    summary: null,
+    pagerank_score: 0.5,
+  };
+  await page.route("**/api/v1/**", (route) => {
+    const url = new URL(route.request().url());
+    requests.push(`${route.request().method()} ${url.pathname}${url.search}`);
+    if (url.pathname === "/api/v1/workspaces") return route.fallback();
+    if (url.pathname.startsWith("/api/v1/symbol/")) {
+      return route.fulfill({ json: { symbol, callers: [], callees: [] } });
+    }
+    if (url.pathname === "/api/v1/source") {
+      return route.fulfill({ json: { lines: ["fn greet() {}"] } });
+    }
+    if (url.pathname === "/api/v1/context") {
+      return route.fulfill({
+        json: {
+          seeds: [
+            {
+              uid: symbol.uid,
+              name: symbol.name,
+              kind: symbol.kind,
+              file_path: symbol.file_path,
+              start_line: symbol.start_line,
+              signature: symbol.signature,
+              relevance: 1,
+            },
+          ],
+          connected: [],
+          cross_repo_links: [],
+        },
+      });
+    }
+    return route.fulfill({ json: [] });
+  });
+}
+
 test.describe("Narrow layout with a selected symbol (nw-1127)", () => {
   for (const width of [360, 390, 414]) {
     test(`${width}px keeps the breadcrumb on one line clear of the toolbar`, async ({ page }) => {
-      await page.route("**/api/v1/search?**", (route) => route.fulfill({ json: [] }));
-      await open(page, width, 844, {}, "/?mode=context&node=sym%3Anarrow%3Agreet&kind=Function");
+      await open(page, width, 844, {}, SELECTED_SYMBOL_PATH, () => mockSelectedSymbol(page));
       const nav = page.getByRole("navigation", { name: "Scene breadcrumbs" });
       await expect(nav).toBeVisible();
-      // The selection crumb proves a symbol is selected.
+      // The selection crumb proves a symbol is selected and resolved.
       await expect(nav.locator("button")).toHaveCount(2);
       await expect(nav.locator("span.truncate")).toHaveCount(1);
+      await expect(nav.locator("span.truncate")).toHaveText("greet");
       await page.evaluate(() =>
         Promise.race([document.fonts.ready, new Promise((resolve) => setTimeout(resolve, 3000))]),
       );
@@ -324,6 +376,51 @@ test.describe("Narrow layout with a selected symbol (nw-1127)", () => {
       const toggleBox = (await toggle.boundingBox())!;
       expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(width);
       await expectNoOverflow(page, "top-bar");
+
+      // The mode tab strip: the last tab (Local) must sit inside the viewport
+      // without scrolling the strip.
+      const group = page.getByRole("group", { name: "Graph mode" });
+      const groupBox = (await group.boundingBox())!;
+      expect(groupBox.x + groupBox.width, "mode tab strip right edge").toBeLessThanOrEqual(width);
+      const lastTab = (await group.getByRole("button").last().boundingBox())!;
+      expect(lastTab.x + lastTab.width, "Local tab right edge").toBeLessThanOrEqual(width);
+    });
+  }
+});
+
+// nw-1127 desktop guard: the phone-only wrap rules must not wrap the header at
+// desktop widths. 1200px gives the graph panel about 504px, narrower than the
+// 519px an unscoped 12rem breadcrumb floor needs.
+test.describe("Desktop header with a selected symbol stays one row (nw-1127)", () => {
+  for (const width of [1280, 1200]) {
+    test(`${width}px keeps the header on a single row`, async ({ page }) => {
+      await open(page, width, 800, {}, SELECTED_SYMBOL_PATH, () => mockSelectedSymbol(page));
+      const nav = page.getByRole("navigation", { name: "Scene breadcrumbs" });
+      await expect(nav.locator("span.truncate")).toHaveText("greet");
+      // The desktop layout is the one under test: no Inspector drawer toggle.
+      await expect(page.getByRole("button", { name: "Inspector", exact: true })).toHaveCount(0);
+      const header = nav.locator("xpath=ancestor::header[1]");
+      const headerBox = (await header.boundingBox())!;
+      const navBox = (await nav.boundingBox())!;
+      const undoBox = (await page.getByRole("button", { name: "Undo scene navigation" }).boundingBox())!;
+      const widths = await page.evaluate(() => {
+        const panel = document.querySelector('[data-testid="graph-panel"]')!.getBoundingClientRect();
+        const h = document.querySelector('header[class*="min-h-11"]')!;
+        const kids = Array.from(h.children).map((c) => c.getBoundingClientRect().width);
+        return { panel: panel.width, header: h.getBoundingClientRect().width, kids };
+      });
+      console.log(`nw-1127 ${width}px measured ${JSON.stringify(widths)}`);
+      // At 1200px the crumbs may still wrap inside the nav (the panel leaves it
+      // about 156px); the header itself must stay one row, so the toolbar sits
+      // to the right of the nav rather than under it.
+      if (width === 1280) {
+        expect(headerBox.height, "header is a single row").toBeLessThanOrEqual(48);
+      }
+      expect(undoBox.x, "toolbar sits right of the breadcrumb").toBeGreaterThanOrEqual(navBox.x + navBox.width - 1);
+      expect(
+        Math.abs(undoBox.y + undoBox.height / 2 - (navBox.y + navBox.height / 2)),
+        "undo shares the breadcrumb row",
+      ).toBeLessThanOrEqual(2);
     });
   }
 });

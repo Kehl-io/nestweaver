@@ -45,13 +45,15 @@ export function WorkspaceToolbar() {
 
   return (
     <header className="flex min-w-0 flex-wrap min-h-11 shrink-0 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface)] px-2">
-      {/* nw-1127: a 12rem floor makes the row wrap the toolbar underneath the
-          breadcrumb on a phone instead of squeezing the crumbs to one word. */}
-      <div className="min-w-[12rem] flex-1">
+      {/* nw-1127: below the sm breakpoint a 12rem floor makes the row wrap the
+          toolbar underneath the breadcrumb on a phone instead of squeezing the
+          crumbs to one word. Desktop keeps the unfloored flex-1. */}
+      <div className="min-w-0 flex-1 max-sm:min-w-[12rem]">
         <SceneBreadcrumbs />
       </div>
-      {/* flex-wrap: the controls alone can be wider than a 360px viewport. */}
-      <div className="flex min-w-0 flex-wrap items-center gap-1">
+      {/* Below sm the controls may shrink and wrap: alone they can be wider
+          than a 360px viewport. Desktop keeps shrink-0. */}
+      <div className="flex shrink-0 items-center gap-1 max-sm:min-w-0 max-sm:shrink max-sm:flex-wrap">
         <button
           type="button"
           onClick={undo}

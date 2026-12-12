@@ -19,7 +19,7 @@ export function ModeTabs() {
     <div
       role="group"
       aria-label="Graph mode"
-      className="flex overflow-x-auto border-b border-[var(--color-border)] bg-[var(--color-surface)] shrink-0"
+      className="flex max-sm:overflow-x-auto border-b border-[var(--color-border)] bg-[var(--color-surface)] shrink-0"
     >
       {modes.map((m) => {
         // Impact and Local are node-scoped: without a selection they can't
@@ -41,7 +41,7 @@ export function ModeTabs() {
             onClick={() => {
               if (!disabled) setGraphMode(m.key);
             }}
-            className={`flex-1 shrink-0 whitespace-nowrap px-2 py-2 text-xs sm:px-3 font-medium transition-colors ${
+            className={`flex-1 shrink-0 whitespace-nowrap px-2 py-2 text-xs sm:px-3 font-medium focus-visible:-outline-offset-2 transition-colors ${
               active
                 ? "border-b-2 border-[var(--color-graph-selection)] text-[var(--color-graph-selection)]"
                 : "border-b-2 border-transparent text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
