@@ -4,6 +4,7 @@ import { Text } from "@react-three/drei";
 import type { Mesh, MeshBasicMaterial } from "three";
 import { useStore } from "../../stores";
 import type { GraphBuffers } from "../../hooks/useGraphBridge";
+import { substituteUncoveredGlyphs } from "./labelGlyphs";
 
 // Labels are SDF text rendered *inside* the WebGL scene (troika via drei
 // <Text>) instead of DOM overlays — they move pixel-locked with the camera,
@@ -20,6 +21,9 @@ const LABEL_CELL_PX = 100;
 const MEMBER_LABEL_ZOOM = 420; // members labeled when camera z is closer than this
 const LABEL_FONT = "/fonts/inter-500.ttf";
 
+// Slicing by UTF-16 code units is safe only because substituteUncoveredGlyphs
+// runs first and the label font table has no astral code points (guarded by
+// labelGlyphs.test.ts), so no surrogate pair can be split here.
 function truncateLabel(name: string, max = 20): string {
   return name.length > max ? name.slice(0, max) + "…" : name;
 }
@@ -157,7 +161,11 @@ export function NodeLabels({ buffers }: Props) {
       }
 
       const rawLabel = (attrs.label as string) || uid.split(":").pop() || uid;
-      const label = truncateLabel(rawLabel, forceLabel ? 32 : 22);
+      // Canvas text only: DOM panes keep the full name (nw-538).
+      const label = truncateLabel(
+        substituteUncoveredGlyphs(rawLabel),
+        forceLabel ? 32 : 22,
+      );
       const x = buffers.positions[idx * 3];
       const y = buffers.positions[idx * 3 + 1];
       const z = buffers.positions[idx * 3 + 2];
