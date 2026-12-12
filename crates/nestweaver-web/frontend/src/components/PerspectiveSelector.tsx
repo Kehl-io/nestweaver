@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import { api } from "../api/client";
+import { READ_ONLY_PERSPECTIVE_MESSAGE } from "../api/capabilities";
 import { ApiError } from "../api/errors";
 import type { Perspective } from "../api/types";
+import { useReadOnlyReplica } from "../hooks/useCapabilities";
 import { useStore } from "../stores";
 
 export function PerspectiveSelector() {
@@ -10,6 +12,9 @@ export function PerspectiveSelector() {
   const [saving, setSaving] = useState(false);
   const [newName, setNewName] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
+  // nw-1013: a read-only snapshot replica refuses every perspective write,
+  // so its Save and Delete controls are disabled and say why.
+  const readOnly = useReadOnlyReplica();
 
   const perspectives = useStore((s) => s.perspectives);
   const activePerspectiveId = useStore((s) => s.activePerspectiveId);
@@ -137,7 +142,7 @@ export function PerspectiveSelector() {
 
   async function saveCurrentView() {
     const name = newName.trim();
-    if (!name) return;
+    if (!name || readOnly) return;
 
     try {
       const p = await api.createPerspective(name, {
@@ -198,8 +203,10 @@ export function PerspectiveSelector() {
               <button
                 type="button"
                 onClick={() => deletePerspective(p.id)}
-                className="mr-2 hidden px-1 text-xs text-[var(--color-text-muted)] hover:text-red-400 group-hover:inline-block"
-                title="Delete perspective"
+                disabled={readOnly}
+                aria-label="Delete perspective"
+                className="mr-2 hidden px-1 text-xs text-[var(--color-text-muted)] hover:text-red-400 group-hover:inline-block disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-[var(--color-text-muted)]"
+                title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : "Delete perspective"}
               >
                 X
               </button>
@@ -227,7 +234,9 @@ export function PerspectiveSelector() {
                 <button
                   type="button"
                   onClick={saveCurrentView}
-                  className="rounded bg-[var(--color-graph-selection)] px-2 py-1 text-xs text-white opacity-90 hover:opacity-100"
+                  disabled={readOnly}
+                  title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : undefined}
+                  className="rounded bg-[var(--color-graph-selection)] px-2 py-1 text-xs text-white opacity-90 hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Save
                 </button>
@@ -236,7 +245,9 @@ export function PerspectiveSelector() {
               <button
                 type="button"
                 onClick={() => setSaving(true)}
-                className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-graph-selection)] hover:bg-[var(--color-surface-alt)]"
+                disabled={readOnly}
+                title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : undefined}
+                className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-graph-selection)] hover:bg-[var(--color-surface-alt)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
               >
                 Save current view
               </button>

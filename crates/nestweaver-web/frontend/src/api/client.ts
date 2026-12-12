@@ -28,6 +28,7 @@ import { loadImpactLens } from "./impactLens";
 import { appendWorkspaceParam } from "./workspaces";
 import { normalizeBrainContext } from "./context";
 import { apiErrorFromBody } from "./errors";
+import type { Capabilities } from "./capabilities";
 
 /** Page size the notes route allows (`LIST_NOTES_LIMIT_MAX`). */
 export const NOTES_PAGE_SIZE = 1000;
@@ -264,6 +265,10 @@ export const api = {
 
   gaps() {
     return get<GapReport>("/api/v1/gaps");
+  },
+
+  capabilities() {
+    return get<Capabilities>("/api/v1/capabilities");
   },
 
   perspectives() {

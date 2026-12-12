@@ -999,9 +999,12 @@ pub(crate) fn hybrid_search_candidates_from_value(
 
 /// Catalogue routing is independent of an established graph connection.
 /// Keep the request cursor and correlation at the actual hybrid wire seam.
+/// `read_only` is the session's one-time replica probe (nw-1013): a
+/// read-only snapshot replica's catalogue leaves out the mutating tools.
 pub(crate) fn hybrid_catalogue_reply(
     request: &nestweaver_mcp::protocol::Request,
     lite: bool,
+    read_only: bool,
 ) -> serde_json::Value {
     let id = request.id.clone().unwrap_or(serde_json::Value::Null);
     let cursor = request
@@ -1009,7 +1012,7 @@ pub(crate) fn hybrid_catalogue_reply(
         .as_ref()
         .and_then(|params| params.get("cursor"))
         .and_then(serde_json::Value::as_str);
-    match nestweaver_mcp::tools::tool_list_page(lite, false, cursor) {
+    match nestweaver_mcp::tools::tool_list_page(lite, read_only, cursor) {
         Ok(page) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":page}),
         Err(message) => {
             serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}})
@@ -1027,6 +1030,7 @@ pub(crate) fn dispatch_hybrid_mcp_request(
     hybrid: &mut nestweaver_client::hybrid::HybridClient,
     rt: &tokio::runtime::Runtime,
     lite: bool,
+    read_only: bool,
     write_tools: &std::collections::HashSet<&str>,
     request: &nestweaver_mcp::protocol::Request,
     cancel: &nestweaver_mcp::session::CancelFlag,
@@ -1049,7 +1053,7 @@ pub(crate) fn dispatch_hybrid_mcp_request(
         "notifications/initialized" | "initialized" => serde_json::json!({
             "jsonrpc": "2.0", "id": id, "result": null
         }),
-        "tools/list" => hybrid_catalogue_reply(request, lite),
+        "tools/list" => hybrid_catalogue_reply(request, lite, read_only),
         "tools/call" => {
             let params = request.params.as_ref().unwrap_or(&serde_json::Value::Null);
             let name = params
@@ -1264,10 +1268,26 @@ pub(crate) fn run_mcp_hybrid(
         .copied()
         .collect();
 
+    // nw-1013: the local daemon may be a read-only snapshot replica (the
+    // nw-1085 attach always is one). Ask it once and keep the mutating tools
+    // it would refuse out of the catalogue, as HTTP MCP does.
+    let read_only = nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt);
+    if read_only {
+        tracing::info!("local daemon is a read-only snapshot replica; mutating tools are hidden");
+    }
+
     let mut gate = nestweaver_mcp::session::InitGate::new();
     nestweaver_mcp::session::run_stdio(|request, cancel| {
         gate.run(request, || {
-            dispatch_hybrid_mcp_request(&mut hybrid, &rt, lite, &write_tools, request, cancel)
+            dispatch_hybrid_mcp_request(
+                &mut hybrid,
+                &rt,
+                lite,
+                read_only,
+                &write_tools,
+                request,
+                cancel,
+            )
         })
     })
 }
@@ -1406,7 +1426,7 @@ mod hybrid_catalogue_tests {
             "jsonrpc":"2.0", "id":"page-0", "method":"tools/list", "params":{}
         }))
         .unwrap();
-        let reply = hybrid_catalogue_reply(&request, false);
+        let reply = hybrid_catalogue_reply(&request, false, false);
         assert_eq!(reply["jsonrpc"], "2.0");
         assert_eq!(reply["id"], "page-0");
         assert!(reply.get("error").is_none(), "{reply}");
@@ -1430,7 +1450,7 @@ mod hybrid_catalogue_tests {
             assert_wire_tool_contract(wire, full);
         }
         let request = nestweaver_mcp::protocol::validate_request(json!({"jsonrpc":"2.0","id":"bad-cursor","method":"tools/list","params":{"cursor":"broken"}})).unwrap();
-        let error = hybrid_catalogue_reply(&request, false);
+        let error = hybrid_catalogue_reply(&request, false, false);
         assert_eq!(error["jsonrpc"], "2.0");
         assert_eq!(error["id"], "bad-cursor");
         assert_eq!(error["error"]["code"], -32602);
@@ -2367,6 +2387,7 @@ credential_method = "ssh"
             &mut hybrid,
             &rt,
             false,
+            false,
             &write_tools,
             &mcp_request(0, "initialize", serde_json::json!({})),
             &cancel,
@@ -2376,6 +2397,7 @@ credential_method = "ssh"
         let search = dispatch_hybrid_mcp_request(
             &mut hybrid,
             &rt,
+            false,
             false,
             &write_tools,
             &mcp_request(
@@ -2410,6 +2432,63 @@ credential_method = "ssh"
             std::process::id().to_string(),
             "no daemon of its own"
         );
+    }
+
+    // nw-1013: the stdio session attached to a verified replica asks the
+    // replica once whether it is read-only and then leaves the mutating tools
+    // out of `tools/list`, as HTTP MCP does. The same endpoint reporting
+    // writable (or, like an older daemon, nothing) keeps the full catalogue.
+    #[test]
+    fn stdio_mcp_on_a_read_only_replica_does_not_list_mutating_tools() {
+        let replica = Replica::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut hybrid =
+            attach_stdio_to_verified_replica(&rt, &replica.anchor, None, replica.dir.path())
+                .unwrap()
+                .expect("verified replica endpoint");
+        let write_tools: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listed = |hybrid: &mut nestweaver_client::hybrid::HybridClient| {
+            let read_only =
+                nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt);
+            let reply = dispatch_hybrid_mcp_request(
+                hybrid,
+                &rt,
+                false,
+                read_only,
+                &write_tools,
+                &mcp_request(2, "tools/list", serde_json::json!({})),
+                &cancel,
+            );
+            assert!(reply.get("error").is_none(), "{reply}");
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        replica.health.lock().unwrap().read_only = Some(true);
+        let on_replica = listed(&mut hybrid);
+        for mutator in nestweaver_mcp::http::MUTATING_TOOLS {
+            assert!(
+                !on_replica.iter().any(|name| name == mutator),
+                "a read-only replica session advertised {mutator}"
+            );
+        }
+        assert!(on_replica.iter().any(|name| name == "brain_search"));
+
+        for reported in [Some(false), None] {
+            replica.health.lock().unwrap().read_only = reported;
+            let writable = listed(&mut hybrid);
+            for mutator in nestweaver_mcp::http::MUTATING_TOOLS {
+                assert!(
+                    writable.iter().any(|name| name == mutator),
+                    "read_only={reported:?} hid {mutator}"
+                );
+            }
+        }
     }
 
     // nw-1085: an endpoint that fails verification is refused, not attached.
