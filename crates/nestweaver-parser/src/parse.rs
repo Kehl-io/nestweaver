@@ -2895,6 +2895,10 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     } else {
         collect_local_bindings(tree.root_node(), source_bytes, &mut references, lang);
     }
+    // nw-809: needs the LocalBinding shadows collected just above.
+    if matches!(lang, Language::JavaScript | Language::TypeScript) {
+        collect_js_namespace_destructuring(tree.root_node(), source_bytes, &mut references);
+    }
     if lang == Language::Go {
         collect_go_type_parameter_bindings(tree.root_node(), source_bytes, &mut references);
     }
@@ -7336,6 +7340,180 @@ fn find_name_capture<'tree>(
     None
 }
 
+/// The `(local binding node, exported name)` pairs of a JS/TS object
+/// destructuring pattern: shorthand (`{ f }`), renamed (`{ f: g }`) and
+/// defaulted shorthand (`{ f = 1 }`) properties.
+fn js_object_pattern_bindings<'tree>(
+    target: tree_sitter::Node<'tree>,
+    source: &[u8],
+) -> Vec<(tree_sitter::Node<'tree>, String)> {
+    let text = |node: tree_sitter::Node<'_>| node.utf8_text(source).unwrap_or("").to_string();
+    let mut bindings = Vec::new();
+    let mut cursor = target.walk();
+    for property in target.named_children(&mut cursor) {
+        match property.kind() {
+            "shorthand_property_identifier_pattern" => bindings.push((property, text(property))),
+            "pair_pattern" => {
+                if let (Some(key), Some(local)) = (
+                    property.child_by_field_name("key"),
+                    property.child_by_field_name("value"),
+                ) && local.kind() == "identifier"
+                {
+                    // nw-809: a string key names the export without its
+                    // quotes; a computed key (`[k]`) names nothing static.
+                    match key.kind() {
+                        "property_identifier" => bindings.push((local, text(key))),
+                        "string" => bindings.push((local, strip_quotes(&text(key)))),
+                        _ => {}
+                    }
+                }
+            }
+            "object_assignment_pattern" => {
+                if let Some(local) = property
+                    .child_by_field_name("left")
+                    .filter(|node| node.kind() == "shorthand_property_identifier_pattern")
+                {
+                    bindings.push((local, text(local)));
+                }
+            }
+            _ => {}
+        }
+    }
+    bindings
+}
+
+/// Whether a function body lies between `node` and the lexical `scope`, so
+/// the code written in `node` runs later than the scope's statements.
+fn inside_function_within(node: tree_sitter::Node<'_>, scope: LexicalScope) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent.start_byte() == scope.start && parent.end_byte() == scope.end {
+            return false;
+        }
+        if matches!(
+            parent.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "function"
+                | "generator_function_declaration"
+                | "generator_function"
+                | "arrow_function"
+                | "method_definition"
+        ) {
+            return true;
+        }
+        current = parent.parent();
+    }
+    false
+}
+
+/// nw-809: `const { f: g } = mod` where `mod` is a whole-module binding
+/// (`import * as mod from 'x'`, `const mod = require('x')`) binds `g` to the
+/// export `f` of that module, exactly as `const { f: g } = require('x')` does.
+/// The destructured names are emitted as `ImportAlias` references on the
+/// namespace's specifier, so the resolver needs no new rule. Runs after the
+/// main binding walk because it reads the namespace bindings that walk emits.
+///
+/// A namespace binding applies only where it is visible: the declarator lies
+/// inside the binding's scope, after its initialization (unless written in a
+/// nested body, which runs later), and no nearer binding of the same name
+/// (parameter, `const mod = {}`) shadows it. A plain local object is never a
+/// namespace, so `const { f } = localObject` is left alone.
+fn collect_js_namespace_destructuring(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+    references: &mut Vec<RawReference>,
+) {
+    let text = |node: tree_sitter::Node<'_>| node.utf8_text(source).unwrap_or("").to_string();
+    let namespaces: Vec<RawReference> = references
+        .iter()
+        .filter(|reference| {
+            reference.kind == ReferenceKind::ImportAlias
+                && reference.receiver.as_deref() == Some("*")
+                && reference.scope.is_some()
+        })
+        .cloned()
+        .collect();
+    if namespaces.is_empty() {
+        return;
+    }
+    let mut added = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+        if node.kind() != "variable_declarator" {
+            continue;
+        }
+        let (Some(target), Some(value)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        if target.kind() != "object_pattern" || value.kind() != "identifier" {
+            continue;
+        }
+        let used = text(value);
+        let position = node.start_byte();
+        // Nearest enclosing namespace binding of that name.
+        let Some((namespace, scope)) = namespaces
+            .iter()
+            .filter(|reference| reference.name == used)
+            .filter_map(|reference| reference.scope.map(|scope| (reference, scope)))
+            .filter(|(_, scope)| scope.start <= position && position < scope.end)
+            .min_by_key(|(_, scope)| scope.end - scope.start)
+        else {
+            continue;
+        };
+        // A declarator in a nested block still runs before a later
+        // `const mod = require()`; only a nested function body runs later.
+        if position < scope.initialized_at && !inside_function_within(value, scope) {
+            continue;
+        }
+        let shadowed = references.iter().any(|reference| {
+            reference.kind == ReferenceKind::LocalBinding
+                && reference.name == used
+                && reference.scope.is_some_and(|binding| {
+                    binding.start <= position
+                        && position < binding.end
+                        && binding.start >= scope.start
+                        && binding.end <= scope.end
+                        && (binding.start, binding.end) != (scope.start, scope.end)
+                })
+        });
+        if shadowed {
+            continue;
+        }
+        let specifier = namespace.context.clone();
+        for (local, original) in js_object_pattern_bindings(target, source) {
+            let name = text(local);
+            let start_line = local.start_position().row as u32 + 1;
+            added.push(RawReference {
+                scope: lexical_scope(local),
+                name: name.clone(),
+                kind: ReferenceKind::ImportAlias,
+                start_line,
+                start_byte: None,
+                context: specifier.clone(),
+                receiver: Some(original),
+            });
+            if !specifier.is_empty() && !specifier.starts_with('.') && !specifier.starts_with('/') {
+                added.push(RawReference {
+                    scope: None,
+                    name,
+                    kind: ReferenceKind::PackageBinding,
+                    start_line,
+                    start_byte: None,
+                    context: specifier.clone(),
+                    receiver: None,
+                });
+            }
+        }
+    }
+    references.extend(added);
+}
+
 /// Extract exact named/namespace bindings without interpreting import text.
 /// Package bindings remain separate so cross-repo inference retains its guard.
 fn collect_js_import_bindings(
@@ -7626,35 +7804,7 @@ fn collect_js_import_bindings(
                 let mut bindings = Vec::new();
                 match target.kind() {
                     "identifier" => bindings.push((target, "*".into())),
-                    "object_pattern" => {
-                        let mut cursor = target.walk();
-                        for property in target.named_children(&mut cursor) {
-                            match property.kind() {
-                                "shorthand_property_identifier_pattern" => {
-                                    bindings.push((property, text(property)))
-                                }
-                                "pair_pattern" => {
-                                    if let (Some(key), Some(local)) = (
-                                        property.child_by_field_name("key"),
-                                        property.child_by_field_name("value"),
-                                    ) && local.kind() == "identifier"
-                                    {
-                                        bindings.push((local, text(key)));
-                                    }
-                                }
-                                "object_assignment_pattern" => {
-                                    if let Some(local) =
-                                        property.child_by_field_name("left").filter(|node| {
-                                            node.kind() == "shorthand_property_identifier_pattern"
-                                        })
-                                    {
-                                        bindings.push((local, text(local)));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+                    "object_pattern" => bindings.extend(js_object_pattern_bindings(target, source)),
                     _ => {}
                 }
                 let specifier = strip_quotes(&text(spec));
@@ -8960,6 +9110,148 @@ const whole = require('express');\n";
                 parsed.references
             );
         }
+    }
+
+    /// nw-809: a destructuring of a whole-module binding (`import * as mod` or
+    /// `const mod = require(..)`) emits one `ImportAlias` per property, exactly
+    /// as the direct `require` destructuring does.
+    #[test]
+    fn destructured_namespace_binding_emits_import_alias() {
+        for (file, header) in [
+            ("b.js", "import * as mod from './a.js';"),
+            ("b.ts", "import * as mod from './a.js';"),
+            ("b.js", "const mod = require('./a.js');"),
+        ] {
+            let source = format!(
+                "{header}\nconst {{ wrapHandler: aliasedWrap, other }} = mod;\nexport function run() {{ aliasedWrap(); }}\n"
+            );
+            let parsed = parse_source(Path::new(file), &source).unwrap();
+            let mut aliases: Vec<(&str, Option<&str>, &str)> = parsed
+                .references
+                .iter()
+                .filter(|r| {
+                    r.kind == ReferenceKind::ImportAlias && r.receiver.as_deref() != Some("*")
+                })
+                .map(|r| (r.name.as_str(), r.receiver.as_deref(), r.context.as_str()))
+                .collect();
+            aliases.sort_unstable();
+            assert_eq!(
+                aliases,
+                vec![
+                    ("aliasedWrap", Some("wrapHandler"), "./a.js"),
+                    ("other", Some("other"), "./a.js"),
+                ],
+                "{file}: {header}: {:#?}",
+                parsed.references
+            );
+        }
+    }
+
+    /// The `(local, exported name, specifier)` aliases written below line 1
+    /// (line 1 is the header that declares the namespace itself), without the
+    /// whole-module `*` aliases.
+    fn destructured_aliases(file: &str, source: &str) -> Vec<(String, String, String)> {
+        let parsed = parse_source(Path::new(file), source).unwrap();
+        let mut aliases: Vec<(String, String, String)> = parsed
+            .references
+            .iter()
+            .filter(|r| {
+                r.kind == ReferenceKind::ImportAlias
+                    && r.start_line >= 2
+                    && r.receiver.as_deref() != Some("*")
+            })
+            .map(|r| {
+                (
+                    r.name.clone(),
+                    r.receiver.clone().unwrap_or_default(),
+                    r.context.clone(),
+                )
+            })
+            .collect();
+        aliases.sort_unstable();
+        aliases
+    }
+
+    /// nw-809 judge item 1: a string-literal key yields its unquoted value and
+    /// a computed key yields no binding, for the namespace form and for the
+    /// direct `require` form alike.
+    #[test]
+    fn destructured_namespace_string_and_computed_keys() {
+        let expected = vec![
+            ("g".to_string(), "f".to_string(), "./a.js".to_string()),
+            ("ok".to_string(), "ok".to_string(), "./a.js".to_string()),
+        ];
+        for (file, header, value) in [
+            ("b.js", "import * as mod from './a.js';", "mod"),
+            ("b.js", "const mod = require('./a.js');", "mod"),
+            ("b.js", "// direct require", "require('./a.js')"),
+        ] {
+            let source = format!("{header}\nconst {{ 'f': g, [k]: h, ok }} = {value};\n");
+            assert_eq!(
+                destructured_aliases(file, &source),
+                expected,
+                "{header}: {source}"
+            );
+        }
+    }
+
+    /// nw-809 judge item 3: a destructure that starts before a non-hoisted
+    /// `const mod = require()` declarator ends sees no namespace, however the
+    /// blocks nest. A nested function body runs later and a hoisted `import *`
+    /// is live from the top, so those still alias.
+    #[test]
+    fn destructured_namespace_use_before_initialization() {
+        let early = [
+            "{ const { f: g } = mod; }\nconst mod = require('./a.js');\n",
+            "if (x) { const { f: g } = mod; }\nconst mod = require('./a.js');\n",
+            "const { f: g } = mod;\nconst mod = require('./a.js');\n",
+        ];
+        for body in early {
+            let source = format!("// header\n{body}");
+            assert_eq!(destructured_aliases("b.js", &source), vec![], "{body}");
+        }
+        let later = [
+            "function run() { const { f: g } = mod; }\nconst mod = require('./a.js');\n",
+            "const run = () => { const { f: g } = mod; };\nconst mod = require('./a.js');\n",
+            "{ const { f: g } = mod; }\nimport * as mod from './a.js';\n",
+        ];
+        for body in later {
+            let source = format!("// header\n{body}");
+            let aliases = destructured_aliases("b.js", &source);
+            assert!(
+                aliases.iter().any(|(name, original, specifier)| {
+                    name == "g" && original == "f" && specifier == "./a.js"
+                }),
+                "{body}: {aliases:?}"
+            );
+        }
+    }
+
+    /// nw-809 judge item 4: negative controls. A shadowed or non-namespace
+    /// binding, or a pattern shape the helper does not bind, adds no alias.
+    #[test]
+    fn destructured_namespace_negative_controls() {
+        let none = [
+            // parameter shadow
+            "import * as mod from './a.js';\nfunction run(mod) { const { f: g } = mod; }\n",
+            // block-scope shadow
+            "import * as mod from './a.js';\n{ const mod = {}; const { f: g } = mod; }\n",
+            // use before require in the same scope, and nested
+            "const mod = require('./a.js');\nfunction run() { const mod = {}; const { f: g } = mod; }\n",
+            // default import: the receiver is `default`, not a namespace
+            "import mod from './a.js';\nconst { f: g } = mod;\n",
+            // nested pattern and rest elements bind nothing
+            "import * as mod from './a.js';\nconst { a: { b }, ...r } = mod;\n",
+        ];
+        for source in none {
+            assert_eq!(destructured_aliases("b.js", source), vec![], "{source}");
+        }
+        // The same shapes beside a plain property still alias only that one.
+        let source = "import * as mod from './a.js';\nconst { a: { b }, ...r, c } = mod;\n";
+        assert_eq!(
+            destructured_aliases("b.js", source),
+            vec![("c".to_string(), "c".to_string(), "./a.js".to_string())]
+        );
     }
 
     // ── TS tests ────────────────────────────────────────────────────────────

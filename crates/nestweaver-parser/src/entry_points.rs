@@ -621,18 +621,24 @@ fn detect_js_ts_with(
 
     // ── Main / entry files ──
     //
-    // Common entry file names at the root or src/ level: main.ts, app.ts, etc.
+    // Common entry file names (main.ts, app.ts, etc.), in any directory: the
+    // parser sees no repository root to anchor them to.
     // nw-113: and their module-format twins (`.mjs`, `.cjs`, `.mts`, `.cts`).
-    let is_entry_file = file_name
-        .split_once('.')
-        .is_some_and(|(stem, ext)| match stem {
-            "main" | "app" => matches!(
+    let is_entry_file = file_name.split_once('.').is_some_and(|(stem, ext)| {
+        // nw-809: `main`/`app` match case-insensitively, so Expo and React
+        // Native's `App.tsx` roots like `app.tsx` (so does a capitalized
+        // `Main.tsx` component anywhere; erring toward live). `server` stays exact.
+        if stem.eq_ignore_ascii_case("main") || stem.eq_ignore_ascii_case("app") {
+            matches!(
                 ext,
                 "ts" | "js" | "tsx" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
-            ),
-            "server" => matches!(ext, "ts" | "js" | "mjs" | "cjs" | "mts" | "cts"),
-            _ => false,
-        });
+            )
+        } else if stem == "server" {
+            matches!(ext, "ts" | "js" | "mjs" | "cjs" | "mts" | "cts")
+        } else {
+            false
+        }
+    });
     if is_entry_file && matches!(kind, "function" | "class" | "constant") && !name.starts_with('_')
     {
         return Some(EntryPointKind::Main);
@@ -2126,6 +2132,59 @@ mod tests {
     fn detects_app_tsx_entry_file() {
         let result = detect_entry_point("App", "src/app.tsx", "function", None, "typescript");
         assert_eq!(result, Some(EntryPointKind::Main));
+    }
+
+    /// nw-809: Expo / React Native name the root component file `App.tsx`
+    /// (capital A). The `main`/`app` entry stem is matched case-insensitively.
+    #[test]
+    fn expo_capitalized_app_file_is_an_entry_file() {
+        let result = detect_entry_point(
+            "App",
+            "App.tsx",
+            "function",
+            Some("export default function App()"),
+            "typescript",
+        );
+        assert_eq!(result, Some(EntryPointKind::Main));
+        for file in ["App.jsx", "src/App.js", "App.ts", "APP.tsx"] {
+            let language = if file.ends_with("ts") || file.ends_with("tsx") {
+                "typescript"
+            } else {
+                "javascript"
+            };
+            let result = detect_entry_point("App", file, "constant", None, language);
+            assert_eq!(result, Some(EntryPointKind::Main), "{file}");
+        }
+    }
+
+    /// nw-809 counterweights: the case-insensitive stem is still an exact stem.
+    #[test]
+    fn expo_app_stem_counterweights_are_not_entry_files() {
+        for (name, file) in [
+            ("Home", "Apple.tsx"),
+            ("helper", "src/components/app-utils.ts"),
+            ("_private", "App.tsx"),
+        ] {
+            let result = detect_entry_point(name, file, "function", None, "typescript");
+            assert_eq!(result, None, "{name} in {file}");
+        }
+    }
+
+    /// nw-809 judge items 6 and 7: the case-insensitive stem is JS/TS only,
+    /// `server` stays exact and the extension stays case-sensitive.
+    #[test]
+    fn expo_app_stem_does_not_widen_other_files() {
+        for (name, file, language) in [
+            ("helper", "App.py", "python"),
+            ("helper", "MAIN.rs", "rust"),
+            ("helper", "Server.ts", "typescript"),
+            ("helper", "SERVER.js", "javascript"),
+            ("helper", "App.TSX", "typescript"),
+            ("helper", "App.d.ts", "typescript"),
+        ] {
+            let result = detect_entry_point(name, file, "function", None, language);
+            assert_eq!(result, None, "{name} in {file}");
+        }
     }
 
     /// nw-113 final review Minor 6: module-format index and entry files.
