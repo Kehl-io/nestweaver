@@ -44,11 +44,11 @@ A replica refuses every UI write (saved perspectives, canvases and presentations
 For a snapshot replica, keep using the original `--db` path for `daemon status`,
 `daemon stop` and `ui`. The daemon manages its private materialized copy; its
 endpoint identity remains bound to the selected path.
-Reads such as `brain status` and `brain search` can use that anchor while the
-verified replica is running. With no live local endpoint, an absent anchor
-uses configured upstreams or reports a missing database; it never starts a
-daemon that creates an empty store. Stdio `nestweaver mcp --db <anchor>`
-proxies to the running replica when the anchor file exists.
+Reads such as `brain status`, `brain search` and stdio
+`nestweaver mcp --db <anchor>` use that anchor while the verified replica is
+running, whether or not a file exists at it. With no live local endpoint, an
+absent anchor uses configured upstreams (CLI reads) or reports a missing
+database; it never starts a daemon that creates an empty store.
 
 Never point a client at the replica's working copy
 (`replica-work-<id>/graph.lbug` beside the anchor). The replica holds that
