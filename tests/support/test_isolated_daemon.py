@@ -236,7 +236,7 @@ class FixtureSafetyTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc inventory")
     def test_live_deleted_executable_stays_in_inventory(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             executable = root / "nestweaver"
             shutil.copy2("/bin/sh", executable)
             # The shell reads ./daemon as its script; no exec keeps the shell as the process.
