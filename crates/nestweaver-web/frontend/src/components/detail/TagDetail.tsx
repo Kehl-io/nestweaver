@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { useNodePreview } from "../../hooks/useNodePreview";
 import { useTagNotes } from "../../hooks/useTagNotes";
 import { useStore } from "../../stores";
@@ -12,6 +13,22 @@ export function TagDetail({ uid, kind }: { uid: string; kind: string | null }) {
   const tag = preview.data?.type === "tag" ? preview.data.tag : null;
   const notFound = preview.notFound || list.notFound;
   const total = list.total ?? list.notes.length;
+  const statusRef = useRef<HTMLParagraphElement>(null);
+  const focusAfterMore = useRef(false);
+  // Defence against a server that still sends a cursor at the total.
+  const showLoadMore =
+    list.nextAfter !== null && (list.total === null || list.notes.length < list.total);
+  // When the page that ends the list arrives, the focused "Load more" button
+  // unmounts; move focus to the status line instead of dropping it to <body>.
+  useEffect(() => {
+    if (!focusAfterMore.current || list.loadingMore) return;
+    focusAfterMore.current = false;
+    if (!showLoadMore && !list.error) statusRef.current?.focus();
+  }, [list.loadingMore, list.error, showLoadMore]);
+  const retryAll = () => {
+    if (!tag && preview.error && !preview.notFound) preview.retry();
+    list.retry();
+  };
   const status =
     list.notes.length < total
       ? `Showing ${list.notes.length} of ${total} notes.`
@@ -28,10 +45,21 @@ export function TagDetail({ uid, kind }: { uid: string; kind: string | null }) {
           {notFound ? "Tag not found." : preview.loading ? "Loading tag..." : preview.error}
         </p>
       )}
+      {!tag && !notFound && !preview.loading && preview.error && !list.error ? (
+        <button
+          type="button"
+          onClick={preview.retry}
+          className="text-xs text-[var(--color-graph-selection)] hover:underline"
+        >
+          Retry tag name
+        </button>
+      ) : null}
       {notFound ? null : (
         <>
           {list.loading ? (
-            <p className="text-xs text-[var(--color-text-muted)]">Loading notes...</p>
+            <p role="status" className="text-xs text-[var(--color-text-muted)]">
+              Loading notes...
+            </p>
           ) : null}
           {list.notes.length > 0 ? (
             <ul aria-label="Tagged notes">
@@ -54,6 +82,8 @@ export function TagDetail({ uid, kind }: { uid: string; kind: string | null }) {
             <p
               className="text-xs text-[var(--color-text-muted)]"
               data-testid="tag-notes-status"
+              ref={statusRef}
+              tabIndex={-1}
               aria-live="polite"
             >
               {status}
@@ -69,16 +99,19 @@ export function TagDetail({ uid, kind }: { uid: string; kind: string | null }) {
               <p className="break-words text-[var(--color-text-muted)]">{list.error}</p>
               <button
                 type="button"
-                onClick={list.retry}
+                onClick={retryAll}
                 className="text-[var(--color-graph-selection)] hover:underline"
               >
                 Retry
               </button>
             </div>
-          ) : list.nextAfter !== null ? (
+          ) : showLoadMore ? (
             <button
               type="button"
-              onClick={list.loadMore}
+              onClick={() => {
+                focusAfterMore.current = true;
+                list.loadMore();
+              }}
               aria-busy={list.loadingMore}
               aria-disabled={list.loadingMore}
               className="text-xs text-[var(--color-graph-selection)] hover:underline aria-disabled:opacity-50"
