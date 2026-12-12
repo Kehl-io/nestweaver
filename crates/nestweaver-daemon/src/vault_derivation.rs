@@ -827,6 +827,65 @@ pub(super) fn admit_tool(state: &DaemonState, tool: &str) -> Result<(), Status> 
     .map_err(|error| Status::failed_precondition(error.to_string()))
 }
 
+/// nw-1066: reconcile the graph-derived `vault_refresh_required` rows with
+/// what this daemon is doing about them. Only the vault whose derivation is
+/// running right now (the live `in_progress` entry) is marked `re_deriving`
+/// (additive; the row and remedy stay) with the progress the daemon knows.
+/// Every other vault keeps the actionable row: a Pending/Running record with
+/// no live entry may be stuck (an unreadable root, an interrupted run), so it
+/// gains a `queued` mark and a hint instead of being suppressed. A Blocked
+/// vault, a vault without a record, and every vault of a read-only daemon
+/// keep the plain actionable row.
+pub(super) fn reconcile_vault_refresh_rows(
+    value: &mut serde_json::Value,
+    in_progress: &serde_json::Value,
+    phase_of: impl Fn(&str) -> Option<DerivationPhase>,
+    read_only: bool,
+) {
+    let compatibility = if value.get("index_compatibility").is_some() {
+        value.get_mut("index_compatibility")
+    } else {
+        value.pointer_mut("/_meta/index_compatibility")
+    };
+    let Some(rows) = compatibility
+        .and_then(|compatibility| compatibility.get_mut("vault_refresh_required"))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let active_uid = in_progress.get("vault_uid").and_then(|uid| uid.as_str());
+    for row in rows {
+        let Some(uid) = row.get("vault_uid").and_then(|uid| uid.as_str()) else {
+            continue;
+        };
+        let uid = uid.to_string();
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+        if active_uid == Some(uid.as_str()) {
+            object.insert("re_deriving".to_string(), serde_json::json!(true));
+            for key in ["phase", "elapsed_seconds", "indexed_notes"] {
+                if let Some(progress) = in_progress.get(key) {
+                    object.insert(key.to_string(), progress.clone());
+                }
+            }
+        } else if !read_only
+            && matches!(
+                phase_of(&uid),
+                Some(DerivationPhase::Pending | DerivationPhase::Running)
+            )
+        {
+            object.insert("queued".to_string(), serde_json::json!(true));
+            object.insert(
+                "hint".to_string(),
+                serde_json::json!(
+                    "the daemon normally re-derives this after an upgrade; if it does not clear, run a full refresh"
+                ),
+            );
+        }
+    }
+}
+
 pub(super) fn status_overlay(state: &DaemonState, value: &mut serde_json::Value) {
     let identity = match state.store.publication_identity() {
         Ok(Some(identity)) => identity,
@@ -871,6 +930,12 @@ pub(super) fn status_overlay(state: &DaemonState, value: &mut serde_json::Value)
     else {
         return;
     };
+    reconcile_vault_refresh_rows(
+        value,
+        &in_progress,
+        |uid| records.vaults.get(uid).map(|record| record.phase),
+        state.read_only,
+    );
     let pending = records
         .vaults
         .values()
@@ -1126,6 +1191,66 @@ pub(super) mod tests {
                 hook(phase);
             }
         });
+    }
+
+    /// nw-1066: only the vault with a live in-progress entry is marked as
+    /// re-deriving; a queued (Pending) vault keeps its actionable row with a
+    /// hint, and a Blocked or unrecorded vault stays actionable.
+    #[test]
+    fn re_deriving_vaults_are_not_listed_as_needing_a_manual_refresh() {
+        let remedy = "Run a full brain refresh for this vault under its matching configuration";
+        let rows = || {
+            serde_json::json!({"index_compatibility": {"vault_refresh_required": [
+                {"vault_uid": "vlt:active", "remedy": remedy},
+                {"vault_uid": "vlt:queued", "remedy": remedy},
+                {"vault_uid": "vlt:blocked", "remedy": remedy},
+                {"vault_uid": "vlt:unrecorded", "remedy": remedy},
+            ]}})
+        };
+        let in_progress = serde_json::json!({"vault_uid": "vlt:active", "phase": "recording",
+            "elapsed_seconds": 9, "indexed_notes": 4});
+        let phase_of = |uid: &str| match uid {
+            "vlt:queued" => Some(DerivationPhase::Pending),
+            "vlt:blocked" => Some(DerivationPhase::Blocked),
+            _ => None,
+        };
+        let mut value = rows();
+        reconcile_vault_refresh_rows(&mut value, &in_progress, phase_of, false);
+        let rows = value["index_compatibility"]["vault_refresh_required"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 4, "the JSON rows are kept");
+        assert_eq!(rows[0]["re_deriving"], true);
+        assert_eq!(rows[0]["phase"], "recording");
+        assert_eq!(rows[0]["indexed_notes"], 4);
+        // A Pending/Running record with no matching in-progress entry may be
+        // stuck (an unreadable root, an interrupted run): the row stays
+        // actionable and only gains a hint.
+        assert!(rows[1].get("re_deriving").is_none(), "{}", rows[1]);
+        assert_eq!(rows[1]["queued"], true);
+        assert_eq!(rows[1]["remedy"], remedy);
+        assert_eq!(
+            rows[1]["hint"],
+            "the daemon normally re-derives this after an upgrade; if it does not clear, run a full refresh"
+        );
+        for blocked in [&rows[2], &rows[3]] {
+            assert!(blocked.get("re_deriving").is_none(), "{blocked}");
+            assert_eq!(blocked["remedy"], remedy);
+        }
+
+        // A read-only daemon derives nothing: a queued vault stays actionable.
+        let mut value = rows_for_read_only();
+        reconcile_vault_refresh_rows(&mut value, &serde_json::Value::Null, phase_of, true);
+        assert!(
+            value["index_compatibility"]["vault_refresh_required"][0]
+                .get("re_deriving")
+                .is_none()
+        );
+    }
+
+    fn rows_for_read_only() -> serde_json::Value {
+        serde_json::json!({"index_compatibility": {"vault_refresh_required": [
+            {"vault_uid": "vlt:queued", "remedy": "r"}]}})
     }
 
     #[test]

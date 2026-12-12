@@ -23843,6 +23843,90 @@ repos = ["alpha"]
         status_snapshot::drain_status_refresh(&state).await;
     }
 
+    /// nw-1066: a cached observation captured before the migration began has
+    /// no `re_deriving` mark on the vault's refresh row. The cache-hit path
+    /// overlays the live `in_progress` entry, so it must reconcile the row
+    /// with it too; otherwise status keeps asking for a manual refresh next
+    /// to a derivation the daemon is running.
+    #[tokio::test]
+    async fn cached_brain_status_marks_the_vault_the_daemon_is_re_deriving() {
+        let state = test_state_with_writer();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::write(root.join("A.md"), "# A\nsee [[B]]\n").unwrap();
+        std::fs::write(root.join("B.md"), "# B\n").unwrap();
+        index_vault_via_rpc(&state, &root).await;
+        std::fs::remove_file(nestweaver_engine::markdown_derivation::record_path(
+            &state.db_path,
+        ))
+        .unwrap();
+        let vault_uid = vault_derivation::inspect_next(&state)
+            .unwrap()
+            .expect("a vault with no record is due for derivation");
+
+        let service = DaemonService::new(Arc::clone(&state));
+        service.prewarm_status_observations().await;
+        // The observation predates the migration: its row carries no mark.
+        service
+            .state
+            .status_snapshots
+            .rewrite_observations_for_test(|value| {
+                value["index_compatibility"] = serde_json::json!({
+                    "resolver_incompatible_repos": [],
+                    "incomplete_repos": [],
+                    "vault_refresh_required": [{
+                        "vault_uid": vault_uid,
+                        "remedy": "Run a full brain refresh for this vault under its matching configuration",
+                    }],
+                });
+            });
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_state = Arc::clone(&state);
+        let worker_uid = vault_uid.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _lease = worker_state.write_gate.blocking_lock("vault_derivation");
+            let reached = std::sync::Mutex::new(Some((reached_tx, release_rx)));
+            vault_derivation::tests::set_phase_hook(Some(Box::new(move |phase| {
+                if phase == "refreshing notes"
+                    && let Some((reached, release)) = reached.lock().unwrap().take()
+                {
+                    reached.send(()).unwrap();
+                    release.recv().unwrap();
+                }
+            })));
+            let result = vault_derivation::migrate_named(&worker_state, &worker_uid);
+            vault_derivation::tests::set_phase_hook(None);
+            result
+        });
+        tokio::task::spawn_blocking(move || reached_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let json = tokio::time::timeout(
+            Duration::from_secs(30),
+            service.brain_status_json(Request::new(JsonRequest {
+                args_json: "{}".into(),
+            })),
+        )
+        .await
+        .expect("status must not wait for the derivation")
+        .expect("status must answer during a derivation")
+        .into_inner();
+        let value: serde_json::Value = serde_json::from_str(&json.result_json).unwrap();
+        assert_eq!(value["status_observation"]["cached"], true, "{value}");
+        let row = &value["index_compatibility"]["vault_refresh_required"][0];
+        assert_eq!(row["vault_uid"], vault_uid.as_str(), "{value}");
+        assert_eq!(row["re_deriving"], true, "{row}");
+        assert_eq!(row["phase"], "refreshing notes", "{row}");
+
+        release_tx.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        state.shutdown_started.store(true, Ordering::Release);
+        status_snapshot::drain_status_refresh(&state).await;
+    }
+
     /// Status must not fail outright because its eligibility refresh cannot
     /// reload the config file: the rows it already has are kept and the
     /// failure is a warning.

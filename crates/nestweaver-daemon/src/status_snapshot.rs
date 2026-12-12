@@ -44,6 +44,18 @@ pub(super) struct StatusSnapshots {
     fail_dispatch: AtomicBool,
 }
 
+#[cfg(test)]
+impl StatusSnapshots {
+    /// Test seam: edit every cached observation, as one captured before an
+    /// event (a migration starting) would read.
+    pub(super) fn rewrite_observations_for_test(&self, edit: impl Fn(&mut serde_json::Value)) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for observation in entries.iter_mut().filter_map(|e| e.observation.as_mut()) {
+            edit(&mut observation.value);
+        }
+    }
+}
+
 fn capture_blocked(state: &DaemonState) -> bool {
     state.write_gate.holder_snapshot().is_some()
         || state.store.index_publication_owner_snapshot().is_some()
@@ -378,8 +390,17 @@ impl DaemonService {
             if !value["vault_derivation"].is_object() {
                 value["vault_derivation"] = serde_json::json!({});
             }
-            value["vault_derivation"]["in_progress"] = in_progress;
+            value["vault_derivation"]["in_progress"] = in_progress.clone();
         }
+        // The compatibility rows were captured with the observation; mark the
+        // vault the daemon is re-deriving right now. No record lookup here:
+        // a cache hit reads only atomics, memory and sidecars.
+        vault_derivation::reconcile_vault_refresh_rows(
+            &mut value,
+            &in_progress,
+            |_| None,
+            self.state.read_only,
+        );
 
         Ok(value)
     }

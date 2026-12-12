@@ -613,7 +613,12 @@ pub(crate) fn run_brain(
                         .get("index_compatibility")
                         .or_else(|| value.pointer("/_meta/index_compatibility"))
                     {
-                        print_index_compatibility(compatibility);
+                        print_index_compatibility(
+                            compatibility,
+                            value
+                                .get("status_observation")
+                                .filter(|observation| observation.is_object()),
+                        );
                     }
                     println!("  Database:  {}", db_path.display());
                     let vault_count = value
@@ -928,9 +933,10 @@ pub(crate) fn run_brain(
                 return Ok((EXIT_SUCCESS, None));
             } else {
                 println!("Brain status:");
-                print_index_compatibility(&nestweaver_mcp::tools::index_compatibility_json(
-                    &store, None,
-                )?);
+                print_index_compatibility(
+                    &nestweaver_mcp::tools::index_compatibility_json(&store, None)?,
+                    None,
+                );
                 println!("  Database:  {}", db_path.display());
                 println!("  Vaults:    {}", vaults.len());
                 // When two rows share a name + root_path we surface
@@ -4677,7 +4683,82 @@ fn render_broken_links_payload(value: &serde_json::Value, offset: usize) -> anyh
 }
 
 /// Separate compatibility causes from Git HEAD freshness in human status too.
-fn print_index_compatibility(value: &serde_json::Value) {
+///
+/// `observation` is the daemon's `status_observation` object when the status
+/// came from a cached observation. The block is computed when that
+/// observation was captured, so while it is stale the lines are labelled as
+/// of that observation instead of reading as current instructions (nw-1124).
+fn print_index_compatibility(value: &serde_json::Value, observation: Option<&serde_json::Value>) {
+    for line in render_index_compatibility(value, observation) {
+        println!("{line}");
+    }
+}
+
+fn compatibility_row_text(row: &serde_json::Value) -> String {
+    match row {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Object(object) => {
+            let identity = ["vault_uid", "repo_uid"]
+                .iter()
+                .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str));
+            let detail = object
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .filter(|url| !url.is_empty());
+            let remedy = object.get("remedy").and_then(serde_json::Value::as_str);
+            let Some(identity) = identity else {
+                return row.to_string();
+            };
+            let mut text = identity.to_string();
+            if let Some(detail) = detail {
+                text.push_str(&format!(" ({detail})"));
+            }
+            if let Some(remedy) = remedy {
+                text.push_str(&format!(": {remedy}"));
+            }
+            if let Some(hint) = object.get("hint").and_then(serde_json::Value::as_str) {
+                text.push_str(&format!(" ({hint})"));
+            }
+            text
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A vault row the daemon marked as being re-derived by itself, with the
+/// progress it knows (nw-1066).
+fn re_deriving_row_text(row: &serde_json::Value) -> String {
+    let uid = row
+        .get("vault_uid")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("(unnamed)");
+    let mut detail = vec!["re-deriving".to_string()];
+    if let Some(phase) = row.get("phase").and_then(serde_json::Value::as_str) {
+        detail.push(format!("phase {phase}"));
+    }
+    if let Some(notes) = row.get("indexed_notes").and_then(serde_json::Value::as_u64) {
+        detail.push(format!("{notes} notes indexed"));
+    }
+    if let Some(seconds) = row
+        .get("elapsed_seconds")
+        .and_then(serde_json::Value::as_u64)
+    {
+        detail.push(format!("{seconds}s elapsed"));
+    }
+    format!(
+        "{uid}: {}; the daemon is doing this itself and it clears by itself",
+        detail.join(", ")
+    )
+}
+
+fn render_index_compatibility(
+    value: &serde_json::Value,
+    observation: Option<&serde_json::Value>,
+) -> Vec<String> {
+    let is_re_deriving = |row: &serde_json::Value| {
+        row.get("re_deriving").and_then(serde_json::Value::as_bool) == Some(true)
+    };
+    let mut lines = Vec::new();
     for (key, label) in [
         (
             "resolver_incompatible_repos",
@@ -4686,14 +4767,173 @@ fn print_index_compatibility(value: &serde_json::Value) {
         ("incomplete_repos", "Incomplete repository publications"),
         ("vault_refresh_required", "Vaults requiring a full refresh"),
     ] {
-        if let Some(rows) = value.get(key).and_then(serde_json::Value::as_array)
-            && !rows.is_empty()
-        {
-            println!("  {label}: {}", rows.len());
-            for row in rows {
-                println!("    {}", row);
+        let Some(rows) = value.get(key).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        if key == "vault_refresh_required" {
+            let active: Vec<_> = rows.iter().filter(|row| is_re_deriving(row)).collect();
+            if !active.is_empty() {
+                lines.push(format!(
+                    "  Vaults re-deriving after an upgrade: {}",
+                    active.len()
+                ));
+                lines.extend(
+                    active
+                        .iter()
+                        .map(|row| format!("    {}", re_deriving_row_text(row))),
+                );
             }
         }
+        let actionable: Vec<_> = rows
+            .iter()
+            .filter(|row| key != "vault_refresh_required" || !is_re_deriving(row))
+            .collect();
+        if !actionable.is_empty() {
+            lines.push(format!("  {label}: {}", actionable.len()));
+            lines.extend(
+                actionable
+                    .iter()
+                    .map(|row| format!("    {}", compatibility_row_text(row))),
+            );
+        }
+    }
+    if !lines.is_empty()
+        && let Some(observation) = observation
+        && observation
+            .get("stale")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        lines.insert(
+            0,
+            format!(
+                "  As of generation {} (stale observation may be out of date; re-run in a few seconds):",
+                observation
+                    .get("as_of_generation")
+                    .map_or_else(|| "?".to_string(), ToString::to_string)
+            ),
+        );
+    }
+    lines
+}
+
+#[cfg(test)]
+mod index_compatibility_render_tests {
+    use super::render_index_compatibility;
+    use serde_json::json;
+
+    fn compat() -> serde_json::Value {
+        json!({
+            "resolver_incompatible_repos": ["repo:a"],
+            "incomplete_repos": [],
+            "vault_refresh_required": [
+                {"vault_uid": "vlt:stale", "remedy": "Run a full brain refresh for this vault under its matching configuration"}
+            ]
+        })
+    }
+
+    #[test]
+    fn rows_print_as_text_not_json() {
+        let text = render_index_compatibility(&compat(), None).join("\n");
+        assert!(
+            text.contains("Vaults requiring a full refresh: 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("vlt:stale: Run a full brain refresh"),
+            "{text}"
+        );
+        assert!(!text.contains("{\""), "no raw JSON object: {text}");
+        assert!(
+            !text.contains("\"repo:a\""),
+            "no quoted JSON string: {text}"
+        );
+        assert!(text.contains("    repo:a"), "{text}");
+    }
+
+    #[test]
+    fn a_vault_the_daemon_is_re_deriving_is_not_a_refresh_instruction() {
+        let mut value = compat();
+        value["vault_refresh_required"] = json!([
+            {"vault_uid": "vlt:active", "re_deriving": true, "phase": "recording",
+             "indexed_notes": 12, "elapsed_seconds": 7, "remedy": "x"},
+            {"vault_uid": "vlt:blocked", "remedy": "Run a full brain refresh for this vault under its matching configuration"}
+        ]);
+        let text = render_index_compatibility(&value, None).join("\n");
+        assert!(
+            text.contains("vlt:active: re-deriving, phase recording, 12 notes indexed, 7s elapsed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Vaults requiring a full refresh: 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("vlt:blocked: Run a full brain refresh"),
+            "{text}"
+        );
+        assert!(!text.contains("{\"remedy\""), "{text}");
+
+        let mut only_active = compat();
+        only_active["resolver_incompatible_repos"] = json!([]);
+        only_active["vault_refresh_required"] = json!([
+            {"vault_uid": "vlt:active", "re_deriving": true, "phase": "recording"}
+        ]);
+        let text = render_index_compatibility(&only_active, None).join("\n");
+        assert!(!text.contains("Vaults requiring a full refresh"), "{text}");
+        assert!(!text.contains("{\"remedy\""), "{text}");
+        assert!(text.contains("re-deriving"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_row_shape_falls_back_to_its_compact_json() {
+        let mut value = compat();
+        value["vault_refresh_required"] = json!([{"surprise": "shape", "n": 3}]);
+        let text = render_index_compatibility(&value, None).join("\n");
+        assert!(text.contains(r#"{"n":3,"surprise":"shape"}"#), "{text}");
+        assert!(!text.contains("(unnamed)"), "{text}");
+    }
+
+    #[test]
+    fn a_queued_vault_keeps_its_row_with_the_hint() {
+        let mut value = compat();
+        value["vault_refresh_required"] = json!([
+            {"vault_uid": "vlt:queued", "queued": true, "remedy": "Run a full brain refresh",
+             "hint": "the daemon normally re-derives this after an upgrade; if it does not clear, run a full refresh"}
+        ]);
+        let text = render_index_compatibility(&value, None).join("\n");
+        assert!(
+            text.contains("Vaults requiring a full refresh: 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("vlt:queued: Run a full brain refresh (the daemon normally re-derives this after an upgrade; if it does not clear, run a full refresh)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_stale_observation_labels_the_block_and_a_completed_one_does_not() {
+        let stale = json!({"stale": true, "as_of_generation": 8});
+        let lines = render_index_compatibility(&compat(), Some(&stale));
+        assert!(
+            lines[0].starts_with("  As of generation 8 (stale observation"),
+            "marker precedes the block: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("observation may be out of date; re-run in a few seconds"),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("refresh in progress"), "{lines:?}");
+
+        let fresh = json!({"stale": false, "as_of_generation": 15});
+        let text = render_index_compatibility(&compat(), Some(&fresh)).join("\n");
+        assert!(!text.contains("As of generation"), "{text}");
+        let text = render_index_compatibility(&compat(), None).join("\n");
+        assert!(!text.contains("As of generation"), "{text}");
+
+        let empty = json!({"resolver_incompatible_repos": [], "incomplete_repos": [], "vault_refresh_required": []});
+        assert!(render_index_compatibility(&empty, Some(&stale)).is_empty());
     }
 }
 
