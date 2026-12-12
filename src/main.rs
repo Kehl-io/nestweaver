@@ -1517,14 +1517,6 @@ fn corruption_diagnostic(
 /// into a `miette::Report` with rich diagnostic information (help text, error
 /// code). Falls back to a plain `miette::Report` for unrecognised errors.
 fn into_diagnostic(err: anyhow::Error) -> miette::Report {
-    // nw-360. An error that ALREADY IS a `CliDiagnostic` passes through
-    // unchanged. A call site that knows exactly which condition it has should
-    // be able to say so rather than composing prose for the classifier to
-    // re-derive — which is the shrink-the-domain move nw-334/G3 asks for, and
-    // the only way a refusal raised BEFORE a route split can carry a code.
-    //
-    // Above the typed-store branch because it is more specific: this is the
-    // CLI's own verdict, not an inference about someone else's error.
     // nw-1012. A database admission refusal is a plain string error raised at
     // several sites; give every one of them its own code here.
     if err.chain().any(|cause| {
@@ -1536,6 +1528,15 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
         }
         .into();
     }
+
+    // nw-360. An error that ALREADY IS a `CliDiagnostic` passes through
+    // unchanged. A call site that knows exactly which condition it has should
+    // be able to say so rather than composing prose for the classifier to
+    // re-derive — which is the shrink-the-domain move nw-334/G3 asks for, and
+    // the only way a refusal raised BEFORE a route split can carry a code.
+    //
+    // Above the typed-store branch because it is more specific: this is the
+    // CLI's own verdict, not an inference about someone else's error.
     if let Some(diagnostic) = err.downcast_ref::<CliDiagnostic>() {
         return match diagnostic {
             CliDiagnostic::ExportScopeUnsupported { format, scope } => {
@@ -3320,22 +3321,36 @@ fn parse_query_intent(value: &str) -> Result<String, String> {
     value.parse::<QueryIntent>().map(|_| value.to_string())
 }
 
-/// A symbol name, UID or seed: blank is a usage error (exit 64), not a lookup
-/// that fails as "not found" (2) or as an internal error (1).
-fn parse_non_blank_seed(value: &str) -> Result<String, String> {
+/// A value that must not be blank: the one implementation behind
+/// [`parse_non_blank_seed`] and [`parse_non_blank_value`], which differ only in
+/// the message they give.
+fn require_non_blank(value: &str, message: &str) -> Result<String, String> {
     if value.trim().is_empty() {
-        Err("an empty symbol name, UID or seed is not allowed".to_string())
+        Err(message.to_string())
     } else {
         Ok(value.to_string())
     }
+}
+
+/// A symbol name, UID or seed: blank is a usage error (exit 64), not a lookup
+/// that fails as "not found" (2) or as an internal error (1).
+fn parse_non_blank_seed(value: &str) -> Result<String, String> {
+    require_non_blank(value, "an empty symbol name, UID or seed is not allowed")
 }
 
 /// A positional name, selector or key: blank is a usage error (exit 64), not a
 /// lookup that matches the first candidate (`cluster ""`), fails as "not found"
 /// (2) or reaches the daemon and fails as an internal error (1) (nw-1012).
 fn parse_non_blank_value(value: &str) -> Result<String, String> {
-    if value.trim().is_empty() {
-        Err("must not be empty or only whitespace".to_string())
+    require_non_blank(value, "must not be empty or only whitespace")
+}
+
+/// An extension property key to remove: only the empty string is refused, as
+/// the daemon does, so a legacy key the write rules would now refuse (a
+/// whitespace-only or invisible-character key, nw-1083) stays removable.
+fn parse_non_empty_key(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        Err("must not be empty".to_string())
     } else {
         Ok(value.to_string())
     }
@@ -8626,6 +8641,7 @@ enum Commands {
     )]
     CrossRepoContracts {
         /// Symbol name or UID
+        #[arg(value_parser = parse_non_blank_value)]
         symbol: String,
         #[arg(
             long,
@@ -10813,8 +10829,8 @@ enum ExtensionCommands {
         /// Node UID.
         #[arg(value_parser = parse_non_blank_value)]
         uid: String,
-        /// Property key to set.
-        #[arg(value_parser = parse_non_blank_value)]
+        /// Property key to set. The shared write rules (checked before any RPC)
+        /// decide what is acceptable.
         key: String,
         /// JSON value; quote strings as JSON (for example '"reviewed"').
         #[arg(
@@ -10862,13 +10878,29 @@ enum ExtensionCommands {
     // expressible, and the only existing delete removes ALL of a uid's
     // properties and is reachable solely from daemon reindex paths. That is
     // why the command exists; it is not what it does.
+    //
+    // nw-996: a legacy uid over the uid limit is addressed by `--uid-digest`
+    // (the handle `extensions list` prints) instead of by `UID`. Both
+    // positionals are optional so `unset --uid-digest HEX KEY` parses (clap
+    // fills positionals in order, so KEY then lands in the first slot);
+    // `run` sorts the combinations out and refuses the invalid ones with 64
+    // (including a blank UID: the first slot may hold a KEY, so it only
+    // refuses the empty string here, like KEY).
+    #[command(
+        after_help = "Examples:\n  nestweaver extensions unset sym:repo:...:abc:42 team\n  nestweaver extensions unset --uid-digest 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef team\n\nWith --uid-digest the single positional is the KEY."
+    )]
     Unset {
-        /// Node UID.
-        #[arg(value_parser = parse_non_blank_value)]
-        uid: String,
+        /// Node UID (omit with `--uid-digest`, then the one positional is the KEY).
+        #[arg(value_name = "UID", value_parser = parse_non_empty_key)]
+        uid: Option<String>,
         /// Property key to remove.
-        #[arg(value_parser = parse_non_blank_value)]
-        key: String,
+        #[arg(value_name = "KEY", value_parser = parse_non_empty_key)]
+        key: Option<String>,
+        /// Address a legacy oversized uid (over 1,024 bytes) by the digest
+        /// `extensions list` prints, instead of passing the uid. Exactly one
+        /// positional (the KEY) then follows.
+        #[arg(long, value_name = "HEX")]
+        uid_digest: Option<String>,
         #[arg(
             long,
             help = "Path to the database file [env: NESTWEAVER_DB] [default: ./nestweaver.lbug]"
@@ -19057,8 +19089,8 @@ fn argv_requests_no_color() -> bool {
 }
 
 /// How the error-report handler is configured (nw-1072): colour off under
-/// `--no-color`, `--plain` or `NO_COLOR`, on for a terminal, and otherwise left
-/// to miette's own detection (which keeps `FORCE_COLOR` working). Reports are
+/// `--no-color`, `--plain` or `NO_COLOR` (each beating `FORCE_COLOR`), and
+/// otherwise left to miette's own detection. Reports are
 /// never hard-wrapped when stderr is not a terminal, so a long path or a
 /// `nestweaver <command>` remedy stays in one piece for whatever reads the
 /// pipe; `NESTWEAVER_DIAGNOSTIC_WIDTH` still pins a width and wins.
@@ -19069,10 +19101,11 @@ fn diagnostic_handler_opts(
     width: Option<usize>,
 ) -> miette::MietteHandlerOpts {
     let mut opts = miette::MietteHandlerOpts::new();
+    // Colour is only ever forced OFF here. Otherwise miette's own detection
+    // decides (a terminal, `TERM=dumb`, `FORCE_COLOR`, `CLICOLOR_FORCE`). So
+    // `--no-color`, `--plain` and a non-empty `NO_COLOR` all beat `FORCE_COLOR`.
     if no_color_flag || no_color_env {
         opts = opts.color(false);
-    } else if stderr_is_terminal {
-        opts = opts.color(true);
     }
     match width {
         Some(width) => opts = opts.width(width),
@@ -20875,7 +20908,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 println!("No extension annotations found.");
             } else {
                 for (node_uid, props) in &rows {
-                    println!("{node_uid}");
+                    // nw-996: a legacy oversized uid is shown as a short
+                    // handle `unset --uid-digest` accepts, never in full.
+                    if node_uid.len() > nestweaver_engine::extensions::MAX_EXTENSION_UID_BYTES {
+                        println!(
+                            "uid_digest={} bytes={} prefix={}",
+                            nestweaver_engine::extensions::uid_digest(node_uid),
+                            node_uid.len(),
+                            node_uid.chars().take(64).collect::<String>()
+                        );
+                    } else {
+                        println!("{node_uid}");
+                    }
                     let mut keys: Vec<&String> = props.keys().collect();
                     keys.sort();
                     for k in keys {
@@ -20901,10 +20945,40 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 ExtensionCommands::Unset {
                     uid,
                     key,
+                    uid_digest,
                     db,
                     config,
                 },
         } => {
+            // nw-996: `UID KEY`, or `--uid-digest HEX KEY` (KEY parses into
+            // the first positional slot there). Anything else is usage.
+            let (target, key) = match (uid, key, uid_digest) {
+                (Some(uid), Some(key), None) => {
+                    if uid.trim().is_empty() {
+                        eprintln!("Error: UID must not be empty or only whitespace");
+                        return Ok((EXIT_USAGE, None));
+                    }
+                    (nestweaver_engine::extensions::UnsetTarget::Uid(uid), key)
+                }
+                (Some(key), None, Some(digest)) => {
+                    if !nestweaver_engine::extensions::is_uid_digest(&digest) {
+                        eprintln!("Error: --uid-digest must be 64 lowercase hex characters");
+                        return Ok((EXIT_USAGE, None));
+                    }
+                    (
+                        nestweaver_engine::extensions::UnsetTarget::UidDigest(digest),
+                        key,
+                    )
+                }
+                (Some(_), Some(_), Some(_)) => {
+                    eprintln!("Error: provide either UID or --uid-digest, not both");
+                    return Ok((EXIT_USAGE, None));
+                }
+                _ => {
+                    eprintln!("Error: provide UID and KEY, or --uid-digest HEX and KEY");
+                    return Ok((EXIT_USAGE, None));
+                }
+            };
             let db_path = resolve_db_with_config(db, config.as_deref())?;
             // Same precedent as `extensions list`: a typo'd `--db` is not an
             // empty store, and this one would otherwise report a confident
@@ -20923,7 +20997,14 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 &db_path,
                 config.as_deref(),
             )) {
-                Ok(mut client) => rt.block_on(client.unset_extension(&uid, &key))?,
+                Ok(mut client) => match &target {
+                    nestweaver_engine::extensions::UnsetTarget::Uid(uid) => {
+                        rt.block_on(client.unset_extension(uid, &key))?
+                    }
+                    nestweaver_engine::extensions::UnsetTarget::UidDigest(digest) => {
+                        rt.block_on(client.unset_extension_by_uid_digest(digest, &key))?
+                    }
+                },
                 Err(error) => {
                     // No silent direct-write fallback: falling back here would
                     // reinstate exactly the ungated path this fix removes, and
@@ -20936,11 +21017,17 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     );
                 }
             };
+            let subject = match &target {
+                nestweaver_engine::extensions::UnsetTarget::Uid(uid) => uid.clone(),
+                nestweaver_engine::extensions::UnsetTarget::UidDigest(digest) => {
+                    format!("the legacy entry with uid digest {digest}")
+                }
+            };
             if removed {
-                println!("Removed extension property '{key}' from {uid}");
+                println!("Removed extension property '{key}' from {subject}");
                 Ok((EXIT_SUCCESS, None))
             } else {
-                println!("No extension property '{key}' on {uid}");
+                println!("No extension property '{key}' on {subject}");
                 Ok((EXIT_NOT_FOUND, None))
             }
         }
@@ -28550,10 +28637,6 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             json,
             db,
         } => {
-            if targets.is_empty() {
-                eprintln!("Error: --targets must list at least one asset_id or uid");
-                return Ok((EXIT_ERROR, None));
-            }
             // R-B: dedupe repeated targets (order-preserving) so a doubled
             // asset_id isn't echoed twice in the UNRESOLVED list.
             let mut seen = std::collections::HashSet::new();
@@ -31936,24 +32019,20 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
         }
 
         Commands::Hooks {
-            install,
+            install: _,
             uninstall,
             strict,
             db,
         } => {
             let cwd = std::env::current_dir().context("resolving current directory")?;
+            // The `hook_action` argument group requires `--install` or
+            // `--uninstall` (and forbids both), so anything else is `--install`.
             if uninstall {
                 Ok((uninstall_pre_push_hook(&cwd)?, None))
-            } else if install {
+            } else {
                 let db_path =
                     db.unwrap_or_else(|| hooks_default_db(&cwd, default_db_path_with_source()));
                 Ok((install_pre_push_hook(&cwd, strict, &db_path)?, None))
-            } else {
-                eprintln!(
-                    "Specify --install (optionally with --strict) or --uninstall.\n\
-                     Example: nestweaver hooks --install"
-                );
-                Ok((EXIT_ERROR, None))
             }
         }
     }
@@ -33169,8 +33248,9 @@ mod cli_help_contract_tests {
         });
     }
 
-    /// nw-1072: the error-report handler is configured from the terminal state,
-    /// the flags and `NO_COLOR`; rendered here so no pty is needed.
+    /// nw-1072: render a diagnostic through a handler configuration, so wrapping
+    /// is checked without a pty. Colour is checked end to end in `cli_test`
+    /// (`FORCE_COLOR`), because miette's colour detection reads the process.
     fn render_with(opts: miette::MietteHandlerOpts, diagnostic: &dyn miette::Diagnostic) -> String {
         use miette::ReportHandler;
         struct Render<'a>(miette::MietteHandler, &'a dyn miette::Diagnostic);
@@ -33180,20 +33260,6 @@ mod cli_help_contract_tests {
             }
         }
         format!("{:?}", Render(opts.build(), diagnostic))
-    }
-
-    #[test]
-    fn error_report_colour_follows_flags_env_and_terminal() {
-        let diagnostic = CliDiagnostic::DatabaseNotFound {
-            path: "/nonexistent.lbug".to_string(),
-        };
-        let has_esc = |tty, flag, env| {
-            render_with(diagnostic_handler_opts(tty, flag, env, None), &diagnostic).contains('\x1b')
-        };
-        assert!(has_esc(true, false, false), "a terminal gets colour");
-        assert!(!has_esc(true, true, false), "--no-color / --plain");
-        assert!(!has_esc(true, false, true), "NO_COLOR");
-        assert!(!has_esc(false, false, false), "a pipe gets no colour");
     }
 
     #[test]

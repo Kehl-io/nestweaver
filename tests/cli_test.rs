@@ -9229,6 +9229,140 @@ fn extensions_unset_separates_nothing_to_remove_from_success() {
     );
 }
 
+/// nw-996: a legacy uid over the 1,024-byte limit is addressed by its digest.
+fn oversized_extension_fixture(
+    len: usize,
+) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    let uid = format!("sym:legacy:{}", "u".repeat(len - "sym:legacy:".len()));
+    assert_eq!(uid.len(), len);
+    std::fs::write(
+        sidecar_path(&db_path, ".extensions.json"),
+        serde_json::json!({ uid.clone(): {"team": "core"}, "sym:other": {"team": "x"} })
+            .to_string(),
+    )
+    .unwrap();
+    let digest = nestweaver_engine::extensions::uid_digest(&uid);
+    (dir, db_path, uid, digest)
+}
+
+#[test]
+fn extensions_unset_by_uid_digest_removes_an_oversized_entry_and_list_omits_it() {
+    let (_dir, db_path, uid, digest) = oversized_extension_fixture(2_000);
+    let db = db_path.display().to_string();
+
+    // `list` prints a short handle, never the whole uid.
+    let listed = nestweaver_cmd()
+        .args(["extensions", "list", "--db", &db])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        !stdout.contains(&uid),
+        "the oversized uid must not be printed in full"
+    );
+    assert!(stdout.contains(&format!("uid_digest={digest}")), "{stdout}");
+    assert!(stdout.contains("bytes=2000"), "{stdout}");
+    assert!(stdout.contains("prefix=sym:legacy:"), "{stdout}");
+
+    let removed = nestweaver_cmd()
+        .args([
+            "extensions",
+            "unset",
+            "--uid-digest",
+            &digest,
+            "team",
+            "--db",
+            &db,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(removed.status.code(), Some(0), "{removed:?}");
+    let text = String::from_utf8_lossy(&removed.stdout);
+    assert!(text.contains("Removed extension property 'team'"), "{text}");
+    assert!(text.contains(&digest), "{text}");
+    let after = std::fs::read_to_string(sidecar_path(&db_path, ".extensions.json")).unwrap();
+    assert!(!after.contains(&uid), "the entry must be gone");
+    assert!(after.contains("sym:other"));
+
+    let listed = nestweaver_cmd()
+        .args(["extensions", "list", "--db", &db])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(!stdout.contains(&digest), "a later list omits it: {stdout}");
+}
+
+#[test]
+fn extensions_unset_by_a_digest_that_matches_nothing_leaves_the_sidecar_alone() {
+    let (_dir, db_path, _uid, _digest) = oversized_extension_fixture(2_000);
+    let db = db_path.display().to_string();
+    let sidecar = sidecar_path(&db_path, ".extensions.json");
+    let before = std::fs::read(&sidecar).unwrap();
+    let nothing = "0".repeat(64);
+    let output = nestweaver_cmd()
+        .args([
+            "extensions",
+            "unset",
+            "--uid-digest",
+            &nothing,
+            "team",
+            "--db",
+            &db,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No extension property"));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+}
+
+/// The digest route matches only uids strictly over the limit.
+#[test]
+fn extensions_unset_by_digest_does_not_remove_a_uid_at_the_limit() {
+    let (_dir, db_path, _uid, digest) = oversized_extension_fixture(1_024);
+    let db = db_path.display().to_string();
+    let sidecar = sidecar_path(&db_path, ".extensions.json");
+    let before = std::fs::read(&sidecar).unwrap();
+    let output = nestweaver_cmd()
+        .args([
+            "extensions",
+            "unset",
+            "--uid-digest",
+            &digest,
+            "team",
+            "--db",
+            &db,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No extension property"));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+}
+
+#[test]
+fn extensions_unset_refuses_both_a_uid_and_a_digest() {
+    let (_dir, db_path, _uid, digest) = oversized_extension_fixture(2_000);
+    let db = db_path.display().to_string();
+    let (code, stderr) = exit_code_of(&[
+        "extensions",
+        "unset",
+        "sym:other",
+        "--uid-digest",
+        &digest,
+        "team",
+        "--db",
+        &db,
+    ]);
+    assert_eq!(code, Some(64), "{stderr}");
+    // Neither form is also a usage error.
+    let (code, stderr) = exit_code_of(&["extensions", "unset", "--db", &db]);
+    assert_eq!(code, Some(64), "{stderr}");
+}
+
 // ── nw-1074 / nw-1012: missing or blank arguments exit 64, unknown targets 2 ──
 
 fn exit_code_of(args: &[&str]) -> (Option<i32>, String) {
@@ -9287,8 +9421,13 @@ fn instance_remove_of_an_unknown_id_is_not_found_and_an_existing_one_is_removed(
         String::from_utf8_lossy(&missing.stderr).contains("not found in registry"),
         "{missing:?}"
     );
-    let present = run("present");
-    assert_eq!(present.status.code(), Some(0), "{present:?}");
+    // `dirs::config_dir` ignores XDG_CONFIG_HOME on macOS, so the seeded
+    // registry is only found on other platforms.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let present = run("present");
+        assert_eq!(present.status.code(), Some(0), "{present:?}");
+    }
 }
 
 #[test]
@@ -9333,7 +9472,11 @@ fn blank_positional_selectors_are_usage_errors() {
         vec!["extensions", "unset", "", "k"],
         vec!["extensions", "unset", "sym:a", ""],
         vec!["extensions", "set", "", "k", "1"],
+        vec!["extensions", "set", "sym:a", "", "1"],
+        vec!["extensions", "set", "sym:a", " ", "1"],
+        vec!["extensions", "unset", "   ", "k"],
         vec!["cross-repo-contracts", ""],
+        vec!["cross-repo-contracts", "   "],
     ] {
         let mut full = args.clone();
         full.extend(["--db", &db]);
@@ -9341,6 +9484,13 @@ fn blank_positional_selectors_are_usage_errors() {
         assert_eq!(code, Some(64), "{args:?}: {stderr}");
     }
     assert_ne!(exit_code_of(&["cluster", "a", "--db", &db]).0, Some(64));
+    // nw-1012/nw-1083: `unset` refuses only the empty key, so a legacy
+    // whitespace-only key stays removable (the daemon accepts it); a blank
+    // uid is still refused above.
+    assert_ne!(
+        exit_code_of(&["extensions", "unset", "sym:a", " ", "--db", &db]).0,
+        Some(64)
+    );
 }
 
 /// nw-1012: an admission refusal under `--json` carries its own code, the
@@ -10001,7 +10151,66 @@ fn no_color_and_plain_flags_remove_colour_from_usage_errors() {
             !before.contains('\x1b'),
             "{flag} before the command: {before:?}"
         );
+        // The flag is global: after the subcommand it counts too.
+        let after = nestweaver_cmd()
+            .env("CLICOLOR_FORCE", "1")
+            .env_remove("NO_COLOR")
+            .args(["search", "--bogus", flag])
+            .output()
+            .unwrap();
+        assert_eq!(after.status.code(), Some(64));
+        assert!(
+            !String::from_utf8_lossy(&after.stderr).contains('\x1b'),
+            "{flag} after the command: {after:?}"
+        );
+        // Counterweight: after `--` the token is a positional, not the flag.
+        let positional = nestweaver_cmd()
+            .env("CLICOLOR_FORCE", "1")
+            .env_remove("NO_COLOR")
+            .args(["search", "--bogus", "--", flag])
+            .output()
+            .unwrap();
+        assert_eq!(positional.status.code(), Some(64));
+        assert!(
+            String::from_utf8_lossy(&positional.stderr).contains('\x1b'),
+            "{flag} after `--` must not count: {positional:?}"
+        );
     }
+}
+
+/// nw-1072: `main()` really hands the flags and `NO_COLOR` to the error-report
+/// handler. `FORCE_COLOR` makes miette colour a pipe (control), and `--no-color`,
+/// `--plain` and `NO_COLOR` each beat it.
+#[test]
+fn error_report_colour_follows_flags_and_no_color_over_force_color() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent.lbug");
+    let run = |extra: &[&str], no_color: Option<&str>| {
+        let mut cmd = nestweaver_cmd();
+        cmd.env("FORCE_COLOR", "1")
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR_FORCE");
+        if let Some(value) = no_color {
+            cmd.env("NO_COLOR", value);
+        }
+        let output = cmd
+            .args(extra)
+            .args(["hubs", "--db"])
+            .arg(&missing)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+    assert!(
+        run(&[], None).contains('\x1b'),
+        "control: a forced-colour report carries escapes"
+    );
+    for flag in ["--no-color", "--plain"] {
+        let report = run(&[flag], None);
+        assert!(!report.contains('\x1b'), "{flag}: {report:?}");
+    }
+    let report = run(&[], Some("1"));
+    assert!(!report.contains('\x1b'), "NO_COLOR=1: {report:?}");
 }
 
 /// nw-259(a). A token-budget cut must not tell the caller it hit `--limit`.

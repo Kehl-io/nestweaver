@@ -38158,6 +38158,11 @@ external_model = "unavailable-test-model"
             serde_json::json!({ "uid": "sym:x", "key": "own\u{0}er", "value": 1 }),
             serde_json::json!({ "uid": "sym:x", "key": "own\ner", "value": 1 }),
             serde_json::json!({ "uid": "sym:x", "key": long_key, "value": 1 }),
+            // nw-1083: blank and invisible/bidi keys are refused on set.
+            serde_json::json!({ "uid": "sym:x", "key": "  ", "value": 1 }),
+            serde_json::json!({ "uid": "sym:x", "key": "\t\u{3000}", "value": 1 }),
+            serde_json::json!({ "uid": "sym:x", "key": "own\u{202E}er", "value": 1 }),
+            serde_json::json!({ "uid": "sym:x", "key": "own\u{200B}er", "value": 1 }),
         ] {
             let mut req = Request::new(JsonRequest {
                 args_json: args.to_string(),
@@ -38177,6 +38182,31 @@ external_model = "unavailable-test-model"
         });
         req.extensions_mut().insert(crate::auth::IsAdmin(true));
         service.set_extension(req).await.expect("an ordinary set");
+
+        // Counterweight: unset can still remove an odd key written before the
+        // rule existed (nw-1083), here seeded straight into the sidecar.
+        let mut store = nestweaver_engine::extensions::load_extensions(&state.db_path);
+        for odd in ["own\u{200B}er", "  "] {
+            nestweaver_engine::extensions::set_property(
+                &mut store,
+                "sym:x",
+                odd,
+                serde_json::json!(1),
+            );
+        }
+        nestweaver_engine::extensions::save_extensions(&state.db_path, &store).unwrap();
+        for odd in ["own\u{200B}er", "  "] {
+            let body = service
+                .unset_extension(admin_json_request(
+                    serde_json::json!({ "uid": "sym:x", "key": odd }),
+                ))
+                .await
+                .expect("a legacy odd key stays removable")
+                .into_inner()
+                .result_json;
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["removed"], true, "{odd:?}: {body}");
+        }
     }
 
     /// nw-1074: the handler's own validation refusals carry the

@@ -2158,6 +2158,25 @@ impl DaemonClient {
             .unwrap_or(false))
     }
 
+    /// [`Self::unset_extension`] for a legacy oversized uid, addressed by its
+    /// `uid_digest` (the handle `query_extensions` lists). False means no
+    /// oversized entry matching the digest carried the key. More than one match
+    /// is the daemon's `FailedPrecondition`, surfaced with its message.
+    pub async fn unset_extension_by_uid_digest(&mut self, digest: &str, key: &str) -> Result<bool> {
+        let args = serde_json::json!({ "uid_digest": digest, "key": key }).to_string();
+        let resp = self
+            .inner
+            .unset_extension(nestweaver_proto::JsonRequest { args_json: args })
+            .await
+            .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+        let parsed: serde_json::Value = serde_json::from_str(&resp.into_inner().result_json)
+            .context("decode unset_extension response")?;
+        Ok(parsed
+            .get("removed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false))
+    }
+
     /// Forget one node's interaction memory, UNDER THE DAEMON WRITE GATE.
     ///
     /// nw-462, the second half: `interactions forget` had the identical

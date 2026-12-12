@@ -2195,6 +2195,10 @@ pub fn tool_list_page(lite: bool, read_only: bool, cursor: Option<&str>) -> Resu
                         ("investigate", "scope") => "project:/repo:; all noop",
                         ("brain_guide", "format") => "markdown/agent format",
                         ("blast_radius", "format") => "json or sarif",
+                        ("dead_code", "expected_generation") => {
+                            "Required with page_token when offset > 0"
+                        }
+                        ("dead_code", "page_token") => "From the previous page",
                         ("query_extensions", "key") => "Property name filter",
                         ("query_extensions", "value") => "Exact/member JSON match",
                         ("cross_repo_contracts", "symbol") => "name alias",
@@ -7929,7 +7933,7 @@ mod output_budget_tests {
     /// to a tool's wire text or schema changes it; update this number in the
     /// same commit so the cost and the remaining headroom are visible in
     /// review. `CATALOGUE_BYTES` stays the hard ceiling.
-    const CATALOGUE_WIRE_BYTES: usize = 39_449;
+    const CATALOGUE_WIRE_BYTES: usize = 39_470;
 
     #[test]
     fn catalogue_wire_size_is_recorded_exactly() {
@@ -8003,6 +8007,30 @@ mod output_budget_tests {
                 }
             }
         }
+    }
+
+    /// nw-1082: the compacted `dead_code` catalogue must tell agents that
+    /// `expected_generation` is required to continue past the first page.
+    #[test]
+    fn dead_code_wire_schema_says_expected_generation_is_required_for_continuation() {
+        let page = tool_list_page(false, false, None).unwrap();
+        let tool = page["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "dead_code")
+            .unwrap();
+        let text = tool["inputSchema"]["properties"]["expected_generation"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("Required") && text.contains("offset > 0"),
+            "{text}"
+        );
+        let token = tool["inputSchema"]["properties"]["page_token"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(token.contains("previous page"), "{token}");
     }
 
     fn escaped_bytes(value: &Value) -> usize {
@@ -10757,6 +10785,60 @@ mod brain_search_total_contract_tests {
                 .iter()
                 .any(|row| row["kind"].as_str().unwrap().starts_with("Symbol/"))
         );
+    }
+
+    /// nw-1087: when the MCP byte budget trims `results`, `returned_matches`
+    /// must count the rows left, not the rows the tool built.
+    #[test]
+    fn brain_search_returned_matches_counts_rows_left_after_the_byte_cut() {
+        let store = GraphStore::in_memory().unwrap();
+        let padding = "x".repeat(200);
+        for i in 0..300 {
+            store
+                .insert_symbol(&symbol(
+                    &format!("sym:cut-{i:04}"),
+                    "repo:visible",
+                    &format!("Searchneedle{i:04}{padding}"),
+                ))
+                .unwrap();
+        }
+        let built = dispatch(
+            &store,
+            None,
+            "brain_search",
+            json!({ "query": QUERY, "limit": 1000 }),
+            None,
+        )
+        .unwrap();
+        let built_rows = built["results"].as_array().unwrap().len();
+        assert!(built_rows > 100, "fixture must exceed the byte budget");
+        assert_eq!(built["returned_matches"], json!(built_rows));
+
+        let wrapped = crate::output_budget::finalize(wrap_tool_result(built));
+        let payload = &wrapped["structuredContent"];
+        let delivered = payload["results"].as_array().unwrap().len();
+        assert!(delivered < built_rows, "the byte cap must have cut rows");
+        assert_eq!(payload["returned_matches"], json!(delivered), "{payload}");
+        assert_eq!(payload["truncated"], json!(true));
+        assert_eq!(
+            payload["output_budget"]["cuts"]["/results"]["items_omitted"],
+            json!(built_rows - delivered)
+        );
+
+        // Counterweight: a small, uncut answer keeps its count.
+        let small = crate::output_budget::finalize(wrap_tool_result(
+            dispatch(
+                &store,
+                None,
+                "brain_search",
+                json!({ "query": QUERY, "limit": 3 }),
+                None,
+            )
+            .unwrap(),
+        ));
+        let small = &small["structuredContent"];
+        assert_eq!(small["returned_matches"], json!(3));
+        assert_eq!(small["results"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -19918,7 +20000,7 @@ fn tool_schema_set_extension() -> Value {
                     "type": "string",
                     "maxLength": nestweaver_engine::extensions::MAX_EXTENSION_KEY_BYTES,
                     "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$",
-                    "description": "Property name (e.g. \"team_owner\", \"deprecated\", \"review_needed\", \"priority\"). At most 256 bytes, no control characters."
+                    "description": "Property name (e.g. \"team_owner\", \"deprecated\", \"review_needed\", \"priority\"). At most 256 bytes, not blank, and no control or invisible format/bidi characters."
                 },
                 "value": {
                     "description": "Property value — any JSON value (string, number, boolean, object, array). Overwrites any existing value for this key on this node. At most 64 KiB once serialized as JSON; a larger value is refused."

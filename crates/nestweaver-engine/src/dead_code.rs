@@ -230,8 +230,41 @@ pub fn dead_code_page_refusal(reason: &str) -> serde_json::Value {
     serde_json::json!({
         "refused": true, "reason": reason, "review_only": true,
         "high_confidence_available": false, "paging_scope": "local_database",
-        "note": "Review page unavailable. Retry from offset 0 on the same database after indexing completes; retain its generation and page_token for subsequent pages."
+        "note": dead_code_page_refusal_note(reason)
     })
+}
+
+/// nw-1082: the remedy depends on the reason. Only the first two are about
+/// indexing; a missing `expected_generation` is a caller mistake that no retry
+/// from offset 0 fixes.
+fn dead_code_page_refusal_note(reason: &str) -> &'static str {
+    match reason {
+        "page_continuation_required" => {
+            "Pass expected_generation (the first response's graph_generation) together with \
+             page_token (its page_token) and offset to continue past the first page."
+        }
+        "publication_in_progress" => {
+            "An index publication is in progress, so a reproducible page is unavailable. Retry \
+             from offset 0 after indexing completes; retain its generation and page_token for \
+             subsequent pages."
+        }
+        "page_generation_changed" => {
+            "The graph changed since the first page. Retry from offset 0 on the same database; \
+             retain the new graph_generation and page_token for subsequent pages."
+        }
+        "page_population_or_database_changed" => {
+            "The result set changed (a different filter, scope, database or ranking than the one \
+             the page_token was issued for). Restart from offset 0 without a page_token."
+        }
+        "page_offset_out_of_range" => {
+            "The offset is past the end of the result set. Restart from offset 0 or use an offset \
+             below matching_count."
+        }
+        _ => {
+            "Review page unavailable. Retry from offset 0 on the same database; retain its \
+             generation and page_token for subsequent pages."
+        }
+    }
 }
 
 /// A page token is a lowercase-hex SHA-256 digest ([`serialize_dead_code_page`]
@@ -397,7 +430,15 @@ pub fn serialize_dead_code_page(
         })
         .collect();
     if request.offset > matching.len() {
-        return Ok(dead_code_page_refusal("page_offset_out_of_range"));
+        let mut refusal = dead_code_page_refusal("page_offset_out_of_range");
+        refusal["matching_count"] = json!(matching.len());
+        // One source for the wording: the reason's own note plus the count.
+        refusal["note"] = json!(format!(
+            "{} Current matching_count {}.",
+            dead_code_page_refusal_note("page_offset_out_of_range"),
+            matching.len()
+        ));
+        return Ok(refusal);
     }
     let rows: Vec<_> = matching
         .iter()
@@ -1476,6 +1517,71 @@ mod page_contract_tests {
             assert!(refusal.get("unreachable_symbols").is_none());
         }
         assert!(dead_code_page_state_refusal(42, 42, false, &first_request()).is_none());
+    }
+
+    /// nw-1082: every refusal reason gives its own remedy, and the missing
+    /// continuation names `expected_generation`.
+    #[test]
+    fn each_page_refusal_reason_has_its_own_remedy() {
+        let note = |reason: &str| {
+            dead_code_page_refusal(reason)["note"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(note("page_continuation_required").contains("expected_generation"));
+        assert!(note("page_continuation_required").contains("page_token"));
+        assert!(note("publication_in_progress").contains("publication"));
+        assert!(note("page_generation_changed").contains("graph changed"));
+        assert!(note("page_population_or_database_changed").contains("result set changed"));
+        let reasons = [
+            "page_continuation_required",
+            "publication_in_progress",
+            "page_generation_changed",
+            "page_population_or_database_changed",
+        ];
+        for (index, left) in reasons.iter().enumerate() {
+            for right in &reasons[index + 1..] {
+                assert_ne!(note(left), note(right), "{left} vs {right}");
+            }
+        }
+
+        // The missing-continuation refusal is the one the guard raises.
+        let missing = DeadCodePageRequest {
+            offset: 2,
+            ..first_request()
+        };
+        let refusal = dead_code_page_state_refusal(42, 42, false, &missing).unwrap();
+        assert_eq!(refusal["reason"], "page_continuation_required");
+        assert!(
+            refusal["note"]
+                .as_str()
+                .unwrap()
+                .contains("expected_generation")
+        );
+
+        // An offset past the end names the matching count.
+        let result = population();
+        let first = serialize_dead_code_page(&result, None, &first_request(), 42, "db:a").unwrap();
+        let matching = first["matching_count"].as_u64().unwrap();
+        let past = DeadCodePageRequest {
+            offset: 99,
+            expected_generation: Some(42),
+            page_token: first["page_token"].as_str(),
+            ..first_request()
+        };
+        let refused = serialize_dead_code_page(&result, None, &past, 42, "db:a").unwrap();
+        assert_eq!(refused["reason"], "page_offset_out_of_range");
+        let text = refused["note"].as_str().unwrap();
+        assert!(text.contains("past the end"), "{text}");
+        assert!(
+            text.starts_with(dead_code_page_refusal_note("page_offset_out_of_range")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("matching_count {matching}")),
+            "{text}"
+        );
     }
 
     /// nw-657: a malformed page_token (right shape of value, wrong contents —
