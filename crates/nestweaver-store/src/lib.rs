@@ -869,6 +869,57 @@ mod tests {
     }
 
     #[test]
+    fn list_services_filters_by_instance() {
+        let store = test_store();
+        let mut repo_a = make_repo("repo-a");
+        repo_a.instance_id = "inst-a".to_string();
+        let mut repo_b = make_repo("repo-b");
+        repo_b.instance_id = "inst-b".to_string();
+        let mut repo_empty = make_repo("repo-empty");
+        repo_empty.instance_id = "inst-empty".to_string();
+        for repo in [&repo_a, &repo_b, &repo_empty] {
+            store.insert_repo(repo).unwrap();
+        }
+        store
+            .insert_service(&make_service("svc-a1", "repo-a"))
+            .unwrap();
+        store
+            .insert_service(&make_service("svc-a2", "repo-a"))
+            .unwrap();
+        store
+            .insert_service(&make_service("svc-b1", "repo-b"))
+            .unwrap();
+
+        let uids = |instance: Option<&str>| -> Vec<String> {
+            let mut uids: Vec<String> = store
+                .list_services(instance)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.uid)
+                .collect();
+            uids.sort();
+            uids
+        };
+
+        assert_eq!(uids(Some("inst-a")), vec!["svc-a1", "svc-a2"]);
+        assert_eq!(uids(Some("inst-b")), vec!["svc-b1"]);
+        assert!(uids(Some("inst-empty")).is_empty());
+        assert!(uids(Some("inst-unknown")).is_empty());
+        assert_eq!(uids(None), vec!["svc-a1", "svc-a2", "svc-b1"]);
+
+        let svc = store
+            .list_services(Some("inst-b"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(svc.repo_uid, "repo-b");
+        assert_eq!(svc.name, "Service-svc-b1");
+        assert_eq!(svc.summary.as_deref(), Some("A service"));
+        assert_eq!(svc.summary_hash.as_deref(), Some("shash"));
+    }
+
+    #[test]
     fn cross_repo_link_edge_works() {
         let store = test_store();
         store

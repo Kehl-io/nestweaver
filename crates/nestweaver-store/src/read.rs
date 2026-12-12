@@ -1153,8 +1153,8 @@ impl GraphStore {
         let svc_cols = "svc.uid, svc.name, svc.repo_uid, svc.summary, svc.summary_hash";
         let result = if let Some(iid) = instance_id {
             let q = format!(
-                "MATCH (svc:Service) WHERE svc.repo_uid IN \
-                 (MATCH (r:Repo {{instance_id: $iid}}) RETURN r.uid) \
+                "MATCH (r:Repo {{instance_id: $iid}}) \
+                 MATCH (svc:Service) WHERE svc.repo_uid = r.uid \
                  RETURN DISTINCT {svc_cols}"
             );
             let mut stmt = conn
