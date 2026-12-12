@@ -275,16 +275,17 @@ export function SearchDropdown({ onSelect, activeDescendant }: SearchDropdownPro
           <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-muted)]">
             Symbols
           </div>
-          {symbols.map((s) => (
+          {symbols.map((s, index) => (
             <div
               key={s.uid}
-              id={`search-option-${s.uid}`}
+              id={`search-option-sym-${index}`}
+              data-uid={s.uid}
               role="option"
               tabIndex={0}
-              aria-selected={activeDescendant === `search-option-${s.uid}`}
+              aria-selected={activeDescendant === `search-option-sym-${index}`}
               onClick={() => onSelect(s.uid, s.kind)}
               onKeyDown={(event) => activateFocusedOption(event, s.uid, s.kind)}
-              className="flex min-w-0 w-full flex-col items-stretch gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-surface-alt)]"
+              className="flex min-w-0 w-full flex-col items-stretch gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-surface-alt)] aria-selected:bg-[var(--color-surface-alt)] aria-selected:ring-2 aria-selected:ring-inset aria-selected:ring-[var(--color-graph-selection)]"
             >
               <button
                 type="button"
@@ -347,16 +348,17 @@ export function SearchDropdown({ onSelect, activeDescendant }: SearchDropdownPro
           <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-muted)]">
             Notes &amp; Tags
           </div>
-          {notes.map((n) => (
+          {notes.map((n, index) => (
             <div
               key={n.uid}
-              id={`search-option-${n.uid}`}
+              id={`search-option-note-${index}`}
+              data-uid={n.uid}
               role="option"
               tabIndex={0}
-              aria-selected={activeDescendant === `search-option-${n.uid}`}
+              aria-selected={activeDescendant === `search-option-note-${index}`}
               onClick={() => onSelect(n.uid, n.kind)}
               onKeyDown={(event) => activateFocusedOption(event, n.uid, n.kind)}
-              className="flex min-w-0 w-full flex-col items-stretch gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-surface-alt)]"
+              className="flex min-w-0 w-full flex-col items-stretch gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-surface-alt)] aria-selected:bg-[var(--color-surface-alt)] aria-selected:ring-2 aria-selected:ring-inset aria-selected:ring-[var(--color-graph-selection)]"
             >
               <button
                 type="button"

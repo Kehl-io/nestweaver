@@ -225,8 +225,17 @@ export function TopBar() {
       document.getElementById(ids[next])?.scrollIntoView?.({ block: "nearest" });
       return;
     }
-    if (e.key === "Enter" && searchOpen && activeOption) {
-      const uid = activeOption.replace(/^search-option-/, "");
+    if (
+      e.key === "Enter" &&
+      searchOpen &&
+      activeOption &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey
+    ) {
+      const uid = document.getElementById(activeOption)?.dataset.uid;
+      if (!uid) return;
       const { searchResults: symbols, brainSearchResults: notes } = useStore.getState();
       const hit = symbols.find((s) => s.uid === uid) ?? notes.find((n) => n.uid === uid);
       if (!hit) return;
@@ -238,6 +247,7 @@ export function TopBar() {
   function handleInputChange(e: React.ChangeEvent<HTMLInputElement>) {
     const q = e.target.value;
     setSearchQuery(q);
+    setActiveOption(null);
     beginSearch(q, activeWorkspaceId);
   }
 

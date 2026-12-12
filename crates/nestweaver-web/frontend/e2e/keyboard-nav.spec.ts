@@ -184,7 +184,7 @@ async function openSearchFixture(page: Page) {
       });
     }
     if (url.pathname === "/api/v1/search") {
-      return route.fulfill({ json: [hit("greetOne"), hit("greetTwo")] });
+      return route.fulfill({ json: [hit("greetOne"), hit("greetTwo"), hit("greet three")] });
     }
     return route.fulfill({ json: [] });
   });
@@ -203,7 +203,7 @@ async function openSearchFixture(page: Page) {
   const input = page.getByTestId("search-input");
   await input.fill("greet");
   const listbox = page.getByRole("listbox", { name: "Search results" });
-  await expect(listbox.getByRole("option")).toHaveCount(2);
+  await expect(listbox.getByRole("option")).toHaveCount(3);
   return { input, listbox, options: listbox.getByRole("option") };
 }
 
@@ -249,7 +249,7 @@ test.describe("Search combobox (nw-755)", () => {
     const { input, listbox, options } = await openSearchFixture(page);
     await input.press("ArrowDown");
     await input.press("ArrowDown");
-    const uid = (await options.nth(1).getAttribute("id"))!.replace(/^search-option-/, "");
+    const uid = (await options.nth(1).getAttribute("data-uid"))!;
     await input.press("Enter");
     await expect(listbox).toBeHidden();
     await expect(input).toHaveValue("");
@@ -260,7 +260,7 @@ test.describe("Search combobox (nw-755)", () => {
 
   test("Tab from the input still reaches the first option and Enter activates it", async ({ page }) => {
     const { input, listbox, options } = await openSearchFixture(page);
-    const uid = (await options.nth(0).getAttribute("id"))!.replace(/^search-option-/, "");
+    const uid = (await options.nth(0).getAttribute("data-uid"))!;
     await input.focus();
     await page.keyboard.press("Tab");
     await expect(options.nth(0)).toBeFocused();
@@ -269,5 +269,72 @@ test.describe("Search combobox (nw-755)", () => {
     await expect
       .poll(() => new URL(page.url()).searchParams.get("seeds")?.split(",") ?? [])
       .toEqual([uid]);
+  });
+
+  test("the active option is visibly distinct from an inactive one", async ({ page }) => {
+    const { input, options } = await openSearchFixture(page);
+    const paint = (i: number) =>
+      options.nth(i).evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return `${cs.backgroundColor}|${cs.boxShadow}`;
+      });
+    const inactive = await paint(1);
+    await input.press("ArrowDown");
+    await expect.poll(() => paint(0)).not.toBe(inactive);
+    expect(await paint(1)).toBe(inactive);
+  });
+
+  test("wraps around at both ends", async ({ page }) => {
+    const { input, options } = await openSearchFixture(page);
+    const last = await options.nth(2).getAttribute("id");
+    const first = await options.nth(0).getAttribute("id");
+    await input.press("ArrowUp");
+    await expect(input).toHaveAttribute("aria-activedescendant", last!);
+    await input.press("ArrowDown");
+    await expect(input).toHaveAttribute("aria-activedescendant", first!);
+    await input.press("ArrowUp");
+    await expect(input).toHaveAttribute("aria-activedescendant", last!);
+  });
+
+  test("Enter with no active option does nothing", async ({ page }) => {
+    const { input, listbox } = await openSearchFixture(page);
+    await input.press("Enter");
+    await expect(listbox).toBeVisible();
+    await expect(input).toHaveValue("greet");
+    expect(new URL(page.url()).searchParams.get("seeds")).toBeNull();
+  });
+
+  test("editing the query clears the active option before Enter", async ({ page }) => {
+    const { input } = await openSearchFixture(page);
+    await input.press("ArrowDown");
+    await expect(input).toHaveAttribute("aria-activedescendant", /.+/);
+    await input.press("x");
+    await input.press("Enter");
+    await expect(input).not.toHaveAttribute("aria-activedescendant");
+    await page.waitForTimeout(500);
+    expect(new URL(page.url()).searchParams.get("seeds")).toBeNull();
+  });
+
+  test("modified Enter does not select the active option", async ({ page }) => {
+    const { input, listbox } = await openSearchFixture(page);
+    await input.press("ArrowDown");
+    await input.press("Shift+Enter");
+    await input.press("Control+Enter");
+    await expect(listbox).toBeVisible();
+    expect(new URL(page.url()).searchParams.get("seeds")).toBeNull();
+  });
+
+  test("a uid containing a space still yields a valid single-token option id", async ({ page }) => {
+    const { input, listbox, options } = await openSearchFixture(page);
+    const ids = await options.evaluateAll((els) => els.map((el) => el.id));
+    expect(new Set(ids).size).toBe(3);
+    for (const id of ids) expect(id).toMatch(/^[A-Za-z0-9_-]+$/);
+    await input.press("ArrowUp");
+    await expect(input).toHaveAttribute("aria-activedescendant", ids[2]);
+    await input.press("Enter");
+    await expect(listbox).toBeHidden();
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get("seeds")?.split(",") ?? [])
+      .toEqual(["sym:combobox:greet three"]);
   });
 });
