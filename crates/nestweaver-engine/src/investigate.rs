@@ -682,6 +682,79 @@ impl Drop for BundleStoreLock {
     }
 }
 
+/// Bundle stores of snapshot replicas, held in memory and keyed by database
+/// path. A replica serves read tools without writing into its working copy
+/// (nw-1102), so its bundles live here instead of in the `.bundles.json`
+/// sidecar. They are lost on restart, which is harmless: a replica is
+/// re-materialised from its snapshot at every start.
+fn replica_bundle_stores() -> &'static std::sync::Mutex<HashMap<std::path::PathBuf, BundleStore>> {
+    static STORES: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, BundleStore>>> =
+        std::sync::OnceLock::new();
+    STORES.get_or_init(Default::default)
+}
+
+/// [`update_bundle_store`] for a given graph store: a snapshot replica keeps
+/// its bundles in memory and never touches the sidecar or its lock file.
+fn update_bundle_store_for<T>(
+    store: &GraphStore,
+    db_path: &Path,
+    f: impl FnOnce(&mut BundleStore) -> Result<T, anyhow::Error>,
+) -> Result<T, anyhow::Error> {
+    if !store.is_snapshot_replica() {
+        return update_bundle_store(db_path, f);
+    }
+    let mut stores = replica_bundle_stores()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cutoff = now_epoch() - BUNDLE_TTL_SECS;
+    // Mutate a copy so a failing closure leaves the map untouched, as the
+    // sidecar path does; an entry exists only while it holds a bundle.
+    let mut working = BundleStore {
+        version: 1,
+        bundles: stores
+            .get(db_path)
+            .map(|existing| existing.bundles.clone())
+            .unwrap_or_default(),
+    };
+    working.bundles.retain(|_, b| b.created_at >= cutoff);
+    let before: HashMap<String, Vec<u8>> = working
+        .bundles
+        .iter()
+        .map(|(id, bundle)| (id.clone(), serde_json::to_vec(bundle).unwrap_or_default()))
+        .collect();
+    let out = match f(&mut working) {
+        Ok(out) => out,
+        Err(error) => {
+            // Expiry still applies on the error path, without creating an
+            // entry or keeping an emptied one.
+            if let Some(existing) = stores.get_mut(db_path) {
+                existing.bundles.retain(|_, b| b.created_at >= cutoff);
+                if existing.bundles.is_empty() {
+                    stores.remove(db_path);
+                }
+            }
+            return Err(error);
+        }
+    };
+    let touched: std::collections::HashSet<String> = working
+        .bundles
+        .iter()
+        .filter(|(id, bundle)| {
+            before
+                .get(*id)
+                .is_none_or(|old| serde_json::to_vec(bundle).ok().as_ref() != Some(old))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    enforce_bundle_store_caps(&mut working, &touched);
+    if working.bundles.is_empty() {
+        stores.remove(db_path);
+    } else {
+        stores.insert(db_path.to_path_buf(), working);
+    }
+    Ok(out)
+}
+
 /// Load → mutate → save the bundle store under the sidecar lock so concurrent
 /// investigators never lose each other's bundles. When the closure
 /// errors, nothing is written.
@@ -1314,7 +1387,7 @@ pub fn investigate(
 
     if let Some(db) = db_path.filter(|_| bundle_not_saved.is_none()) {
         let id = bundle_id.clone();
-        update_bundle_store(db, |bundle_store| {
+        update_bundle_store_for(store, db, |bundle_store| {
             bundle_store.bundles.insert(id, bundle);
             Ok(())
         })?;
@@ -1380,79 +1453,81 @@ pub fn investigate_expand(
     bundle_id: &str,
     targets: &[String],
 ) -> Result<ExpandResult, anyhow::Error> {
-    let (expanded, neighbors, unresolved) = update_bundle_store(db_path, |bundle_store| {
-        let bundle = bundle_store
-            .bundles
-            .get_mut(bundle_id)
-            .ok_or_else(|| anyhow::anyhow!("bundle '{bundle_id}' not found or expired"))?;
+    let (expanded, neighbors, unresolved) =
+        update_bundle_store_for(store, db_path, |bundle_store| {
+            let bundle = bundle_store
+                .bundles
+                .get_mut(bundle_id)
+                .ok_or_else(|| anyhow::anyhow!("bundle '{bundle_id}' not found or expired"))?;
 
-        let mut expanded: Vec<BundleEntry> = Vec::new();
-        let mut neighbors: Vec<NeighborRef> = Vec::new();
-        let mut unresolved: Vec<String> = Vec::new();
-        // Duplicate targets (or an asset_id + uid naming the same entry) are
-        // expanded once instead of being echoed twice in the result.
-        let mut seen_entries: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            let mut expanded: Vec<BundleEntry> = Vec::new();
+            let mut neighbors: Vec<NeighborRef> = Vec::new();
+            let mut unresolved: Vec<String> = Vec::new();
+            // Duplicate targets (or an asset_id + uid naming the same entry) are
+            // expanded once instead of being echoed twice in the result.
+            let mut seen_entries: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
 
-        for target in targets {
-            let Some(idx) = bundle
-                .entries
-                .iter()
-                .position(|e| &e.asset_id == target || &e.uid == target)
-            else {
-                // Unresolved targets get no entry-index dedup (there is no
-                // entry to key on), so dedupe the echo itself, order-preserving.
-                if !unresolved.contains(target) {
-                    unresolved.push(target.clone());
-                }
-                continue;
-            };
-            if !seen_entries.insert(idx) {
-                continue;
-            }
-            let uid = bundle.entries[idx].uid.clone();
-            let asset_id = bundle.entries[idx].asset_id.clone();
-
-            // Guard against an unreadable root / empty source span: storing an
-            // empty body marked `body_complete` would poison the entry and
-            // prevent a later hydrate from retrying it.
-            //
-            // nw-301: `expanded = true` used to sit OUTSIDE this branch, so it
-            // was set whether or not a body was found. `expanded: true` on an
-            // entry with no body reads to an agent as "this symbol has no
-            // body", not "this route failed" — the honest-failure antipattern
-            // this release was closing elsewhere, in the one field whose job is
-            // to say whether the operation worked.
-            match fetch_full_body(store, &uid, root) {
-                Ok(body) => {
-                    // Bug H: `investigate_expand` stores the full body without
-                    // truncation, so the entry is unconditionally body-complete.
-                    if bundle.entries[idx].summary.is_none() {
-                        let s = summarize(&body);
-                        if !s.is_empty() {
-                            bundle.entries[idx].summary = Some(s);
-                        }
+            for target in targets {
+                let Some(idx) = bundle
+                    .entries
+                    .iter()
+                    .position(|e| &e.asset_id == target || &e.uid == target)
+                else {
+                    // Unresolved targets get no entry-index dedup (there is no
+                    // entry to key on), so dedupe the echo itself, order-preserving.
+                    if !unresolved.contains(target) {
+                        unresolved.push(target.clone());
                     }
-                    bundle.entries[idx].inline_body = Some(body);
-                    bundle.entries[idx].body_complete = true;
-                    bundle.entries[idx].expanded = true;
-                    bundle.entries[idx].unavailable_reason = None;
+                    continue;
+                };
+                if !seen_entries.insert(idx) {
+                    continue;
                 }
-                // nw-501: a refresh failure must not present a previously
-                // truncated (or otherwise incomplete) body as a successful
-                // expansion. Keep `expanded: false` and name the fetch error;
-                // leave `inline_body` / `body_complete` as they were so the
-                // stale snippet is not dressed up as complete source.
-                Err(reason) => {
-                    bundle.entries[idx].expanded = false;
-                    bundle.entries[idx].unavailable_reason = Some(reason.reason());
-                }
-            }
-            neighbors.extend(fetch_neighbors(store, &uid, &asset_id));
-            expanded.push(bundle.entries[idx].clone());
-        }
+                let uid = bundle.entries[idx].uid.clone();
+                let asset_id = bundle.entries[idx].asset_id.clone();
 
-        Ok((expanded, neighbors, unresolved))
-    })?;
+                // Guard against an unreadable root / empty source span: storing an
+                // empty body marked `body_complete` would poison the entry and
+                // prevent a later hydrate from retrying it.
+                //
+                // nw-301: `expanded = true` used to sit OUTSIDE this branch, so it
+                // was set whether or not a body was found. `expanded: true` on an
+                // entry with no body reads to an agent as "this symbol has no
+                // body", not "this route failed" — the honest-failure antipattern
+                // this release was closing elsewhere, in the one field whose job is
+                // to say whether the operation worked.
+                match fetch_full_body(store, &uid, root) {
+                    Ok(body) => {
+                        // Bug H: `investigate_expand` stores the full body without
+                        // truncation, so the entry is unconditionally body-complete.
+                        if bundle.entries[idx].summary.is_none() {
+                            let s = summarize(&body);
+                            if !s.is_empty() {
+                                bundle.entries[idx].summary = Some(s);
+                            }
+                        }
+                        bundle.entries[idx].inline_body = Some(body);
+                        bundle.entries[idx].body_complete = true;
+                        bundle.entries[idx].expanded = true;
+                        bundle.entries[idx].unavailable_reason = None;
+                    }
+                    // nw-501: a refresh failure must not present a previously
+                    // truncated (or otherwise incomplete) body as a successful
+                    // expansion. Keep `expanded: false` and name the fetch error;
+                    // leave `inline_body` / `body_complete` as they were so the
+                    // stale snippet is not dressed up as complete source.
+                    Err(reason) => {
+                        bundle.entries[idx].expanded = false;
+                        bundle.entries[idx].unavailable_reason = Some(reason.reason());
+                    }
+                }
+                neighbors.extend(fetch_neighbors(store, &uid, &asset_id));
+                expanded.push(bundle.entries[idx].clone());
+            }
+
+            Ok((expanded, neighbors, unresolved))
+        })?;
 
     Ok(ExpandResult {
         bundle_id: bundle_id.to_string(),
@@ -1476,7 +1551,7 @@ pub fn investigate_hydrate(
         .min(MAX_TOKEN_BUDGET);
 
     let (hydrated, already_hydrated, skipped, skipped_reasons, entries) =
-        update_bundle_store(db_path, |bundle_store| {
+        update_bundle_store_for(store, db_path, |bundle_store| {
             let bundle = bundle_store
                 .bundles
                 .get_mut(bundle_id)
@@ -3688,6 +3763,176 @@ mod tests {
         assert!(
             expanded.unresolved.is_empty(),
             "no unresolved targets expected"
+        );
+    }
+
+    /// nw-1102: a snapshot replica answers investigate, expand and hydrate
+    /// without writing anything beside its working copy; a non-replica store
+    /// still persists the bundle sidecar.
+    #[test]
+    fn a_snapshot_replica_keeps_investigate_bundles_in_memory() {
+        let (dir, src, store) = make_store();
+        let db_path = dir.path().join("nestweaver.lbug");
+        let sidecar = bundle_sidecar_path(&db_path);
+        let lock = sidecar.with_extension("lock");
+        let _ = std::fs::remove_file(&sidecar);
+        let replica = store.into_snapshot_replica();
+
+        let result = investigate(
+            &replica,
+            None,
+            Some(&db_path),
+            &src,
+            "greet",
+            "vault",
+            None,
+            None,
+        )
+        .unwrap();
+        let target = result
+            .entries
+            .iter()
+            .find(|e| e.uid.starts_with("sym:"))
+            .map(|e| e.asset_id.clone())
+            .expect("at least one symbol entry");
+        investigate_expand(
+            &replica,
+            &db_path,
+            Some(&src),
+            &result.bundle_id,
+            std::slice::from_ref(&target),
+        )
+        .expect("expand finds the in-memory bundle");
+        investigate_hydrate(&replica, &db_path, Some(&src), &result.bundle_id, None)
+            .expect("hydrate finds the in-memory bundle");
+
+        assert!(
+            !sidecar.exists(),
+            "a replica must not write the bundle sidecar"
+        );
+        assert!(!lock.exists(), "a replica must not leave a lock file");
+    }
+
+    fn replica_entry_len(db_path: &Path) -> Option<usize> {
+        replica_bundle_stores()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(db_path)
+            .map(|s| s.bundles.len())
+    }
+
+    /// nw-1102: the in-memory map must not keep entries that hold nothing.
+    #[test]
+    fn replica_bundle_map_drops_empty_and_failed_entries() {
+        let (dir, _src, store) = make_store();
+        let replica = store.into_snapshot_replica();
+        let failed = dir.path().join("failed.lbug");
+        let err = update_bundle_store_for(&replica, &failed, |_| {
+            Err::<(), _>(anyhow::anyhow!("bundle not found"))
+        });
+        assert!(err.is_err());
+        assert_eq!(
+            replica_entry_len(&failed),
+            None,
+            "failed call left an entry"
+        );
+
+        let expiring = dir.path().join("expiring.lbug");
+        update_bundle_store_for(&replica, &expiring, |s| {
+            s.bundles.insert(
+                "old".into(),
+                sized_bundle("old", now_epoch() - BUNDLE_TTL_SECS - 100.0, 8),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(replica_entry_len(&expiring), Some(1));
+        // A failing call after expiry also clears the emptied entry.
+        let _ = update_bundle_store_for(&replica, &expiring, |_| {
+            Err::<(), _>(anyhow::anyhow!("nope"))
+        });
+        assert_eq!(replica_entry_len(&expiring), None, "expired entry kept");
+    }
+
+    #[test]
+    fn replica_bundle_map_isolates_paths_and_applies_ttl_and_caps() {
+        let (dir, _src, store) = make_store();
+        let replica = store.into_snapshot_replica();
+        let a = dir.path().join("a.lbug");
+        let b = dir.path().join("b.lbug");
+        let now = now_epoch();
+        update_bundle_store_for(&replica, &a, |s| {
+            s.bundles
+                .insert("only-a".into(), sized_bundle("only-a", now, 8));
+            Ok(())
+        })
+        .unwrap();
+        let seen_in_b =
+            update_bundle_store_for(&replica, &b, |s| Ok(s.bundles.contains_key("only-a")))
+                .unwrap();
+        assert!(!seen_in_b, "bundles leaked across db paths");
+        assert_eq!(replica_entry_len(&b), None, "empty read created an entry");
+
+        // TTL: an expired bundle is gone on the next call.
+        update_bundle_store_for(&replica, &a, |s| {
+            s.bundles.insert(
+                "stale".into(),
+                sized_bundle("stale", now - BUNDLE_TTL_SECS - 100.0, 8),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let has_stale =
+            update_bundle_store_for(&replica, &a, |s| Ok(s.bundles.contains_key("stale"))).unwrap();
+        assert!(!has_stale, "expired bundle survived");
+
+        // Cap: the oldest are evicted past MAX_BUNDLES.
+        update_bundle_store_for(&replica, &a, |s| {
+            for i in 0..(MAX_BUNDLES + 10) {
+                let id = format!("c{i:04}");
+                s.bundles
+                    .insert(id.clone(), sized_bundle(&id, now - 1000.0 + i as f64, 8));
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Bundles a call just created are protected; the next call evicts.
+        update_bundle_store_for(&replica, &a, |s| {
+            s.bundles
+                .insert("newest".into(), sized_bundle("newest", now, 8));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(replica_entry_len(&a), Some(MAX_BUNDLES));
+        let oldest_kept = update_bundle_store_for(&replica, &a, |s| {
+            Ok((
+                s.bundles.contains_key("c0000"),
+                s.bundles.contains_key("c0137"),
+            ))
+        })
+        .unwrap();
+        assert_eq!(oldest_kept, (false, true));
+    }
+
+    #[test]
+    fn a_non_replica_store_still_persists_investigate_bundles() {
+        let (dir, src, store) = make_store();
+        let db_path = dir.path().join("nestweaver.lbug");
+        let result = investigate(
+            &store,
+            None,
+            Some(&db_path),
+            &src,
+            "greet",
+            "vault",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(bundle_sidecar_path(&db_path).exists());
+        assert!(
+            load_bundle(&db_path, &result.bundle_id).is_some(),
+            "the bundle survives a reload from disk"
         );
     }
 
