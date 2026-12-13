@@ -402,7 +402,10 @@ use std::path::Path;
 ///      persisted symbols and resolver edges.
 /// 26 — JS package imports and entry points, TS export-clause visibility,
 ///      C/C++ and Go value reads, C/C++ macro aliases, and Go/C# generic calls.
-pub const RESOLVER_GENERATION: u32 = 28; // Stable JS/TS same-line declaration ownership.
+/// 29 — nw-809: names destructured from whole-module JS/TS bindings resolve,
+///      and any-case App/Main entry files are roots. Cache 23 reparses facts;
+///      force reindex once to publish the new CALLS edges and entry roots.
+pub const RESOLVER_GENERATION: u32 = 29; // Whole-module destructured names and App/Main roots.
 
 /// An unrecorded repo reads as generation 0, so the current generation must
 /// stay above it — otherwise the pre-fix data this module exists to flag would
