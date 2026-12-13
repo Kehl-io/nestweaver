@@ -6432,6 +6432,53 @@ fn list_repos_and_stale_check_json_carry_uid_and_display_name() {
     );
 }
 
+/// nw-1057: two repositories that share a display name and a relative path
+/// must print distinguishable `search` rows, and `list-repos` text must carry
+/// the display name its JSON form already has.
+#[test]
+fn search_and_list_repos_text_tell_same_named_repositories_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("dup.lbug");
+    for side in ["a", "b"] {
+        let repo_dir = dir.path().join(side).join("client");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("x.js"), "function shared() {}\n").unwrap();
+        nestweaver_cmd()
+            .args(["index", "--repo"])
+            .arg(&repo_dir)
+            .arg("--db")
+            .arg(&db_path)
+            .assert()
+            .success();
+    }
+    let text = |args: &[&str]| {
+        let out = nestweaver_cmd()
+            .args(args)
+            .arg("--db")
+            .arg(&db_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let search = text(&["search", "shared"]);
+    let rows: Vec<&str> = search
+        .lines()
+        .filter(|line| line.contains("shared (Function)"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{search}");
+    assert_ne!(rows[0], rows[1], "rows must be distinguishable:\n{search}");
+    assert!(rows.iter().all(|row| row.contains("client")), "{search}");
+
+    let listing = text(&["list-repos"]);
+    assert_eq!(
+        listing.matches("Name:     client").count(),
+        2,
+        "list-repos text prints the display name of each repository:\n{listing}"
+    );
+}
+
 /// nw-560: `investigate-expand` with an OMITTED `--root`, run from a working
 /// directory OUTSIDE every indexed repo, must still return a non-empty body
 /// by resolving the symbol's owning repo's recorded `local_root` — not by

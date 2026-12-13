@@ -4965,11 +4965,15 @@ where
 /// reserve is held, and the search/code-link debt the caller recorded for the
 /// attempt is the caller's to settle.
 #[derive(Debug, thiserror::Error)]
-#[error("vault index cancelled before the write gate; nothing was written")]
+#[error("vault index cancelled before publishing; nothing was written")]
 pub struct VaultIndexCancelled;
 
+fn cancel_requested(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 fn ensure_not_cancelled(cancel: Option<&AtomicBool>) -> Result<(), anyhow::Error> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    if cancel_requested(cancel) {
         return Err(VaultIndexCancelled.into());
     }
     Ok(())
@@ -5169,7 +5173,10 @@ where
                 break (guard, lease);
             }
             drop(guard);
-            store.wait_until_index_publication_unowned();
+            // nw-1018: a cancel must end the wait, not outlast the owner.
+            if !store.wait_until_index_publication_unowned_or(&|| cancel_requested(cancel)) {
+                return Err(VaultIndexCancelled.into());
+            }
         };
         let since = index_markdown_since_with_reader_mode(
             store,
@@ -5630,7 +5637,10 @@ where
         // collected above are no longer authoritative after another writer.
         drop(_write_guard);
         drop(_write_reservation);
-        store.wait_until_index_publication_unowned();
+        // nw-1018: a cancel must end the wait, not outlast the owner.
+        if !store.wait_until_index_publication_unowned_or(&|| cancel_requested(cancel)) {
+            return Err(VaultIndexCancelled.into());
+        }
         return rescan_after_concurrent_writer(
             "index publication was owned by another writer",
             reader,
@@ -12399,6 +12409,100 @@ sub b body
             "only the reserve waited, and it ended on the flag"
         );
         rig.assert_untouched();
+    }
+
+    /// nw-1018: a cancel that lands while the vault index is parked behind
+    /// another publisher ends the wait and the run, before that publisher lets
+    /// go, and writes nothing.
+    #[test]
+    fn vault_cancelled_while_waiting_for_another_publisher_returns_before_it_releases() {
+        let rig = CancelRig::new();
+        let lease = rig
+            .store
+            .try_acquire_index_publication_lease()
+            .unwrap()
+            .expect("the test takes publication first");
+        let generation = rig.store.graph_generation();
+        let finished_before_release = std::thread::scope(|scope| {
+            let runner = scope.spawn(|| rig.run(|| {}));
+            scope.spawn(|| {
+                assert!(
+                    rig.store
+                        .wait_for_index_publication_waiters(1, std::time::Duration::from_secs(60)),
+                    "the vault index parks behind the owner"
+                );
+                rig.cancel.store(true, Ordering::SeqCst);
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !runner.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let finished = runner.is_finished();
+            drop(lease);
+            assert_cancelled(runner.join().unwrap());
+            finished
+        });
+        assert!(
+            finished_before_release,
+            "the cancelled index stayed parked until the other publisher released"
+        );
+        assert_eq!(rig.store.graph_generation(), generation);
+        assert_eq!(rig.store.count_notes().unwrap(), 0, "no note was written");
+        assert_eq!(rig.store.index_publication_waiter_count(), 0);
+    }
+
+    /// nw-1018: the unreadable-directory route waits for the publication
+    /// lease on its own path; a cancel ends that wait too, and the error says
+    /// nothing was published.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_route_cancelled_while_waiting_returns_before_the_owner_releases() {
+        if running_as_root() {
+            return;
+        }
+        let rig = CancelRig::new();
+        std::fs::create_dir(rig.root.join("locked")).unwrap();
+        std::fs::write(rig.root.join("locked").join("d.md"), "# D\n\ndelta\n").unwrap();
+        assert!(rig.run(|| {}).is_ok(), "precondition: the vault is indexed");
+        let notes = rig.store.count_notes().unwrap();
+        let _restore = lock_dir(&rig.root.join("locked"));
+        let lease = rig
+            .store
+            .try_acquire_index_publication_lease()
+            .unwrap()
+            .expect("the test takes publication first");
+        let finished_before_release = std::thread::scope(|scope| {
+            let runner = scope.spawn(|| rig.run(|| {}));
+            scope.spawn(|| {
+                assert!(
+                    rig.store
+                        .wait_for_index_publication_waiters(1, std::time::Duration::from_secs(60)),
+                    "the vault index parks behind the owner"
+                );
+                rig.cancel.store(true, Ordering::SeqCst);
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !runner.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let finished = runner.is_finished();
+            drop(lease);
+            let outcome = runner.join().unwrap();
+            if let Err(error) = &outcome {
+                assert!(
+                    error.to_string().contains("before publishing"),
+                    "the error names what was skipped: {error:#}"
+                );
+            }
+            assert_cancelled(outcome);
+            finished
+        });
+        assert!(
+            finished_before_release,
+            "the cancelled index stayed parked until the other publisher released"
+        );
+        assert_eq!(rig.store.count_notes().unwrap(), notes, "no note changed");
+        assert_eq!(rig.store.index_publication_waiter_count(), 0);
     }
 
     /// nw-977: a flag already set when the run starts does no parse work and

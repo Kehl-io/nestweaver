@@ -3598,13 +3598,44 @@ impl GraphStore {
     /// Registers as a waiter so [`Self::wait_for_index_publication_waiters`]
     /// can observe the yield.
     pub fn wait_until_index_publication_unowned(&self) {
+        self.wait_until_index_publication_unowned_inner(None);
+    }
+
+    /// [`Self::wait_until_index_publication_unowned`] that gives up when
+    /// `abort()` turns true (nw-1018). Returns `true` once publication is
+    /// unowned and `false` when aborted first; the waiter registration is
+    /// undone on both exits. `abort` is polled in short slices because the
+    /// thread that sets it does not signal the lease's condition variable.
+    ///
+    /// `abort` runs while the lease's state mutex is held, so it must be
+    /// cheap and must not take any store or lease lock (an atomic load is
+    /// the intended shape).
+    pub fn wait_until_index_publication_unowned_or(&self, abort: &dyn Fn() -> bool) -> bool {
+        self.wait_until_index_publication_unowned_inner(Some(abort))
+    }
+
+    /// How long one condition-variable wait may last. Only a waiter that can
+    /// be cancelled needs the short slice; the others sleep until the next
+    /// progress report is due.
+    fn publication_wait_slice(
+        has_abort: bool,
+        until_report: std::time::Duration,
+    ) -> std::time::Duration {
+        if has_abort {
+            until_report.min(std::time::Duration::from_millis(50))
+        } else {
+            until_report
+        }
+    }
+
+    fn wait_until_index_publication_unowned_inner(&self, abort: Option<&dyn Fn() -> bool>) -> bool {
         let mut state = self
             .index_publication_lease
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if state.owner.is_none() {
-            return;
+            return true;
         }
         let wait_started = std::time::Instant::now();
         let mut next_report = std::time::Duration::from_secs(30);
@@ -3614,11 +3645,22 @@ impl GraphStore {
             registered_waiter = true;
             self.index_publication_lease.available.notify_all();
         }
+        let mut aborted = false;
         while state.owner.is_some() {
+            if abort.is_some_and(|abort| abort()) {
+                aborted = true;
+                break;
+            }
             let (next, _timeout) = self
                 .index_publication_lease
                 .available
-                .wait_timeout(state, next_report.saturating_sub(wait_started.elapsed()))
+                .wait_timeout(
+                    state,
+                    Self::publication_wait_slice(
+                        abort.is_some(),
+                        next_report.saturating_sub(wait_started.elapsed()),
+                    ),
+                )
                 .unwrap_or_else(|error| error.into_inner());
             state = next;
             if Self::wait_report_due(wait_started.elapsed(), &mut next_report)
@@ -3633,6 +3675,7 @@ impl GraphStore {
         if registered_waiter {
             state.waiters -= 1;
         }
+        !aborted
     }
 
     fn release_index_publication_lease(&self, token: u64) -> Result<(), StoreError> {
@@ -8554,6 +8597,72 @@ mod tests {
         drop(lease);
         assert_ne!(owned, store.index_publication_revision());
         assert!(store.index_publication_owner_snapshot().is_none());
+    }
+
+    /// nw-1018: a waiter whose abort flag turns true returns while the owner
+    /// still holds publication, with its waiter registration undone.
+    #[test]
+    fn a_cancelled_publication_waiter_returns_while_the_owner_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GraphStore::open_or_create(&dir.path().join("test.lbug")).unwrap();
+        let lease = store
+            .try_acquire_index_publication_lease()
+            .unwrap()
+            .expect("the free store grants publication");
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let (returned, reaction) = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let started = std::time::Instant::now();
+                let unowned = store.wait_until_index_publication_unowned_or(&|| {
+                    abort.load(std::sync::atomic::Ordering::SeqCst)
+                });
+                (unowned, started.elapsed())
+            });
+            assert!(
+                store.wait_for_index_publication_waiters(1, std::time::Duration::from_secs(10))
+            );
+            let cancelled_at = std::time::Instant::now();
+            abort.store(true, std::sync::atomic::Ordering::SeqCst);
+            // The owner is released only after the waiter returned or the
+            // bound below passed, so a waiter that ignores the flag cannot
+            // return before the owner lets go.
+            while !waiter.is_finished()
+                && cancelled_at.elapsed() < std::time::Duration::from_secs(2)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let reaction = cancelled_at.elapsed();
+            drop(lease);
+            let (unowned, _) = waiter.join().unwrap();
+            (unowned, reaction)
+        });
+        assert!(
+            !returned,
+            "an aborted wait reports that it did not get ownership"
+        );
+        assert!(
+            reaction < std::time::Duration::from_secs(2),
+            "the waiter returned {reaction:?} after the flag, not after the owner let go"
+        );
+        assert_eq!(store.index_publication_waiter_count(), 0);
+    }
+
+    /// nw-1018: only a cancellable waiter wakes in short slices; one without
+    /// an abort sleeps until its next report is due, as before.
+    #[test]
+    fn only_a_cancellable_publication_waiter_wakes_in_short_slices() {
+        let report = std::time::Duration::from_secs(30);
+        assert_eq!(
+            GraphStore::publication_wait_slice(false, report),
+            report,
+            "a waiter without an abort keeps the long wait"
+        );
+        assert_eq!(
+            GraphStore::publication_wait_slice(true, report),
+            std::time::Duration::from_millis(50)
+        );
+        let soon = std::time::Duration::from_millis(7);
+        assert_eq!(GraphStore::publication_wait_slice(true, soon), soon);
     }
 
     #[test]

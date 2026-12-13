@@ -190,6 +190,15 @@ pub struct SymbolCandidate {
     pub kind: String,
     pub file_path: String,
     pub start_line: u32,
+    /// Display name of the repository the symbol lives in. Filled by
+    /// [`search_symbols`] only when the result spans more than one repository
+    /// (nw-1057), so a single-repository answer keeps its shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// UID of that repository, filled together with `repo`; it tells apart two
+    /// repositories that share a display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_uid: Option<String>,
 }
 
 /// Engine-facing counted symbol candidates. The total relation is preserved
@@ -210,6 +219,8 @@ impl From<&Symbol> for SymbolCandidate {
             kind: s.kind.to_string(),
             file_path: s.file_path.clone(),
             start_line: s.start_line,
+            repo: None,
+            repo_uid: None,
         }
     }
 }
@@ -412,12 +423,46 @@ fn found_symbol_detail(
 /// Search for symbols whose name contains `query` (substring match).
 ///
 /// Returns up to `limit` candidates.  Full BM25 + vector search comes in Phase 3.
+/// Built on [`search_symbols_page`], so every surface names repositories the
+/// same way.
 pub fn search_symbols(
     store: &GraphStore,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SymbolCandidate>, anyhow::Error> {
     Ok(search_symbols_page(store, query, limit)?.results)
+}
+
+/// Fill `repo` and `repo_uid` on `candidates` (parallel to `symbols`) when the
+/// rows span more than one repository (nw-1057), so two same-named
+/// repositories cannot print identical rows while a single-repository answer
+/// keeps its shape. Only the result rows' own repositories are looked up.
+fn name_repositories(
+    store: &GraphStore,
+    candidates: &mut [SymbolCandidate],
+    symbols: &[Symbol],
+) -> Result<(), anyhow::Error> {
+    let distinct: std::collections::BTreeSet<&str> = symbols
+        .iter()
+        .map(|symbol| symbol.repo_uid.as_str())
+        .collect();
+    if distinct.len() < 2 {
+        return Ok(());
+    }
+    // Only the result rows' repositories keep a name, so no other
+    // repository's name is read out of this lookup.
+    let names: std::collections::HashMap<String, String> = store
+        .list_repos(None)
+        .context("list repositories for search rows")?
+        .iter()
+        .filter(|repo| distinct.contains(repo.uid.as_str()))
+        .map(|repo| (repo.uid.clone(), crate::repo_display_name(repo)))
+        .collect();
+    for (candidate, symbol) in candidates.iter_mut().zip(symbols) {
+        candidate.repo = names.get(&symbol.repo_uid).cloned();
+        candidate.repo_uid = Some(symbol.repo_uid.clone());
+    }
+    Ok(())
 }
 
 /// Search for a bounded page of ranked symbols and independent total metadata.
@@ -433,8 +478,11 @@ pub fn search_symbols_page(
             &nestweaver_store::SeedResolutionConfig::default(),
         )
         .context("search_symbols_by_name")?;
+    let mut results: Vec<SymbolCandidate> =
+        page.symbols.iter().map(SymbolCandidate::from).collect();
+    name_repositories(store, &mut results, &page.symbols)?;
     Ok(SymbolCandidatePage {
-        results: page.symbols.iter().map(SymbolCandidate::from).collect(),
+        results,
         total: page.total,
     })
 }
@@ -488,6 +536,75 @@ mod counted_symbol_search_tests {
 
         let legacy = search_symbols(&store, "payment", 1).unwrap();
         assert_eq!(page.results[0].uid, legacy[0].uid);
+    }
+
+    fn repo_row(uid: &str, name: &str) -> nestweaver_schema::Repo {
+        nestweaver_schema::Repo {
+            uid: uid.to_string(),
+            url: format!("file:///work/{uid}/{name}"),
+            indexed_sha: "abc".to_string(),
+            staleness_commits_behind: 0,
+            instance_id: "default".to_string(),
+            name: Some(name.to_string()),
+            root_path: None,
+        }
+    }
+
+    /// nw-1057: two repositories that share a display name and a relative path
+    /// must not return two identical rows. The repository is named only when
+    /// the result spans more than one, so a single-repository answer keeps
+    /// its shape.
+    #[test]
+    fn search_symbols_names_the_repository_only_when_the_result_spans_several() {
+        let store = GraphStore::in_memory().unwrap();
+        for uid in ["repo:one", "repo:two"] {
+            store.insert_repo(&repo_row(uid, "client")).unwrap();
+        }
+        let mut first = symbol("s1", "shared");
+        first.repo_uid = "repo:one".to_string();
+        first.file_path = "x.js".to_string();
+        let mut second = symbol("s2", "shared");
+        second.repo_uid = "repo:two".to_string();
+        second.file_path = "x.js".to_string();
+        store.insert_symbol(&first).unwrap();
+        store.insert_symbol(&second).unwrap();
+        // A repository with no matching row is never looked up or named.
+        store.insert_repo(&repo_row("repo:other", "other")).unwrap();
+
+        let rows = search_symbols(&store, "shared", 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        let mut uids: Vec<_> = rows.iter().map(|r| r.repo_uid.clone()).collect();
+        uids.sort();
+        assert_eq!(
+            uids,
+            vec![Some("repo:one".to_string()), Some("repo:two".to_string())]
+        );
+        assert!(rows.iter().all(|r| r.repo.as_deref() == Some("client")));
+
+        // The page route (the one the MCP search uses) names them the same
+        // way, so every surface agrees.
+        let page = search_symbols_page(&store, "shared", 10).unwrap();
+        assert_eq!(page.results.len(), 2);
+        assert!(
+            page.results
+                .iter()
+                .all(|r| r.repo.as_deref() == Some("client") && r.repo_uid.is_some()),
+            "{:?}",
+            page.results
+        );
+
+        let single = GraphStore::in_memory().unwrap();
+        single
+            .insert_repo(&repo_row("repo:test", "client"))
+            .unwrap();
+        single.insert_symbol(&symbol("s1", "shared")).unwrap();
+        let rows = search_symbols(&single, "shared", 10).unwrap();
+        assert!(
+            rows[0].repo.is_none() && rows[0].repo_uid.is_none(),
+            "{rows:?}"
+        );
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert!(json.get("repo").is_none(), "{json}");
     }
 
     #[test]

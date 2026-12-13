@@ -9997,6 +9997,13 @@ fn tool_brain_search(
         if let Some(canonical_id) = &sym.canonical_id {
             row["canonical_id"] = json!(canonical_id);
         }
+        // nw-1057: present only when the symbol rows span several repositories.
+        if let Some(repo) = &sym.repo {
+            row["repo"] = json!(repo);
+        }
+        if let Some(repo_uid) = &sym.repo_uid {
+            row["repo_uid"] = json!(repo_uid);
+        }
         note_results.push(row);
     }
 
@@ -10908,6 +10915,63 @@ mod brain_search_total_contract_tests {
                 assert!(row.get("score").is_none());
             }
         }
+    }
+
+    /// nw-1057: symbol rows name their repository only when the symbol rows
+    /// span several, as on every other search surface; a single-repository
+    /// answer keeps its shape.
+    #[test]
+    fn brain_search_symbol_rows_name_repositories_only_when_they_span_several() {
+        let mk_repo = |uid: &str| nestweaver_schema::Repo {
+            uid: uid.to_string(),
+            url: format!("https://example.test/{uid}"),
+            indexed_sha: "sha".to_string(),
+            staleness_commits_behind: 0,
+            instance_id: "local".to_string(),
+            name: Some("client".to_string()),
+            root_path: None,
+        };
+        let store = GraphStore::in_memory().unwrap();
+        for uid in ["repo:one", "repo:two"] {
+            store.insert_repo(&mk_repo(uid)).unwrap();
+            let mut sym = symbol(&format!("sym:{uid}"), uid, "RepoNeedleSymbol");
+            sym.file_path = "x.js".to_string();
+            store.insert_symbol(&sym).unwrap();
+        }
+        let result = dispatch(
+            &store,
+            None,
+            "brain_search",
+            json!({ "query": "RepoNeedleSymbol", "limit": 10 }),
+            None,
+        )
+        .unwrap();
+        let rows = result["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{result}");
+        assert!(
+            rows.iter()
+                .all(|row| row["repo"] == "client" && row["repo_uid"].is_string()),
+            "{result}"
+        );
+
+        let single = GraphStore::in_memory().unwrap();
+        single.insert_repo(&mk_repo("repo:one")).unwrap();
+        single
+            .insert_symbol(&symbol("sym:only", "repo:one", "RepoNeedleSymbol"))
+            .unwrap();
+        let result = dispatch(
+            &single,
+            None,
+            "brain_search",
+            json!({ "query": "RepoNeedleSymbol", "limit": 10 }),
+            None,
+        )
+        .unwrap();
+        let row = &result["results"].as_array().unwrap()[0];
+        assert!(
+            row.get("repo").is_none() && row.get("repo_uid").is_none(),
+            "{result}"
+        );
     }
 
     #[test]

@@ -18630,6 +18630,58 @@ fn search_json_payload(results: serde_json::Value, limit: usize) -> serde_json::
     })
 }
 
+/// The text rows of a `search` answer, one per candidate (nw-1057).
+///
+/// A candidate that names its repository (the engine does so only when the
+/// result spans several) prints it in brackets before the location. When two
+/// of those repositories share a display name the repository UID follows the
+/// name, so two rows can never print the same line. The name is shown only
+/// when the engine supplied one, and the UID only when two names collide
+/// within the page: a `--limit` page that holds one of two same-named
+/// repositories prints `[name]` alone, with no hint that another exists.
+fn search_text_rows(candidates: &[nestweaver_engine::SymbolCandidate]) -> Vec<String> {
+    let mut uids_by_name: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
+    for candidate in candidates {
+        if let Some(name) = candidate.repo.as_deref() {
+            uids_by_name
+                .entry(name)
+                .or_default()
+                .insert(candidate.repo_uid.as_deref().unwrap_or(""));
+        }
+    }
+    candidates
+        .iter()
+        .map(|c| {
+            let repo = match (c.repo.as_deref(), c.repo_uid.as_deref()) {
+                (Some(name), Some(uid)) if uids_by_name.get(name).is_some_and(|u| u.len() > 1) => {
+                    format!(" [{name} {uid}]")
+                }
+                (Some(name), _) => format!(" [{name}]"),
+                _ => String::new(),
+            };
+            format!(
+                "  {} ({}){} {}:{}",
+                c.name, c.kind, repo, c.file_path, c.start_line
+            )
+        })
+        .collect()
+}
+
+/// One `list-repos` text entry: UID, then the display name the `--repo`
+/// selector accepts, URL, SHA and instance (nw-1057). The JSON route already
+/// carries `display_name`; this prints the same resolved value.
+fn repo_text_block(repo: &nestweaver_schema::Repo) -> String {
+    format!(
+        "{}\n  Name:     {}\n  URL:     {}\n  SHA:     {}\n  Instance: {}\n",
+        repo.uid,
+        nestweaver_engine::repo_display_name(repo),
+        repo.url,
+        repo.indexed_sha,
+        repo.instance_id
+    )
+}
+
 fn print_search_truncation_note(returned: usize, limit: usize) {
     if let Some(note) = search_truncation_note(returned, limit) {
         println!("{note}");
@@ -21289,11 +21341,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             println!("No repositories found.");
                         } else {
                             for repo in &repos {
-                                println!("{}", repo.uid);
-                                println!("  URL:     {}", repo.url);
-                                println!("  SHA:     {}", repo.indexed_sha);
-                                println!("  Instance: {}", repo.instance_id);
-                                println!();
+                                println!("{}", repo_text_block(repo));
                             }
                         }
                     }
@@ -21319,11 +21367,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 println!("No repositories found.");
             } else {
                 for repo in &repos {
-                    println!("{}", repo.uid);
-                    println!("  URL:     {}", repo.url);
-                    println!("  SHA:     {}", repo.indexed_sha);
-                    println!("  Instance: {}", repo.instance_id);
-                    println!();
+                    println!("{}", repo_text_block(repo));
                 }
             }
             let stats = format!("{} repos in {}", repos.len(), format_elapsed(t0.elapsed()));
@@ -26816,8 +26860,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         println!("No symbols found matching '{query}'.");
                     } else {
                         println!("Found {} symbol(s) matching '{query}':", candidates.len());
-                        for c in &candidates {
-                            println!("  {} ({}) {}:{}", c.name, c.kind, c.file_path, c.start_line);
+                        for row in search_text_rows(&candidates) {
+                            println!("{row}");
                         }
                         print_search_truncation_note(candidates.len(), limit);
                     }
@@ -26845,8 +26889,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 println!("No symbols found matching '{query}'.");
             } else {
                 println!("Found {} symbol(s) matching '{query}':", candidates.len());
-                for c in &candidates {
-                    println!("  {} ({}) {}:{}", c.name, c.kind, c.file_path, c.start_line);
+                for row in search_text_rows(&candidates) {
+                    println!("{row}");
                 }
                 print_search_truncation_note(candidates.len(), limit);
             }
@@ -41991,6 +42035,67 @@ credential_method = "ssh"
         assert!(search_truncation_note(10, 10).is_some());
         assert!(search_truncation_note(9, 10).is_none());
         assert!(search_truncation_note(0, 10).is_none());
+    }
+
+    fn candidate(repo: Option<(&str, &str)>, name: &str) -> nestweaver_engine::SymbolCandidate {
+        nestweaver_engine::SymbolCandidate {
+            uid: format!("sym:{name}"),
+            canonical_id: None,
+            name: name.to_string(),
+            kind: "Function".to_string(),
+            file_path: "x.js".to_string(),
+            start_line: 1,
+            repo: repo.map(|(n, _)| n.to_string()),
+            repo_uid: repo.map(|(_, u)| u.to_string()),
+        }
+    }
+
+    /// nw-1057: two repositories that share a display name and a path must
+    /// not print identical rows; the UID tells them apart. A row that names
+    /// no repository keeps its old shape.
+    #[test]
+    fn search_text_rows_tell_same_named_repositories_apart() {
+        let rows = search_text_rows(&[
+            candidate(Some(("client", "repo:one")), "shared"),
+            candidate(Some(("client", "repo:two")), "shared"),
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0], rows[1], "{rows:?}");
+        assert!(
+            rows[0].contains("client") && rows[0].contains("repo:one"),
+            "{rows:?}"
+        );
+        assert!(rows[1].contains("repo:two"), "{rows:?}");
+
+        let distinct = search_text_rows(&[
+            candidate(Some(("alpha", "repo:one")), "shared"),
+            candidate(Some(("beta", "repo:two")), "shared"),
+        ]);
+        assert_eq!(distinct[0], "  shared (Function) [alpha] x.js:1");
+        assert!(!distinct[0].contains("repo:one"), "{distinct:?}");
+
+        let single = search_text_rows(&[candidate(None, "shared")]);
+        assert_eq!(single[0], "  shared (Function) x.js:1");
+    }
+
+    /// nw-1057: `list-repos` text carries the display name the `--repo`
+    /// selector wants, resolved as the JSON route resolves it.
+    #[test]
+    fn list_repos_text_block_prints_the_display_name() {
+        let repo = |name: Option<&str>| nestweaver_schema::Repo {
+            uid: "repo:abc".to_string(),
+            url: "https://example.test/org/api.git".to_string(),
+            indexed_sha: "deadbeef".to_string(),
+            staleness_commits_behind: 0,
+            instance_id: "default".to_string(),
+            name: name.map(str::to_string),
+            root_path: None,
+        };
+        let named = repo_text_block(&repo(Some("client")));
+        assert!(named.contains("Name:     client"), "{named}");
+        let derived = repo_text_block(&repo(None));
+        assert!(derived.contains("Name:     api"), "{derived}");
+        assert!(derived.starts_with("repo:abc\n"), "{derived}");
     }
 
     /// Hooks dir inside the repo is fine; a custom core.hooksPath
