@@ -118,14 +118,14 @@ fn map_context_engine_error(err: anyhow::Error) -> ApiError {
 /// admission may publish graph changes and must finish outside this scope.
 /// Native reads inherit the absolute deadline; Rust stages cooperatively check
 /// between phases and after actual response serialization.
-const CONTEXT_READ_BUDGET: Duration = Duration::from_secs(5);
+pub(crate) const CONTEXT_READ_BUDGET: Duration = Duration::from_secs(5);
 
 fn context_read_checkpoint() -> Result<(), ApiError> {
     nestweaver_store::GraphStore::check_read_deadline()
         .map_err(|error| ApiError::from_context_read(error.into()))
 }
 
-fn context_read_boundary<T>(
+pub(crate) fn context_read_boundary<T>(
     store: &nestweaver_store::GraphStore,
     deadline: Instant,
     seed_count: usize,

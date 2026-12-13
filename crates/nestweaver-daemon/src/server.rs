@@ -19788,12 +19788,12 @@ pub async fn run_server(
                     let repo_name = repo_cfg.name.clone().unwrap_or_else(|| {
                         nestweaver_engine::pull::repo_name_from_url(&repo_cfg.url)
                     });
-                    let poll_override = repo_cfg.poll.as_deref().and_then(|p| match p {
-                        "never" => Some(nestweaver_engine::scheduler::PollOverride::Never),
-                        "manual" => Some(nestweaver_engine::scheduler::PollOverride::Manual),
-                        other => nestweaver_engine::config::parse_duration(other)
-                            .map(nestweaver_engine::scheduler::PollOverride::Fixed),
-                    });
+                    // An unparseable value is warned about at config load
+                    // (`SemanticRule::PollValue`) and stays adaptive.
+                    let poll_override = repo_cfg
+                        .poll
+                        .as_deref()
+                        .and_then(|p| nestweaver_engine::config::parse_poll_override(p).ok());
                     scheduler.add_repo(
                         repo_name,
                         repo_cfg.url.clone(),

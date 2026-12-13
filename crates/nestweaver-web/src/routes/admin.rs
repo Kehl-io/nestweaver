@@ -1580,12 +1580,10 @@ async fn reload_config_owned(
                     .name
                     .clone()
                     .unwrap_or_else(|| nestweaver_engine::pull::repo_name_from_url(&r.url));
-                let poll_override = r.poll.as_deref().and_then(|p| match p {
-                    "never" => Some(nestweaver_engine::scheduler::PollOverride::Never),
-                    "manual" => Some(nestweaver_engine::scheduler::PollOverride::Manual),
-                    other => nestweaver_engine::config::parse_duration(other)
-                        .map(nestweaver_engine::scheduler::PollOverride::Fixed),
-                });
+                let poll_override = r
+                    .poll
+                    .as_deref()
+                    .and_then(|p| nestweaver_engine::config::parse_poll_override(p).ok());
                 (repo_name, r.url.clone(), poll_override, r.branch.clone())
             })
             .collect();

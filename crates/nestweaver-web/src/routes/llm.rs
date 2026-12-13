@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
@@ -11,6 +12,7 @@ use nestweaver_engine::{
 };
 
 use crate::error::ApiError;
+use crate::routes::context::{CONTEXT_READ_BUDGET, MAX_CONTEXT_SEEDS, context_read_boundary};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -35,33 +37,58 @@ pub async fn query(
     State(state): State<Arc<AppState>>,
     Json(body): Json<LlmQueryRequest>,
 ) -> Result<Response, ApiError> {
+    run_query(state, body, CONTEXT_READ_BUDGET).await
+}
+
+/// [`query`] with the read budget supplied, so a test can inject a short one
+/// (nw-39mx). The engine call runs off the async runtime and inside the same
+/// read-deadline boundary as `/api/v1/brain/context`.
+async fn run_query(
+    state: Arc<AppState>,
+    body: LlmQueryRequest,
+    budget: Duration,
+) -> Result<Response, ApiError> {
     let (seeds, dropped) = extract_query_seeds(&body.query);
     if seeds.is_empty() {
         return Err(ApiError::bad_request(no_seed_message(&dropped)));
     }
 
-    let config = HybridSearchConfig::default();
-    let (mut context, unresolved) = match build_brain_context_hybrid(
-        &state.store,
-        &seeds,
-        state.tantivy.as_deref(),
-        &config,
-        None,
-        None,
-    ) {
-        Ok(context) => (context, false),
-        // A name that resolved nothing is an empty context, as a vault
-        // workspace is on `/api/v1/brain/context`. Embedding-identity,
-        // PageRank publication, and cancellation failures stay errors.
-        Err(err) if unresolved_seed_error(&err) => (
-            BrainContextResult {
-                unresolved_seeds: seeds.clone(),
-                ..Default::default()
+    let read_state = state.clone();
+    let read_seeds = seeds.clone();
+    let (mut context, unresolved) = crate::rank_events::with_rank_event(&state, move || {
+        let state = read_state;
+        context_read_boundary(
+            &state.store,
+            Instant::now() + budget,
+            read_seeds.len(),
+            || {
+                let config = HybridSearchConfig::default();
+                match build_brain_context_hybrid(
+                    &state.store,
+                    &read_seeds,
+                    state.tantivy.as_deref(),
+                    &config,
+                    None,
+                    None,
+                ) {
+                    Ok(context) => Ok((context, false)),
+                    // A name that resolved nothing is an empty context, as a
+                    // vault workspace is on `/api/v1/brain/context`.
+                    // Embedding-identity, PageRank publication, and
+                    // cancellation failures stay errors.
+                    Err(err) if unresolved_seed_error(&err) => Ok((
+                        BrainContextResult {
+                            unresolved_seeds: read_seeds.clone(),
+                            ..Default::default()
+                        },
+                        true,
+                    )),
+                    Err(err) => Err(map_context_engine_error(err)),
+                }
             },
-            true,
-        ),
-        Err(err) => return Err(map_context_engine_error(err)),
-    };
+        )
+    })
+    .await?;
     // This route supplies no embedder. Say so for a completed result and for
     // an unresolved seed. Do not rewrite an engine error into
     // `web_surface_unsupported`, and do not tell the caller to rebuild
@@ -103,9 +130,16 @@ const QUERY_STOPWORDS: &[&str] = &[
 
 /// Keep every token that can be an identifier, including short ones (`id`,
 /// `api`). Single-character tokens and function words are not seeds.
+///
+/// Seeds are deduplicated (case-sensitive, first occurrence wins) and capped
+/// at [`MAX_CONTEXT_SEEDS`], as the context routes bound theirs. A natural
+/// language query degrades instead of being refused: distinct tokens past the
+/// cap are reported in `dropped` with reason `over_seed_limit`. A repeat of a
+/// token already used is not reported (nw-39mx).
 fn extract_query_seeds(query: &str) -> (Vec<String>, Vec<DroppedToken>) {
     let mut seeds = Vec::new();
     let mut dropped = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for word in query.split_whitespace() {
         // Strip surrounding punctuation so natural-language questions seed
         // resolvable names ("what is main?" -> "main", not "main?", which
@@ -132,6 +166,16 @@ fn extract_query_seeds(query: &str) -> (Vec<String>, Vec<DroppedToken>) {
             });
             continue;
         }
+        if !seen.insert(token.clone()) {
+            continue;
+        }
+        if seeds.len() >= MAX_CONTEXT_SEEDS {
+            dropped.push(DroppedToken {
+                token,
+                reason: "over_seed_limit",
+            });
+            continue;
+        }
         seeds.push(token);
     }
     (seeds, dropped)
@@ -152,17 +196,25 @@ fn no_seed_message(dropped: &[DroppedToken]) -> String {
 }
 
 fn append_dropped(explanation: &mut String, dropped: &[DroppedToken]) {
-    if dropped.is_empty() {
-        return;
+    let over_limit = dropped
+        .iter()
+        .filter(|token| token.reason == "over_seed_limit")
+        .count();
+    let others: Vec<&str> = dropped
+        .iter()
+        .filter(|token| token.reason != "over_seed_limit")
+        .map(|token| token.token.as_str())
+        .collect();
+    if !others.is_empty() {
+        explanation
+            .push_str("; dropped single-character tokens because they are not used as seeds: ");
+        explanation.push_str(&others.join(", "));
     }
-    explanation.push_str("; dropped single-character tokens because they are not used as seeds: ");
-    explanation.push_str(
-        &dropped
-            .iter()
-            .map(|token| token.token.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+    if over_limit > 0 {
+        explanation.push_str(&format!(
+            "; {over_limit} distinct tokens beyond the {MAX_CONTEXT_SEEDS}-seed limit were not used as seeds"
+        ));
+    }
 }
 
 fn unresolved_seed_error(err: &anyhow::Error) -> bool {
@@ -403,6 +455,62 @@ mod tests {
                 .unwrap()
                 .contains(&json!("semantic"))
         );
+    }
+
+    /// nw-39mx: seeds are capped after dedup, and the cap degrades instead of
+    /// refusing.
+    #[tokio::test]
+    async fn llm_query_caps_seeds_after_dedup() {
+        let distinct: Vec<String> = (0..101).map(|i| format!("tok{i}")).collect();
+        let (seeds, dropped) = extract_query_seeds(&distinct.join(" "));
+        assert_eq!(seeds.len(), MAX_CONTEXT_SEEDS);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].token, "tok100");
+        assert_eq!(dropped[0].reason, "over_seed_limit");
+
+        let repeated = vec!["greet"; 200].join(" ");
+        let (seeds, dropped) = extract_query_seeds(&repeated);
+        assert_eq!(seeds, ["greet"]);
+        assert!(dropped.is_empty(), "{dropped:?}");
+        // Case-sensitive: a different case is a different seed.
+        let (seeds, _) = extract_query_seeds("greet Greet greet");
+        assert_eq!(seeds, ["greet", "Greet"]);
+
+        let response = query(
+            State(fixture_state()),
+            Json(LlmQueryRequest {
+                query: distinct.join(" "),
+                token_budget: 4000,
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let (status, payload) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(
+            payload["seeds"].as_array().unwrap().len(),
+            MAX_CONTEXT_SEEDS
+        );
+        assert_eq!(payload["dropped_tokens"][0]["reason"], "over_seed_limit");
+    }
+
+    /// nw-39mx: the engine call runs under the read deadline (504 on expiry).
+    #[tokio::test]
+    async fn llm_query_read_deadline_returns_a_retryable_504() {
+        let error = run_query(
+            fixture_state(),
+            LlmQueryRequest {
+                query: "greet api".into(),
+                token_budget: 4000,
+            },
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("an expired read budget must fail the request");
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "1");
     }
 
     #[tokio::test]

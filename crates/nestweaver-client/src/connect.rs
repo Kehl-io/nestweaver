@@ -130,8 +130,17 @@ pub fn build_http_client(ca_cert: Option<&std::path::Path>) -> Result<reqwest::C
     if let Some(ca_path) = ca_cert {
         let pem = std::fs::read(ca_path)
             .with_context(|| format!("failed to read CA cert: {}", ca_path.display()))?;
-        let cert = reqwest::Certificate::from_pem(&pem).context("invalid CA certificate PEM")?;
-        builder = builder.add_root_certificate(cert);
+        // `from_pem` only stores the bytes; an empty or key-only file would
+        // fail later as an opaque `UnknownIssuer`. Parse the bundle up front
+        // (nw-knuq).
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("invalid CA certificate PEM in {}", ca_path.display()))?;
+        if certs.is_empty() {
+            anyhow::bail!("CA file {} contains no PEM certificate", ca_path.display());
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     builder.build().context("failed to build HTTP client")
 }
@@ -362,6 +371,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// nw-knuq: a CA file with no certificate is refused when the client is
+    /// built, not later as an opaque `UnknownIssuer`.
+    #[test]
+    fn a_ca_file_without_a_certificate_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        let key_only = dir.path().join("key.pem");
+        std::fs::write(
+            &key_only,
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        for path in [&empty, &key_only] {
+            let error = build_http_client(Some(path)).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("contains no PEM certificate"),
+                "{error:#}"
+            );
+        }
+        assert!(build_http_client(None).is_ok());
+    }
 
     #[test]
     fn auto_open_requires_http_and_the_connected_host() {

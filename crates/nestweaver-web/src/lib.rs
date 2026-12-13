@@ -338,7 +338,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(routes::presentations::export_html),
         )
         // LLM
-        .route("/api/v1/llm/query", post(routes::llm::query))
+        .route(
+            "/api/v1/llm/query",
+            post(routes::llm::query).layer(axum::extract::DefaultBodyLimit::max(
+                routes::context::CONTEXT_BODY_LIMIT_BYTES,
+            )),
+        )
         // Timeline
         .route(
             "/api/v1/timeline/{repo_uid}",

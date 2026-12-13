@@ -545,6 +545,22 @@ credential_method = "ssh"
         );
     }
 
+    /// nw-8f6b: an unknown `poll` value is refused by `config validate` and
+    /// names the repo and value; the exact keyword is clean.
+    #[test]
+    fn validate_refuses_an_unknown_repo_poll_value() {
+        let bad = problems("[[repos]]\nurl = \"https://x/a\"\npoll = \"Manual\"\n");
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].contains("https://x/a"), "{bad:?}");
+        assert!(bad[0].contains("Manual"), "{bad:?}");
+        for good in ["manual", "never", "30s"] {
+            let ok = problems(&format!(
+                "[[repos]]\nurl = \"https://x/a\"\npoll = \"{good}\"\n"
+            ));
+            assert!(ok.is_empty(), "{good}: {ok:?}");
+        }
+    }
+
     /// QA: `config validate /dev/zero` read without bound.
     #[cfg(unix)]
     #[test]

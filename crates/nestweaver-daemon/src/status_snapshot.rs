@@ -42,6 +42,9 @@ pub(super) struct StatusSnapshots {
     dispatch_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     fail_dispatch: AtomicBool,
+    /// Test seam: delay each refresh dispatch by this many milliseconds.
+    #[cfg(test)]
+    dispatch_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]
@@ -454,22 +457,36 @@ impl DaemonService {
             .is_some_and(|task| !task.is_finished())
     }
 
-    async fn refresh_status_observations(&self) {
-        let keys: Vec<_> = self
+    /// The next key this pass should read: a key with no observation first (a
+    /// caller is waiting for it), then stale keys in insertion order. Chosen
+    /// anew after every read, so a key registered during the pass is reached
+    /// after at most one in-flight read instead of behind every stale key
+    /// (nw-zfz0). Keys in `attempted` were already tried by this pass, so a
+    /// failed or fenced read is not retried back to back.
+    fn next_refresh_key(&self, attempted: &[Key]) -> Option<Key> {
+        let entries = self
             .state
             .status_snapshots
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|e| {
-                e.observation
-                    .as_ref()
-                    .is_none_or(|o| needs_refresh(&self.state, o))
+            .unwrap_or_else(|e| e.into_inner());
+        let candidates = || entries.iter().filter(|e| !attempted.contains(&e.key));
+        candidates()
+            .find(|e| e.observation.is_none())
+            .or_else(|| {
+                candidates().find(|e| {
+                    e.observation
+                        .as_ref()
+                        .is_some_and(|o| needs_refresh(&self.state, o))
+                })
             })
             .map(|e| e.key.clone())
-            .collect();
-        for key in keys {
+    }
+
+    async fn refresh_status_observations(&self) {
+        let mut attempted: Vec<Key> = Vec::new();
+        while let Some(key) = self.next_refresh_key(&attempted) {
+            attempted.push(key.clone());
             if self.state.shutdown_started.load(Ordering::Acquire) || capture_blocked(&self.state) {
                 break;
             }
@@ -485,6 +502,17 @@ impl DaemonService {
                 .status_snapshots
                 .dispatch_attempts
                 .fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            {
+                let delay_ms = self
+                    .state
+                    .status_snapshots
+                    .dispatch_delay_ms
+                    .load(Ordering::Acquire);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
             #[cfg(test)]
             let injected = self
                 .state
@@ -689,6 +717,41 @@ mod tests {
         state.shutdown_started.store(true, Ordering::Release);
         drain_status_refresh(&state).await;
         response.expect("a key added mid-refresh gets its first observation");
+    }
+
+    /// nw-zfz0: a waiting caller's key is read before stale prewarmed keys.
+    /// Four reserved keys are stale and each read takes 1 s; the new key was
+    /// fifth in insertion order (about 5 s, past the 3 s wait) before the
+    /// next key was chosen anew after each read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_callers_key_is_refreshed_before_stale_prewarmed_keys() {
+        let state = super::super::startup_helper_tests::test_state_with_writer();
+        let stale_observation = {
+            let mut observation = observation_now(&state);
+            // A fence mismatch makes the observation need a refresh.
+            observation.generation = observation.generation.wrapping_add(1);
+            observation
+        };
+        for name in ["reserved-1", "reserved-2", "reserved-3", "reserved-4"] {
+            state.status_snapshots.entries.lock().unwrap().push(Entry {
+                key: token_key(&state, name),
+                observation: Some(stale_observation.clone()),
+                reserved: true,
+            });
+        }
+        state
+            .status_snapshots
+            .dispatch_delay_ms
+            .store(1000, Ordering::Release);
+        let started = std::time::Instant::now();
+        let response = DaemonService::new(state.clone())
+            .brain_status_json(token_request("newcomer"))
+            .await;
+        let elapsed = started.elapsed();
+        state.shutdown_started.store(true, Ordering::Release);
+        drain_status_refresh(&state).await;
+        response.expect("the new key is read first, within the 3 s wait");
+        assert!(elapsed < OBSERVATION_WAIT, "took {elapsed:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

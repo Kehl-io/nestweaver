@@ -913,8 +913,11 @@ poll = "30s"        # fixed interval — bypasses the adaptive formula and both 
 ```
 
 `poll` also accepts `"never"` and `"manual"`, which both disable scheduled
-polling for that repo entirely (`PollOverride::Never | Manual`). They differ
-only for webhooks:
+polling for that repo entirely (`PollOverride::Never | Manual`). Any other value
+(for example `"Manual"` or `"nevr"`) is rejected by `nestweaver config validate`,
+which names the repo and the value. The daemon warns about it at start and on
+reload and falls back to adaptive polling, so a misspelled value never behaves
+like `"manual"`. The two keywords differ only for webhooks:
 
 - `"never"` disables scheduled polling and still accepts webhooks. Use it for a
   repo driven solely by webhooks.
@@ -950,16 +953,9 @@ one: `POST /admin/api/repos/{id}/reindex`, or `nestweaver index --repo <path>
 **Recommended — device flow (one command, no token to copy):**
 
 ```bash
-# gh-style browser onboarding
+# device-code onboarding (an administrator approves the code)
 nestweaver connect grpcs://nestweaver.internal:9378 --device
 ```
-
-The verification URI is built from the request `Host` (or the HTTP/2
-`:authority`) and `X-Forwarded-Proto`. Only `http`/`https` schemes and a valid
-`host[:port]` are honored; anything else falls back to the address the server
-itself serves on. The client opens the URL in your browser only when it is
-`http(s)` and its host is the server you connected to; otherwise it just prints
-it.
 
 This runs the OAuth 2.0 Device Authorization Grant (RFC 8628): the client prints a short user code and waits while an administrator approves it using `POST /auth/device/approve` with the admin token and JSON body `{"user_code":"<code>"}`. The MCP/admin listener, including the Docker deployment, does not host a browser approval page. On approval the issued token is written to your client config automatically — no token needs to be shared out-of-band. `--device` is implied when you omit `--token`, so `nestweaver connect <url>` alone triggers the same flow.
 

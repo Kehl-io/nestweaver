@@ -10432,6 +10432,17 @@ struct ServerSymbolStats {
 
 /// True when a failed `server status` request died on certificate trust, so the
 /// error can name `--ca-cert` as the remedy.
+/// The remedy hint for a certificate failure of `server status`. With a CA
+/// given the likely slip is the wrong PEM (nw-knuq); without one it is the
+/// missing `--ca-cert`.
+fn server_status_certificate_hint(ca_cert_given: bool) -> &'static str {
+    if ca_cert_given {
+        "the server certificate is not signed by the CA in --ca-cert; pass the CA certificate from `server init-tls` (ca.pem), not the server certificate or key"
+    } else {
+        "the server certificate could not be verified; if it comes from a private CA (for example `server init-tls`), pass --ca-cert <ca.pem> or set NESTWEAVER_CA_CERT"
+    }
+}
+
 fn server_status_is_certificate_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let text = cause.to_string().to_ascii_lowercase();
@@ -19034,13 +19045,22 @@ impl<W: std::io::Write> std::io::Write for BrokenPipeStderr<W> {
     }
 }
 
+/// The CLI's default stderr filter: WARN, with the platform verifier's own
+/// log line silenced so a TLS failure is reported once, by the error chain
+/// (nw-knuq).
+fn cli_stderr_env_filter() -> tracing_subscriber::EnvFilter {
+    let filter = tracing_subscriber::EnvFilter::from_default_env()
+        .add_directive(tracing::Level::WARN.into());
+    match "rustls_platform_verifier=off".parse() {
+        Ok(directive) => filter.add_directive(directive),
+        Err(_) => filter,
+    }
+}
+
 macro_rules! cli_stderr_tracing {
     () => {
         tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::from_default_env()
-                    .add_directive(tracing::Level::WARN.into()),
-            )
+            .with_env_filter(cli_stderr_env_filter())
             .with_writer(BrokenPipeStderr::process)
             .with_ansi(stderr_tracing_ansi())
             .log_internal_errors(false)
@@ -32279,10 +32299,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     let resp = req.send().await.map_err(|e| {
                         let mut err = anyhow::Error::new(e)
                             .context(format!("could not reach server at {base}"));
-                        if ca_cert.is_none() && server_status_is_certificate_error(&err) {
-                            err = err.context(
-                                "the server certificate could not be verified; if it comes from a private CA (for example `server init-tls`), pass --ca-cert <ca.pem> or set NESTWEAVER_CA_CERT",
-                            );
+                        if server_status_is_certificate_error(&err) {
+                            err = err.context(server_status_certificate_hint(ca_cert.is_some()));
                         }
                         err
                     })?;
@@ -42700,6 +42718,25 @@ mod server_status_tests {
         assert!(server_status_is_certificate_error(&trust));
         let refused = anyhow::anyhow!("client error (Connect): Connection refused");
         assert!(!server_status_is_certificate_error(&refused));
+    }
+
+    /// nw-knuq: a CA was given, so the hint names the CA file, not the
+    /// missing flag; and the default stderr filter silences the verifier.
+    #[test]
+    fn status_hint_with_a_ca_names_the_wrong_file_and_the_verifier_log_is_off() {
+        let with_ca = server_status_certificate_hint(true);
+        assert!(
+            with_ca.contains("not signed by the CA in --ca-cert"),
+            "{with_ca}"
+        );
+        assert!(with_ca.contains("ca.pem"), "{with_ca}");
+        let without = server_status_certificate_hint(false);
+        assert!(without.contains("pass --ca-cert"), "{without}");
+        assert!(
+            cli_stderr_env_filter()
+                .to_string()
+                .contains("rustls_platform_verifier=off")
+        );
     }
 
     /// Contract guard: serialize the *real* `nestweaver_web` `AdminStatus` (the
