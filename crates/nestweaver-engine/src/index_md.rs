@@ -8858,6 +8858,9 @@ mod tests {
     #[test]
     fn refresh_watched_paths_infers_a_deletion_when_a_parent_became_a_file() {
         let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("dir/b.md", "# B\n")]);
+        // The indexer binds the canonical root; on macOS tempdirs sit under a
+        // /var symlink, so paths and uids must come from the canonical one.
+        let root = root.canonicalize().unwrap();
         let db_dir = tempfile::tempdir().unwrap();
         let db_path = db_dir.path().join("brain.lbug");
         index_markdown_directory(&root, &db_path, "default", "v").unwrap();
@@ -8867,8 +8870,7 @@ mod tests {
         fs::write(root.join("dir"), "not a directory").unwrap();
         let refresh = run_refresh(&store, &root, &[root.join("dir/b.md")], &[]).unwrap();
         assert!(refresh.not_landed.is_empty(), "{:?}", refresh.not_landed);
-        // Index binds the canonical root (macOS tempdirs sit under a /var symlink).
-        let v_uid = vault_uid("default", &root.canonicalize().unwrap().to_string_lossy());
+        let v_uid = vault_uid("default", &root.to_string_lossy());
         assert!(
             !store
                 .list_notes(Some(&v_uid))
@@ -9065,12 +9067,14 @@ mod tests {
             return;
         }
         let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("locked/b.md", "# B\nsee [[a]]\n")]);
+        // The indexer binds the canonical root; on macOS tempdirs sit under a
+        // /var symlink, so paths and uids must come from the canonical one.
+        let root = root.canonicalize().unwrap();
         let db_dir = tempfile::tempdir().unwrap();
         let db_path = db_dir.path().join("brain.lbug");
         index_markdown_directory(&root, &db_path, "default", "v").unwrap();
         let store = GraphStore::open_or_create(&db_path).unwrap();
-        // Index binds the canonical root (macOS tempdirs sit under a /var symlink).
-        let v_uid = vault_uid("default", &root.canonicalize().unwrap().to_string_lossy());
+        let v_uid = vault_uid("default", &root.to_string_lossy());
         assert_eq!(
             store.list_notes(Some(&v_uid)).unwrap().len(),
             2,
