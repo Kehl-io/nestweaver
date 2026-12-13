@@ -46,7 +46,7 @@ export function ExplorerPanel() {
             onClick={() => setExplorerTab(t.key)}
             className={`flex-1 px-3 py-2 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-graph-selection)] ${
               explorerTab === t.key
-                ? "border-b-2 border-blue-500 text-blue-600"
+                ? "border-b-2 border-[var(--color-graph-selection)] text-[var(--color-graph-selection)]"
                 : "border-b-2 border-transparent text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
             }`}
           >

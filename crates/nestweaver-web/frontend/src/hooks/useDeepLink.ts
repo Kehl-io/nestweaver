@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useStore } from "../stores";
 import type { GraphMode } from "../api/types";
+import { resolveNoteChildSelection } from "../api/kinds";
 import type { ActiveLens, RepresentationMode } from "../api/p1Types";
 import { parseOverviewKind } from "../stores/graphSlice";
 import { ENGINE_MODE } from "../engine/wasmEngine";
@@ -113,8 +114,10 @@ export function useDeepLink() {
     if (workspaceParam) {
       setActiveWorkspaceId(workspaceParam);
     }
-    if (nodeParam) {
-      selectNode(nodeParam, kindParam);
+    // A heading or section uid opens the note that owns it (nw-f5v6).
+    const nodeTarget = nodeParam ? resolveNoteChildSelection(nodeParam, kindParam) : null;
+    if (nodeParam && nodeTarget) {
+      selectNode(nodeTarget.uid, nodeTarget.kind);
     } else if (kindParam) {
       // Without a node, `kind` narrows the Overview landmarks (nw-595).
       const overviewKindParam = parseOverviewKind(kindParam);
@@ -147,7 +150,7 @@ export function useDeepLink() {
       setActiveLens({
         lens: lensParam,
         label: lensParam.charAt(0).toUpperCase() + lensParam.slice(1),
-        targetUid: nodeParam,
+        targetUid: nodeTarget?.uid ?? nodeParam,
         workspaceId: workspaceParam,
       });
       const modeFromLens = graphModeForLens(lensParam);
@@ -162,7 +165,7 @@ export function useDeepLink() {
     if (nodeParam) {
       // Frame the linked node once its scene is loaded (nw-572); after the
       // mode is set, since a mode change resets the fit target.
-      useStore.getState().requestCameraFit([nodeParam]);
+      useStore.getState().requestCameraFit([nodeTarget?.uid ?? nodeParam]);
     }
   }, [
     selectNode,

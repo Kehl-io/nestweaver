@@ -1,3 +1,4 @@
+import { clickSearchAction } from "./searchActions";
 import { decodedReplyCount, eventCount, installDeliveryReceipts, renderedFrame, waitForDecodedReply } from "./deliveryBarriers";
 import {
   expect,
@@ -328,7 +329,7 @@ test.describe("P1 core workspace release gates", () => {
     const option = results
       .getByRole("option", { name: new RegExp(escapeRegExp(symbol.name)) })
       .first();
-    await option.getByRole("button", { name: "Detail" }).click();
+    await clickSearchAction(page, option, "Detail");
 
     const detailPanel = page.getByTestId("detail-panel");
     await expect(detailPanel).toBeVisible();
@@ -577,7 +578,7 @@ test("context refresh failure retains the scene and announces the retryable API 
     : route.continue());
   await openP1Workspace(page);
   const results = await fillSearch(page, symbol.name);
-  await results.getByRole("option").first().getByRole("button", { name: "Explore" }).click();
+  await clickSearchAction(page, results.getByRole("option").first(), "Explore");
   await selectRepresentation(page, "JSON");
   await waitForJsonPayload(page, (p) => p.active_lens.lens === "context" && p.graph.nodes.some((n) => n.uid === symbol.uid), "context loaded");
   const before = await jsonPayload(page);
@@ -793,7 +794,7 @@ test("rank generation handshake refreshes pinned context after a missed recomput
   await expect.poll(() => connections).toBeGreaterThan(3);
   expect(catalogs).toBe(1);
   const results = await fillSearch(page, symbol.name);
-  await results.getByRole("option").first().getByRole("button", { name: "Explore" }).click();
+  await clickSearchAction(page, results.getByRole("option").first(), "Explore");
   await selectRepresentation(page, "JSON");
   await waitForJsonPayload(page, (payload) => payload.active_lens.lens === "context" &&
     payload.graph.nodes.some((node) => node.uid === symbol.uid), "pinned rank context loaded");

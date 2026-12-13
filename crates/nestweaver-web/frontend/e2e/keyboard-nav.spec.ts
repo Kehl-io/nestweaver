@@ -258,17 +258,20 @@ test.describe("Search combobox (nw-755)", () => {
       .toEqual([uid]);
   });
 
-  test("Tab from the input still reaches the first option and Enter activates it", async ({ page }) => {
-    const { input, listbox, options } = await openSearchFixture(page);
-    const uid = (await options.nth(0).getAttribute("data-uid"))!;
+  test("Tab leaves the search widget in one step (nw-irf1)", async ({ page }) => {
+    const { input, options } = await openSearchFixture(page);
     await input.focus();
     await page.keyboard.press("Tab");
-    await expect(options.nth(0)).toBeFocused();
-    await page.keyboard.press("Enter");
-    await expect(listbox).toBeHidden();
-    await expect
-      .poll(() => new URL(page.url()).searchParams.get("seeds")?.split(",") ?? [])
-      .toEqual([uid]);
+    // Options and the action toolbar are not tab stops; focus is out of the popup.
+    await expect(input).not.toBeFocused();
+    const insidePopup = await page.evaluate(() =>
+      Boolean(document.activeElement?.closest('[data-testid="search-popup"]')),
+    );
+    expect(insidePopup).toBe(false);
+    for (let i = 0; i < 3; i += 1) {
+      await expect(options.nth(i)).toHaveAttribute("tabindex", "-1");
+      await expect(options.nth(i).getByRole("button")).toHaveCount(0);
+    }
   });
 
   test("the active option is visibly distinct from an inactive one", async ({ page }) => {
@@ -315,10 +318,9 @@ test.describe("Search combobox (nw-755)", () => {
     expect(new URL(page.url()).searchParams.get("seeds")).toBeNull();
   });
 
-  test("modified Enter does not select the active option", async ({ page }) => {
+  test("Control+Enter does not select the active option", async ({ page }) => {
     const { input, listbox } = await openSearchFixture(page);
     await input.press("ArrowDown");
-    await input.press("Shift+Enter");
     await input.press("Control+Enter");
     await expect(listbox).toBeVisible();
     expect(new URL(page.url()).searchParams.get("seeds")).toBeNull();

@@ -108,7 +108,7 @@ export function Repos() {
         <button
           type="submit"
           disabled={!newUrl}
-          className="rounded-md bg-[var(--color-graph-selection)] px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+          className="rounded-md bg-[var(--color-graph-selection)] px-4 py-1.5 text-sm font-medium text-[var(--color-on-accent)] disabled:opacity-50"
         >
           Add Repo
         </button>

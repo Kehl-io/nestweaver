@@ -1,3 +1,4 @@
+import { clickSearchAction } from "./searchActions";
 import {
   test,
   expect,
@@ -290,7 +291,7 @@ test.describe("Graph Explorer", () => {
       })
       .first();
     await expect(option).toBeVisible();
-    await option.getByRole("button", { name: "Add" }).click();
+    await clickSearchAction(page, option, "Add");
 
     await expect(
       page.getByLabel("Graph mode").getByRole("button", { name: /Context/ }),

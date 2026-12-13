@@ -50,7 +50,9 @@ function uidDisplayName(uid: string): string {
   // repo:<instance>:<name> / svc:repo:<instance>:<name>:<hash>
   const repo = /repo:[^:]+:([^:]+)/.exec(uid);
   if (repo) return repo[1];
-  return uid.split(":").pop() || uid;
+  // A trailing number is a line or hash component, not a name (nw-f5v6).
+  const last = uid.split(":").pop();
+  return last && !/^\d+$/.test(last) ? last : uid;
 }
 
 /** Repos, services and other non-symbol nodes: name first, uid as metadata (nw-572). */

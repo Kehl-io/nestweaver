@@ -287,7 +287,7 @@ export function PerspectiveSelector() {
                     readOnly ? `Save, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}` : undefined
                   }
                   title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : undefined}
-                  className="rounded bg-[var(--color-graph-selection)] px-2 py-1 text-xs text-white opacity-90 hover:opacity-100 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                  className="rounded bg-[var(--color-graph-selection)] px-2 py-1 text-xs text-[var(--color-on-accent)] opacity-90 hover:opacity-100 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                 >
                   Save
                 </button>

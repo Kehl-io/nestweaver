@@ -35,7 +35,7 @@ test("search preserves partial upstream outage notices with local and empty resu
   await expect(notice).toContainText("B: unavailable");
   await expect(page.getByRole("listbox")).toContainText("Source: local");
   await page.getByTestId("search-input").fill("EmptyOutageWitness");
-  await expect(page.getByRole("listbox")).toContainText("No results");
+  await expect(page.getByTestId("search-popup")).toContainText("No results");
   await expect(notice).toContainText("Partial search");
   await expect(notice).toContainText("freshness unknown");
 });

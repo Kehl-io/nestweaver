@@ -160,6 +160,7 @@ export interface ScopedNoteSearchHit {
   title: string;
   file_path?: string;
   vault_uid: string;
+  note_uid?: string;
   score: number;
 }
 

@@ -58,7 +58,7 @@ export function AdminLogin() {
         <button
           type="submit"
           disabled={loading || !token}
-          className="w-full rounded-md bg-[var(--color-graph-selection)] px-4 py-2 text-sm font-medium text-white transition-opacity disabled:opacity-50"
+          className="w-full rounded-md bg-[var(--color-graph-selection)] px-4 py-2 text-sm font-medium text-[var(--color-on-accent)] transition-opacity disabled:opacity-50"
         >
           {loading ? "Verifying..." : "Sign In"}
         </button>

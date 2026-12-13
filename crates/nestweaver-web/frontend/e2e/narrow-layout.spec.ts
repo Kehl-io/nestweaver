@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { searchActionsToolbar } from "./searchActions";
 
 // nw-566: at 390px the header gave the search input ~18px and the footer was a
 // single clipped h-6 row whose chips overlapped. These checks pin the phone
@@ -199,8 +200,9 @@ test.describe("Narrow layout (nw-566)", () => {
     expect(listBox.x + listBox.width).toBeLessThanOrEqual(390);
     expect(listBox.y).toBeGreaterThanOrEqual(headerBox.y + headerBox.height - 0.5);
     const longOption = listbox.getByRole("option").nth(1);
+    await longOption.hover();
     for (const action of ["Detail", "Explore", "Add"]) {
-      const button = longOption.getByRole("button", { name: action, exact: true });
+      const button = searchActionsToolbar(page).getByRole("button", { name: action, exact: true });
       await expect(button).toBeVisible();
       const box = (await button.boundingBox())!;
       expect(box.x).toBeGreaterThanOrEqual(listBox.x);

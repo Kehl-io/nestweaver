@@ -1,3 +1,4 @@
+import { clickSearchAction, searchActionsToolbar } from "./searchActions";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 
 // nw-593: at a 768px tablet width Files/Symbols/Notes/Evidence/Details all
@@ -228,8 +229,9 @@ test("long search identities and paths keep tablet actions operable without over
     expect(box!.x).toBeGreaterThanOrEqual(0);
     expect(box!.x + box!.width).toBeLessThanOrEqual(768);
   }
+  await option.hover();
   for (const action of ["Detail", "Explore", "Add"]) {
-    const button = option.getByRole("button", { name: action, exact: true });
+    const button = searchActionsToolbar(page).getByRole("button", { name: action, exact: true });
     await expect(button).toBeVisible();
     const box = await button.boundingBox();
     expect(box).not.toBeNull();
@@ -237,7 +239,7 @@ test("long search identities and paths keep tablet actions operable without over
     expect(box!.x + box!.width).toBeLessThanOrEqual(768);
   }
   expect(await option.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
-  await option.getByRole("button", { name: "Detail", exact: true }).click();
+  await clickSearchAction(page, option, "Detail");
   await page.getByRole("button", { name: "Inspector", exact: true }).click();
   await expect(page.getByTestId("detail-panel")).toContainText(name);
   expect(await page.getByTestId("detail-panel").evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);

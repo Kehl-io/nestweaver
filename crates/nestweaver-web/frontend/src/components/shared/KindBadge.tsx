@@ -34,8 +34,8 @@ export function KindBadge({ kind }: { kind?: string | null }) {
       role="img"
       aria-label={label}
       title={label}
-      className="inline-block max-w-24 truncate rounded px-1.5 py-0.5 text-center text-[10px] font-semibold leading-none text-white"
-      style={{ backgroundColor: `var(--color-${cfg?.color ?? "text-muted"})` }}
+      className="inline-block max-w-24 truncate rounded px-1.5 py-0.5 text-center text-[10px] font-semibold leading-none text-[var(--color-on-accent)]"
+      style={{ backgroundColor: `var(--color-badge-${cfg?.color ?? "text-muted"})` }}
     >
       {cfg?.abbr ?? label}
     </span>
