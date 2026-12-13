@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use crate::gaps_cache::GapsCache;
@@ -59,7 +59,15 @@ pub struct AppState {
     /// idle timeout. Each HTTP request notifies it (nw-749). Absent in tests
     /// and in any router that is not tied to a daemon idle loop.
     pub idle_activity: OnceLock<std::sync::Arc<tokio::sync::Notify>>,
+    /// Per-repo bound on the local Git freshness probe. Unset means
+    /// [`DEFAULT_LOCAL_GIT_PROBE_BOUND`]; tests widen it so a loaded host does
+    /// not degrade the observation to `unknown`.
+    local_git_probe_bound: OnceLock<Duration>,
 }
+
+/// Product default for the per-repo local Git freshness probe. A probe that
+/// exceeds it degrades honestly to `unknown`.
+pub const DEFAULT_LOCAL_GIT_PROBE_BOUND: Duration = Duration::from_millis(500);
 
 /// Local Git observation. The legacy indexed distance is not freshness proof.
 #[derive(Clone, serde::Serialize)]
@@ -127,9 +135,13 @@ fn bounded_local_git(root: &str, args: &[&str], deadline: Instant) -> Result<Opt
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
 }
 
-fn observe_local_git(repo: &nestweaver_schema::Repo, request_deadline: Instant) -> RepoFreshness {
+fn observe_local_git(
+    repo: &nestweaver_schema::Repo,
+    request_deadline: Instant,
+    probe_bound: Duration,
+) -> RepoFreshness {
     use nestweaver_engine::repo_head::is_full_sha;
-    let deadline = request_deadline.min(Instant::now() + std::time::Duration::from_millis(500));
+    let deadline = request_deadline.min(Instant::now() + probe_bound);
     let mut observation = RepoFreshness::unknown(repo);
     let Some(root) = repo.local_root() else {
         return observation;
@@ -228,7 +240,8 @@ impl AppState {
                 } else {
                     // Never hold the shared cache mutex or a graph connection
                     // while an owned, timeout-bounded Git process runs.
-                    let observation = observe_local_git(repo, deadline);
+                    let observation =
+                        observe_local_git(repo, deadline, self.local_git_probe_bound());
                     let mut cache = self
                         .repo_freshness
                         .lock()
@@ -289,6 +302,20 @@ pub struct VaultDerivationHttp {
 }
 
 impl AppState {
+    /// The per-repo bound for the local Git freshness probe.
+    pub fn local_git_probe_bound(&self) -> Duration {
+        self.local_git_probe_bound
+            .get()
+            .copied()
+            .unwrap_or(DEFAULT_LOCAL_GIT_PROBE_BOUND)
+    }
+
+    /// Override the per-repo Git probe bound once, before the first probe.
+    /// Returns false when a bound was already set.
+    pub fn set_local_git_probe_bound(&self, bound: Duration) -> bool {
+        self.local_git_probe_bound.set(bound).is_ok()
+    }
+
     /// Whether this daemon serves a read-only snapshot replica. The same
     /// signal the capabilities route reports as `read_only`.
     pub fn is_read_only_replica(&self) -> bool {
@@ -327,6 +354,7 @@ impl AppState {
             manifest_recovery: OnceLock::new(),
             vault_derivation: OnceLock::new(),
             idle_activity: OnceLock::new(),
+            local_git_probe_bound: OnceLock::new(),
             federation: OnceLock::new(),
         })
     }
@@ -349,6 +377,7 @@ impl AppState {
             manifest_recovery: OnceLock::new(),
             vault_derivation: OnceLock::new(),
             idle_activity: OnceLock::new(),
+            local_git_probe_bound: OnceLock::new(),
             federation: OnceLock::new(),
         })
     }
@@ -371,6 +400,7 @@ impl AppState {
             manifest_recovery: OnceLock::new(),
             vault_derivation: OnceLock::new(),
             idle_activity: OnceLock::new(),
+            local_git_probe_bound: OnceLock::new(),
             federation: OnceLock::new(),
         })
     }

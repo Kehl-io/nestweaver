@@ -1415,6 +1415,37 @@ async fn scoped_top_preserves_repo_keyed_git_activity_scores() {
     assert_eq!(scoped[0]["pagerank_score"], all[0]["pagerank_score"]);
 }
 
+#[test]
+fn local_git_probe_bound_defaults_to_500_ms() {
+    let state = AppState::new(
+        GraphStore::in_memory().unwrap(),
+        None,
+        "/tmp/probe-bound.lbug".into(),
+    );
+    assert_eq!(
+        state.local_git_probe_bound(),
+        std::time::Duration::from_millis(500)
+    );
+}
+
+#[tokio::test]
+async fn local_git_probe_bound_is_honoured_by_the_freshness_observer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("plain");
+    std::fs::create_dir(&root).unwrap();
+    let store = GraphStore::in_memory().unwrap();
+    let mut plain = repo("repo:plain", "plain");
+    plain.root_path = Some(root.to_string_lossy().into_owned());
+    store.insert_repo(&plain).unwrap();
+    let state = AppState::new(store, None, dir.path().join("graph.lbug"));
+    // A zero bound leaves no budget for any Git probe, so the observation
+    // degrades to `unknown` instead of the default path's `untracked`.
+    assert!(state.set_local_git_probe_bound(std::time::Duration::ZERO));
+    let app = create_router(state);
+    let (_, repos) = get_json(&app, "/api/v1/repos").await;
+    assert_eq!(repos[0]["freshness"]["status"], "unknown");
+}
+
 #[tokio::test]
 async fn local_git_freshness_is_shared_by_repo_workspace_and_overview() {
     let dir = tempfile::tempdir().unwrap();
@@ -1456,6 +1487,9 @@ async fn local_git_freshness_is_shared_by_repo_workspace_and_overview() {
     indexed_repo.staleness_commits_behind = 0;
     store.insert_repo(&indexed_repo).unwrap();
     let state = AppState::new(store, None, dir.path().join("graph.lbug"));
+    // Widen the per-repo Git bound so a loaded host does not turn the exact
+    // status assertions below into `unknown`.
+    assert!(state.set_local_git_probe_bound(std::time::Duration::from_secs(10)));
     let app = create_router(state.clone());
     let (_, current) = get_json(&app, "/api/v1/repos").await;
     assert_eq!(current[0]["freshness"]["status"], "current");
