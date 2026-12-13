@@ -327,6 +327,18 @@ nothing (stale, forged, or the digest of an ordinary uid) removes nothing and
 reports `absent`; a digest matching more than one entry is refused and removes
 nothing.
 
+The CLI has the same handle. `extensions list` prints a legacy uid over 1024
+bytes as `uid_digest=<hex> bytes=<n> prefix=<first 64 characters>` instead of
+in full, and `nestweaver extensions unset --uid-digest <hex> <key>` removes one
+property from it (the single positional is then the key). Passing both a uid and
+`--uid-digest`, neither, or a digest that is not 64 lowercase hex characters
+exits 64.
+
+`set_extension` (MCP and `extensions set`) refuses a blank key and a key with an
+invisible Unicode format or bidi character (ZWJ and ZWNJ are allowed), the same
+rule it applies to uids. `unset_extension` and `query_extensions` can still name
+an existing key of that kind, so it can be removed.
+
 Crash recurrence diagnostics qualify the exact NestWeaver CLI process name,
 reported package version, a valid report date within the last 30 UTC calendar
 days, and engine frames on the faulting thread. Operator/test termination
