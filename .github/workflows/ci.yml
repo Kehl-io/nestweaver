@@ -1436,10 +1436,13 @@ jobs:
         working-directory: crates/nestweaver-web/frontend
         run: |
           browser_executable=$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')
+          # The main suite runs about 30 minutes on a hosted runner; 45 minutes
+          # leaves headroom without hiding a hang (the job limit is 120).
           python3 ../../../tests/support/release_ui.py \
             --binary ../../../target/debug/nestweaver \
             --node "$(command -v node)" \
-            --browser "$browser_executable"
+            --browser "$browser_executable" \
+            --browser-timeout 2700
           python3 ../../../tests/support/release_ui.py \
             --binary ../../../target/debug/nestweaver \
             --node "$(command -v node)" \
