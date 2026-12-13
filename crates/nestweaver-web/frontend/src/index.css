@@ -33,9 +33,14 @@
   --color-graph-edge: rgba(107, 114, 128, 0.42);
   --color-graph-dim: oklch(82% 0.012 240);
   --color-graph-selection: #0862a7;
-  /* nw-u9f4: text on accent and kind-badge backgrounds. Badge backgrounds are
-     separate tokens so the graph palette above can stay vivid while every badge
-     keeps at least 4.5:1 with --color-on-accent in both themes. */
+}
+
+/* nw-u9f4: text on accent and kind-badge backgrounds. Badge backgrounds are
+   separate tokens so the graph palette above can stay vivid while every badge
+   keeps at least 4.5:1 with --color-on-accent in both themes. They live outside
+   @theme because KindBadge names them at runtime (`var(--color-badge-${...})`),
+   and Tailwind drops @theme variables no utility class uses. */
+:root {
   --color-on-accent: #ffffff;
   --color-badge-fn: #0a6493;
   --color-badge-cls: #117a40;

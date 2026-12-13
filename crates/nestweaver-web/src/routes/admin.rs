@@ -4473,7 +4473,7 @@ credential_method = "ssh"
             );
             limiter.check(&auth_peer_key(addr.into()));
         }
-        assert_eq!(limiter.buckets.lock().unwrap().len(), 1);
+        assert_eq!(limiter.tracked_keys(), 1);
         assert!(limiter.check(&key("2001:db8:1:3::1")));
     }
 

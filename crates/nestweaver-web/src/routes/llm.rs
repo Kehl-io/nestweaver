@@ -364,7 +364,6 @@ fn take_connected_within_budget(
 mod tests {
     use super::*;
     use axum::http::StatusCode;
-    use futures::FutureExt;
     use nestweaver_schema::{Repo, Symbol, SymbolKind, Visibility};
     use nestweaver_store::{GraphScope, GraphStore};
 
@@ -649,20 +648,17 @@ mod tests {
             "{unresolved}"
         );
 
-        let expired_state = fixture_state();
-        let expired = expired_state
-            .store
-            .with_read_deadline(std::time::Instant::now(), || {
-                query(
-                    State(expired_state.clone()),
-                    Json(LlmQueryRequest {
-                        query: "greet".into(),
-                        token_budget: 4000,
-                    }),
-                )
-                .now_or_never()
-                .expect("engine errors are classified before the handler awaits")
-            });
+        // nw-39mx: the handler now applies its own read deadline inside
+        // `context_read_boundary`, so an expired budget is injected here.
+        let expired = run_query(
+            fixture_state(),
+            LlmQueryRequest {
+                query: "greet".into(),
+                token_budget: 4000,
+            },
+            Duration::ZERO,
+        )
+        .await;
         let expired = expired.expect_err("a cancellation error stays an error");
         let (status, expired) = response_json(expired.into_response()).await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{expired}");

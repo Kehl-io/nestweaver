@@ -2249,30 +2249,23 @@ fn watcher_failure_action(state: &DaemonState) -> String {
         // the daemon's own, so the printed remedy runs as written.
         return match last["target"].as_str() {
             Some(vault) => format!(
-                "nestweaver brain watch {} --db={}",
-                shell_word(vault),
-                shell_word(&state.db_path.to_string_lossy())
+                "nestweaver brain watch {} {}",
+                nestweaver_engine::shell_quote(vault),
+                nestweaver_engine::shell_flag("db", &state.db_path.to_string_lossy())
             ),
             None => "nestweaver brain watch".to_string(),
         };
     }
     match last["target"].as_str() {
-        Some(target) => format!("nestweaver watch {}", shell_word(target)),
+        Some(target)
+            if target
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) =>
+        {
+            format!("nestweaver watch {target}")
+        }
+        Some(target) => format!("nestweaver watch '{}'", target.replace('\'', "'\\''")),
         None => "nestweaver watch <repo>".to_string(),
-    }
-}
-
-/// One shell word for a printed remedy: bare when it holds only safe
-/// characters, otherwise single-quoted.
-fn shell_word(word: &str) -> String {
-    if !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
-    {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -4088,6 +4081,7 @@ impl IndexRunNotes {
 /// nw-1057: an incremental run labels its counts as the run's own (they are
 /// not the repository's totals), and a repository whose edges predate the
 /// running resolver is told that only `--force` rewrites them.
+#[allow(clippy::too_many_arguments)]
 fn index_done_message(
     files_count: usize,
     symbols_count: usize,
@@ -33837,7 +33831,10 @@ unskip = ["vendor"]
             "{action}"
         );
         assert!(
-            action.ends_with(&super::shell_word(&state.db_path.to_string_lossy())),
+            action.ends_with(&nestweaver_engine::shell_flag(
+                "db",
+                &state.db_path.to_string_lossy()
+            )),
             "{action}"
         );
         assert_eq!(super::last_watcher_failure_json(&state)["kind"], "vault");

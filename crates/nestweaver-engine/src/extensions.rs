@@ -4505,7 +4505,7 @@ mod write_bound_tests {
         // set-time key rules.
         let mut store = ExtensionStore::new();
         set_property(&mut store, "sym:a", "\u{3164}", serde_json::json!(1));
-        assert!(store.get("sym:a").is_some());
+        assert!(store.contains_key("sym:a"));
     }
 
     /// nw-1083: a key follows the uid rules for blank and invisible characters.

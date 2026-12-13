@@ -636,6 +636,7 @@ impl Default for SkippedNotesSidecar {
 impl SkippedNotesSidecar {
     /// Every vault's skipped rows, vault-root order. Owed reconciliation rows
     /// stay ahead of that vault's other rows.
+    #[cfg(test)]
     pub(crate) fn merged_skipped(&self) -> Vec<SkippedFile> {
         self.skipped.values().flatten().cloned().collect()
     }
@@ -9575,7 +9576,7 @@ mod tests {
         let ignored: Vec<&SkippedFile> = refreshed
             .skipped
             .iter()
-            .filter(|row| is_ignore_row(*row))
+            .filter(|row| is_ignore_row(row))
             .collect();
         assert_eq!(ignored.len(), 1, "{:?}", refreshed.skipped);
         assert_eq!(ignored[0].path, "ignored/ig.md");

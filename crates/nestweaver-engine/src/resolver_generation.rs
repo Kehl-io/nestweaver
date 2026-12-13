@@ -1448,7 +1448,17 @@ impl DeadCodeRefusal {
     /// structural.
     pub fn affected_tests_payload(&self) -> serde_json::Value {
         let mut payload = self.payload();
-        let note = format!("{WHY_AFFECTED_TESTS_REFUSES}{}", self.remedy_lines());
+        let Self::OutdatedResolver { replica, .. } = self;
+        // nw-sqng: a replica cannot index, so its note says where to re-index
+        // instead of listing commands.
+        let note = if *replica {
+            format!(
+                "{WHY_AFFECTED_TESTS_REFUSES} {REPLICA_REINDEX_REMEDY}{}",
+                self.remedy_lines()
+            )
+        } else {
+            format!("{WHY_AFFECTED_TESTS_REFUSES}{}", self.remedy_lines())
+        };
         payload["note"] = serde_json::json!(note.clone());
         payload["notifications"] = serde_json::json!([{
             "level": "error",

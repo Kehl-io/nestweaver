@@ -7984,7 +7984,7 @@ mod output_budget_tests {
     /// to a tool's wire text or schema changes it; update this number in the
     /// same commit so the cost and the remaining headroom are visible in
     /// review. `CATALOGUE_BYTES` stays the hard ceiling.
-    const CATALOGUE_WIRE_BYTES: usize = 39_470;
+    const CATALOGUE_WIRE_BYTES: usize = 39_487;
 
     #[test]
     fn catalogue_wire_size_is_recorded_exactly() {
@@ -33173,7 +33173,7 @@ mod arg_alias_tests {
                 .unwrap()
                 .contains("page_token")
         );
-        assert!(tool_clusters(&store, json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"]}), None).unwrap_err().to_string().contains("token changed or missing"));
+        assert!(tool_clusters(&store, json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"]}), None).unwrap_err().to_string().contains("requires page_token"));
         let next = tool_clusters(
             &store,
             json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"],"page_token":first["page_token"]}),
@@ -39578,7 +39578,7 @@ mod vault_visibility_coverage_tests {
         ("09:note_get", "b2aa23bc70813777"),
         ("10:backlinks", "48b42712d80be24b"),
         ("11:backlinks", "48b42712d80be24b"),
-        ("12:brain_status", "ac0deeed53e567f7"),
+        ("12:brain_status", "45e6ffa2a5ce9f7a"),
         ("13:brain_add_source", "b953b8fd076ee8ae"),
         ("14:brain_remove_source", "b3cadc2c0b4a660a"),
         ("15:prune_stale", "b953b8fd076ee8ae"),
@@ -43899,8 +43899,10 @@ mod daemon_supervision_tests {
     /// nw-taxz: a child that exits non-zero has its stderr in the error.
     #[test]
     fn restart_failure_carries_the_childs_stderr() {
-        let message =
-            super::inline_daemon_start_failure("exit status: 64", "error: unexpected argument '-d'\n");
+        let message = super::inline_daemon_start_failure(
+            "exit status: 64",
+            "error: unexpected argument '-d'\n",
+        );
         assert!(message.contains("exit status: 64"), "{message}");
         assert!(message.contains("unexpected argument '-d'"), "{message}");
         let silent = super::inline_daemon_start_failure("exit status: 1", "  \n");

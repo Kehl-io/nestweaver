@@ -36760,7 +36760,9 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
                 for text in [&long, &short] {
                     for line in text.lines() {
                         let line = line.trim();
-                        if line.starts_with("nestweaver ") {
+                        // A continuation line of a multi-form usage synopsis
+                        // (`override_usage`, nw-l2ja) is not an example.
+                        if line.starts_with("nestweaver ") && !line.contains("[OPTIONS]") {
                             examples.push((path.clone(), line.to_string()));
                         }
                     }

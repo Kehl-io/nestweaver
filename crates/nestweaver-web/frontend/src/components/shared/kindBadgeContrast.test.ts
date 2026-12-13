@@ -36,7 +36,7 @@ function ratio(a: string, b: string): number {
 }
 
 const themes = new Map([
-  ["light", block("@theme {")],
+  ["light", new Map([...block("@theme {"), ...block(":root {")])],
   ["dark", block(":root.dark {")],
 ]);
 

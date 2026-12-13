@@ -9625,7 +9625,11 @@ fn write_commands_refuse_a_non_database_db_without_spawning_a_daemon() {
     let directory = dir.path().join("adir.lbug");
     std::fs::create_dir(&directory).unwrap();
 
-    let json_commands: [&[&str]; 3] = [&["prune-stale"], &["compact-embeddings"], &["contracts", "list"]];
+    let json_commands: [&[&str]; 3] = [
+        &["prune-stale"],
+        &["compact-embeddings"],
+        &["contracts", "list"],
+    ];
     let text_commands: [&[&str]; 4] = [
         &["remove-repo", "x"],
         &["remove-project", "x"],
@@ -9643,10 +9647,18 @@ fn write_commands_refuse_a_non_database_db_without_spawning_a_daemon() {
             assert!(!output.status.success(), "{args:?} on {}", db.display());
             let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
                 .unwrap_or_else(|error| panic!("{args:?}: no JSON envelope ({error})"));
-            assert_eq!(envelope["code"], "nestweaver::db_unusable", "{args:?}: {envelope}");
+            assert_eq!(
+                envelope["code"], "nestweaver::db_unusable",
+                "{args:?}: {envelope}"
+            );
         }
         for args in text_commands {
-            let output = nestweaver_cmd().args(args).arg("--db").arg(db).output().unwrap();
+            let output = nestweaver_cmd()
+                .args(args)
+                .arg("--db")
+                .arg(db)
+                .output()
+                .unwrap();
             assert!(!output.status.success(), "{args:?} on {}", db.display());
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(

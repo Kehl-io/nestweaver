@@ -588,10 +588,12 @@ pub(crate) fn run_brain(
                     Err(error) => return Err(error),
                 };
                 let upstream_configs = match &effective {
-                    Some(effective) => nestweaver_client::discovery::discover_upstreams_with_config(
-                        &start_dir,
-                        effective.as_path(),
-                    ),
+                    Some(effective) => {
+                        nestweaver_client::discovery::discover_upstreams_with_config(
+                            &start_dir,
+                            effective.as_path(),
+                        )
+                    }
                     None => Vec::new(),
                 };
                 let vault_sources = if upstream_configs.is_empty() {

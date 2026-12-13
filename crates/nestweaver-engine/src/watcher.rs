@@ -4966,8 +4966,7 @@ mod tests {
         fs::rename(&root, dir.path().join("vault-moved")).unwrap();
         let error = watcher
             .process_batch(&store, None, &v_uid, vec![root.clone()], &None)
-            .err()
-            .expect("a gone vault root must refuse the batch");
+            .expect_err("a gone vault root must refuse the batch");
         assert!(error.downcast_ref::<VaultRootGone>().is_some(), "{error:#}");
         assert!(
             format!("{error:#}").contains("was deleted or unmounted"),
@@ -4993,8 +4992,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let error = watcher
             .process_batch(&store, None, &v_uid, vec![root.clone()], &None)
-            .err()
-            .expect("a replaced vault root must refuse the batch");
+            .expect_err("a replaced vault root must refuse the batch");
         assert!(error.downcast_ref::<VaultRootGone>().is_some(), "{error:#}");
         assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 3);
     }

@@ -62,6 +62,12 @@ snapshot on its origin with `nestweaver snapshot build` before serving it.
 Re-index stale repositories on the origin before building a replacement
 snapshot for edge-dependent tools.
 
+A replica refuses a snapshot whose resolver generation is newer than its
+own binary understands, and names both generations in the error. When you
+upgrade, upgrade every replica before its origin, or together with it: once an
+upgraded origin force-indexes a repository, the snapshots it builds can carry
+a newer generation, and an older replica stops at its next restart.
+
 Snapshots can include verified Markdown derivation proof and its captured
 graph generation when all vaults have complete current filesystem coverage.
 Such replicas can serve `brain orphans`, `brain topic-clusters`,
