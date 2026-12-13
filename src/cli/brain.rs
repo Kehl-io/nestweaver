@@ -279,7 +279,7 @@ pub(crate) fn run_brain(
                     return finish_vault_refresh(
                         true,
                         false,
-                        &vault_name,
+                        &effective_vault_name(terminal.as_ref(), &vault_name),
                         false,
                         &message,
                         &skipped,
@@ -1639,7 +1639,7 @@ pub(crate) fn run_brain(
                 return finish_vault_refresh(
                     json,
                     fail_on_skip,
-                    &vault_name,
+                    &effective_vault_name(Some(&terminal), &vault_name),
                     since.is_some(),
                     &terminal.message,
                     &skipped,
@@ -1674,6 +1674,9 @@ pub(crate) fn run_brain(
                 Vec<RefreshSkipRow>,
                 (bool, Vec<String>),
             );
+            // nw-1063: the name the engine registered the vault under, which
+            // keeps a stored name when `--name` was omitted.
+            let effective_name: String;
             let incremental = since.is_some();
             let mut full_refresh = None;
             let mut clean_incremental = false;
@@ -1738,6 +1741,7 @@ pub(crate) fn run_brain(
                 if !json {
                     println!("{message}");
                 }
+                effective_name = result.vault_name.clone();
                 refresh_outcome = (
                     message,
                     result
@@ -1783,6 +1787,7 @@ pub(crate) fn run_brain(
                 if !json {
                     println!("{message}");
                 }
+                effective_name = result.index.vault_name.clone();
                 refresh_outcome = (
                     message,
                     result
@@ -1861,7 +1866,7 @@ pub(crate) fn run_brain(
             finish_vault_refresh(
                 json,
                 fail_on_skip,
-                &vault_name,
+                &effective_name,
                 incremental,
                 &message,
                 &skipped,
@@ -3811,6 +3816,86 @@ mod stale_check_tests {
         assert_eq!(document["any_needs_reindex"], true, "{document}");
     }
 
+    /// nw-991: a file-backed store with one repo and the resolver-generation
+    /// sidecar in the given state (`None` leaves the file absent), checked
+    /// through the direct route so the sidecar logic is really exercised.
+    fn direct_stale_check_with_sidecar(sidecar: Option<String>) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().display().to_string();
+        let db = dir.path().join("db.lbug");
+        let store = nestweaver_store::GraphStore::create(&db).unwrap();
+        store
+            .insert_repo(&repo(
+                "repo:one",
+                "https://example.test/one",
+                // An empty SHA keeps the row out of the git-derived
+                // `incomplete` state, so only the sidecar decides `status`.
+                "",
+                Some(&root_path),
+            ))
+            .unwrap();
+        let sidecar_file = nestweaver_engine::sidecar_path(
+            &db,
+            nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+        );
+        match sidecar {
+            Some(bytes) => std::fs::write(&sidecar_file, bytes).unwrap(),
+            None => assert!(
+                !sidecar_file.exists(),
+                "a fresh store must not write the sidecar"
+            ),
+        }
+        direct_stale_check_document(&store, &db).unwrap()
+    }
+
+    fn assert_every_repo_outdated_resolver(document: &serde_json::Value) {
+        let rows = document["repos"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{document}");
+        for row in rows {
+            assert_eq!(row["status"], "outdated_resolver", "{document}");
+            assert_eq!(row["needs_reindex"], true, "{document}");
+        }
+        assert_eq!(document["any_needs_reindex"], true, "{document}");
+    }
+
+    /// nw-991: a MISSING sidecar means every repo predates the record.
+    #[test]
+    fn direct_stale_check_reports_outdated_resolver_for_a_missing_sidecar() {
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(None));
+    }
+
+    /// nw-991: an unparsable sidecar reads as an empty record, so every repo
+    /// is stale rather than `ok`.
+    #[test]
+    fn direct_stale_check_reports_outdated_resolver_for_a_corrupt_sidecar() {
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(Some(
+            "{malformed".to_string(),
+        )));
+    }
+
+    /// nw-991: a generation ABOVE the running resolver is not current either.
+    #[test]
+    fn direct_stale_check_reports_outdated_resolver_for_a_future_generation_sidecar() {
+        let future = nestweaver_engine::resolver_generation::RESOLVER_GENERATION + 1;
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(Some(
+            json!({"repos": {"repo:one": future}}).to_string(),
+        )));
+    }
+
+    /// Counterweight for the three tests above: the current generation is not
+    /// reported as outdated, so they cannot pass by flagging everything.
+    #[test]
+    fn direct_stale_check_does_not_flag_a_current_generation_sidecar() {
+        let current = nestweaver_engine::resolver_generation::RESOLVER_GENERATION;
+        let document = direct_stale_check_with_sidecar(Some(
+            json!({"repos": {"repo:one": current}}).to_string(),
+        ));
+        let row = &document["repos"][0];
+        assert_ne!(row["status"], "outdated_resolver", "{document}");
+        assert_eq!(row["resolver_stale"], false, "{document}");
+    }
+
     /// The renderer's normaliser derives the URL lists from the rows, so a
     /// payload's own (possibly contradictory) summaries cannot leak through.
     #[test]
@@ -5297,6 +5382,20 @@ fn print_brain_json(value: &serde_json::Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// nw-1063: the vault name the daemon registered the run under (its terminal
+/// event), falling back to the CLI's own name for an older daemon that sends
+/// none.
+fn effective_vault_name(
+    terminal: Option<&nestweaver_proto::IndexProgress>,
+    cli_name: &str,
+) -> String {
+    terminal
+        .and_then(|done| done.vault_name.as_deref())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(cli_name)
+        .to_string()
+}
+
 /// The rows and message for a daemon-routed `brain add --json`: the Done event
 /// when the daemon sent one with rows, else the rows seen on any event and the
 /// stream's own terminal message (an older daemon).
@@ -5573,5 +5672,24 @@ mod brain_json_document_tests {
         let (message, skipped, _) = add_json_rows_from_daemon(Some(&done), &seen, "done");
         assert_eq!(message, "from done");
         assert_eq!(skipped.len(), 1);
+    }
+
+    /// nw-1063: the daemon's stored name wins; an older daemon (no name) or an
+    /// empty one falls back to the CLI-derived name.
+    #[test]
+    fn effective_vault_name_prefers_the_daemon_name_and_falls_back() {
+        assert_eq!(effective_vault_name(None, "from-cli"), "from-cli");
+        let unnamed = nestweaver_proto::IndexProgress::default();
+        assert_eq!(effective_vault_name(Some(&unnamed), "from-cli"), "from-cli");
+        let empty = nestweaver_proto::IndexProgress {
+            vault_name: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(effective_vault_name(Some(&empty), "from-cli"), "from-cli");
+        let named = nestweaver_proto::IndexProgress {
+            vault_name: Some("two-d".into()),
+            ..Default::default()
+        };
+        assert_eq!(effective_vault_name(Some(&named), "from-cli"), "two-d");
     }
 }

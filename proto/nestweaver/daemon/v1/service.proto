@@ -215,6 +215,10 @@ message IndexProgress {
   // Vault-relative paths decoded with UTF-8 replacements during this run.
   repeated string invalid_utf8_notes = 12;
   optional bool utf8_quality_complete = 13;
+  // nw-1063: the vault name the run registered under, set on the terminal
+  // Done event of IndexVault and RefreshVaultSince. A defaulted request keeps
+  // the stored name, so only the daemon knows it. Absent from older daemons.
+  optional string vault_name = 14;
 }
 
 message ExclusionInventory {

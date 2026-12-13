@@ -15184,6 +15184,113 @@ fn brain_add_json_through_the_daemon_matches_the_direct_shape() {
     assert_brain_add_json_shape(&one_json_document(&output));
 }
 
+/// nw-1063: a vault registered as `two-d` and re-added or refreshed through a
+/// symlinked path WITHOUT `--name` keeps its stored name, and `--json` must
+/// report that stored name, not the final component of the path given.
+fn assert_json_reports_stored_vault_name(
+    command: impl Fn() -> Command,
+    db: &std::path::Path,
+    link: &std::path::Path,
+    vault: &std::path::Path,
+) {
+    let run = |args: &[&str]| {
+        command()
+            .args(args)
+            .arg(link)
+            .arg("--db")
+            .arg(db)
+            .arg("--json")
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap()
+    };
+    let register = command()
+        .args(["brain", "add"])
+        .arg(vault)
+        .args(["--name", "two-d", "--db"])
+        .arg(db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert!(
+        register.status.success(),
+        "{}",
+        String::from_utf8_lossy(&register.stderr)
+    );
+    for args in [&["brain", "add"][..], &["brain", "refresh"][..]] {
+        let output = run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let payload = one_json_document(&output);
+        assert_eq!(payload["vault"], "two-d", "{args:?}: {payload}");
+    }
+    // The incremental refresh is a separate daemon RPC and a separate engine
+    // call; it shares the JSON builder and must agree.
+    let output = command()
+        .args(["brain", "refresh"])
+        .arg(link)
+        .args(["--since", "2020-01-02T00:00:00Z", "--db"])
+        .arg(db)
+        .arg("--json")
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "--since stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = one_json_document(&output);
+    assert_eq!(payload["vault"], "two-d", "--since: {payload}");
+    // The registered name, as `brain list` shows it.
+    let list = command()
+        .args(["brain", "list", "--json", "--db"])
+        .arg(db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let vaults: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let rows = vaults
+        .as_array()
+        .or_else(|| vaults["vaults"].as_array())
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{vaults}");
+    assert_eq!(rows[0]["name"], payload["vault"], "{vaults}");
+    assert_eq!(rows[0]["name"], "two-d", "{vaults}");
+}
+
+/// Route: the daemon route locally and the direct route only in
+/// `ci-direct-tests` builds; the direct-refresh arm is pinned by the
+/// `ci-direct-tests` run alone.
+#[cfg(unix)]
+#[test]
+fn brain_add_and_refresh_json_report_the_stored_vault_name_on_the_direct_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault2");
+    let link = dir.path().join("vault2-link");
+    let db = dir.path().join("brain.lbug");
+    write_json_test_vault(&vault);
+    std::os::unix::fs::symlink(&vault, &link).unwrap();
+    assert_json_reports_stored_vault_name(nestweaver_cmd, &db, &link, &vault);
+}
+
+#[cfg(unix)]
+#[test]
+fn brain_add_and_refresh_json_report_the_stored_vault_name_through_the_daemon() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap();
+    let vault = root.join("vault2");
+    let link = root.join("vault2-link");
+    write_json_test_vault(&vault);
+    std::os::unix::fs::symlink(&vault, &link).unwrap();
+    assert_json_reports_stored_vault_name(|| fixture.command(), &fixture.db, &link, &vault);
+}
+
 #[test]
 fn daemon_route_brain_remove_json_reports_counts_and_not_found() {
     let fixture = ExistingDbCliFixture::new();

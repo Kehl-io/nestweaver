@@ -5150,9 +5150,14 @@ pub fn index_compatibility_json(
         Some(nestweaver_engine::authz::VisibleRepos::Only(_))
     ) && let Some(db_path) = store.db_path()
     {
-        let identity = store.publication_identity()?.context(
-            "vault compatibility disclosure requires a database-bound publication identity",
-        )?;
+        // The database path is shown only because `VisibleRepos::Only` callers
+        // skip this check above; do not widen the condition.
+        let identity = store.publication_identity()?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "database {} has no publication identity; reopen it writable with this NestWeaver version to initialize it (for example by starting the daemon)",
+                db_path.display()
+            )
+        })?;
         let instance = store
             .data_instance_id()?
             .unwrap_or_else(|| "default".to_string());
@@ -43597,6 +43602,33 @@ mod compatibility_regressions {
             unrestricted["incomplete_repos"],
             unrestricted["_meta"]["index_compatibility"]["incomplete_repos"]
         );
+    }
+
+    /// nw-991: a database with no publication identity (written before identity
+    /// creation and never reopened writable) names its path and the remedy,
+    /// instead of an unexplained internal sentence.
+    #[test]
+    fn compatibility_without_a_publication_identity_names_the_path_and_the_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("brain.lbug");
+        let store = GraphStore::create(&db).unwrap();
+        let conn = store.begin_transaction().unwrap();
+        conn.query(
+            "MATCH (m:Meta) WHERE m.key = 'publication.brain_uuid' \
+             OR m.key = 'publication.publication_uuid' DETACH DELETE m",
+        )
+        .unwrap();
+        store.commit_transaction(&conn).unwrap();
+        drop(conn);
+        assert!(store.publication_identity().unwrap().is_none());
+
+        let error = index_compatibility_json(&store, None)
+            .unwrap_err()
+            .to_string();
+        let shown = store.db_path().unwrap().display().to_string();
+        assert!(error.contains(&shown), "{error}");
+        assert!(error.contains("no publication identity"), "{error}");
+        assert!(error.contains("reopen it writable"), "{error}");
     }
 
     #[test]

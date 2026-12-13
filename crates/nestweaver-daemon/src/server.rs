@@ -5714,6 +5714,7 @@ impl DaemonService {
                         coverage_status,
                         trigram_refresh: None,
                         exclusion_inventory: None,
+                        vault_name: None,
                     }));
 
                     let reconciliation = if later_full_search_rebuild_covers_vault_write(
@@ -5764,6 +5765,7 @@ impl DaemonService {
                             coverage_status,
                             trigram_refresh: None,
                             exclusion_inventory: None,
+                            vault_name: None,
                         }));
                         return;
                     }
@@ -5793,6 +5795,7 @@ impl DaemonService {
                                 coverage_status,
                                 trigram_refresh: None,
                                 exclusion_inventory: None,
+                                vault_name: None,
                             }));
                             return;
                         }
@@ -5830,6 +5833,7 @@ impl DaemonService {
                         invalid_utf8_notes: result.invalid_utf8_notes.clone(),
                         utf8_quality_complete: Some(result.utf8_quality_complete),
                         phase: Phase::Done as i32,
+                        vault_name: Some(result.index.vault_name.clone()),
                         message,
                         files_processed: result.index.notes_count as u64,
                         files_total: result.index.notes_count as u64,
@@ -10746,6 +10750,7 @@ impl NestWeaverDaemon for DaemonService {
                         coverage_status,
                         trigram_refresh: None,
                         exclusion_inventory: exclusion_inventory.clone(),
+                        vault_name: None,
                     }));
 
                     // PageRank is deferred to first query (lazy evaluation
@@ -10787,6 +10792,7 @@ impl NestWeaverDaemon for DaemonService {
                             coverage_status,
                             trigram_refresh: None,
                             exclusion_inventory: exclusion_inventory.clone(),
+                            vault_name: None,
                         }));
                         return;
                     }
@@ -10936,6 +10942,7 @@ impl NestWeaverDaemon for DaemonService {
                         coverage_status,
                         trigram_refresh,
                         exclusion_inventory,
+                        vault_name: None,
                     }));
                 }
                 Err(e) => {
@@ -11162,6 +11169,7 @@ impl NestWeaverDaemon for DaemonService {
                                 coverage_status,
                                 trigram_refresh: None,
                                 exclusion_inventory: None,
+                                vault_name: None,
                             }));
                             return;
                         }
@@ -11194,6 +11202,7 @@ impl NestWeaverDaemon for DaemonService {
                         invalid_utf8_notes: result.invalid_utf8_notes.clone(),
                         utf8_quality_complete: Some(result.utf8_quality_complete),
                         phase: Phase::Done as i32,
+                        vault_name: Some(result.vault_name.clone()),
                         message,
                         files_processed: result.files_checked as u64,
                         files_total: result.files_checked as u64,
