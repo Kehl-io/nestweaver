@@ -8857,7 +8857,8 @@ mod tests {
         fs::write(root.join("dir"), "not a directory").unwrap();
         let refresh = run_refresh(&store, &root, &[root.join("dir/b.md")], &[]).unwrap();
         assert!(refresh.not_landed.is_empty(), "{:?}", refresh.not_landed);
-        let v_uid = vault_uid("default", &root.to_string_lossy());
+        // Index binds the canonical root (macOS tempdirs sit under a /var symlink).
+        let v_uid = vault_uid("default", &root.canonicalize().unwrap().to_string_lossy());
         assert!(
             !store
                 .list_notes(Some(&v_uid))
@@ -9058,7 +9059,8 @@ mod tests {
         let db_path = db_dir.path().join("brain.lbug");
         index_markdown_directory(&root, &db_path, "default", "v").unwrap();
         let store = GraphStore::open_or_create(&db_path).unwrap();
-        let v_uid = vault_uid("default", &root.to_string_lossy());
+        // Index binds the canonical root (macOS tempdirs sit under a /var symlink).
+        let v_uid = vault_uid("default", &root.canonicalize().unwrap().to_string_lossy());
         assert_eq!(
             store.list_notes(Some(&v_uid)).unwrap().len(),
             2,
