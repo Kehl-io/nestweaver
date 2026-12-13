@@ -267,6 +267,25 @@ fn dead_code_page_refusal_note(reason: &str) -> &'static str {
     }
 }
 
+/// nw-5thz: the CLI's wording of the continuation refusal. The shared note
+/// names the MCP arguments (`expected_generation`, `page_token`), which are not
+/// flags on `nestweaver dead-code`; the CLI's flags are `--generation`,
+/// `--page-token` and `--offset`.
+const DEAD_CODE_CLI_CONTINUATION_NOTE: &str = "Pass --generation (the first page's \
+     graph_generation) and --page-token (its page_token) together with --offset to continue \
+     past the first page.";
+
+/// Rewrite a `page_continuation_required` refusal's `note` so it names the CLI
+/// flags. Any other payload is left as it is. The CLI calls this on both
+/// routes; the MCP tool keeps the argument names.
+pub fn name_cli_flags_in_page_refusal(payload: &mut serde_json::Value) {
+    if payload.get("reason").and_then(serde_json::Value::as_str)
+        == Some("page_continuation_required")
+    {
+        payload["note"] = serde_json::json!(DEAD_CODE_CLI_CONTINUATION_NOTE);
+    }
+}
+
 /// A page token is a lowercase-hex SHA-256 digest ([`serialize_dead_code_page`]
 /// hashes the bound population into exactly this shape). Anything else —
 /// wrong length, uppercase, non-hex characters — cannot be a token this
@@ -1582,6 +1601,28 @@ mod page_contract_tests {
             text.contains(&format!("matching_count {matching}")),
             "{text}"
         );
+    }
+
+    /// nw-5thz: the CLI's continuation refusal names the CLI flags, not the MCP
+    /// argument names, and other refusals are left alone.
+    #[test]
+    fn the_cli_continuation_refusal_names_the_cli_flags() {
+        let missing = DeadCodePageRequest {
+            offset: 2,
+            ..first_request()
+        };
+        let mut refusal = dead_code_page_state_refusal(42, 42, false, &missing).unwrap();
+        name_cli_flags_in_page_refusal(&mut refusal);
+        let note = refusal["note"].as_str().unwrap();
+        assert!(note.contains("--generation"), "{note}");
+        assert!(note.contains("--page-token"), "{note}");
+        assert!(note.contains("--offset"), "{note}");
+        assert!(!note.contains("expected_generation"), "{note}");
+
+        let mut other = dead_code_page_refusal("page_offset_out_of_range");
+        let before = other.clone();
+        name_cli_flags_in_page_refusal(&mut other);
+        assert_eq!(other, before);
     }
 
     /// nw-657: a malformed page_token (right shape of value, wrong contents —

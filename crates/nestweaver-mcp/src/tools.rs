@@ -25877,7 +25877,16 @@ fn resolver_generation_refusal_in(
         };
         incompatibility.retain_degrading(&mut repos);
     }
-    Ok(nestweaver_engine::resolver_generation::DeadCodeRefusal::for_repos(&db_path, &repos))
+    let refusal =
+        nestweaver_engine::resolver_generation::DeadCodeRefusal::for_repos(&db_path, &repos);
+    // nw-sqng: a read-only snapshot replica cannot index, and its repository
+    // rows carry the origin's checkout paths. Name no command and no path;
+    // the note says to re-index on the origin and build a new snapshot.
+    Ok(if store.is_snapshot_replica() {
+        refusal.map(nestweaver_engine::resolver_generation::DeadCodeRefusal::for_replica)
+    } else {
+        refusal
+    })
 }
 
 /// Why `affected_tests` refuses a generation-stale graph instead of answering

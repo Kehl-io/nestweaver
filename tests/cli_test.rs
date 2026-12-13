@@ -13414,6 +13414,50 @@ fn dead_code_malformed_page_token_is_a_usage_error_not_an_internal_error() {
     );
 }
 
+/// nw-5thz: `dead-code --offset N` without the continuation flags is refused
+/// with a remedy that names the CLI's flags, not the MCP argument names.
+#[test]
+fn dead_code_continuation_refusal_names_the_cli_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::write(
+        repo_dir.join("main.rs"),
+        "fn helper() {}\nfn main() { helper(); }\n",
+    )
+    .unwrap();
+    let db_path = dir.path().join("test.lbug");
+    nestweaver_cmd()
+        .args(["index", "--repo"])
+        .arg(&repo_dir)
+        .arg("--db")
+        .arg(&db_path)
+        .assert()
+        .success();
+
+    let output = nestweaver_cmd()
+        .args(["dead-code", "--offset", "2", "--json", "--db"])
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--generation"), "{stderr}");
+    assert!(stderr.contains("--page-token"), "{stderr}");
+    assert!(!stderr.contains("expected_generation"), "{stderr}");
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        payload["reason"],
+        serde_json::json!("page_continuation_required")
+    );
+    let note = payload["note"].as_str().unwrap();
+    assert!(
+        note.contains("--generation") && note.contains("--page-token"),
+        "{note}"
+    );
+    assert!(!note.contains("expected_generation"), "{note}");
+}
+
 /// nw-657 daemon-route parity: the direct (non-daemon) CLI route above never
 /// actually exhibited the exit-1 "Internal error" symptom the item describes
 /// — its own `DeadCodePageRequest` construction never called the MCP

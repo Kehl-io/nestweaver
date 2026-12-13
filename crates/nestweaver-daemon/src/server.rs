@@ -4056,6 +4056,27 @@ struct IndexRunNotes {
     /// The repository's edges were not written by this binary's resolver
     /// generation. An incremental run cannot repair that.
     resolver_stale: bool,
+    /// Files that were in the graph and are gone from the working tree (or
+    /// newly excluded) after this run. Only an incremental run reports it
+    /// (nw-7sj7).
+    files_removed: usize,
+    /// The repository's symbol total from the committed graph, when the run
+    /// had a prior graph. The run's own `symbols_count` misses unchanged files
+    /// that have no parsed-cache entry (nw-7sj7).
+    repo_symbols_total: Option<usize>,
+}
+
+impl IndexRunNotes {
+    /// The symbol figure for the Done line and `symbols_found`: the
+    /// repository's total for an incremental run, the run's own count
+    /// otherwise.
+    fn symbols_for_report(&self, run_symbols: usize) -> usize {
+        if self.incremental {
+            self.repo_symbols_total.unwrap_or(run_symbols)
+        } else {
+            run_symbols
+        }
+    }
 }
 
 /// Build the terminal `Phase::Done` message for `IndexRepo`. When
@@ -4072,16 +4093,30 @@ fn index_done_message(
     symbols_count: usize,
     edges_count: usize,
     repo_path: &std::path::Path,
+    db_path: &std::path::Path,
     cancelled: bool,
     skipped_count: usize,
     notes: IndexRunNotes,
 ) -> String {
+    // nw-ubqp: every printed repair names the database this daemon serves, so
+    // following it from any directory repairs the database that was diagnosed.
+    let repair = nestweaver_engine::resolver_generation::index_force_command(
+        &repo_path.display().to_string(),
+        Some(db_path),
+    );
     // An incremental run's file and edge counts are its own; the symbol count
-    // is the repository's total (cached files' symbols are included).
+    // is the repository's total, read from the graph (nw-7sj7). Files that
+    // left the working tree are reported beside the files changed.
     let counts = if notes.incremental {
+        let removed = if notes.files_removed > 0 {
+            format!(", {} removed", notes.files_removed)
+        } else {
+            String::new()
+        };
+        let symbols_total = notes.symbols_for_report(symbols_count);
         format!(
-            "incremental: {files_count} files changed, {edges_count} edges re-resolved \
-             ({symbols_count} symbols in the repository)"
+            "incremental: {files_count} files changed{removed}, {edges_count} edges \
+             re-resolved ({symbols_total} symbols in the repository)"
         )
     } else {
         format!("{files_count} files, {symbols_count} symbols, {edges_count} edges")
@@ -4091,8 +4126,7 @@ fn index_done_message(
             "Done — {counts}. Cancellation was requested \
              but the index had already passed its last cancellation point and \
              COMMITTED anyway. To discard this run and re-index from scratch, \
-             run: nestweaver index --repo {} --force",
-            repo_path.display()
+             run: {repair}"
         )
     } else if skipped_count > 0 {
         format!("Done — DEGRADED — {counts}; {skipped_count} eligible file(s) skipped")
@@ -4103,8 +4137,7 @@ fn index_done_message(
     if notes.resolver_stale && !cancelled {
         message.push_str(&format!(
             ". This graph was written by a different resolver generation and an \
-             incremental index does not rewrite it; run: nestweaver index --repo {} --force",
-            nestweaver_engine::shell_quote(&repo_path.display().to_string())
+             incremental index does not rewrite it; run: {repair}"
         ));
     }
     message
@@ -4131,6 +4164,8 @@ fn index_run_notes(
         resolver_stale: nestweaver_engine::resolver_generation::load(db_path)
             .generation_for(&result.repo_uid)
             != nestweaver_engine::resolver_generation::RESOLVER_GENERATION,
+        files_removed: result.files_removed,
+        repo_symbols_total: result.repo_symbols_total,
     }
 }
 
@@ -4220,13 +4255,14 @@ mod index_done_message_tests {
             340,
             1500,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             true,
             0,
             IndexRunNotes::default(),
         );
         assert!(message.contains("COMMITTED"), "{message}");
         assert!(
-            message.contains("nestweaver index --repo /tmp/repo --force"),
+            message.contains("nestweaver index --repo=/tmp/repo --db=/tmp/g.lbug --force"),
             "{message}"
         );
         assert!(message.contains("12 files"), "{message}");
@@ -4261,6 +4297,7 @@ mod index_done_message_tests {
             340,
             1500,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             0,
             IndexRunNotes::default(),
@@ -4275,12 +4312,14 @@ mod index_done_message_tests {
         let notes = IndexRunNotes {
             incremental: true,
             resolver_stale: false,
+            ..Default::default()
         };
         let message = index_done_message(
             0,
             36,
             17,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             0,
             notes,
@@ -4300,12 +4339,14 @@ mod index_done_message_tests {
         let notes = IndexRunNotes {
             incremental: index_run_is_incremental(false, true),
             resolver_stale: false,
+            ..Default::default()
         };
         let message = index_done_message(
             4,
             120,
             9,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             0,
             notes,
@@ -4329,12 +4370,14 @@ mod index_done_message_tests {
         let notes = IndexRunNotes {
             incremental: true,
             resolver_stale: true,
+            ..Default::default()
         };
         let cancelled = index_done_message(
             1,
             2,
             3,
             std::path::Path::new("/tmp/my repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             true,
             0,
             notes,
@@ -4346,12 +4389,13 @@ mod index_done_message_tests {
             2,
             3,
             std::path::Path::new("/tmp/my repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             0,
             notes,
         );
         assert!(
-            plain.contains("nestweaver index --repo '/tmp/my repo' --force"),
+            plain.contains("nestweaver index --repo='/tmp/my repo' --db=/tmp/g.lbug --force"),
             "{plain}"
         );
     }
@@ -4363,18 +4407,114 @@ mod index_done_message_tests {
         let notes = IndexRunNotes {
             incremental: true,
             resolver_stale: true,
+            ..Default::default()
         };
-        let message =
-            index_done_message(0, 0, 0, std::path::Path::new("/tmp/repo"), false, 0, notes);
+        let message = index_done_message(
+            0,
+            0,
+            0,
+            std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
+            false,
+            0,
+            notes,
+        );
         assert!(
             message.starts_with("Done — incremental: 0 files changed"),
             "{message}"
         );
         assert!(message.contains("resolver"), "{message}");
         assert!(
-            message.contains("nestweaver index --repo /tmp/repo --force"),
+            message.contains("nestweaver index --repo=/tmp/repo --db=/tmp/g.lbug --force"),
             "{message}"
         );
+    }
+
+    /// nw-ubqp: the printed repairs carry the daemon's own database, quoted as
+    /// one `--db=` word, for the resolver-stale hint and the cancelled variant.
+    #[test]
+    fn the_force_repairs_name_the_database_and_quote_every_value() {
+        let notes = IndexRunNotes {
+            incremental: true,
+            resolver_stale: true,
+            ..Default::default()
+        };
+        for cancelled in [false, true] {
+            let message = index_done_message(
+                0,
+                0,
+                0,
+                std::path::Path::new("-r"),
+                std::path::Path::new("/tmp/a b/g.lbug"),
+                cancelled,
+                0,
+                notes,
+            );
+            assert!(message.contains("--db='/tmp/a b/g.lbug'"), "{message}");
+            assert!(message.contains("--repo=-r"), "{message}");
+            assert!(message.contains("--force"), "{message}");
+        }
+        let cancelled_spaced = index_done_message(
+            1,
+            2,
+            3,
+            std::path::Path::new("/tmp/my repo"),
+            std::path::Path::new("/tmp/g.lbug"),
+            true,
+            0,
+            IndexRunNotes::default(),
+        );
+        assert!(
+            cancelled_spaced.contains("--repo='/tmp/my repo'"),
+            "{cancelled_spaced}"
+        );
+    }
+
+    /// nw-7sj7: the symbol figure is the repository's total from the graph, and
+    /// removed files are named beside the files changed.
+    #[test]
+    fn an_incremental_line_reports_the_graph_total_and_removed_files() {
+        let notes = IndexRunNotes {
+            incremental: true,
+            files_removed: 2,
+            repo_symbols_total: Some(229),
+            ..Default::default()
+        };
+        let message = index_done_message(
+            0,
+            0,
+            538,
+            std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
+            false,
+            0,
+            notes,
+        );
+        assert_eq!(
+            message,
+            "Done — incremental: 0 files changed, 2 removed, 538 edges re-resolved \
+             (229 symbols in the repository)"
+        );
+        assert_eq!(notes.symbols_for_report(0), 229);
+        // A forced or first run keeps its own figures and never says "removed".
+        let forced = IndexRunNotes {
+            incremental: false,
+            files_removed: 5,
+            repo_symbols_total: Some(229),
+            ..Default::default()
+        };
+        assert_eq!(forced.symbols_for_report(7), 7);
+        let message = index_done_message(
+            9,
+            7,
+            3,
+            std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
+            false,
+            0,
+            forced,
+        );
+        assert_eq!(message, "Done — 9 files, 7 symbols, 3 edges");
     }
 
     #[test]
@@ -4384,6 +4524,7 @@ mod index_done_message_tests {
             340,
             1500,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             2,
             IndexRunNotes::default(),
@@ -7159,6 +7300,13 @@ fn degrade_blast_radius_if_resolver_stale(
         nestweaver_engine::resolver_generation::DeadCodeRefusal::for_repos(db_path, &repos)
     else {
         return Ok(());
+    };
+    // nw-sqng: a replica cannot index and its repository rows carry the
+    // origin's paths, so the note says to re-index on the origin instead.
+    let refusal = if store.is_snapshot_replica() {
+        refusal.for_replica()
+    } else {
+        refusal
     };
     result.status = result
         .status
@@ -10738,7 +10886,7 @@ impl NestWeaverDaemon for DaemonService {
                         ),
                         files_processed: result.files_count as u64,
                         files_total: result.files_count as u64,
-                        symbols_found: result.symbols_count as u64,
+                        symbols_found: run_notes.symbols_for_report(result.symbols_count) as u64,
                         skipped_count: skipped_count as u64,
                         skipped_files: skipped_files.clone(),
                         coverage_status,
@@ -10774,13 +10922,15 @@ impl NestWeaverDaemon for DaemonService {
                                 result.symbols_count,
                                 result.edges_count,
                                 &repo_path,
+                                &state.db_path,
                                 true,
                                 skipped_count,
                                 run_notes,
                             ),
                             files_processed: result.files_count as u64,
                             files_total: result.files_count as u64,
-                            symbols_found: result.symbols_count as u64,
+                            symbols_found: run_notes.symbols_for_report(result.symbols_count)
+                                as u64,
                             skipped_count: skipped_count as u64,
                             skipped_files: skipped_files.clone(),
                             coverage_status,
@@ -10924,13 +11074,14 @@ impl NestWeaverDaemon for DaemonService {
                             result.symbols_count,
                             result.edges_count,
                             &repo_path,
+                            &state.db_path,
                             cancel_for_index.load(std::sync::atomic::Ordering::Acquire),
                             skipped_count,
                             run_notes,
                         ),
                         files_processed: result.files_count as u64,
                         files_total: result.files_count as u64,
-                        symbols_found: result.symbols_count as u64,
+                        symbols_found: run_notes.symbols_for_report(result.symbols_count) as u64,
                         skipped_count: skipped_count as u64,
                         skipped_files,
                         coverage_status,
@@ -22877,16 +23028,69 @@ credential_method = "gh"
         assert!(stale.contains("incremental"), "{stale}");
         assert!(stale.contains("resolver"), "{stale}");
         assert!(
-            stale.contains(&format!(
-                "nestweaver index --repo {} --force",
-                alpha.display()
-            )),
+            stale.contains(
+                &nestweaver_engine::resolver_generation::index_force_command(
+                    &alpha.display().to_string(),
+                    Some(&state.db_path),
+                )
+            ),
             "{stale}"
         );
 
         let forced = index_repo_done_message(&state, &alpha, true).await;
         assert!(!forced.contains("--force"), "{forced}");
         assert!(!forced.contains("incremental"), "{forced}");
+    }
+
+    /// nw-7sj7: an incremental Done line reports the repository's symbol total
+    /// from the graph even when the parsed cache has no entry for the unchanged
+    /// files, and names the files a run removed instead of saying `0 files
+    /// changed` alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_repo_done_line_reports_the_graph_total_and_removed_files() {
+        let state = test_state_with_writer();
+        let repos = tempfile::tempdir().unwrap();
+        let repo = repos.path().join("gamma");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(
+                repo.join(format!("src/{name}.js")),
+                format!("export function {name}Fn() {{ return 1; }}\n"),
+            )
+            .unwrap();
+        }
+        let repo = repo.canonicalize().unwrap();
+        let first = index_repo_done_message(&state, &repo, false).await;
+        assert!(!first.contains("incremental"), "{first}");
+        let total = state
+            .store
+            .count_symbols_in_repos(&[state.store.list_repos(None).unwrap().remove(0).uid])
+            .unwrap();
+        assert!(total >= 3, "the fixture holds three functions: {total}");
+
+        // The parsed cache has no entry for the unchanged files.
+        let _ = std::fs::remove_file(nestweaver_engine::sidecar_path(
+            &state.db_path,
+            ".parsed_cache.bin",
+        ));
+        let missed = index_repo_done_message(&state, &repo, false).await;
+        assert!(
+            missed.contains(&format!("({total} symbols in the repository)")),
+            "{missed}"
+        );
+
+        std::fs::remove_file(repo.join("src/b.js")).unwrap();
+        std::fs::remove_file(repo.join("src/c.js")).unwrap();
+        let removed = index_repo_done_message(&state, &repo, false).await;
+        assert!(removed.contains("2 removed"), "{removed}");
+        let after = state
+            .store
+            .count_symbols_in_repos(&[state.store.list_repos(None).unwrap().remove(0).uid])
+            .unwrap();
+        assert!(
+            removed.contains(&format!("({after} symbols in the repository)")),
+            "{removed}"
+        );
     }
 
     /// Two repositories that call into each other.
@@ -32372,6 +32576,53 @@ repos = ["alpha"]
                     created.iter().any(|name| name.contains("summar")),
                     "{handle:?}: the summary sidecar is written: {created:?}"
                 );
+            }
+        }
+    }
+
+    /// nw-sqng: `dead_code` on a stale snapshot replica names no command and
+    /// no origin path, and says to re-index on the origin. A writable daemon's
+    /// refusal is unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replica_dead_code_refusal_names_the_origin_not_a_command() {
+        for handle in [TestHandle::Replica, TestHandle::ReadWrite] {
+            let replica = matches!(handle, TestHandle::Replica);
+            let (_dir, state) = indexed_state_with(handle);
+            let mut generations = nestweaver_engine::resolver_generation::load(&state.db_path);
+            for repo in state.store.list_repos(None).unwrap() {
+                generations.repos.insert(
+                    repo.uid,
+                    nestweaver_engine::resolver_generation::RESOLVER_GENERATION - 1,
+                );
+            }
+            std::fs::write(
+                nestweaver_engine::sidecar_path(
+                    &state.db_path,
+                    nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+                ),
+                serde_json::to_string(&generations).unwrap(),
+            )
+            .unwrap();
+            let service = DaemonService::new(state);
+            let payload = service
+                .dispatch_tool_json(
+                    "dead_code",
+                    serde_json::json!({}),
+                    &tonic::Extensions::new(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("dead_code ({handle:?}): {error}"));
+            assert_eq!(payload["refused"], serde_json::json!(true), "{payload}");
+            let note = payload["note"].as_str().unwrap_or_default();
+            if replica {
+                assert!(payload["remedies"][0]["uid"].is_string(), "{payload}");
+                assert!(payload["remedies"][0]["command"].is_null(), "{payload}");
+                assert!(payload["remedies"][0]["path"].is_null(), "{payload}");
+                assert!(note.contains("on the origin"), "{note}");
+                assert!(note.contains("snapshot"), "{note}");
+                assert!(!note.contains("index --repo"), "{note}");
+            } else {
+                assert!(!note.contains("on the origin"), "{note}");
             }
         }
     }

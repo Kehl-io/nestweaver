@@ -25248,7 +25248,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // here, before either branch, gives both CLI routes the same
             // `page_token_malformed` exit 2 without ever routing a malformed
             // token through that schema.
-            let payload = if let Some(token) = &page_token
+            let mut payload = if let Some(token) = &page_token
                 && !is_well_formed_page_token(token)
             {
                 dead_code_page_malformed_token_refusal(token)
@@ -25299,10 +25299,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     let mut value = refusal.payload();
                     value["review_only"] = serde_json::json!(true);
                     value["high_confidence_available"] = serde_json::json!(false);
+                    // nw-ubqp: name this database in every printed repair, in
+                    // the paragraph and in `remedies[].command`.
+                    nestweaver_engine::resolver_generation::point_payload_remedies_at_database(
+                        &mut value, &db_path,
+                    );
                     if json {
                         print_json_payload_for_store(&store, &value)?;
                     }
-                    eprintln!("Error: {}", refusal.message());
+                    eprintln!("Error: {}", dead_code_refusal_note(&value));
                     return Ok((EXIT_NEEDS_REINDEX, None));
                 }
                 let scope = if repos.is_empty() {
@@ -25358,6 +25363,14 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 json_payload_with_store_compatibility(&store, value)?
             };
             if payload.get("refused").and_then(|v| v.as_bool()) == Some(true) {
+                // nw-ubqp: the daemon route's remedies are database-free (the
+                // MCP tool must not hand out host paths); name this CLI's own
+                // `--db` in them. nw-5thz: name the CLI's page flags.
+                nestweaver_engine::resolver_generation::point_payload_remedies_at_database(
+                    &mut payload,
+                    &db_path,
+                );
+                nestweaver_engine::dead_code::name_cli_flags_in_page_refusal(&mut payload);
                 if json {
                     print_json_payload(&payload)?;
                 }

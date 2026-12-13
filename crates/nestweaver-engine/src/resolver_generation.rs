@@ -552,13 +552,22 @@ pub(crate) fn load_strict_path(path: &Path) -> anyhow::Result<Option<ResolverGen
     );
     let parsed: StrictResolverGenerations =
         serde_json::from_slice(&bytes).context("decode resolver generation sidecar")?;
-    anyhow::ensure!(
-        parsed
-            .repos
-            .values()
-            .all(|generation| *generation <= RESOLVER_GENERATION),
-        "resolver generation sidecar contains a future generation"
-    );
+    // nw-3glg: name the newest generation found, the one this binary reads,
+    // and the remedy. A replica restarted after its origin was upgraded used to
+    // exit with the bare phrase and no way to tell why.
+    if let Some((repo, found)) = parsed
+        .repos
+        .iter()
+        .filter(|(_, generation)| **generation > RESOLVER_GENERATION)
+        .max_by(|left, right| left.1.cmp(right.1).then_with(|| right.0.cmp(left.0)))
+    {
+        anyhow::bail!(
+            "resolver generation sidecar contains a future generation: repository {repo} was \
+             built by resolver generation {found}, but this binary reads up to generation \
+             {RESOLVER_GENERATION}. Upgrade this binary to a release that supports generation \
+             {found}, or keep serving the previous snapshot until it is upgraded"
+        );
+    }
     Ok(Some(ResolverGenerations {
         repos: parsed.repos,
     }))
@@ -1132,6 +1141,24 @@ pub const WHY_AFFECTED_TESTS_REFUSES: &str = "affected-tests will not produce a 
      The error is one-directional and it is silent: nothing downstream can tell a test that was \
      not selected from a test that does not exist.";
 
+/// What a replica's refusal says to do instead of a command (nw-sqng).
+const REPLICA_REINDEX_REMEDY: &str = "Re-index these repositories on the origin and build a new snapshot; \
+     this replica serves what the origin built.";
+
+/// The replica counterpart of [`staleness_note_for`]: same verdict, no
+/// `index --repo <path> --force` template, because a replica cannot index.
+fn replica_staleness_note(stale: usize, total: Option<usize>) -> String {
+    let scope = match total {
+        Some(total) => format!("{stale} of {total} repo(s) were"),
+        None => format!("{stale} repo(s) are known to be"),
+    };
+    format!(
+        "{scope} incompatible with this resolver, and their edges cannot be trusted: rankings \
+         may be wrong, and edge families may be absent entirely. This is a read-only snapshot \
+         replica, which cannot re-index. {REPLICA_REINDEX_REMEDY}"
+    )
+}
+
 /// One generation-stale repo, named the way the refusal names it.
 ///
 /// `command` is a string the user can PASTE. `staleness_note_for` prints a
@@ -1154,10 +1181,76 @@ pub struct StaleRepoRemedy {
 
 impl StaleRepoRemedy {
     fn new(uid: String, path: Option<String>) -> Self {
-        let command = path
-            .as_deref()
-            .map(|path| format!("nestweaver index --repo {path} --force"));
+        let command = path.as_deref().map(|path| index_force_command(path, None));
         Self { uid, path, command }
+    }
+
+    /// The same remedy with the database the refusal was diagnosed against
+    /// (nw-ubqp). Run from another directory, the database-free command would
+    /// build a new database next to the repository and leave this one stale.
+    pub fn command_for_db(&self, db: &Path) -> Option<String> {
+        self.path
+            .as_deref()
+            .map(|path| index_force_command(path, Some(db)))
+    }
+}
+
+/// The pasteable `index --force` repair for one repository, as an argv with
+/// every value quoted and in `--flag=value` form so a path that begins with
+/// `-` stays a value (nw-ubqp). `db` is named when the caller knows which
+/// database was diagnosed: without it the command repairs whichever database
+/// the working directory defaults to.
+pub fn index_force_command(repo_path: &str, db: Option<&Path>) -> String {
+    let mut command = format!("nestweaver index {}", crate::shell_flag("repo", repo_path));
+    if let Some(db) = db {
+        command.push(' ');
+        command.push_str(&crate::shell_flag("db", &db.display().to_string()));
+    }
+    command.push_str(" --force");
+    command
+}
+
+/// Put `db` into every printed remedy of a `dead-code` refusal payload: each
+/// `remedies[].command`, and the same text inside `note` and `message`.
+///
+/// The CLI calls this on both routes, with its own resolved `--db`. The
+/// engine and the MCP tool keep their database-free commands, because a
+/// restricted caller must not be handed host paths (nw-1098, nw-dpj7).
+/// A remedy with no `path` (a bare clone) has no command and is left as is.
+pub fn point_payload_remedies_at_database(payload: &mut serde_json::Value, db: &Path) {
+    let db = std::path::absolute(db).unwrap_or_else(|_| db.to_path_buf());
+    let mut renames: Vec<(String, String)> = Vec::new();
+    if let Some(remedies) = payload
+        .get_mut("remedies")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for remedy in remedies {
+            let path = remedy
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let old = remedy
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let (Some(path), Some(old)) = (path, old) {
+                let new = index_force_command(&path, Some(&db));
+                remedy["command"] = serde_json::json!(new);
+                renames.push((old, new));
+            }
+        }
+    }
+    for key in ["note", "message"] {
+        let text = payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if let Some(mut text) = text {
+            for (old, new) in &renames {
+                text = text.replace(old.as_str(), new.as_str());
+            }
+            payload[key] = serde_json::json!(text);
+        }
     }
 }
 
@@ -1184,6 +1277,11 @@ pub enum DeadCodeRefusal {
         /// How many repos exist, when the caller could count them — the `of M`
         /// denominator in the note.
         total: Option<usize>,
+        /// The graph is a read-only snapshot replica's copy. A replica cannot
+        /// index, and the paths in its repository rows belong to the origin
+        /// host, so the refusal names neither a command nor a path and says to
+        /// re-index on the origin (nw-sqng).
+        replica: bool,
     },
 }
 
@@ -1217,7 +1315,30 @@ impl DeadCodeRefusal {
         Some(Self::OutdatedResolver {
             repos: repos_with_remedies,
             total: Some(repos.len()),
+            replica: false,
         })
+    }
+
+    /// The same verdict for a read-only snapshot replica (nw-sqng): every
+    /// remedy loses its `command` and `path` (the repository rows carry the
+    /// origin's checkout paths, and a replica cannot index), keeps its `uid` so
+    /// a caller can still join with `stale-check`, and the text tells the
+    /// operator to re-index on the origin and build a new snapshot.
+    pub fn for_replica(self) -> Self {
+        match self {
+            Self::OutdatedResolver { repos, total, .. } => Self::OutdatedResolver {
+                repos: repos
+                    .into_iter()
+                    .map(|repo| StaleRepoRemedy {
+                        uid: repo.uid,
+                        path: None,
+                        command: None,
+                    })
+                    .collect(),
+                total,
+                replica: true,
+            },
+        }
     }
 
     /// Machine-readable cause. `outdated_resolver` is deliberately the SAME
@@ -1246,7 +1367,7 @@ impl DeadCodeRefusal {
     /// blast-radius routes cannot drift.
     pub fn edge_analysis_message(&self) -> String {
         match self {
-            Self::OutdatedResolver { repos, .. } => {
+            Self::OutdatedResolver { repos, replica, .. } => {
                 // Just the verdict. `incompatibility_message` ends with its own
                 // `index --repo <path> --force` TEMPLATE, and
                 // `message_with_preamble` appends `staleness_note_for`, which
@@ -1255,10 +1376,15 @@ impl DeadCodeRefusal {
                 // command. The preamble states the cause; the remedy block
                 // below it states the fix, once.
                 let uids: Vec<String> = repos.iter().map(|repo| repo.uid.clone()).collect();
+                let remedy = if *replica {
+                    REPLICA_REINDEX_REMEDY
+                } else {
+                    "Re-index each one:"
+                };
                 format!(
                     "edge-dependent analysis cannot trust repositories whose resolver \
                      generation differs from the running generation \
-                     {RESOLVER_GENERATION}: {}. Re-index each one:{}",
+                     {RESOLVER_GENERATION}: {}. {remedy}{}",
                     uids.join(", "),
                     self.remedy_lines()
                 )
@@ -1268,9 +1394,17 @@ impl DeadCodeRefusal {
 
     fn message_with_preamble(&self, preamble: &str) -> String {
         match self {
-            Self::OutdatedResolver { repos, total } => {
+            Self::OutdatedResolver {
+                repos,
+                total,
+                replica,
+            } => {
                 let uids: Vec<String> = repos.iter().map(|repo| repo.uid.clone()).collect();
-                let note = staleness_note_for(&uids, *total).unwrap_or_default();
+                let note = if *replica {
+                    replica_staleness_note(uids.len(), *total)
+                } else {
+                    staleness_note_for(&uids, *total).unwrap_or_default()
+                };
                 format!("{preamble} {note}{}", self.remedy_lines())
             }
         }
@@ -1285,9 +1419,13 @@ impl DeadCodeRefusal {
     /// straight from `repos`, so iterating the typed rows produces byte-identical
     /// output without the round trip.
     fn remedy_lines(&self) -> String {
-        let Self::OutdatedResolver { repos, .. } = self;
+        let Self::OutdatedResolver { repos, replica, .. } = self;
         let mut lines = String::new();
         for repo in repos {
+            if *replica {
+                lines.push_str(&format!("\n  {}", repo.uid));
+                continue;
+            }
             match &repo.command {
                 Some(command) => lines.push_str(&format!("\n  {command}")),
                 None => lines.push_str(&format!(
@@ -1403,9 +1541,86 @@ mod tests {
         );
         assert_eq!(
             payload["remedies"][0]["command"],
-            serde_json::json!("nestweaver index --repo /tmp/demo --force"),
+            serde_json::json!("nestweaver index --repo=/tmp/demo --force"),
             "the remedy must be runnable as printed, not the `<path>` template: {payload}"
         );
+    }
+
+    /// nw-ubqp: the printed `index --force` repair names the database it was
+    /// diagnosed against, and every value is one quoted `--flag=value` word.
+    #[test]
+    fn a_remedy_names_the_database_and_quotes_every_value() {
+        let remedy = StaleRepoRemedy::new("repo:a".into(), Some("/src/my repo".into()));
+        assert_eq!(
+            remedy.command.as_deref(),
+            Some("nestweaver index --repo='/src/my repo' --force")
+        );
+        assert_eq!(
+            remedy
+                .command_for_db(Path::new("/tmp/a b/g.lbug"))
+                .as_deref(),
+            Some("nestweaver index --repo='/src/my repo' --db='/tmp/a b/g.lbug' --force")
+        );
+        let bare = StaleRepoRemedy::new("repo:bare".into(), None);
+        assert!(bare.command_for_db(Path::new("/tmp/g.lbug")).is_none());
+
+        let refusal = DeadCodeRefusal::OutdatedResolver {
+            repos: vec![remedy],
+            total: Some(1),
+            replica: false,
+        };
+        let mut payload = refusal.payload();
+        point_payload_remedies_at_database(&mut payload, Path::new("/tmp/a b/g.lbug"));
+        let command = "nestweaver index --repo='/src/my repo' --db='/tmp/a b/g.lbug' --force";
+        assert_eq!(
+            payload["remedies"][0]["command"],
+            serde_json::json!(command)
+        );
+        assert!(
+            payload["note"]
+                .as_str()
+                .is_some_and(|note| note.contains(command)),
+            "{payload}"
+        );
+        assert!(
+            !payload["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("nestweaver index --repo='/src/my repo' --force"),
+            "{payload}"
+        );
+    }
+
+    /// nw-sqng: a replica's refusal carries no command and no path, keeps the
+    /// uid, and says to re-index on the origin.
+    #[test]
+    fn a_replica_refusal_names_no_command_and_no_path() {
+        let refusal = DeadCodeRefusal::OutdatedResolver {
+            repos: vec![StaleRepoRemedy::new(
+                "repo:a".to_string(),
+                Some("/origin/checkout/a".to_string()),
+            )],
+            total: Some(1),
+            replica: false,
+        }
+        .for_replica();
+        let payload = refusal.payload();
+        assert_eq!(payload["remedies"][0]["uid"], serde_json::json!("repo:a"));
+        assert!(payload["remedies"][0]["command"].is_null(), "{payload}");
+        assert!(payload["remedies"][0]["path"].is_null(), "{payload}");
+        for text in [
+            refusal.message(),
+            refusal.edge_analysis_message(),
+            refusal.affected_tests_payload()["note"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        ] {
+            assert!(text.contains("on the origin"), "{text}");
+            assert!(text.contains("snapshot"), "{text}");
+            assert!(!text.contains("/origin/checkout"), "{text}");
+            assert!(!text.contains("index --repo"), "{text}");
+        }
     }
 
     #[test]
@@ -1427,10 +1642,11 @@ mod tests {
                 StaleRepoRemedy::new("repo:bare".to_string(), None),
             ],
             total: Some(2),
+            replica: false,
         };
 
         let expected_remedies = concat!(
-            "\n  nestweaver index --repo /src/a --force",
+            "\n  nestweaver index --repo=/src/a --force",
             "\n  repo:bare — indexed from a bare clone, so this machine has no working tree ",
             "to pass to `--repo`; re-index it where it lives",
         );
@@ -1497,6 +1713,7 @@ mod tests {
                 Some("/src/a".to_string()),
             )],
             total: Some(1),
+            replica: false,
         };
 
         // Counterweight: dead-code's own message must KEEP the sentence.
@@ -2085,6 +2302,35 @@ mod strict_sidecar_tests {
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
             assert_eq!(load(&db).generation_for(uid), RESOLVER_GENERATION + 1);
         }
+    }
+
+    /// nw-3glg: a repository from a newer resolver is refused with both
+    /// generations and the remedy, not the bare phrase.
+    #[test]
+    fn a_future_generation_names_both_generations_and_the_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("brain.lbug");
+        let path = crate::sidecar_path(&db, RESOLVER_GENERATION_SIDECAR);
+        let bytes = serde_json::to_vec(&ResolverGenerations {
+            repos: BTreeMap::from([
+                ("repo:old".to_string(), RESOLVER_GENERATION),
+                ("repo:new".to_string(), RESOLVER_GENERATION + 1),
+            ]),
+        })
+        .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let message = load_strict(&db).unwrap_err().to_string();
+        assert!(message.contains("future generation"), "{message}");
+        assert!(message.contains("repo:new"), "{message}");
+        assert!(
+            message.contains(&(RESOLVER_GENERATION + 1).to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("up to generation {RESOLVER_GENERATION}")),
+            "{message}"
+        );
+        assert!(message.contains("Upgrade"), "{message}");
     }
 
     #[test]

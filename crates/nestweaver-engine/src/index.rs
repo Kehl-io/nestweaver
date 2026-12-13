@@ -66,6 +66,17 @@ pub struct IndexResult {
     /// index-time PageRank guard consults this so surviving nodes' ranks are
     /// recomputed after a deletion instead of left stale.
     pub files_deleted: usize,
+    /// Files that were in the graph before this run and are gone from the
+    /// working tree (or newly excluded) now. Unlike `files_deleted` it does not
+    /// count rows that a bulk replacement deleted and rewrote, so it is the
+    /// figure to report as "removed" (nw-7sj7).
+    pub files_removed: usize,
+    /// The repository's symbol total read from the store after the commit, for
+    /// a run over a repository that already had a graph. `symbols_count`
+    /// counts only the symbols this run parsed or took from the parsed cache,
+    /// which undercounts when an unchanged file has no cache entry (nw-7sj7).
+    /// `None` for a first index of the repository.
+    pub repo_symbols_total: Option<usize>,
     /// Symbols removed by replacement/deletion transactions during this run.
     pub symbols_deleted: usize,
     pub skipped_files: Vec<SkippedFile>,
@@ -5533,6 +5544,8 @@ fn deferred_index_for_read_error(
         files_count: 0,
         files_unchanged: 0,
         files_deleted: 0,
+        files_removed: 0,
+        repo_symbols_total: None,
         symbols_deleted: 0,
         skipped_files: std::mem::take(skipped_files),
         publication_deferred: true,
@@ -6138,6 +6151,7 @@ where
     let mut files_count = 0usize;
     let mut files_unchanged = 0usize;
     let mut files_deleted = 0usize;
+    let mut files_removed = 0usize;
     let mut symbols_deleted = 0usize;
     let mut symbols_count = 0usize;
     let mut skipped_files: Vec<SkippedFile> = scan_skipped_files;
@@ -6787,6 +6801,21 @@ where
         let publication_edges = resolution.all_edges();
 
         if force_reindex {
+            // nw-7sj7: the bulk replacement deletes and rewrites every row, so
+            // `files_deleted` cannot say how many files left the working tree.
+            // Count the stored files that are no longer present before the
+            // replacement removes them.
+            if existing_repo.is_some() {
+                files_removed = store
+                    .list_files_by_repo(&r_uid)
+                    .context("list indexed files for removed-file count")?
+                    .iter()
+                    .filter(|(_, path)| {
+                        !present_files.contains(path)
+                            && !path_under_unreadable_dir(path, &unreadable_dirs)
+                    })
+                    .count();
+            }
             // Atomic delete+insert: old data is only removed within the same
             // transaction that inserts the replacement symbols AND their
             // resolved edges, so concurrent readers never see an empty repo
@@ -6866,6 +6895,7 @@ where
                     GraphStore::clear_repo_services_on(&txn, &r_uid)?;
                 }
                 files_deleted += vanished_files.len();
+                files_removed = vanished_files.len();
                 #[cfg(test)]
                 fail_index_delta_at(IndexDeltaFault::AfterFileRemoval)?;
             }
@@ -7171,6 +7201,17 @@ where
             "indexing complete"
         );
 
+        // nw-7sj7: an incremental run's own symbol count misses unchanged files
+        // that have no parsed-cache entry, so read the repository's total from
+        // the committed graph. A failed count is not worth failing the index.
+        let repo_symbols_total = if existing_repo.is_some() {
+            store
+                .count_symbols_in_repos(std::slice::from_ref(&r_uid))
+                .ok()
+        } else {
+            None
+        };
+
         let result = IndexResult {
             repo_uid: r_uid.clone(),
             symbols_count,
@@ -7178,6 +7219,8 @@ where
             files_count,
             files_unchanged,
             files_deleted,
+            files_removed,
+            repo_symbols_total,
             symbols_deleted,
             skipped_files,
             publication_deferred: false,
