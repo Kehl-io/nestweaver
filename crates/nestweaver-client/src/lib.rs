@@ -210,13 +210,12 @@ impl RestartConfig {
             }
         };
         let recorded = PathBuf::from(&record.config_path);
-        let canonical = validate_restart_config(&recorded).with_context(|| {
-            format!(
-                "persisted daemon config {} for {} is no longer usable; automatic startup refuses to fall back to compiled defaults. To deliberately reset, run:\n\n{}",
-                recorded.display(),
-                db_path.display(),
-                reset_startup_config_command(db_path)
-            )
+        let canonical = validate_restart_config(&recorded).map_err(|error| {
+            anyhow::anyhow!(persisted_config_unusable_message(
+                &recorded,
+                db_path,
+                &format!("{error:#}")
+            ))
         })?;
         anyhow::ensure!(
             canonical == recorded,
@@ -226,6 +225,20 @@ impl RestartConfig {
         );
         Ok(Self::Configured(canonical))
     }
+}
+
+/// The refusal for a persisted config that no longer validates. The cause comes
+/// first and the reset command is the last line on its own, so it can be copied
+/// as written (nw-7b1h).
+fn persisted_config_unusable_message(recorded: &Path, db_path: &Path, cause: &str) -> String {
+    format!(
+        "persisted daemon config {} for {} is no longer usable: {cause}\n\
+         Fixing that file is the normal remedy; automatic startup refuses to fall back \
+         to compiled defaults. To deliberately reset to compiled defaults, run:\n\n{}",
+        recorded.display(),
+        db_path.display(),
+        reset_startup_config_command(db_path)
+    )
 }
 
 fn reset_startup_config_command(db_path: &Path) -> String {
@@ -2481,6 +2494,26 @@ mod tests {
         legacy.embedding_identity_repair = true;
         require_embedding_identity_repair_capability(&legacy)
             .expect("a current daemon advertises repair explicitly");
+    }
+
+    #[test]
+    fn persisted_config_refusal_ends_with_the_reset_command_alone() {
+        let db = Path::new("/data/my brain/graph.lbug");
+        let message = persisted_config_unusable_message(
+            Path::new("/etc/nw/inst.toml"),
+            db,
+            "expected `]` at line 1\nsecond line of cause",
+        );
+        let last = message.lines().last().unwrap();
+        assert_eq!(last, reset_startup_config_command(db));
+        assert!(last.ends_with("start --reset"), "{last}");
+        let cause_at = message.find("expected `]`").unwrap();
+        let command_at = message.find("nestweaver daemon --db").unwrap();
+        assert!(cause_at < command_at, "cause must precede the command");
+        assert!(
+            message.contains("is no longer usable: expected"),
+            "the cause must not be glued to the command: {message}"
+        );
     }
 
     fn valid_config(dir: &tempfile::TempDir, name: &str) -> PathBuf {

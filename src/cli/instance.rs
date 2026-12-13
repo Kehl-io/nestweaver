@@ -131,7 +131,7 @@ pub(crate) fn run_instance(command: InstanceCommands, use_daemon: bool) -> anyho
     match command {
         InstanceCommands::Identity { db, json } => {
             let db_path = selected_db_path(&db.unwrap_or_else(default_db_path))?;
-            require_existing_db(&db_path)?;
+            require_openable_db(&db_path)?;
             let store = nestweaver_store::GraphStore::open_read_only_without_migration(&db_path)
                 .map_err(|error| anyhow::anyhow!("open {}: {error}", db_path.display()))?;
             let identity = store
@@ -171,7 +171,7 @@ pub(crate) fn run_instance(command: InstanceCommands, use_daemon: bool) -> anyho
                 &db.or_else(|| config.db_path())
                     .unwrap_or_else(default_db_path),
             )?;
-            require_existing_db(&db_path)?;
+            require_openable_db(&db_path)?;
             let store = nestweaver_store::GraphStore::open_read_only_without_migration(&db_path)
                 .map_err(|error| anyhow::anyhow!("open {}: {error}", db_path.display()))?;
             let identity = store
@@ -357,7 +357,7 @@ pub(crate) fn run_instance(command: InstanceCommands, use_daemon: bool) -> anyho
             // Merging against a typo'd --db must fail db_not_found, not
             // autostart a daemon that creates an empty DB and false-greens
             // ("No rows found").
-            require_existing_db(&db_path)?;
+            require_openable_db(&db_path)?;
             warn_daemon_route_unavoidable("instance merge", &db_path, use_daemon);
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt

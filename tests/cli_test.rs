@@ -9614,6 +9614,57 @@ fn json_envelope_for_a_non_database_file_carries_the_admission_code() {
     assert_eq!(envelope["code"], "nestweaver::db_unusable", "{envelope}");
 }
 
+/// nw-0mfo: write and daemon-route commands refuse a `--db` that is a text file
+/// or a directory before any daemon is spawned on it. Nothing is created beside
+/// the user's path, and a `--json` caller gets the admission envelope.
+#[test]
+fn write_commands_refuse_a_non_database_db_without_spawning_a_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = dir.path().join("notdb.lbug");
+    std::fs::write(&text, "this is not a database, just some prose\n").unwrap();
+    let directory = dir.path().join("adir.lbug");
+    std::fs::create_dir(&directory).unwrap();
+
+    let json_commands: [&[&str]; 3] = [&["prune-stale"], &["compact-embeddings"], &["contracts", "list"]];
+    let text_commands: [&[&str]; 4] = [
+        &["remove-repo", "x"],
+        &["remove-project", "x"],
+        &["extensions", "set", "sym:a", "k", "1"],
+        &["extensions", "unset", "sym:a", "k"],
+    ];
+    for db in [&text, &directory] {
+        for args in json_commands {
+            let output = nestweaver_cmd()
+                .args(args)
+                .args(["--json", "--db"])
+                .arg(db)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{args:?} on {}", db.display());
+            let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|error| panic!("{args:?}: no JSON envelope ({error})"));
+            assert_eq!(envelope["code"], "nestweaver::db_unusable", "{args:?}: {envelope}");
+        }
+        for args in text_commands {
+            let output = nestweaver_cmd().args(args).arg("--db").arg(db).output().unwrap();
+            assert!(!output.status.success(), "{args:?} on {}", db.display());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("not a NestWeaver database") || stderr.contains("is a directory"),
+                "{args:?}: {stderr}"
+            );
+            assert!(!stderr.contains("write lock"), "{args:?}: {stderr}");
+        }
+    }
+    let litter: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".publications") || name.ends_with(".write.lock"))
+        .collect();
+    assert!(litter.is_empty(), "refused commands left {litter:?}");
+}
+
 // ── nw-295: `--since` was never parsed ────────────────────────────────────
 //
 // `since` went straight into `WHERE n.modified_at >= $since`. `modified_at` is

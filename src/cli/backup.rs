@@ -25,6 +25,8 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
                     db_path.display()
                 );
             }
+            // nw-0mfo: refuse a non-database before a daemon is dialled on it.
+            require_openable_db(&db_path)?;
             let db_path = std::fs::canonicalize(&db_path).unwrap_or(db_path);
 
             let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db_path);
@@ -200,6 +202,9 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
             start,
             force,
         } => {
+            // nw-egdo: a bare `--data-dir restored` has an empty parent, which
+            // the journal publish could not fsync. Anchor it once, here.
+            let data_dir = std::path::absolute(&data_dir).unwrap_or(data_dir);
             eprintln!("Restoring backup from {}...", path.display());
 
             // Refuse if a daemon is live on the target: restore renames the live
@@ -620,11 +625,18 @@ fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
         // whole branch exists to stop provoking.
         Ok(contents) if contents.trim().is_empty() => Ok(()),
         Ok(contents) => match contents.trim().parse::<i32>() {
-            // Present but garbage (non-numeric) → cannot confirm → fail closed.
+            // Present but garbage (non-numeric), and no process holds the
+            // pidfile lock → no live claimant, exactly as for an unlocked
+            // numeric pidfile below; the exclusive database and namespace
+            // leases still guard the cutover (nw-101b).
+            Err(_) if !nestweaver_daemon::lifecycle::pidfile_has_lock_holder(&pidfile) => Ok(()),
+            // Garbage, and the lock is held → a running daemon owns this
+            // pidfile; fail closed.
             Err(_) => Err(RestoreOwnershipUnconfirmed {
                 pidfile: pidfile.display().to_string(),
                 action: "parsed",
-                detail: String::new(),
+                detail: " (a running process holds the pidfile lock, so a daemon is running)"
+                    .to_string(),
                 status_command,
             }
             .into()),
@@ -681,11 +693,15 @@ pub(crate) fn ensure_no_live_daemon_for_snapshot_build(db_path: &Path) -> anyhow
         // behind via `retract_failed_start_pidfile`.
         Ok(contents) if contents.trim().is_empty() => Ok(()),
         Ok(contents) => match contents.trim().parse::<i32>() {
-            // Present but garbage (non-numeric) → cannot confirm → fail closed.
+            // Present but garbage (non-numeric) and no process holds its
+            // lock → no live claimant; the database write lock below still
+            // guards the build (nw-101b).
+            Err(_) if !nestweaver_daemon::lifecycle::pidfile_has_lock_holder(&pidfile) => Ok(()),
+            // Garbage, and the lock is held → a running daemon owns it.
             Err(_) => anyhow::bail!(
                 "a pidfile exists at {} but could not be parsed to confirm the daemon is \
-                 stopped — refusing to build a possibly-torn snapshot. Stop the daemon \
-                 (`nestweaver daemon stop`) or remove the stale pidfile, then retry.",
+                 stopped, and a running process holds its lock — refusing to build a \
+                 possibly-torn snapshot. Stop the daemon (`nestweaver daemon stop`), then retry.",
                 pidfile.display(),
             ),
             // Live pid → daemon is writing this DB → refuse.
@@ -783,6 +799,9 @@ pub(crate) fn run_snapshot(command: SnapshotCommands, _use_daemon: bool) -> anyh
                     db_path.display()
                 );
             }
+            // nw-0mfo: refuse a non-database before the quiesce guard or any
+            // daemon is reached.
+            require_openable_db(&db_path)?;
 
             // Quiesce guard FIRST — before touching the store — and derived from
             // the DB path (not `--instance`) so a mismatched `--instance` can't

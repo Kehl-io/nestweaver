@@ -14505,6 +14505,28 @@ async fn connect_daemon_channel(
     )
 }
 
+/// The argv (after the executable) that starts the daemon for `db_path`. The
+/// path is ONE `--db=<path>` word so a dash-leading path such as `-dash.lbug`
+/// is never parsed as a flag cluster (nw-taxz, as nw-1076 did elsewhere).
+#[cfg(feature = "daemon")]
+fn inline_daemon_start_args(db_path: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut db_arg = std::ffi::OsString::from("--db=");
+    db_arg.push(db_path.as_os_str());
+    vec!["daemon".into(), db_arg, "start".into()]
+}
+
+/// The error for a spawned `daemon start` that exited unsuccessfully, carrying
+/// the child's own stderr so the cause is visible.
+#[cfg(feature = "daemon")]
+fn inline_daemon_start_failure(status: &str, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        format!("daemon start exited with {status} and printed nothing")
+    } else {
+        format!("daemon start exited with {status}: {stderr}")
+    }
+}
+
 /// Ensure the daemon is running (spawning it if needed) and return the
 /// socket path. Mirrors `nestweaver_client::autostart::ensure_daemon`.
 ///
@@ -14542,13 +14564,11 @@ fn inline_ensure_daemon(db_path: &std::path::Path) -> anyhow::Result<std::path::
     }
     let exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("failed to determine current exe: {e}"))?;
-    std::process::Command::new(&exe)
-        .args(["daemon", "--db"])
-        .arg(db_path)
-        .arg("start")
+    let mut child = std::process::Command::new(&exe)
+        .args(inline_daemon_start_args(db_path))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to spawn daemon: {e}"))?;
 
@@ -14562,6 +14582,21 @@ fn inline_ensure_daemon(db_path: &std::path::Path) -> anyhow::Result<std::path::
             {
                 return Ok(sock.clone());
             }
+        }
+        // nw-taxz: a child that has already failed will never bring the socket
+        // up. Report why instead of waiting out the timeout.
+        if let Ok(Some(status)) = child.try_wait()
+            && !status.success()
+        {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                use std::io::Read;
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            return Err(anyhow::anyhow!(
+                "{}",
+                inline_daemon_start_failure(&status.to_string(), &stderr)
+            ));
         }
         std::thread::sleep(delay);
         delay = (delay * 2).min(std::time::Duration::from_millis(500));
@@ -43847,6 +43882,30 @@ mod lookup_not_found_contract_tests {
 #[cfg(all(test, feature = "daemon"))]
 mod daemon_supervision_tests {
     use super::is_daemon_transport_failure;
+
+    /// nw-taxz: the restart argv carries the database as ONE `--db=` word, so
+    /// a dash-leading path is never read as a flag cluster.
+    #[test]
+    fn restart_argv_passes_a_dash_leading_db_as_one_word() {
+        let argv = super::inline_daemon_start_args(std::path::Path::new("-dash.lbug"));
+        let argv: Vec<String> = argv
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv, ["daemon", "--db=-dash.lbug", "start"]);
+        assert!(!argv.iter().any(|word| word == "-dash.lbug"));
+    }
+
+    /// nw-taxz: a child that exits non-zero has its stderr in the error.
+    #[test]
+    fn restart_failure_carries_the_childs_stderr() {
+        let message =
+            super::inline_daemon_start_failure("exit status: 64", "error: unexpected argument '-d'\n");
+        assert!(message.contains("exit status: 64"), "{message}");
+        assert!(message.contains("unexpected argument '-d'"), "{message}");
+        let silent = super::inline_daemon_start_failure("exit status: 1", "  \n");
+        assert!(silent.contains("printed nothing"), "{silent}");
+    }
 
     #[test]
     fn transport_failure_matches_a_dead_daemon_and_not_an_application_error() {

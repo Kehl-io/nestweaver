@@ -563,20 +563,46 @@ pub(crate) fn run_brain(
             )? {
                 let mut value = value;
                 let start_dir = std::env::current_dir()?;
-                let effective = nestweaver_client::RestartConfig::for_automatic_cold_start(
+                // nw-7b1h: the daemon has already answered. A persisted config
+                // that no longer validates only matters for a future cold
+                // start, so it must not fail this read. An explicit --config
+                // is still the caller's intent and stays strict.
+                let mut config_warning: Option<String> = None;
+                let effective = match nestweaver_client::RestartConfig::for_automatic_cold_start(
                     db_path,
                     config.as_deref(),
-                )?;
-                let upstream_configs = nestweaver_client::discovery::discover_upstreams_with_config(
-                    &start_dir,
-                    effective.as_path(),
-                );
+                ) {
+                    Ok(effective) => Some(effective),
+                    Err(error) if config.is_none() => {
+                        config_warning = Some(format!(
+                            "persisted daemon config is not usable ({}); upstreams not listed",
+                            error
+                                .to_string()
+                                .lines()
+                                .next()
+                                .unwrap_or("no detail")
+                                .trim()
+                        ));
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+                let upstream_configs = match &effective {
+                    Some(effective) => nestweaver_client::discovery::discover_upstreams_with_config(
+                        &start_dir,
+                        effective.as_path(),
+                    ),
+                    None => Vec::new(),
+                };
                 let vault_sources = if upstream_configs.is_empty() {
                     None
                 } else {
                     Some(collect_vault_sources(db_path, config.as_deref())?)
                 };
                 if json {
+                    if let Some(warning) = &config_warning {
+                        value["warnings"] = serde_json::json!([warning]);
+                    }
                     if !upstream_configs.is_empty() {
                         // Retain the established metadata key without exposing
                         // credential-bearing endpoint URLs.
@@ -588,6 +614,9 @@ pub(crate) fn run_brain(
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 } else {
                     println!("Brain status:");
+                    if let Some(warning) = &config_warning {
+                        println!("  Warning:   {warning}");
+                    }
                     if let Some(observation) = value
                         .get("status_observation")
                         .filter(|observation| observation.is_object())
