@@ -2524,12 +2524,13 @@ where
 /// cooperative cancellation flag (nw-977), the vault twin of the code path's
 /// pre-write cancellation.
 ///
-/// Once `cancel` is set the run stops at the next pre-gate point (a parse
-/// throttle wait, a parsed note, the write-headroom reserve, or immediately
-/// before each attempt to take the write gate) and returns
-/// [`VaultIndexCancelled`] with the store untouched. The flag is never read
-/// again once `acquire_write_guard` has returned a guard: a publication that
-/// started runs to completion or rolls back exactly as without a flag.
+/// Once `cancel` is set the run stops at the next pre-publication point (a
+/// parse throttle wait, a parsed note, the write-headroom reserve, immediately
+/// before each attempt to take the write gate, or a wait for another writer's
+/// publication after the gate was yielded) and returns [`VaultIndexCancelled`]
+/// with the store untouched. The flag is never read once this run holds both
+/// the write gate and the publication lease: a publication that started runs
+/// to completion or rolls back exactly as without a flag.
 #[allow(clippy::too_many_arguments)]
 pub fn index_markdown_directory_with_store_and_write_gate_cancellable<G, F>(
     store: &GraphStore,
@@ -3185,22 +3186,30 @@ pub(crate) fn refresh_watched_paths(
                 // Any other kind names the note itself with the error kind;
                 // never "." (that would cover the whole vault) and never a
                 // readable parent.
-                let (row_path, detail) = if error.kind() == std::io::ErrorKind::PermissionDenied {
-                    let (dir, note) = first_unsearchable_ancestor(vault_root, &relative);
-                    let detail = match note {
-                        Some(note) => format!("{error}; {note}"),
-                        None => error.to_string(),
+                // The row has its own reason so its text can say the rest of
+                // the batch landed and name a note as a note.
+                let (row_path, reason, detail) =
+                    if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        let (dir, note) = first_unsearchable_ancestor(vault_root, &relative);
+                        let detail = match note {
+                            Some(note) => format!("{error}; {note}"),
+                            None => error.to_string(),
+                        };
+                        (
+                            dir,
+                            crate::content_reader::UNSEARCHABLE_WATCHED_DIR_REASON,
+                            detail,
+                        )
+                    } else {
+                        (
+                            relative.to_string_lossy().into_owned(),
+                            crate::content_reader::UNREADABLE_WATCHED_NOTE_REASON,
+                            format!("{:?}: {error}", error.kind()),
+                        )
                     };
-                    (dir, detail)
-                } else {
-                    (
-                        relative.to_string_lossy().into_owned(),
-                        format!("{:?}: {error}", error.kind()),
-                    )
-                };
                 symlinks.push(crate::content_reader::SkippedDir {
                     path: row_path,
-                    reason: crate::content_reader::UNREADABLE_DIR_REASON.to_string(),
+                    reason: reason.to_string(),
                     matched_pattern: None,
                     detail: Some(detail),
                 });
@@ -3321,8 +3330,12 @@ fn disclose_vault_prunes(reader: &dyn ContentReader, ignore_set: &GlobSet) -> Ve
         .skipped_dirs()
         .into_iter()
         .filter(|pruned| match pruned.reason.as_str() {
-            crate::content_reader::UNREADABLE_DIR_REASON => {
+            crate::content_reader::UNREADABLE_DIR_REASON
+            | crate::content_reader::UNSEARCHABLE_WATCHED_DIR_REASON => {
                 !brainignore_covers_dir(&pruned.path, ignore_set)
+            }
+            crate::content_reader::UNREADABLE_WATCHED_NOTE_REASON => {
+                !crate::brainignore::is_ignored(&pruned.path, ignore_set)
             }
             // A symlink `.brainignore` excludes would not have been indexed
             // had it been a real file or directory, so it is not a skip.
@@ -3362,7 +3375,7 @@ fn unreadable_dirs(reader: &dyn ContentReader) -> Vec<PathBuf> {
     reader
         .skipped_dirs()
         .into_iter()
-        .filter(|row| row.reason == crate::content_reader::UNREADABLE_DIR_REASON)
+        .filter(|row| crate::content_reader::is_unreadable_reason(&row.reason))
         .map(|row| PathBuf::from(row.path))
         .collect()
 }
@@ -4960,8 +4973,8 @@ where
     )
 }
 
-/// Marker error: a vault index observed its cancellation flag before it took
-/// the write gate (nw-977). Nothing was written, no gate, publication lease or
+/// Marker error: a vault index observed its cancellation flag before it
+/// started publishing (nw-977, nw-1018). Nothing was written, no gate, publication lease or
 /// reserve is held, and the search/code-link debt the caller recorded for the
 /// attempt is the caller's to settle.
 #[derive(Debug, thiserror::Error)]
@@ -8840,15 +8853,115 @@ mod tests {
         let _restore = lock_dir(&root.join("locked"));
         run_refresh(&store, &root, &[root.join("locked/sub/b.md")], &[]).unwrap();
         let rows = load_skipped_notes_sidecar(&db_path).merged_skipped();
+        let row = rows
+            .iter()
+            .find(|row| row.path == "locked" && row.reason_code == SkipReasonCode::ReadError)
+            .unwrap_or_else(|| panic!("{rows:?}"));
         assert!(
-            rows.iter()
-                .any(|row| row.path == "locked" && row.reason_code == SkipReasonCode::ReadError),
-            "{rows:?}"
+            row.reason
+                .starts_with("directory `locked` could not be searched"),
+            "{}",
+            row.reason
+        );
+        assert!(
+            row.reason
+                .contains("other changed notes in the batch were refreshed"),
+            "{}",
+            row.reason
+        );
+        assert!(
+            row.reason
+                .contains("`chmod -R u+rX locked` from the vault root"),
+            "{}",
+            row.reason
+        );
+        assert!(
+            !row.reason.contains("nothing beneath it was indexed"),
+            "{}",
+            row.reason
         );
         assert!(
             !rows.iter().any(|row| row.path == "locked/sub"),
             "the readable-looking parent must not be named: {rows:?}"
         );
+    }
+
+    /// nw-666: the rendered watched-refresh rows. The vault-root row offers no
+    /// `chmod` (a relative `.` would act on the current directory), a note is
+    /// never called a directory, a non-permission error gets no `chmod`
+    /// remedy, and no row claims nothing was indexed when the batch landed.
+    #[test]
+    fn watched_refresh_rows_name_the_path_kind_and_never_chmod_the_current_directory() {
+        use crate::content_reader::{
+            SkippedDir, UNREADABLE_WATCHED_NOTE_REASON, UNSEARCHABLE_WATCHED_DIR_REASON,
+        };
+        let render = |path: &str, reason: &str, detail: &str| {
+            let row = crate::index::disclose_pruned_dir(
+                SkippedDir {
+                    path: path.to_string(),
+                    reason: reason.to_string(),
+                    matched_pattern: None,
+                    detail: Some(detail.to_string()),
+                },
+                crate::index::SkipDirCaller::Vault,
+            )
+            .expect("a watched-refresh failure is always disclosed");
+            assert_eq!(row.reason_code, SkipReasonCode::ReadError);
+            assert_eq!(row.path, path);
+            row.reason
+        };
+
+        let root = render(
+            ".",
+            UNSEARCHABLE_WATCHED_DIR_REASON,
+            "Permission denied (os error 13); the vault root, or a directory above it, \
+             refuses search",
+        );
+        assert!(
+            root.starts_with("the vault root could not be reached"),
+            "{root}"
+        );
+        assert!(!root.contains("chmod"), "{root}");
+        assert!(!root.contains("directory `.`"), "{root}");
+
+        let dir = render(
+            "locked",
+            UNSEARCHABLE_WATCHED_DIR_REASON,
+            "Permission denied (os error 13)",
+        );
+        assert!(
+            dir.starts_with("directory `locked` could not be searched"),
+            "{dir}"
+        );
+        assert!(
+            dir.contains("`chmod -R u+rX locked` from the vault root"),
+            "{dir}"
+        );
+        assert!(
+            dir.contains("other changed notes in the batch were refreshed"),
+            "{dir}"
+        );
+
+        let note = render(
+            "notes/x.md",
+            UNREADABLE_WATCHED_NOTE_REASON,
+            "Other: Input/output error (os error 5)",
+        );
+        assert!(
+            note.starts_with("note `notes/x.md` could not be read"),
+            "{note}"
+        );
+        assert!(note.contains("Input/output error"), "{note}");
+        assert!(
+            note.contains("other changed notes in the batch were refreshed"),
+            "{note}"
+        );
+        assert!(!note.contains("chmod"), "{note}");
+        assert!(!note.contains("directory"), "{note}");
+
+        for text in [&root, &dir, &note] {
+            assert!(!text.contains("nothing beneath it was indexed"), "{text}");
+        }
     }
 
     /// T-N666s2 fix list, item 3: a parent that became a plain file (ENOTDIR)

@@ -716,8 +716,9 @@ pub struct SkippedDir {
     /// directory-prune `CONFIGURED_EXCLUDE_REASON` case — see that constant's
     /// sibling doc comment on why the directory path cannot recover this.
     pub matched_pattern: Option<String>,
-    /// The underlying error text, for [`UNREADABLE_DIR_REASON`] rows only
-    /// (e.g. `Permission denied (os error 13)`). `None` for every policy row.
+    /// The underlying error text, for [`UNREADABLE_DIR_REASON`] and the
+    /// watched-refresh rows only (e.g. `Permission denied (os error 13)`).
+    /// `None` for every policy row.
     pub detail: Option<String>,
 }
 
@@ -745,6 +746,33 @@ pub struct SkippedDir {
 /// file that fails to parse is an [`IGNORE_FILE_ERROR_REASON`] row, and a
 /// path that vanished mid-walk is no row at all.
 pub const UNREADABLE_DIR_REASON: &str = "unreadable during enumeration";
+
+/// The `reason` a [`SkippedDir`] carries when a watched-path refresh could not
+/// stat a changed note because a directory on the way to it refuses search.
+/// `path` is that directory, vault-relative, or `.` when the vault root (or a
+/// directory above it) refuses search. `detail` is the error text.
+///
+/// nw-666. Unlike an [`UNREADABLE_DIR_REASON`] row, the rest of the batch DID
+/// land, so `index::disclose_pruned_dir` gives it its own wording. It is the
+/// same failure for the deletion guard and the coverage code (`ReadError`).
+pub const UNSEARCHABLE_WATCHED_DIR_REASON: &str = "unsearchable during a watched refresh";
+
+/// The `reason` a [`SkippedDir`] carries when a watched-path refresh could not
+/// stat a changed note for any reason other than permissions (an I/O error or
+/// a timeout on a network mount, say). `path` is the note itself,
+/// vault-relative, and `detail` is the error kind and text. See
+/// [`UNSEARCHABLE_WATCHED_DIR_REASON`].
+pub const UNREADABLE_WATCHED_NOTE_REASON: &str = "unreadable during a watched refresh";
+
+/// Whether `reason` marks a path that could not be read, so notes under it
+/// were not observed (kept, never inferred deleted): [`UNREADABLE_DIR_REASON`]
+/// and the two watched-refresh reasons.
+pub fn is_unreadable_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        UNREADABLE_DIR_REASON | UNSEARCHABLE_WATCHED_DIR_REASON | UNREADABLE_WATCHED_NOTE_REASON
+    )
+}
 
 /// The `reason` a [`SkippedDir`] carries for a symlink the walk met and did
 /// not follow (`follow_links(false)`). `detail` is what the link points at:
