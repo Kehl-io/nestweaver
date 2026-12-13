@@ -118,6 +118,17 @@ class FixtureSafetyTests(unittest.TestCase):
                         make.assert_not_called()
                 self.assertEqual(list(Path(selected).iterdir()), [])
 
+    def test_fixture_daemon_uses_a_private_authority_registry(self):
+        with patch.dict(os.environ, {"NESTWEAVER_AUTHORITY_DIR": "/elsewhere"}):
+            fixture = self.make_fixture()
+        authority = Path(fixture.env["NESTWEAVER_AUTHORITY_DIR"])
+        self.assertEqual(authority.parent, fixture.root)
+        self.assertTrue(authority.is_dir())
+        self.assertEqual(authority.stat().st_mode & 0o777, 0o700)
+        # The database sits under the child's temp dir, so debug builds
+        # honour the override instead of using the account registry.
+        self.assertTrue(fixture.db.is_relative_to(Path(fixture.env["TMPDIR"])))
+
     def test_native_executable_still_accepted(self):
         fixture = self.make_fixture()
         self.assertEqual(fixture.binary, Path(sys.executable).resolve())
