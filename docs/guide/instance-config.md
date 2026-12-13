@@ -537,11 +537,19 @@ matching gRPC RPCs and `ListVaultsJson`. `ListProjectsJson` returns only
 explicitly granted project rows and filters their member repos to the caller's
 repo visibility; with no project grant it returns `[]`. `ListReposJson`
 returns only visible repositories and withholds local paths and URL credentials.
+`stale_check` (MCP and gRPC `StaleCheck`) and `RepoStates` do the same: they
+omit the checkout path and return each URL without userinfo, query or fragment.
+A local or `file://` URL is returned empty, and the `stale_check` summary lists
+name that repository by its uid instead. The `_meta.index_compatibility` rows on
+every response and the repository named in `brain_diff` and `affected_tests`
+errors follow the same rule.
 `brain_search`
 still answers, with code symbols only: no note or tag rows, no taxonomy alias
 expansion and no note totals. `HealthCheck` returns no watcher detail to these
 callers (no kind, target, start time, age or owner), only a `withheld` marker
-when a watcher is running. A refusal names no vault, so a hidden vault cannot
+when a watcher is running. It also leaves the database path, the path
+fingerprint and the instance id empty for them, because both identifiers are
+derived from the path and would confirm a guessed one. A refusal names no vault, so a hidden vault cannot
 be told from one that does not exist.
 Responses to these callers carry `_meta.index_compatibility.vault_scope:
 "withheld"`; `index_compatibility.scope` says which repositories the

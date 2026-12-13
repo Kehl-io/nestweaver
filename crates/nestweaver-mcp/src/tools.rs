@@ -5136,9 +5136,17 @@ pub fn index_compatibility_json(
         .map(|generation| generation.stale_repos(repos.iter().map(|r| r.uid.as_str())))
         .unwrap_or_default();
     let mut incomplete = Vec::new();
+    // A repository-restricted caller gets the scrubbed URL, never userinfo or
+    // a local location (nw-dpj7).
+    let scrub_urls = redacts_host_paths(visible);
     for repo in &repos {
         if store.repo_index_incomplete(repo)? {
-            incomplete.push(json!({"repo_uid": repo.uid, "url": repo.url,
+            let url = if scrub_urls {
+                nestweaver_engine::authz::restricted_repo_url(&repo.url)
+            } else {
+                repo.url.clone()
+            };
+            incomplete.push(json!({"repo_uid": repo.uid, "url": url,
                 "remedy": "Re-index this repository to finish its interrupted publication"}));
         }
     }
@@ -16300,7 +16308,7 @@ fn tool_affected_tests(
             visible,
             args.get("repo").and_then(|value| value.as_str()),
         )?;
-        let files = diff_affected_tests_base_ref(&selected, base_ref)?;
+        let files = diff_affected_tests_base_ref(&selected, base_ref, redacts_host_paths(visible))?;
         changed_files = files
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -16326,7 +16334,7 @@ fn tool_affected_tests(
             .find(|repo| repo.uid == uid)
             .context("resolved repo uid is missing from the visible repo list")?;
         selected_repo = Some(AffectedTestsBaseRefRepository {
-            name: nestweaver_engine::repo_display_name(&repo),
+            name: affected_tests_base_ref_name(&repo, redacts_host_paths(visible)),
             path: repo.local_root().unwrap_or_default().to_owned(),
             uid: repo.uid,
         });
@@ -16518,6 +16526,17 @@ struct AffectedTestsBaseRefRepository {
     path: String,
 }
 
+/// The name a `base_ref` error or result gives a repository. A
+/// repository-restricted caller gets the credential-free display name
+/// (nw-dpj7).
+fn affected_tests_base_ref_name(repo: &nestweaver_schema::Repo, redact_host_paths: bool) -> String {
+    if redact_host_paths {
+        nestweaver_engine::authz::restricted_repo_display_name(repo)
+    } else {
+        nestweaver_engine::repo_display_name(repo)
+    }
+}
+
 fn list_affected_tests_base_ref_repositories(
     store: &GraphStore,
     visible: Option<&nestweaver_engine::authz::VisibleRepos>,
@@ -16537,8 +16556,9 @@ fn list_affected_tests_base_ref_repositories(
 
 fn affected_tests_base_ref_repository(
     repo: nestweaver_schema::Repo,
+    redact_host_paths: bool,
 ) -> Result<AffectedTestsBaseRefRepository, anyhow::Error> {
-    let name = nestweaver_engine::repo_display_name(&repo);
+    let name = affected_tests_base_ref_name(&repo, redact_host_paths);
     let path = repo
         .local_root()
         .filter(|path| !path.is_empty())
@@ -16580,14 +16600,14 @@ fn resolve_affected_tests_base_ref_repository(
             .into_iter()
             .find(|repo| repo.uid == uid)
             .context("resolved repo uid is missing from the visible repo list")?;
-        return affected_tests_base_ref_repository(repo);
+        return affected_tests_base_ref_repository(repo, redacts_host_paths(visible));
     }
 
     let locals: Vec<AffectedTestsBaseRefRepository> =
         list_affected_tests_base_ref_repositories(store, visible)?
             .into_iter()
             .filter(|repo| repo.local_root().is_some_and(|path| !path.is_empty()))
-            .map(affected_tests_base_ref_repository)
+            .map(|repo| affected_tests_base_ref_repository(repo, redacts_host_paths(visible)))
             .collect::<Result<_, _>>()?;
     match <[AffectedTestsBaseRefRepository; 1]>::try_from(locals) {
         Ok([only]) => Ok(only),
@@ -16628,13 +16648,17 @@ fn resolve_affected_tests_base_ref_repository(
 /// uses `--git-dir` of the directory that check resolved, so a symlink
 /// `.git`, a foreign gitfile, or a common dir that names another repository
 /// cannot contribute files.
+///
+/// With `redact_host_paths` (a repository-restricted caller) the errors name
+/// the repository by name and uid only, never its checkout path (nw-dpj7).
 fn diff_affected_tests_base_ref(
     repository: &AffectedTestsBaseRefRepository,
     base_ref: &str,
+    redact_host_paths: bool,
 ) -> Result<Vec<std::path::PathBuf>, anyhow::Error> {
     let path = Path::new(&repository.path);
     let Some(git_dir) = indexed_work_tree_git_dir(path) else {
-        let error = affected_tests_not_a_git_repository(repository);
+        let error = affected_tests_not_a_git_repository(repository, redact_host_paths);
         // Gitfile targets and Git's stderr can name paths outside the selected
         // repository. Keep refused metadata private; identify only this repo.
         if std::fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_file()) {
@@ -16656,22 +16680,36 @@ fn diff_affected_tests_base_ref(
     // Inner errors are fixed strings: Git's stderr can name foreign paths.
     diff_indexed_work_tree(path, &git_dir, base_ref).map_err(|error| {
         anyhow!(
-            "affected_tests base_ref failed for repository '{}' ({}) at {}: {error:#}",
+            "affected_tests base_ref failed for repository '{}' ({}){}: {error:#}",
             repository.name,
             repository.uid,
-            repository.path
+            affected_tests_base_ref_location(repository, redact_host_paths)
         )
     })
 }
 
+/// The ` at <path>` clause of a `base_ref` error, empty for a
+/// repository-restricted caller (nw-dpj7).
+fn affected_tests_base_ref_location(
+    repository: &AffectedTestsBaseRefRepository,
+    redact_host_paths: bool,
+) -> String {
+    if redact_host_paths {
+        String::new()
+    } else {
+        format!(" at {}", repository.path)
+    }
+}
+
 fn affected_tests_not_a_git_repository(
     repository: &AffectedTestsBaseRefRepository,
+    redact_host_paths: bool,
 ) -> anyhow::Error {
     anyhow!(
-        "affected_tests base_ref cannot diff repository '{}' ({}) at {}: it is not a git repository",
+        "affected_tests base_ref cannot diff repository '{}' ({}){}: it is not a git repository",
         repository.name,
         repository.uid,
-        repository.path
+        affected_tests_base_ref_location(repository, redact_host_paths)
     )
 }
 
@@ -17776,6 +17814,54 @@ mod affected_tests_base_ref_tests {
         );
     }
 
+    /// nw-dpj7: the restricted counterpart of the test above. A
+    /// repository-restricted caller's `base_ref` error names the repository
+    /// by name and uid, but never its host checkout path.
+    #[test]
+    fn affected_tests_base_ref_error_withholds_the_checkout_path_from_a_restricted_caller() {
+        let git_dir = tempfile::tempdir().unwrap();
+        git(git_dir.path(), &["init", "-q"]);
+        git(
+            git_dir.path(),
+            &["config", "user.email", "test@example.com"],
+        );
+        git(git_dir.path(), &["config", "user.name", "Test"]);
+        git(git_dir.path(), &["config", "commit.gpgsign", "false"]);
+        let nested = git_dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("inner.rs"), "fn inner() {}\n").unwrap();
+        git(git_dir.path(), &["add", "nested/inner.rs"]);
+        git(git_dir.path(), &["commit", "-q", "-m", "init"]);
+
+        let nested_uid = "repo:test:nested";
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_repo(&indexed_repo(nested_uid, "nested-repo", &nested))
+            .unwrap();
+        let visible = nestweaver_engine::authz::VisibleRepos::Only(
+            [nested_uid.to_string()].into_iter().collect(),
+        );
+
+        let error = tool_affected_tests(
+            &store,
+            json!({ "base_ref": "HEAD", "repo": "nested-repo" }),
+            Some(&visible),
+        )
+        .expect_err("a directory nested in a work tree must not diff as the repository")
+        .to_string();
+        assert!(
+            error.contains("affected_tests base_ref cannot diff repository 'nested-repo'")
+                && error.contains(nested_uid)
+                && error.contains("it is not a git repository"),
+            "the restricted error must still name the repository: {error}"
+        );
+        assert!(
+            !error.contains(&nested.display().to_string())
+                && !error.contains(&git_dir.path().display().to_string()),
+            "the restricted error must not name the checkout path: {error}"
+        );
+    }
+
     /// `git init --separate-git-dir` writes a gitfile with no worktree
     /// `gitdir` back-pointer. That layout is still this repository.
     #[test]
@@ -18644,7 +18730,7 @@ mod affected_tests_base_ref_tests {
                 name: "private".into(),
                 path: fake.path().display().to_string(),
             };
-            let error = diff_affected_tests_base_ref(&selected, "HEAD")
+            let error = diff_affected_tests_base_ref(&selected, "HEAD", false)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -18718,7 +18804,7 @@ mod affected_tests_base_ref_tests {
             name: "index".into(),
             path: work.path().display().to_string(),
         };
-        let error = diff_affected_tests_base_ref(&selected, "HEAD")
+        let error = diff_affected_tests_base_ref(&selected, "HEAD", false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -19239,7 +19325,7 @@ mod affected_tests_base_ref_tests {
             name: "promisor".into(),
             path: work.path().display().to_string(),
         };
-        let error = diff_affected_tests_base_ref(&selected, "HEAD").unwrap_err();
+        let error = diff_affected_tests_base_ref(&selected, "HEAD", false).unwrap_err();
         assert!(error.to_string().contains("not a git repository"));
         assert!(!marker.exists(), "tool started a lazy fetch transport");
     }
@@ -19846,6 +19932,10 @@ fn tool_stale_check(
         .into_iter()
         .filter(|repo| repo_is_visible(&repo.uid, visible))
         .collect();
+    // nw-dpj7: a repository-restricted caller gets the same repository
+    // identity `ListReposJson` gives it: no host checkout path, and a URL and
+    // display name without userinfo, query or local location.
+    let restricted = redacts_host_paths(visible);
 
     // nw-370: the FOURTH rung of the ladder. `missing` / `incomplete` /
     // behind-HEAD all ask "is the input newer than the index?"; this one asks
@@ -19974,7 +20064,7 @@ fn tool_stale_check(
             any_needs_reindex = true;
         }
 
-        results.push(json!({
+        let mut row = json!({
             // nw-634: `uid`/`root_path`/`name` were absent from every row,
             // so a caller who wanted to KNOW which repo a `[stale]` line
             // named had to round-trip through `list-repos` and join on
@@ -20001,7 +20091,19 @@ fn tool_stale_check(
             "needs_reindex": needs_reindex,
             "staleness_commits_behind": commits_behind,
             "status": status,
-        }));
+        });
+        if restricted && let Some(fields) = row.as_object_mut() {
+            fields.remove("root_path");
+            fields.insert(
+                "url".to_string(),
+                Value::from(nestweaver_engine::authz::restricted_repo_url(&repo.url)),
+            );
+            fields.insert(
+                "display_name".to_string(),
+                Value::from(nestweaver_engine::authz::restricted_repo_display_name(repo)),
+            );
+        }
+        results.push(row);
     }
 
     // nw-315: the two PRE-SUMMARISED lists, authored here rather than in the
@@ -20021,7 +20123,14 @@ fn tool_stale_check(
         results
             .iter()
             .filter(|repo| repo[field].as_bool().unwrap_or(false))
-            .filter_map(|repo| repo["url"].as_str().map(Value::from))
+            .filter_map(|repo| match repo["url"].as_str() {
+                // nw-dpj7: a restricted caller's scrubbed URL is empty for a
+                // local or file URL. Name that row by its uid so each list
+                // keeps one entry per flagged row and `any_*` stays
+                // consistent with its list (nw-370).
+                Some("") if restricted => repo["uid"].as_str().map(Value::from),
+                url => url.map(Value::from),
+            })
             .collect()
     };
     let stale_repos = urls_where("is_stale");
@@ -20390,6 +20499,17 @@ fn tool_brain_diff(
         .context("resolved repo uid is missing from the visible repo list")?;
 
     let Some(repo_path) = repo.local_root() else {
+        // nw-dpj7: the raw URL can carry userinfo (a server clone of a
+        // credentialed remote). A restricted caller gets the scrubbed display
+        // name and uid instead.
+        if redacts_host_paths(visible) {
+            anyhow::bail!(
+                "brain_diff only works with locally-indexed repositories \
+                 (repos with a local working tree); '{}' ({}) is not a local repo",
+                nestweaver_engine::authz::restricted_repo_display_name(repo),
+                repo.uid
+            );
+        }
         anyhow::bail!(
             "brain_diff only works with locally-indexed repositories \
              (repos with a local working tree); '{}' is not a local repo",
@@ -34401,6 +34521,42 @@ mod blast_radius_visibility_tests {
         );
     }
 
+    /// nw-dpj7: a server clone of a credentialed remote has no local root, so
+    /// `brain_diff` refuses it. A repository-restricted caller's refusal names
+    /// the repository but never the URL userinfo; an unscoped caller still
+    /// gets the raw URL (counterweight).
+    #[test]
+    fn tool_brain_diff_not_local_error_withholds_url_credentials_from_a_restricted_caller() {
+        let store = GraphStore::in_memory().unwrap();
+        let raw_url = "https://deploy:secret@git.example.test/acme/alpha.git";
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:alpha".to_string(),
+                url: raw_url.to_string(),
+                indexed_sha: "abc".to_string(),
+                staleness_commits_behind: 0,
+                instance_id: "test".to_string(),
+                name: Some("alpha".to_string()),
+                root_path: None,
+            })
+            .unwrap();
+        let visible = VisibleRepos::Only(["repo:alpha".to_string()].into_iter().collect());
+
+        let restricted = tool_brain_diff(&store, json!({ "repo": "alpha" }), Some(&visible))
+            .expect_err("a repo with no local root must refuse")
+            .to_string();
+        assert!(
+            restricted.contains("alpha") && restricted.contains("is not a local repo"),
+            "{restricted}"
+        );
+        assert!(!restricted.contains("secret"), "{restricted}");
+
+        let unscoped = tool_brain_diff(&store, json!({ "repo": "alpha" }), None)
+            .expect_err("a repo with no local root must refuse")
+            .to_string();
+        assert!(unscoped.contains(raw_url), "{unscoped}");
+    }
+
     #[test]
     fn restricted_symbol_topology_tools_never_cross_a_two_repo_boundary() {
         let store = cross_repo_store();
@@ -35605,6 +35761,138 @@ mod stale_check_tool_tests {
                 name: None,
                 root_path: Some(unnamed_path.clone()),
             }),
+            "{result}"
+        );
+    }
+
+    /// A stale repo for the nw-dpj7 tests: an existing, non-git working tree
+    /// (HEAD unreadable) with a nonzero stored distance reads `is_stale`, and a
+    /// File node makes its index complete so the row's status is `stale`.
+    fn insert_stale_repo(store: &GraphStore, uid: &str, url: &str, root: &str) {
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: uid.to_string(),
+                url: url.to_string(),
+                indexed_sha: "abc".to_string(),
+                staleness_commits_behind: 3,
+                instance_id: "test".to_string(),
+                name: None,
+                root_path: Some(root.to_string()),
+            })
+            .expect("insert repo");
+        store
+            .insert_file(&nestweaver_schema::File {
+                uid: format!("file:{uid}"),
+                path: "src/a.rs".to_string(),
+                repo_uid: uid.to_string(),
+                content_hash: "h".to_string(),
+            })
+            .expect("insert file");
+    }
+
+    /// nw-dpj7: a repository-restricted caller gets the repository identity
+    /// `ListReposJson` gives it. No `root_path`, and a `url`, `display_name`
+    /// and summary lists without the URL userinfo.
+    ///
+    /// Counterweight: the same store read with no scope (admin, local socket,
+    /// policy disabled) still returns the raw URL and the host path.
+    #[test]
+    fn stale_check_withholds_url_credentials_and_root_path_from_a_restricted_caller() {
+        let store = GraphStore::in_memory().expect("in_memory store");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let raw_url = "https://deploy:secret@git.example.test/acme/alpha.git";
+        insert_stale_repo(&store, "repo:alpha", raw_url, &root);
+
+        let visible = nestweaver_engine::authz::VisibleRepos::Only(
+            ["repo:alpha".to_string()].into_iter().collect(),
+        );
+        let result = tool_stale_check(&store, Some(&visible)).expect("stale check");
+        let text = result.to_string();
+        assert!(!text.contains("secret"), "{result}");
+        assert!(!text.contains(&root), "{result}");
+        let row = &result["repos"][0];
+        assert!(row.get("root_path").is_none(), "{result}");
+        assert_eq!(
+            row["url"], "https://git.example.test/acme/alpha.git",
+            "{result}"
+        );
+        assert!(
+            !row["display_name"]
+                .as_str()
+                .unwrap_or("secret")
+                .contains("secret"),
+            "{result}"
+        );
+        assert_eq!(row["is_stale"], true, "{result}");
+        assert_eq!(
+            result["stale_repos"],
+            json!(["https://git.example.test/acme/alpha.git"]),
+            "{result}"
+        );
+        assert_eq!(
+            result["needs_reindex_repos"],
+            json!(["https://git.example.test/acme/alpha.git"]),
+            "{result}"
+        );
+
+        let unscoped = tool_stale_check(&store, None).expect("stale check");
+        let row = &unscoped["repos"][0];
+        assert_eq!(row["root_path"], root, "{unscoped}");
+        assert_eq!(row["url"], raw_url, "{unscoped}");
+        assert_eq!(
+            row["display_name"],
+            nestweaver_engine::repo_display_name(&nestweaver_schema::Repo {
+                uid: "repo:alpha".to_string(),
+                url: raw_url.to_string(),
+                indexed_sha: "abc".to_string(),
+                staleness_commits_behind: 3,
+                instance_id: "test".to_string(),
+                name: None,
+                root_path: Some(root.clone()),
+            }),
+            "{unscoped}"
+        );
+        assert_eq!(unscoped["stale_repos"], json!([raw_url]), "{unscoped}");
+        assert_eq!(
+            unscoped["needs_reindex_repos"],
+            json!([raw_url]),
+            "{unscoped}"
+        );
+    }
+
+    /// nw-dpj7 with the nw-370 invariant: a local URL scrubs to `""` for a
+    /// restricted caller, so the summary lists name that row by uid. Each list
+    /// keeps one entry per flagged row, and never the empty string or a path.
+    #[test]
+    fn stale_check_lists_a_restricted_local_repo_by_uid() {
+        let store = GraphStore::in_memory().expect("in_memory store");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        insert_stale_repo(&store, "repo:local", &format!("file://{root}"), &root);
+
+        let visible = nestweaver_engine::authz::VisibleRepos::Only(
+            ["repo:local".to_string()].into_iter().collect(),
+        );
+        let result = tool_stale_check(&store, Some(&visible)).expect("stale check");
+        assert!(!result.to_string().contains(&root), "{result}");
+        assert_eq!(result["repos"][0]["url"], "", "{result}");
+        assert_eq!(result["any_stale"], true, "{result}");
+        assert_eq!(result["stale_repos"], json!(["repo:local"]), "{result}");
+        assert_eq!(
+            result["needs_reindex_repos"],
+            json!(["repo:local"]),
+            "{result}"
+        );
+        let flagged = result["repos"]
+            .as_array()
+            .expect("repos array")
+            .iter()
+            .filter(|row| row["is_stale"] == true)
+            .count();
+        assert_eq!(
+            result["stale_repos"].as_array().map(Vec::len),
+            Some(flagged),
             "{result}"
         );
     }
@@ -43508,6 +43796,34 @@ mod compatibility_regressions {
             refusal["_meta"]["index_compatibility"]["incomplete_repos"]
         );
         assert_eq!(refusal["incomplete_repos"][0]["repo_uid"], "repo:visible");
+    }
+
+    /// nw-dpj7: `_meta.index_compatibility` is stamped on every MCP response.
+    /// Its `incomplete_repos[].url` carries the scrubbed URL to a
+    /// repository-restricted caller, and the raw URL to an unscoped one.
+    #[test]
+    fn compatibility_incomplete_repo_url_is_scrubbed_for_a_restricted_caller() {
+        let store = GraphStore::in_memory().unwrap();
+        let mut credentialed = repo("repo:visible");
+        credentialed.url = "https://deploy:secret@git.example.test/acme/visible.git".into();
+        store.insert_repo(&credentialed).unwrap();
+        store
+            .set_repo_publication_incomplete("repo:visible", "interrupted source publication")
+            .unwrap();
+        let visible = nestweaver_engine::authz::VisibleRepos::Only(
+            ["repo:visible".to_string()].into_iter().collect(),
+        );
+
+        let scoped = index_compatibility_json(&store, Some(&visible)).unwrap();
+        assert_eq!(scoped["incomplete_repos"][0]["repo_uid"], "repo:visible");
+        assert_eq!(
+            scoped["incomplete_repos"][0]["url"],
+            "https://git.example.test/acme/visible.git"
+        );
+        assert!(!scoped.to_string().contains("secret"), "{scoped}");
+
+        let unscoped = index_compatibility_json(&store, None).unwrap();
+        assert_eq!(unscoped["incomplete_repos"][0]["url"], credentialed.url);
     }
 
     #[test]

@@ -148,8 +148,10 @@ const RATE_LIMIT_PER_MIN: u64 = 120;
 /// Failed-authentication attempts allowed per peer per minute (nw-1107). Smaller
 /// than [`RATE_LIMIT_PER_MIN`] so a stream of wrong tokens is throttled well
 /// before it could matter, while a legitimate client behind the same address
-/// still has headroom for a mistyped token or two.
-const AUTH_FAILURE_LIMIT_PER_MIN: u64 = 30;
+/// still has headroom for a mistyped token or two. The budget and its bounded
+/// limiter are shared with every other server listener (nw-oy9s).
+#[cfg(test)]
+const AUTH_FAILURE_LIMIT_PER_MIN: u64 = nestweaver_schema::http_auth::AUTH_FAILURE_LIMIT_PER_MIN;
 
 /// Seconds a client should wait when a window-based limit (the per-session
 /// count) refuses a request.
@@ -492,7 +494,10 @@ pub struct McpHttpState {
     pub client_rate_limiter: Arc<HttpRateLimiter>,
     /// Per-peer budget for requests whose bearer token failed authentication
     /// (nw-1107). Server mode only; failures never touch `client_rate_limiter`.
-    pub auth_failure_limiter: Arc<HttpRateLimiter>,
+    /// Keyed by the peer's /64 (IPv6) or canonical IPv4 address and bounded in
+    /// the number of keys; the daemon shares this one instance with
+    /// `/admin/api`, `/metrics` and gRPC (nw-oy9s).
+    pub auth_failure_limiter: Arc<nestweaver_schema::http_auth::AuthRateLimiter>,
     /// Per-tool-call deadline ([`DEFAULT_TOOL_TIMEOUT_SECS`] unless a test
     /// shortens it). Per-state so a test seam cannot affect other tests.
     pub tool_timeout: Duration,
@@ -619,7 +624,9 @@ impl McpHttpState {
             admin_token: None,
             permission_source,
             client_rate_limiter: Arc::new(HttpRateLimiter::new(RATE_LIMIT_PER_MIN)),
-            auth_failure_limiter: Arc::new(HttpRateLimiter::new(AUTH_FAILURE_LIMIT_PER_MIN)),
+            auth_failure_limiter: Arc::new(
+                nestweaver_schema::http_auth::AuthRateLimiter::for_auth_failures(),
+            ),
             tool_timeout: Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
             #[cfg(test)]
             test_dispatch_delay: None,
@@ -662,7 +669,9 @@ impl McpHttpState {
             admin_token,
             permission_source,
             client_rate_limiter: Arc::new(HttpRateLimiter::new(RATE_LIMIT_PER_MIN)),
-            auth_failure_limiter: Arc::new(HttpRateLimiter::new(AUTH_FAILURE_LIMIT_PER_MIN)),
+            auth_failure_limiter: Arc::new(
+                nestweaver_schema::http_auth::AuthRateLimiter::for_auth_failures(),
+            ),
             tool_timeout: Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
             #[cfg(test)]
             test_dispatch_delay: None,
@@ -1040,12 +1049,15 @@ fn authenticate_bearer(state: &McpHttpState, provided: Option<&str>) -> Option<b
 /// only). Returns the `Retry-After` seconds when the peer has exhausted its
 /// failure budget. The bucket is keyed by the peer alone: the presented token
 /// is attacker-chosen. Shared by `POST /mcp` and `DELETE /mcp`.
+///
+/// nw-oy9s: the key folds IPv6 to its /64 and canonicalises IPv4-mapped
+/// addresses, and the limiter caps its keys, refusing a new key with 429 when
+/// full. A request with no peer shares the `anonymous-stateless` bucket.
 fn auth_failure_throttle(state: &McpHttpState, peer_ip: Option<std::net::IpAddr>) -> Option<u64> {
     if !state.server_mode {
         return None;
     }
-    let key = http_client_rate_limit_key(None, peer_ip, false);
-    state.auth_failure_limiter.try_acquire(&key).err()
+    state.auth_failure_limiter.record_failure(peer_ip)
 }
 
 /// Explicit session termination (MCP Streamable HTTP session management).
@@ -2413,6 +2425,113 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
     }
 
+    fn ping_request_from(bearer: &str, peer: &str) -> Request<Body> {
+        let mut request = ping_request(Some(bearer));
+        let peer: SocketAddr = peer.parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        request
+    }
+
+    fn failure_throttled_app(limiter: nestweaver_schema::http_auth::AuthRateLimiter) -> Router {
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        let mut state = McpHttpState::with_auth(
+            false,
+            store,
+            None,
+            PathBuf::from("/tmp/test.lbug"),
+            None,
+            true,
+            "shared-query-token".to_string(),
+            Some("admin-token".to_string()),
+        );
+        state.auth_failure_limiter = Arc::new(limiter);
+        router(Arc::new(state))
+    }
+
+    /// nw-oy9s: two IPv6 peers in one /64 share one failure budget, so the
+    /// 31st failure, sent from the second address, is refused. Before, each
+    /// full address had its own bucket and the second address got a fresh 30.
+    #[tokio::test]
+    async fn failed_authentication_shares_a_budget_across_one_ipv6_64() {
+        let app = failure_throttled_app(
+            nestweaver_schema::http_auth::AuthRateLimiter::for_auth_failures(),
+        );
+        for n in 0..AUTH_FAILURE_LIMIT_PER_MIN {
+            let response = app
+                .clone()
+                .oneshot(ping_request_from("wrong-token", "[2001:db8:1:2::1]:40000"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "failure {n}");
+        }
+        let response = app
+            .oneshot(ping_request_from("wrong-token", "[2001:db8:1:2::2]:40001"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().get("retry-after").is_some());
+    }
+
+    /// nw-oy9s: an IPv4-mapped IPv6 peer and the plain IPv4 peer are one key.
+    #[tokio::test]
+    async fn failed_authentication_shares_a_budget_across_mapped_and_plain_ipv4() {
+        let app = failure_throttled_app(
+            nestweaver_schema::http_auth::AuthRateLimiter::for_auth_failures(),
+        );
+        for _ in 0..AUTH_FAILURE_LIMIT_PER_MIN {
+            let response = app
+                .clone()
+                .oneshot(ping_request_from("wrong-token", "[::ffff:127.0.0.2]:40000"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = app
+            .oneshot(ping_request_from("wrong-token", "127.0.0.2:40001"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// nw-oy9s: with the key cap set to 2, a third distinct peer is refused
+    /// with 429 and the limiter still tracks only 2 keys. Before, every new
+    /// address inserted a bucket.
+    #[tokio::test]
+    async fn failed_authentication_limiter_refuses_a_new_peer_when_full() {
+        let limiter = Arc::new(nestweaver_schema::http_auth::AuthRateLimiter::new(
+            AUTH_FAILURE_LIMIT_PER_MIN,
+            2,
+        ));
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        let mut state = McpHttpState::with_auth(
+            false,
+            store,
+            None,
+            PathBuf::from("/tmp/test.lbug"),
+            None,
+            true,
+            "shared-query-token".to_string(),
+            Some("admin-token".to_string()),
+        );
+        state.auth_failure_limiter = limiter.clone();
+        let app = router(Arc::new(state));
+        for peer in ["10.0.0.1:40000", "10.0.0.2:40000"] {
+            let response = app
+                .clone()
+                .oneshot(ping_request_from("wrong-token", peer))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = app
+            .oneshot(ping_request_from("wrong-token", "10.0.0.3:40000"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().get("retry-after").is_some());
+        assert_eq!(limiter.tracked_keys(), 2);
+    }
+
     /// nw-1107: the first refusal of the failure bucket (capacity 30, refill
     /// 0.5/s) asks for exactly 2 seconds; the 120/min bucket asks for 1.
     #[test]
@@ -2477,10 +2596,13 @@ mod tests {
             Some("admin-token".to_string()),
         );
         let frozen = Instant::now();
-        state.auth_failure_limiter = Arc::new(HttpRateLimiter::new_with_clock(
-            AUTH_FAILURE_LIMIT_PER_MIN,
-            Arc::new(move || frozen),
-        ));
+        state.auth_failure_limiter = Arc::new(
+            nestweaver_schema::http_auth::AuthRateLimiter::new_with_clock(
+                AUTH_FAILURE_LIMIT_PER_MIN,
+                nestweaver_schema::http_auth::AUTH_FAILURE_MAX_KEYS,
+                Arc::new(move || frozen),
+            ),
+        );
         let app = router(Arc::new(state));
         let delete = |bearer: &str| {
             Request::builder()

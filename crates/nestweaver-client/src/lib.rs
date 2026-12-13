@@ -102,9 +102,11 @@ pub fn verify_endpoint_binding(
     db_path: &Path,
     health: &nestweaver_proto::HealthCheckResponse,
 ) -> Result<()> {
-    // A current daemon always sends the fingerprint and withholds the path
-    // from a restricted caller (nw-1098). An older daemon sends only the path.
-    // With neither, nothing proves which database answered: refuse.
+    // A current daemon sends the fingerprint to admin and local callers and
+    // withholds the path from a restricted caller (nw-1098); a restricted
+    // caller gets neither, nor the instance id, and never runs this check
+    // (nw-h6k5). An older daemon sends only the path. With neither, nothing
+    // proves which database answered: refuse.
     let fingerprint_matches = if !health.db_path_fingerprint.is_empty() {
         health.db_path_fingerprint
             == nestweaver_daemon::lifecycle::database_path_fingerprint(db_path)
@@ -4151,5 +4153,13 @@ mod endpoint_binding_tests {
 
         // Neither field: nothing proves which database this is.
         assert!(verify_endpoint_binding(&db, &base).is_err());
+
+        // nw-h6k5: what a restricted caller now receives, with the path,
+        // fingerprint and instance id all empty, is refused.
+        let restricted = nestweaver_proto::HealthCheckResponse {
+            pid: std::process::id(),
+            ..Default::default()
+        };
+        assert!(verify_endpoint_binding(&db, &restricted).is_err());
     }
 }

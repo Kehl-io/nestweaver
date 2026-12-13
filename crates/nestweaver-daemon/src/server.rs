@@ -9304,46 +9304,6 @@ fn backup_error_status(error: anyhow::Error) -> Status {
     }
 }
 
-/// Strip local locations and URL credentials from repo inventory returned to
-/// repository-scoped query callers. Unknown/local URL forms are withheld.
-fn safe_query_repo_url(raw: &str) -> String {
-    let Ok(mut url) = url::Url::parse(raw) else {
-        return String::new();
-    };
-    if !matches!(url.scheme(), "http" | "https" | "ssh" | "git") || url.host_str().is_none() {
-        return String::new();
-    }
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
-}
-
-/// Derive a safe display name without carrying URL credentials or query and
-/// fragment text. Explicit configured names remain user-facing labels.
-fn safe_query_repo_display_name(repo: &nestweaver_schema::Repo) -> String {
-    if let Some(name) = repo.name.as_ref() {
-        return name.clone();
-    }
-    let raw = repo.url.split(['?', '#']).next().unwrap_or(&repo.url);
-    let safe_source = if let Ok(url) = url::Url::parse(raw) {
-        let path = url.path().trim_end_matches('/');
-        if path.is_empty() {
-            url.host_str().unwrap_or("repo").to_string()
-        } else {
-            path.to_string()
-        }
-    } else if let Some((_, host_or_path)) = raw.rsplit_once('@') {
-        host_or_path.to_string()
-    } else {
-        raw.to_string()
-    };
-    let mut safe_repo = repo.clone();
-    safe_repo.url = safe_source;
-    nestweaver_engine::repo_display_name(&safe_repo)
-}
-
 /// Repository grants cover code indexes. A server-indexed vault also has a
 /// Repo row, whose URL is the vault's stored name. Check both that identity
 /// (including rows older than index policy metadata) and the persisted policy.
@@ -9384,10 +9344,13 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
-        // The watcher's kind, target, start time and age, the database path
-        // and the path-bearing backing-file error are host detail. Under an
-        // enabled policy only the administrator receives them; everyone else
-        // gets a constant marker or an empty field.
+        // The watcher's kind, target, start time and age, the database path,
+        // the path-bearing backing-file error, and the path-derived
+        // fingerprint and instance id are host detail. Under an enabled policy
+        // only the administrator receives them; everyone else gets a constant
+        // marker or an empty field. The fingerprint and instance id are plain
+        // hashes of the canonical path, so they would confirm a guessed path
+        // offline (nw-h6k5).
         let restricted = self.state.permission_source.is_enabled()
             && !matches!(
                 request
@@ -9408,9 +9371,15 @@ impl NestWeaverDaemon for DaemonService {
         Ok(Response::new(HealthCheckResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
             resolver_generation: Some(nestweaver_engine::resolver_generation::RESOLVER_GENERATION),
-            instance_id: self.state.instance_id.clone(),
-            // A restricted caller matches its endpoint on the fingerprint and
-            // never receives the host path (nw-1098).
+            // Set for admin and local callers, which verify the endpoint
+            // binding; empty for a non-admin caller under an enabled policy,
+            // which never does (nw-h6k5).
+            instance_id: if restricted {
+                String::new()
+            } else {
+                self.state.instance_id.clone()
+            },
+            // A restricted caller never receives the host path (nw-1098).
             db_path: if restricted {
                 String::new()
             } else {
@@ -9445,7 +9414,12 @@ impl NestWeaverDaemon for DaemonService {
             // nw-1013: lets a stdio MCP proxy hide the mutating tools this
             // daemon would refuse anyway.
             read_only: Some(self.state.read_only),
-            db_path_fingerprint: lifecycle::database_path_fingerprint(&self.state.selected_db_path),
+            // Empty for a restricted caller, like `instance_id` (nw-h6k5).
+            db_path_fingerprint: if restricted {
+                String::new()
+            } else {
+                lifecycle::database_path_fingerprint(&self.state.selected_db_path)
+            },
         }))
     }
 
@@ -12425,11 +12399,45 @@ impl NestWeaverDaemon for DaemonService {
             .is_some_and(|value| value.as_bytes() == b"1");
         let _guard = ConnectionGuard::read(&self.state);
         let rows = shared_repo_states(Arc::clone(&self.state), light).await?;
-        let repos = rows
+        let mut repos: Vec<RepoState> = rows
             .iter()
             .filter(|repo| visible.allows(&repo.repo_uid))
             .cloned()
             .collect();
+        // nw-dpj7: a repository-restricted caller gets the identity
+        // `ListReposJson` gives it: no host checkout path, and a URL and name
+        // without userinfo, query or local location. The hybrid client matches
+        // rows by `normalized_repo_key`, which already ignores userinfo.
+        if matches!(visible, nestweaver_engine::authz::VisibleRepos::Only(_)) {
+            let stored: std::collections::HashMap<String, nestweaver_schema::Repo> = self
+                .state
+                .store
+                .list_repos(None)
+                .map_err(|e| Status::internal(format!("list_repos failed: {e:#}")))?
+                .into_iter()
+                .map(|repo| (repo.uid.clone(), repo))
+                .collect();
+            for row in &mut repos {
+                row.repo_name = match stored.get(&row.repo_uid) {
+                    Some(repo) => nestweaver_engine::authz::restricted_repo_display_name(repo),
+                    // Removed since the shared rows were computed: derive the
+                    // name from the URL alone rather than echo the raw row.
+                    None => nestweaver_engine::authz::restricted_repo_display_name(
+                        &nestweaver_schema::Repo {
+                            uid: row.repo_uid.clone(),
+                            url: row.repo_url.clone(),
+                            indexed_sha: String::new(),
+                            staleness_commits_behind: 0,
+                            instance_id: String::new(),
+                            name: None,
+                            root_path: None,
+                        },
+                    ),
+                };
+                row.repo_url = nestweaver_engine::authz::restricted_repo_url(&row.repo_url);
+                row.local_checkout_path = String::new();
+            }
+        }
         Ok(Response::new(RepoStatesResponse { repos }))
     }
 
@@ -12967,12 +12975,13 @@ impl NestWeaverDaemon for DaemonService {
                     .into_iter()
                     .filter(|repo| instance.is_none_or(|instance| repo.instance_id == instance))
                     .map(|mut repo| {
-                        let display_name = safe_query_repo_display_name(&repo);
+                        let display_name =
+                            nestweaver_engine::authz::restricted_repo_display_name(&repo);
                         // A repository grant permits graph data, not the
                         // daemon's local filesystem layout or embedded URL
                         // credentials. Keep the Repo wire shape stable.
                         repo.root_path = None;
-                        repo.url = safe_query_repo_url(&repo.url);
+                        repo.url = nestweaver_engine::authz::restricted_repo_url(&repo.url);
                         (repo, display_name)
                     })
                     .collect();
@@ -13246,7 +13255,8 @@ impl NestWeaverDaemon for DaemonService {
                                 && repo.name.is_none()
                                 && member.name == nestweaver_engine::repo_display_name(&repo)
                             {
-                                member.name = safe_query_repo_display_name(&repo);
+                                member.name =
+                                    nestweaver_engine::authz::restricted_repo_display_name(&repo);
                             }
                         }
                     }
@@ -18686,10 +18696,11 @@ pub async fn run_server(
             mcp_state.client_rate_limiter.clone(),
             shutdown_tx.subscribe(),
         );
-        nestweaver_mcp::http::spawn_bucket_sweeper(
-            mcp_state.auth_failure_limiter.clone(),
-            shutdown_tx.subscribe(),
-        );
+        // nw-oy9s: the one failed-authentication limiter for every server
+        // listener. `/mcp` owns it; `/admin/api`, `/metrics` and the gRPC
+        // interceptor share this instance, so a peer has one budget across
+        // all four. It bounds its own key count, so it needs no sweeper.
+        let auth_failure_limiter = mcp_state.auth_failure_limiter.clone();
         // Captured before `mcp_state` is moved into `router()` — used for the
         // T5.1 bind-time auth assertion below and to decide whether the network
         // `/metrics` route is gated (S.5).
@@ -18876,6 +18887,7 @@ pub async fn run_server(
                     .and_then(|a| mcp_addr_for(*a).ok())
                     .filter(|a| a.port() != 0)
                     .map(|a| a.to_string()),
+                auth_failure_limiter: Some(auth_failure_limiter.clone()),
             });
             // Store the admin state so serve_ui can mount the admin API on
             // the web UI server as well (shared Arc = same state).
@@ -18910,6 +18922,7 @@ pub async fn run_server(
         let metrics_auth = nestweaver_web::routes::metrics::MetricsAuthState {
             auth_token: mcp_auth_token.clone(),
             admin_token: opts.admin_token.clone(),
+            auth_failure_limiter: Some(auth_failure_limiter.clone()),
         };
         let metrics_route = axum::Router::new()
             .route(
@@ -19246,10 +19259,11 @@ pub async fn run_server(
 
             // When an auth token is configured, wrap the TCP service with a
             // bearer-token interceptor + rate limiting. UDS stays unauthenticated.
-            let interceptor = crate::auth::bearer_auth_interceptor(
+            let interceptor = crate::auth::bearer_auth_interceptor_with_auth_failures(
                 opts.auth_token.clone(),
                 opts.admin_token.clone(),
                 rate_limiters.clone(),
+                Some(auth_failure_limiter.clone()),
             );
             let tcp_svc =
                 tonic::service::interceptor::InterceptedService::new(svc.clone(), interceptor);
@@ -31291,6 +31305,7 @@ repos = ["alpha"]
             job_queue: None,
             resolver: nestweaver_web::state::system_resolver(),
             advertised_authority: None,
+            auth_failure_limiter: None,
         });
         axum::Router::new().nest("/auth", nestweaver_web::create_device_flow_router(state))
     }
@@ -42309,6 +42324,133 @@ external_model = "unavailable-test-model"
         assert_eq!(empty.result_json, "[]");
     }
 
+    /// nw-dpj7: `RepoStates`, gRPC `StaleCheck` and MCP `stale_check` over the
+    /// HTTP router give a repository-restricted token the identity
+    /// `ListReposJson` gives it: no URL userinfo and no host checkout path.
+    /// Counterweight: Admin still gets the raw URL and path.
+    #[tokio::test]
+    async fn repo_states_and_stale_check_withhold_url_credentials_and_paths_from_a_restricted_token()
+     {
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
+        const RAW_URL: &str = "https://deploy:secret@example.test/team/dpj7.git?token=secret";
+        const ROOT: &str = "/private/worktree/dpj7";
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        // A root that does not exist: stale-check reports `missing` without
+        // running git or probing the remote.
+        store
+            .insert_repo(&test_repo("repo:dpj7-granted", RAW_URL, Some(ROOT)))
+            .unwrap();
+        let source = Arc::new(StaticConfigPermissionSource::new(
+            [(
+                NW415_TOKEN.to_string(),
+                vec!["repo:dpj7-granted".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        let state = test_state_with_authz(store.clone(), source.clone());
+        let service = DaemonService::new(state.clone());
+
+        let restricted = service
+            .repo_states(nw415_request(
+                RepoStatesRequest {},
+                Identity::Token(NW415_TOKEN.into()),
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(restricted.repos.len(), 1);
+        let row = &restricted.repos[0];
+        assert_eq!(row.repo_url, "https://example.test/team/dpj7.git");
+        assert!(row.local_checkout_path.is_empty(), "{row:?}");
+        assert!(!row.repo_name.is_empty(), "{row:?}");
+        for field in [&row.repo_url, &row.repo_name, &row.local_checkout_path] {
+            assert!(!field.contains("secret"), "{row:?}");
+            assert!(!field.contains("deploy"), "{row:?}");
+            assert!(!field.contains("/private/worktree"), "{row:?}");
+        }
+        let admin = service
+            .repo_states(nw415_request(RepoStatesRequest {}, Identity::Admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(admin.repos[0].repo_url, RAW_URL);
+        assert_eq!(admin.repos[0].local_checkout_path, ROOT);
+
+        let json_request = |identity| {
+            nw415_request(
+                JsonRequest {
+                    args_json: "{}".into(),
+                },
+                identity,
+            )
+        };
+        let grpc = service
+            .stale_check(json_request(Identity::Token(NW415_TOKEN.into())))
+            .await
+            .unwrap()
+            .into_inner()
+            .result_json;
+        assert!(grpc.contains("repo:dpj7-granted"), "{grpc}");
+        assert!(!grpc.contains("secret"), "{grpc}");
+        assert!(!grpc.contains("root_path"), "{grpc}");
+        assert!(!grpc.contains("/private/worktree"), "{grpc}");
+        let grpc_admin = service
+            .stale_check(json_request(Identity::Admin))
+            .await
+            .unwrap()
+            .into_inner()
+            .result_json;
+        assert!(grpc_admin.contains("secret"), "{grpc_admin}");
+        assert!(grpc_admin.contains(ROOT), "{grpc_admin}");
+
+        let mut http = nestweaver_mcp::http::McpHttpState::with_auth(
+            false,
+            state.store.clone(),
+            state.tantivy(),
+            state.db_path.clone(),
+            state.instance_cfg.clone(),
+            true,
+            NW415_TOKEN.into(),
+            Some("admin-token".into()),
+        );
+        http.permission_source = source;
+        let http = nestweaver_mcp::http::router(Arc::new(http));
+        let http_stale_check = |token: &'static str| {
+            let http = http.clone();
+            async move {
+                use tower::ServiceExt;
+                let request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                            "params":{"name":"stale_check","arguments":{}}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                let response = http.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        let mcp = http_stale_check(NW415_TOKEN).await;
+        assert!(mcp.contains("repo:dpj7-granted"), "{mcp}");
+        assert!(!mcp.contains("secret"), "{mcp}");
+        assert!(!mcp.contains("root_path"), "{mcp}");
+        assert!(!mcp.contains("/private/worktree"), "{mcp}");
+        let mcp_admin = http_stale_check("admin-token").await;
+        assert!(mcp_admin.contains("secret"), "{mcp_admin}");
+        assert!(mcp_admin.contains(ROOT), "{mcp_admin}");
+    }
+
     /// `HealthCheck` keeps answering a restricted identity but returns no
     /// watcher detail (kind, target, start time, age, owner): one constant
     /// `withheld` marker instead. The administrator, an install without
@@ -42396,8 +42538,12 @@ external_model = "unavailable-test-model"
     }
 
     /// nw-1098: `HealthCheck` withholds the host database path (and the
-    /// path-bearing backing-file error) from a restricted identity but always
-    /// carries the path fingerprint, so a client can still match its endpoint.
+    /// path-bearing backing-file error) from a restricted identity.
+    ///
+    /// nw-h6k5: the path fingerprint and the instance id are plain hashes of
+    /// the canonical path, so they are withheld too. No remote client reads
+    /// them; the admin, local-socket and policy-disabled callers that verify
+    /// the endpoint binding still get all three.
     #[tokio::test]
     async fn health_check_withholds_the_db_path_for_a_restricted_identity() {
         use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
@@ -42432,14 +42578,14 @@ external_model = "unavailable-test-model"
         let restricted = DaemonService::new(state.clone());
         let token = || Some(Identity::Token(NW415_TOKEN.to_string()));
 
-        // Healthy: restricted callers (token and unauthenticated) get no path
-        // but keep the fingerprint, instance id, backing verdict and the
-        // nw-1013 read_only probe.
+        // Healthy: restricted callers (token and unauthenticated) get no
+        // path, fingerprint or instance id, but keep the backing verdict and
+        // the nw-1013 read_only probe.
         for identity in [token(), None] {
             let health = health_for(&restricted, identity).await;
             assert_eq!(health.db_path, "");
-            assert_eq!(health.db_path_fingerprint, expected);
-            assert!(!health.instance_id.is_empty());
+            assert_eq!(health.db_path_fingerprint, "");
+            assert_eq!(health.instance_id, "");
             assert_eq!(health.read_only, Some(false));
             assert_eq!(health.backing_file_valid, Some(true));
         }
@@ -42465,6 +42611,7 @@ external_model = "unavailable-test-model"
         let health = health_for(&restricted, Some(Identity::Admin)).await;
         assert_eq!(health.db_path, selected.display().to_string());
         assert_eq!(health.db_path_fingerprint, expected);
+        assert!(!health.instance_id.is_empty());
         assert!(health.backing_file_error.contains(&path_text));
 
         // An install without a policy is unrestricted for every caller.
@@ -42480,6 +42627,7 @@ external_model = "unavailable-test-model"
                 health.db_path_fingerprint,
                 lifecycle::database_path_fingerprint(&open_selected)
             );
+            assert!(!health.instance_id.is_empty());
             assert!(
                 health
                     .backing_file_error

@@ -505,4 +505,9 @@ pub struct AdminState {
     /// verification URI when the request carries no usable `Host` (nw-884).
     /// `None` when the daemon cannot name one (ephemeral port).
     pub advertised_authority: Option<String>,
+    /// The server's one failed-authentication limiter, shared with `/mcp`,
+    /// `/metrics` and gRPC: a wrong admin token counts against the peer's
+    /// budget and is answered 429 once it is spent (nw-oy9s). `None` in tests
+    /// and embedders, which keep the plain 401.
+    pub auth_failure_limiter: Option<Arc<nestweaver_schema::http_auth::AuthRateLimiter>>,
 }

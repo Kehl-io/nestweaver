@@ -457,11 +457,17 @@ or changing source address, does not add request budget. **All clients sharing
 one query token share its 120 requests/minute**; a session is additionally
 capped on its own. Admin-token requests are not rate limited.
 
-Requests with a missing or wrong token are counted too (on `POST /mcp` and
-`DELETE /mcp` alike): each peer address gets
-a separate budget of 30 failed attempts per minute, after which further
-failures are answered `429` instead of `401`. Every rate-limit `429` from
-`/mcp` carries a `Retry-After` header with the whole seconds to wait. (The
+Requests with a missing or wrong token are counted too, on every server
+listener: `POST /mcp` and `DELETE /mcp`, `/admin/api/*`, `/metrics` and the
+gRPC port. All four draw on one budget of 30 failed attempts per minute per
+peer, where an IPv6 peer is its /64 and an IPv4-mapped IPv6 address is its
+IPv4 address. Past that budget further failures are answered `429` (gRPC:
+`RESOURCE_EXHAUSTED` with a `retry-after` metadata entry) instead of `401`.
+The limiter tracks at most 4096 peers; while it is full, a failure from a new
+peer is answered `429` as well. A valid token is never refused by these
+failures. Every rate-limit `429` from `/mcp`, and every failed-authentication
+`429` from `/admin/api` and `/metrics`, carries a `Retry-After` header with the
+whole seconds to wait. (The
 device-flow endpoints `/auth/device` and `/auth/token` have their own 60
 requests/minute limit, and their `429` answers carry no `Retry-After` header.)
 

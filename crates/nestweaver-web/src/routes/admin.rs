@@ -139,7 +139,9 @@ pub(crate) fn acquire_job_queue<'a>(
 // ── Admin auth extractor ───────────────────────────────────────────────
 
 /// Axum extractor that validates the admin token from the Authorization
-/// header. Returns 401 if missing or invalid.
+/// header. Returns 401 if missing or invalid, and 429 with `Retry-After` once
+/// the peer has spent the server's shared failed-authentication budget
+/// (nw-oy9s).
 pub struct AdminAuth;
 
 impl<S> FromRequestParts<S> for AdminAuth
@@ -147,9 +149,11 @@ where
     S: Send + Sync,
     Arc<AdminState>: FromRef<S>,
 {
-    type Rejection = (StatusCode, &'static str);
+    type Rejection = axum::response::Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::response::IntoResponse;
+
         let admin_state = Arc::<AdminState>::from_ref(state);
         let token = parts
             .headers
@@ -164,7 +168,28 @@ where
             {
                 Ok(AdminAuth)
             }
-            _ => Err((StatusCode::UNAUTHORIZED, "admin token required")),
+            _ => {
+                // The peer is the direct TCP peer the daemon attaches on both
+                // listeners; without one (tests, embedders) every failure
+                // shares one bucket.
+                let peer = parts
+                    .extensions
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|info| info.0.ip());
+                if let Some(retry_after) = admin_state
+                    .auth_failure_limiter
+                    .as_ref()
+                    .and_then(|limiter| limiter.record_failure(peer))
+                {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
+                        "too many failed authentication attempts",
+                    )
+                        .into_response());
+                }
+                Err((StatusCode::UNAUTHORIZED, "admin token required").into_response())
+            }
         }
     }
 }
@@ -1724,100 +1749,11 @@ pub const AUTH_RATE_MAX_KEYS: usize = 4096;
 /// tiny JSON object (`device_code`/`user_code`); 4 KiB is generous.
 pub const AUTH_BODY_LIMIT_BYTES: usize = 4096;
 
-struct AuthTokenBucket {
-    tokens: f64,
-    last_refill: std::time::Instant,
-}
-
-/// Bounded, per-client token-bucket rate limiter for the public device-flow
-/// endpoints. Mirrors the MCP `HttpRateLimiter` token-bucket math but caps the
-/// number of tracked keys so a flood of distinct source IPs can't turn the
-/// limiter itself into an unbounded-growth leak (we'd just move the DoS).
-///
-/// Pure and synchronous so the refill/eviction logic is unit-testable with an
-/// injectable clock.
-pub struct AuthRateLimiter {
-    buckets: std::sync::Mutex<std::collections::HashMap<String, AuthTokenBucket>>,
-    capacity: f64,
-    refill_per_sec: f64,
-    max_keys: usize,
-    clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
-}
-
-impl AuthRateLimiter {
-    pub fn new(requests_per_min: u64, max_keys: usize) -> Self {
-        Self::new_with_clock(
-            requests_per_min,
-            max_keys,
-            Arc::new(std::time::Instant::now),
-        )
-    }
-
-    fn new_with_clock(
-        requests_per_min: u64,
-        max_keys: usize,
-        clock: Arc<dyn Fn() -> std::time::Instant + Send + Sync>,
-    ) -> Self {
-        Self {
-            buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
-            capacity: requests_per_min as f64,
-            refill_per_sec: requests_per_min as f64 / 60.0,
-            max_keys,
-            clock,
-        }
-    }
-
-    /// Consume one token for `key`. Returns `true` if the request is allowed.
-    ///
-    /// When the tracked-key cap is reached and `key` is new, fully-refilled
-    /// (idle) buckets are evicted first; if the map is still full the request is
-    /// rejected rather than inserting an unbounded new key.
-    pub fn check(&self, key: &str) -> bool {
-        let now = (self.clock)();
-        let mut buckets = self.buckets.lock().unwrap();
-
-        if buckets.len() >= self.max_keys && !buckets.contains_key(key) {
-            // Drop buckets that have fully refilled — they carry no state worth
-            // keeping and freeing them keeps the map bounded.
-            let cap = self.capacity;
-            let refill = self.refill_per_sec;
-            buckets.retain(|_, b| {
-                let elapsed = now.duration_since(b.last_refill).as_secs_f64();
-                (b.tokens + elapsed * refill) < cap
-            });
-            if buckets.len() >= self.max_keys {
-                return false;
-            }
-        }
-
-        let bucket = buckets
-            .entry(key.to_string())
-            .or_insert_with(|| AuthTokenBucket {
-                tokens: self.capacity,
-                last_refill: now,
-            });
-        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-        bucket.last_refill = now;
-
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-fn auth_peer_key(ip: std::net::IpAddr) -> String {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(ip) => format!("ip:{ip}"),
-        std::net::IpAddr::V6(ip) => {
-            let network = std::net::Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64));
-            format!("ip:{network}/64")
-        }
-    }
-}
+/// The bounded limiter and its peer key moved to `nestweaver_schema` so the
+/// MCP, admin, metrics and gRPC listeners share one failed-authentication
+/// limiter (nw-oy9s).
+pub use nestweaver_schema::http_auth::AuthRateLimiter;
+use nestweaver_schema::http_auth::auth_peer_key;
 
 #[derive(Clone)]
 pub struct AuthAdmissionKey(String);
@@ -2542,6 +2478,7 @@ mod tests {
             job_queue: None,
             resolver: test_resolver(),
             advertised_authority: None,
+            auth_failure_limiter: None,
         })
     }
 
@@ -2749,6 +2686,43 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    /// nw-oy9s: wrong admin tokens count against the server's shared
+    /// failed-authentication budget. The 31st from one peer is answered 429
+    /// with `Retry-After`; the valid admin token from the same peer still
+    /// answers 200 (counterweight: success never consults the limiter).
+    #[tokio::test]
+    async fn wrong_admin_tokens_are_throttled_per_peer_and_a_valid_token_still_passes() {
+        let mut state = test_admin_state();
+        Arc::get_mut(&mut state).unwrap().auth_failure_limiter = Some(Arc::new(
+            nestweaver_schema::http_auth::AuthRateLimiter::for_auth_failures(),
+        ));
+        let app = Router::new()
+            .route("/admin/api/status", get(get_status))
+            .with_state(state);
+        let peer: std::net::SocketAddr = "192.0.2.7:40000".parse().unwrap();
+        let call = |token: &str| {
+            Request::builder()
+                .uri("/admin/api/status")
+                .header("Authorization", format!("Bearer {token}"))
+                .extension(axum::extract::ConnectInfo(peer))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for _ in 0..nestweaver_schema::http_auth::AUTH_FAILURE_LIMIT_PER_MIN {
+            let resp = app.clone().oneshot(call("wrong-token")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let resp = app.clone().oneshot(call("wrong-token")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_some()
+        );
+        let resp = app.oneshot(call("test-admin-token")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
     /// nw-917: the auth-scheme is case-insensitive (RFC 9110), so a lowercase
     /// or uppercase `bearer` with the right admin token is accepted, while a
     /// wrong token or another scheme is still refused.
@@ -2925,6 +2899,7 @@ url = "https://github.com/example/existing"
             // and the real resolver made it depend on live network access.
             resolver: test_resolver(),
             advertised_authority: None,
+            auth_failure_limiter: None,
         });
 
         let app = Router::new()
@@ -3876,6 +3851,7 @@ credential_method = "ssh"
             job_queue: None,
             resolver: std::sync::Arc::new(|_host: &str| Ok(vec!["10.0.0.1".parse().unwrap()])),
             advertised_authority: None,
+            auth_failure_limiter: None,
         });
 
         let app = Router::new()
@@ -4037,6 +4013,7 @@ credential_method = "ssh"
             job_queue: None,
             resolver: crate::state::system_resolver(),
             advertised_authority: None,
+            auth_failure_limiter: None,
         });
         let app = Router::new()
             .route("/admin/api/repos/{id}", delete(remove_repo))
