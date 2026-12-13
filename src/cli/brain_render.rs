@@ -857,6 +857,12 @@ pub(crate) fn brain_search_result_item_json(
     if let Some(ref vault_uid) = item.vault_uid {
         value["vault_uid"] = serde_json::json!(vault_uid);
     }
+    if let Some(ref repo) = item.repo {
+        value["repo"] = serde_json::json!(repo);
+    }
+    if let Some(ref repo_uid) = item.repo_uid {
+        value["repo_uid"] = serde_json::json!(repo_uid);
+    }
     if let Some(ref body) = item.inline_body {
         value["inline_body"] = serde_json::json!(body);
     }

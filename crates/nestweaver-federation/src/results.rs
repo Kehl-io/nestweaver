@@ -1306,6 +1306,42 @@ pub fn merge_structured_results_with_vault_mappings(
     }
 }
 
+/// Whether an upstream's `Ok` reply is a usable answer for `tool` (nw-1015,
+/// nw-tw8v). A body that is not JSON arrives as a bare string, and a JSON
+/// object can still lack the row array the tool returns; neither contributed
+/// anything, so the result must not be stamped as if the server had.
+///
+/// A request-shape-independent form of [`reply_usable_for`].
+pub fn reply_usable(tool: &str, reply: &Value) -> bool {
+    reply_usable_for(tool, &Value::Null, reply)
+}
+
+/// [`reply_usable`] with the request `params`, which decide the reply shape of
+/// `blast_radius` (`format: "sarif"` answers `runs`, not `affected_symbols`).
+pub fn reply_usable_for(tool: &str, params: &Value, reply: &Value) -> bool {
+    let array_at = |key: &str| reply.get(key).is_some_and(Value::is_array);
+    match tool {
+        "regex_search" | "brain_search" => array_at("results"),
+        "brain_context" | "project_context" => array_at("connected"),
+        // Every `brain_status_json` document carries a numeric `repo_count`.
+        "brain_status" => reply.get("repo_count").is_some_and(Value::is_number),
+        "brain_impact" => {
+            array_at("impact_nodes")
+                || reply.get("status").and_then(Value::as_str) == Some("not_found")
+        }
+        "blast_radius" => {
+            if params.get("format").and_then(Value::as_str) == Some("sarif") {
+                array_at("runs")
+            } else {
+                array_at("affected_symbols")
+            }
+        }
+        // `AffectedTestsResult` always serialises its three tier arrays.
+        "affected_tests" => array_at("tier_1"),
+        _ => reply.is_object() || reply.is_array(),
+    }
+}
+
 /// Wrap merged results into a response envelope with provenance metadata.
 pub fn wrap_merged_response(results: Vec<Value>, sources: &[&str]) -> Value {
     let mut response = serde_json::json!({ "results": results });

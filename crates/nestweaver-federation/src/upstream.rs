@@ -309,6 +309,9 @@ pub enum QueryOutcome {
     Timeout,
     Rejected,
     Unavailable,
+    /// The upstream answered `Ok` with a body the caller discarded as not a
+    /// usable answer for the tool (nw-tw8v).
+    Unusable,
 }
 
 impl UpstreamHandle {
@@ -322,6 +325,7 @@ impl UpstreamHandle {
             2 => "timeout",
             3 => "rejected",
             4 => "unavailable",
+            5 => "unusable",
             _ => "skipped",
         }
     }
@@ -710,6 +714,8 @@ mod tests {
         assert_eq!(handle.query_outcome(), "timeout");
         handle.record_latency(Duration::from_millis(10));
         assert_eq!(handle.query_outcome(), "success");
+        handle.record_query_outcome(QueryOutcome::Unusable);
+        assert_eq!(handle.query_outcome(), "unusable");
     }
 
     #[tokio::test]

@@ -36727,6 +36727,8 @@ mod brain_search_renderer_tests {
                 matched_headings: Vec::new(),
                 inline_body: None,
                 vault_uid: None,
+                repo: None,
+                repo_uid: None,
             }],
             expansion_terms: Vec::new(),
             returned_matches: 0,

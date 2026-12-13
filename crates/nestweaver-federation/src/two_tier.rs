@@ -157,7 +157,16 @@ pub async fn two_tier_query_profile_preferred(
     {
         Ok(Ok(result)) => {
             upstream.record_tool_latency(tool_name, started.elapsed());
-            Some(result)
+            if crate::results::reply_usable_for(tool_name, params, &result) {
+                Some(result)
+            } else {
+                // nw-tw8v: the upstream answered, but not with this tool's
+                // answer. Treat it as a failed attempt: no org-wide tier, no
+                // upstream in `_meta.sources`, and an `unusable` outcome.
+                upstream.record_query_outcome(crate::upstream::QueryOutcome::Unusable);
+                debug!(tool = %tool, "org-wide two-tier reply is not a usable answer");
+                None
+            }
         }
         Ok(Err(e)) => {
             upstream.record_query_outcome(if is_upstream_down(&e) {
@@ -190,8 +199,13 @@ pub async fn two_tier_query_profile_preferred(
     };
 
     // 3. Build two-tier response.
+    // The upstream is named only when it contributed a usable answer.
+    let mut sources: Vec<&str> = vec!["local"];
+    if server_result.is_some() {
+        sources.push(server_name.as_str());
+    }
     let mut response = assemble_two_tier(local_result, server_result, &server_name);
-    inject_or_wrap_provenance(&mut response, &["local", &server_name], &[]);
+    inject_or_wrap_provenance(&mut response, &sources, &[]);
 
     response
 }

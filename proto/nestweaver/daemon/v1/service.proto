@@ -451,6 +451,10 @@ message SearchResultItem {
   optional string canonical_id = 8;
   // Vault the note/section hit belongs to (notes only; absent for symbols).
   optional string vault_uid = 9;
+  // Repository a symbol hit belongs to: display name and permanent uid
+  // (symbols only; absent for notes). nw-gsd4 / mcp-01.
+  optional string repo = 10;
+  optional string repo_uid = 11;
 }
 
 // brain_status

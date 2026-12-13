@@ -2502,15 +2502,20 @@ fn json_nesting_depth(value: &serde_json::Value) -> usize {
     deepest
 }
 
-/// A Unicode format character (general category `Cf`): invisible, and the
-/// bidi controls among them (U+202A–U+202E, U+2066–U+2069, U+200E/F,
+/// A character that renders as nothing or as a line break: a Unicode format
+/// character (general category `Cf`), plus the blank-rendering fillers and
+/// the line/paragraph separators that are not `Cf` (nw-9j7f): Hangul fillers
+/// (U+115F, U+1160, U+3164, U+FFA0), the Braille blank (U+2800), the Khmer
+/// inherent vowels (U+17B4, U+17B5) and U+2028/U+2029 (`Zl`/`Zp`).
+///
+/// The bidi controls among the format characters (U+202A–U+202E, U+2066–U+2069, U+200E/F,
 /// U+061C) reorder how the surrounding text displays, so a uid holding one
 /// can render as a different uid. `char::is_control` covers only `Cc`.
 ///
 /// U+200C/U+200D (ZWNJ/ZWJ) are left out on purpose: they are part of
 /// correct spelling in several scripts and of emoji sequences, so a real
 /// file path — and the uid derived from it — can carry them.
-fn is_disallowed_format_char(c: char) -> bool {
+fn is_disallowed_invisible_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -2518,15 +2523,21 @@ fn is_disallowed_format_char(c: char) -> bool {
             | '\u{061C}'
             | '\u{06DD}'
             | '\u{070F}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
             | '\u{0890}'..='\u{0891}'
             | '\u{08E2}'
             | '\u{180E}'
             | '\u{200B}'
             | '\u{200E}'..='\u{200F}'
+            | '\u{2028}'..='\u{2029}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
+            | '\u{2800}'
+            | '\u{3164}'
             | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
             | '\u{110BD}'
             | '\u{110CD}'
@@ -2535,6 +2546,18 @@ fn is_disallowed_format_char(c: char) -> bool {
             | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0001}'
             | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// A character in one of the main combining-mark blocks.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
     )
 }
 
@@ -2559,11 +2582,19 @@ pub fn validate_extension_property(key: &str, value: &serde_json::Value) -> Resu
     // nw-1083: the same invisible-character rule as a uid. Applied on set only
     // (`validate_extension_write`); unset and query must stay able to name an
     // odd key written earlier.
-    if let Some(c) = key.chars().find(|c| is_disallowed_format_char(*c)) {
+    if let Some(c) = key.chars().find(|c| is_disallowed_invisible_char(*c)) {
         return Err(format!(
-            "'key' must not contain invisible format or bidi characters (found {})",
+            "'key' must not contain invisible, separator or bidi characters (found {})",
             c.escape_unicode()
         ));
+    }
+    // nw-9j7f: a key that opens with a combining mark renders as a bare mark.
+    // A uid always opens with an ASCII scheme, so this rule is key-only.
+    if key.chars().next().is_some_and(is_combining_mark) {
+        return Err(
+            "'key' must not start with a combining mark (it would render as a bare mark)"
+                .to_string(),
+        );
     }
     let value_bytes = serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
     if value_bytes > MAX_EXTENSION_VALUE_BYTES {
@@ -2613,7 +2644,7 @@ fn refuse_blank(name: &str, value: &str) -> Result<(), String> {
 /// Refuse a UID no extension should be written under: empty or only
 /// whitespace, over [`MAX_EXTENSION_UID_BYTES`], or containing a control
 /// character or an invisible format/bidi character
-/// (see [`is_disallowed_format_char`]).
+/// (see [`is_disallowed_invisible_char`]).
 ///
 /// The UID is NOT required to name a live graph node. That is deliberate and
 /// documented on [`load_live_extensions`]: application-owned keys that are not
@@ -2633,9 +2664,9 @@ pub fn validate_extension_uid(uid: &str) -> Result<(), String> {
             c.escape_unicode()
         ));
     }
-    if let Some(c) = uid.chars().find(|c| is_disallowed_format_char(*c)) {
+    if let Some(c) = uid.chars().find(|c| is_disallowed_invisible_char(*c)) {
         return Err(format!(
-            "'uid' must not contain invisible format or bidi characters (found {})",
+            "'uid' must not contain invisible, separator or bidi characters (found {})",
             c.escape_unicode()
         ));
     }
@@ -4418,7 +4449,7 @@ mod write_bound_tests {
             "sym:a\u{061C}",
         ] {
             let error = validate_extension_write(uid, "team", &value).unwrap_err();
-            assert!(error.contains("format or bidi"), "{uid:?}: {error}");
+            assert!(error.contains("separator or bidi"), "{uid:?}: {error}");
         }
         // Ordinary non-ASCII, inner spaces and joiners in real names pass.
         for uid in [
@@ -4432,6 +4463,49 @@ mod write_bound_tests {
                 "{uid:?}"
             );
         }
+    }
+
+    /// nw-9j7f: blank-rendering fillers, line separators and a leading
+    /// combining mark are refused in keys; the fillers and separators in uids.
+    #[test]
+    fn blank_rendering_and_separator_characters_are_refused_in_keys_and_uids() {
+        let value = serde_json::json!("x");
+        for key in [
+            "\u{3164}",
+            "\u{2800}",
+            "\u{115F}",
+            "\u{17B5}",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "\u{0301}",
+            "\u{0301}e",
+        ] {
+            let error = validate_extension_write("sym:a", key, &value).unwrap_err();
+            assert!(error.contains("'key'"), "{key:?}: {error}");
+        }
+        for uid in ["sym:a\u{3164}b", "sym:a\u{2028}b", "sym:a\u{2800}b"] {
+            let error = validate_extension_uid(uid).unwrap_err();
+            assert!(error.contains("'uid'"), "{uid:?}: {error}");
+        }
+        // Counterweights: joiners, accented keys (precomposed and decomposed,
+        // the mark not first) and private-use characters still pass.
+        for key in [
+            "a\u{200D}b",
+            "a\u{200C}b",
+            "caf\u{e9}",
+            "cafe\u{0301}",
+            "\u{E000}icon",
+        ] {
+            assert!(
+                validate_extension_write("sym:a", key, &value).is_ok(),
+                "{key:?}"
+            );
+        }
+        // An existing odd key stays removable: unset does not run the
+        // set-time key rules.
+        let mut store = ExtensionStore::new();
+        set_property(&mut store, "sym:a", "\u{3164}", serde_json::json!(1));
+        assert!(store.get("sym:a").is_some());
     }
 
     /// nw-1083: a key follows the uid rules for blank and invisible characters.
@@ -4454,7 +4528,7 @@ mod write_bound_tests {
         ] {
             let error = validate_extension_write("sym:a", key, &value).unwrap_err();
             assert!(
-                error.contains("'key'") && error.contains("format or bidi"),
+                error.contains("'key'") && error.contains("separator or bidi"),
                 "{key:?}: {error}"
             );
         }

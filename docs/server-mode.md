@@ -535,7 +535,7 @@ truncated; seed lists are deduplicated first.
 | changed-file lists (`changed_files` / `files`) and `read_symbols` targets | 1000 |
 | `count_patterns` `patterns` | 64 |
 | `brain_add_source` `name` | 255 characters, no control characters |
-| `set_extension` | `uid` 1 KiB, not blank, without control characters or invisible Unicode format/bidi characters (ZWJ/ZWNJ are allowed); `key` 256 bytes, not blank, without control characters or invisible Unicode format/bidi characters (ZWJ/ZWNJ are allowed; `unset_extension` and `query_extensions` can still name an existing odd key); `value` at most 64 KiB of compact JSON and 64 levels deep; at most 256 properties per node, 100,000 annotated nodes and a 32 MiB sidecar (written as compact JSON; an older pretty-printed sidecar still loads). `last_indexed_at` is a reserved key |
+| `set_extension` | `uid` 1 KiB, not blank, without control characters or invisible, separator or bidi characters (Unicode format characters, Hangul fillers, the Braille blank, Khmer inherent vowels and U+2028/U+2029; ZWJ/ZWNJ are allowed); `key` 256 bytes, not blank, without control characters or those invisible, separator or bidi characters, and not starting with a combining mark (ZWJ/ZWNJ are allowed; `unset_extension` and `query_extensions` can still name an existing odd key); `value` at most 64 KiB of compact JSON and 64 levels deep; at most 256 properties per node, 100,000 annotated nodes and a 32 MiB sidecar (written as compact JSON; an older pretty-printed sidecar still loads). `last_indexed_at` is a reserved key |
 | One MCP stdio frame | 64 MiB |
 
 `count_patterns` also has a whole-call `max_millis` budget (default 10,000 ms,

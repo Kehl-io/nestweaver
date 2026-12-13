@@ -2199,6 +2199,10 @@ pub fn tool_list_page(lite: bool, read_only: bool, cursor: Option<&str>) -> Resu
                             "Required with page_token when offset > 0"
                         }
                         ("dead_code", "page_token") => "From the previous page",
+                        ("clusters", "expected_generation") => {
+                            "Required with page_token past page 1"
+                        }
+                        ("clusters", "page_token") => "From the previous page",
                         ("query_extensions", "key") => "Property name filter",
                         ("query_extensions", "value") => "Exact/member JSON match",
                         ("cross_repo_contracts", "symbol") => "name alias",
@@ -4282,6 +4286,8 @@ mod tool_schema_validation_tests {
                 matched_headings: Vec::new(),
                 inline_body: None,
                 vault_uid: None,
+                repo: None,
+                repo_uid: None,
             }],
             expansion_terms: vec!["expanded".to_string()],
             returned_matches: 0,
@@ -4308,6 +4314,34 @@ mod tool_schema_validation_tests {
         let concise = daemon_brain_search_response_to_json(&response, true);
         assert_eq!(concise["results"][0]["uid"], "sym:needle");
         assert_eq!(concise["results"][0]["canonical_id"], "canonical-needle");
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn daemon_brain_search_json_keeps_repo_and_repo_uid() {
+        // nw-gsd4 / mcp-01: two same-named repositories must stay
+        // distinguishable on the daemon route.
+        let row = |uid: &str, repo_uid: &str| nestweaver_proto::SearchResultItem {
+            uid: uid.to_string(),
+            kind: "Symbol/Function".to_string(),
+            title: "common_name".to_string(),
+            repo: Some("shared".to_string()),
+            repo_uid: Some(repo_uid.to_string()),
+            ..Default::default()
+        };
+        let response = nestweaver_proto::BrainSearchResponse {
+            results: vec![
+                row("sym:a", "repo:default:a"),
+                row("sym:b", "repo:default:b"),
+            ],
+            ..Default::default()
+        };
+        for concise in [false, true] {
+            let value = daemon_brain_search_response_to_json(&response, concise);
+            assert_eq!(value["results"][0]["repo"], "shared");
+            assert_eq!(value["results"][0]["repo_uid"], "repo:default:a");
+            assert_eq!(value["results"][1]["repo_uid"], "repo:default:b");
+        }
     }
 
     #[cfg(feature = "daemon")]
@@ -4373,6 +4407,8 @@ mod tool_schema_validation_tests {
                     matched_headings: Vec::new(),
                     inline_body: None,
                     vault_uid: None,
+                    repo: None,
+                    repo_uid: None,
                 },
                 nestweaver_proto::SearchResultItem {
                     uid: "note:needle".to_string(),
@@ -4384,6 +4420,8 @@ mod tool_schema_validation_tests {
                     matched_headings: vec!["Needle Heading".to_string()],
                     inline_body: None,
                     vault_uid: Some("vlt:default:needle".to_string()),
+                    repo: None,
+                    repo_uid: None,
                 },
             ],
             expansion_terms: Vec::new(),
@@ -19640,10 +19678,17 @@ fn bind_cluster_page(
     payload["resolution"].to_string().hash(&mut hash);
     payload["scope"].to_string().hash(&mut hash);
     let token = format!("nw-clusters-v1:{:016x}", hash.finish());
-    if continuation && args.get("page_token").and_then(Value::as_str) != Some(token.as_str()) {
-        anyhow::bail!(
-            "cluster continuation scope/resolution token changed or missing; restart the listing"
-        );
+    if continuation {
+        match args.get("page_token").and_then(Value::as_str) {
+            Some(given) if given == token.as_str() => {}
+            // A missing token cannot be cured by restarting: name the argument.
+            None => anyhow::bail!(
+                "cluster continuation requires page_token; pass page_token from the first page"
+            ),
+            Some(_) => anyhow::bail!(
+                "the resolution or scope changed since the first page; restart the listing"
+            ),
+        }
     }
     payload["page_token"] = json!(token);
     Ok(())
@@ -19685,7 +19730,16 @@ fn tool_clusters(
     // nw-090: `cluster_id` pages the FULL membership of a single cluster. Without
     // it, every cluster returns a 20-member preview (`size` still reports the true
     // count), which made large clusters' membership unretrievable from the tool.
-    let requested_id = args.get("cluster_id").and_then(|v| v.as_i64());
+    // nw-itcj: a present `cluster_id` that is not an i64 is an argument error,
+    // never an absent filter (which would answer with the full listing).
+    let requested_id = match args.get("cluster_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cluster_id must be an integer between -9223372036854775808 and 9223372036854775807"
+            )
+        })?),
+    };
     let cluster_offset = read_limit(&args, "cluster_offset", 0, 0, 1_000_000_000)?;
     if (offset > 0 || cluster_offset > 0)
         && args
@@ -19694,7 +19748,8 @@ fn tool_clusters(
             .is_none()
     {
         anyhow::bail!(
-            "cluster continuation requires expected_generation; restart from the first page"
+            "cluster continuation requires expected_generation; pass expected_generation \
+             (the first page's graph_generation) with page_token to continue"
         );
     }
     if cluster_offset > 0 && requested_id.is_some() {
@@ -24042,6 +24097,13 @@ fn daemon_brain_search_response_to_json(
             // Parity with the local path: note rows carry their vault.
             if let Some(vault_uid) = &result.vault_uid {
                 item["vault_uid"] = json!(vault_uid);
+            }
+            // Parity with the local path: symbol rows name their repository.
+            if let Some(repo) = &result.repo {
+                item["repo"] = json!(repo);
+            }
+            if let Some(repo_uid) = &result.repo_uid {
+                item["repo_uid"] = json!(repo_uid);
             }
             item
         })
@@ -33190,6 +33252,100 @@ mod arg_alias_tests {
             1,
             0
         ));
+    }
+
+    /// nw-8oue: each continuation refusal names its own remedy, and none of
+    /// the unfixable ones tells the agent to restart.
+    #[test]
+    fn tool_clusters_continuation_refusals_each_name_their_remedy() {
+        let store = cluster_scope_store();
+        let first =
+            tool_clusters(&store, json!({ "resolution": 1.0 }), None).expect("first clusters page");
+
+        let err = tool_clusters(
+            &store,
+            json!({
+                "resolution": 1.0,
+                "cluster_offset": 2,
+                "page_token": first["page_token"],
+            }),
+            None,
+        )
+        .expect_err("a continuation without expected_generation must refuse");
+        let text = format!("{err:#}");
+        assert!(text.contains("expected_generation"), "{text}");
+        assert!(text.contains("graph_generation"), "{text}");
+        assert!(!text.contains("restart"), "{text}");
+
+        let err = tool_clusters(
+            &store,
+            json!({
+                "resolution": 1.0,
+                "cluster_offset": 2,
+                "expected_generation": first["graph_generation"],
+            }),
+            None,
+        )
+        .expect_err("a continuation without page_token must refuse");
+        let text = format!("{err:#}");
+        assert!(text.contains("page_token"), "{text}");
+        assert!(!text.contains("changed"), "{text}");
+
+        let err = tool_clusters(
+            &store,
+            json!({
+                "resolution": 1.0,
+                "cluster_offset": 2,
+                "expected_generation": first["graph_generation"],
+                "page_token": "nw-clusters-v1:0000000000000000",
+            }),
+            None,
+        )
+        .expect_err("a wrong page_token must refuse");
+        assert!(format!("{err:#}").contains("changed"), "{err:#}");
+    }
+
+    /// nw-8oue: the compact `clusters` catalogue says the continuation
+    /// arguments are required.
+    #[test]
+    fn clusters_wire_schema_says_continuation_arguments_are_required() {
+        let page = tool_list_page(false, false, None).unwrap();
+        let tool = page["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "clusters")
+            .unwrap();
+        let text = tool["inputSchema"]["properties"]["expected_generation"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("Required"), "{text}");
+        let token = tool["inputSchema"]["properties"]["page_token"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(token.contains("previous page"), "{token}");
+    }
+
+    /// nw-itcj: a `cluster_id` outside the i64 range is an argument error,
+    /// not an absent filter that answers with the full listing.
+    #[test]
+    fn tool_clusters_refuses_a_cluster_id_outside_i64() {
+        let store = cluster_scope_store();
+        let err = tool_clusters(
+            &store,
+            json!({ "resolution": 1.0, "cluster_id": 9_223_372_036_854_775_808u64 }),
+            None,
+        )
+        .expect_err("2^63 is not a valid cluster_id");
+        assert!(
+            format!("{err:#}").contains("cluster_id must be an integer"),
+            "{err:#}"
+        );
+
+        // Counterweights: an absent id still lists.
+        let listing = tool_clusters(&store, json!({ "resolution": 1.0 }), None)
+            .expect("absent cluster_id lists");
+        assert!(listing.get("cluster_count").is_some(), "{listing}");
     }
 
     /// QA #11: detect_changes names its symbol population the way

@@ -201,6 +201,13 @@ fn brain_search_response_to_json(
             if let Some(vault_uid) = &result.vault_uid {
                 item["vault_uid"] = Value::String(vault_uid.clone());
             }
+            // Parity: symbol rows name their repository.
+            if let Some(repo) = &result.repo {
+                item["repo"] = Value::String(repo.clone());
+            }
+            if let Some(repo_uid) = &result.repo_uid {
+                item["repo_uid"] = Value::String(repo_uid.clone());
+            }
             item
         })
         .collect();
@@ -656,6 +663,8 @@ mod tests {
                 matched_headings: vec!["Needle heading".to_string()],
                 inline_body: Some("detailed body".to_string()),
                 vault_uid: None,
+                repo: None,
+                repo_uid: None,
             }],
             expansion_terms: vec!["expanded".to_string()],
             returned_matches: 0,

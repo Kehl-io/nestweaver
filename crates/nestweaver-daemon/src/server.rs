@@ -11872,6 +11872,16 @@ impl NestWeaverDaemon for DaemonService {
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
                             .map(String::from),
+                        repo: item
+                            .get("repo")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                        repo_uid: item
+                            .get("repo_uid")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
                     })
                     .collect()
             })

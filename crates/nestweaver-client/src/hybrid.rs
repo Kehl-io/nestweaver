@@ -637,11 +637,17 @@ impl HybridClient {
                 )
                 .await;
                 match &res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(body)) => {
                         u.record_query_outcome(
                             nestweaver_federation::upstream::QueryOutcome::Success,
                         );
                         u.record_tool_latency(&tool, started.elapsed());
+                        if !nestweaver_federation::results::reply_usable_for(&tool, &p, body) {
+                            // nw-tw8v: the body is discarded below.
+                            u.record_query_outcome(
+                                nestweaver_federation::upstream::QueryOutcome::Unusable,
+                            );
+                        }
                     }
                     Ok(Err(e)) => u.record_query_outcome(if is_upstream_down(e) {
                         nestweaver_federation::upstream::QueryOutcome::Unavailable
@@ -996,6 +1002,13 @@ impl HybridClient {
         {
             Ok(Ok(result)) => {
                 upstream.record_tool_latency(tool_name, started.elapsed());
+                if !nestweaver_federation::results::reply_usable_for(tool_name, params, &result) {
+                    // nw-tw8v: answered, but not with this tool's answer. The
+                    // caller discards the body, so the attempt is not a success.
+                    upstream.record_query_outcome(
+                        nestweaver_federation::upstream::QueryOutcome::Unusable,
+                    );
+                }
                 Ok(result)
             }
             Ok(Err(e)) => {
@@ -1440,15 +1453,10 @@ fn log_upstream_rejection(upstream: &str, err: &anyhow::Error) {
 }
 
 /// Whether an upstream's `Ok` reply is a usable answer for `tool` (nw-1015).
-/// A body that is not JSON arrives as a bare string, and a JSON object can
-/// still lack the row array the tool returns; neither contributed anything, so
-/// the result must not be stamped as if the server had.
+/// The predicate lives in the federation crate (nw-tw8v) so the two-tier route
+/// judges replies the same way.
 fn reply_usable(tool: &str, reply: &Value) -> bool {
-    match tool {
-        "regex_search" | "brain_search" => reply.get("results").is_some_and(Value::is_array),
-        "brain_context" | "project_context" => reply.get("connected").is_some_and(Value::is_array),
-        _ => reply.is_object() || reply.is_array(),
-    }
+    nestweaver_federation::results::reply_usable(tool, reply)
 }
 
 /// Let the upstream's `RoutingMode` override the per-tool default category.
@@ -2643,7 +2651,13 @@ mod tests {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(Health, request)
                         .await
-                } else if path.ends_with("/RegexSearch") || path.ends_with("/SearchSymbols") {
+                } else if path.ends_with("/RegexSearch")
+                    || path.ends_with("/SearchSymbols")
+                    || path.ends_with("/Impact")
+                    || path.ends_with("/BlastRadius")
+                    || path.ends_with("/AffectedTests")
+                    || path.ends_with("/BrainStatusJson")
+                {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(Regex(fake), request)
                         .await
@@ -2864,6 +2878,11 @@ mod tests {
             // must not claim it did.
             assert_eq!(result["_meta"]["sources"], json!(["local"]), "{label}");
             assert_eq!(result["_meta"]["scope"], "local", "{label}");
+            // nw-tw8v: a discarded body is not a successful attempt.
+            assert_eq!(
+                result["_meta"]["upstream_attempts"][0]["outcome"], "unusable",
+                "{label}"
+            );
             for task in tasks {
                 task.abort();
             }
@@ -2894,6 +2913,10 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{label}: query must degrade, not fail: {e:#}"));
             assert_eq!(calls(&server_calls), 1, "{label}: upstream was asked");
             assert_eq!(result["_meta"]["sources"], json!(["local"]), "{label}");
+            assert_eq!(
+                result["_meta"]["upstream_attempts"][0]["outcome"], "unusable",
+                "{label}"
+            );
             for task in tasks {
                 task.abort();
             }
@@ -2917,6 +2940,157 @@ mod tests {
         }
     }
 
+    /// nw-tw8v: the two-tier tools judge an upstream reply's usability. A body
+    /// that is not this tool's answer yields an `unavailable` org tier, names
+    /// only `local` in `_meta.sources`, and records an `unusable` attempt. A
+    /// well-formed empty reply still counts as a contribution (counterweight).
+    #[tokio::test]
+    async fn two_tier_unusable_upstream_reply_is_a_failed_attempt() {
+        for (tool, params, usable_body) in [
+            (
+                "brain_impact",
+                json!({"symbol": "needle"}),
+                json!({"impact_nodes": [], "status": "ok"}),
+            ),
+            (
+                "blast_radius",
+                json!({"changed_files": ["a.rs"]}),
+                json!({"affected_symbols": []}),
+            ),
+            (
+                "affected_tests",
+                json!({"changed_files": ["a.rs"]}),
+                json!({"tier_1": [], "tier_2": [], "tier_3": []}),
+            ),
+        ] {
+            for body in ["not json", r#"{"results":"oops"}"#] {
+                let (mut client, _local_calls, server_calls, tasks) = fake_regex_hybrid(
+                    RoutingMode::Merge,
+                    FakeRegexReply::Body(usable_body.to_string()),
+                    FakeRegexReply::Body(body.to_string()),
+                )
+                .await;
+                let result = client
+                    .query(tool, &params)
+                    .await
+                    .unwrap_or_else(|e| panic!("{tool} {body}: {e:#}"));
+                assert_eq!(calls(&server_calls), 1, "{tool} {body}: upstream was asked");
+                assert_eq!(
+                    result["org_wide_impact"]["status"], "unavailable",
+                    "{tool} {body}: {result}"
+                );
+                assert_eq!(
+                    result["_meta"]["sources"],
+                    json!(["local"]),
+                    "{tool} {body}"
+                );
+                assert_eq!(
+                    result["_meta"]["upstream_attempts"][0]["outcome"], "unusable",
+                    "{tool} {body}"
+                );
+                for task in tasks {
+                    task.abort();
+                }
+            }
+
+            // Counterweight: a well-formed empty reply is a real contribution.
+            let (mut client, _local_calls, _server_calls, tasks) = fake_regex_hybrid(
+                RoutingMode::Merge,
+                FakeRegexReply::Body(usable_body.to_string()),
+                FakeRegexReply::Body(usable_body.to_string()),
+            )
+            .await;
+            let result = client.query(tool, &params).await.expect("query");
+            assert!(
+                result["org_wide_impact"].get("results").is_some(),
+                "{tool}: {result}"
+            );
+            assert_eq!(
+                result["_meta"]["sources"],
+                json!(["local", "fake-upstream"]),
+                "{tool}"
+            );
+            assert_eq!(
+                result["_meta"]["upstream_attempts"][0]["outcome"], "success",
+                "{tool}"
+            );
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    /// nw-tw8v: `blast_radius` with `format: "sarif"` is usable only with a
+    /// `runs` array.
+    #[test]
+    fn blast_radius_usability_follows_the_requested_format() {
+        use nestweaver_federation::results::reply_usable_for;
+        let sarif = json!({"format": "sarif"});
+        assert!(reply_usable_for(
+            "blast_radius",
+            &sarif,
+            &json!({"runs": []})
+        ));
+        assert!(!reply_usable_for(
+            "blast_radius",
+            &sarif,
+            &json!({"affected_symbols": []})
+        ));
+        assert!(reply_usable_for(
+            "blast_radius",
+            &json!({}),
+            &json!({"affected_symbols": []})
+        ));
+        assert!(!reply_usable_for(
+            "blast_radius",
+            &json!({}),
+            &json!({"runs": []})
+        ));
+    }
+
+    /// nw-tw8v: a Combined `brain_status` merges only an upstream reply that
+    /// is a status document.
+    #[tokio::test]
+    async fn combined_brain_status_discards_an_unusable_upstream_reply() {
+        let local_body = json!({"repo_count": 1}).to_string();
+        let (mut client, _local_calls, _server_calls, tasks) = fake_regex_hybrid(
+            RoutingMode::Merge,
+            FakeRegexReply::Body(local_body.clone()),
+            FakeRegexReply::Body(r#"{"results":"oops"}"#.to_string()),
+        )
+        .await;
+        let result = client
+            .query("brain_status", &json!({}))
+            .await
+            .expect("query");
+        assert!(result.get("results").is_none(), "{result}");
+        assert_eq!(result["_meta"]["sources"], json!(["local"]));
+        assert_eq!(
+            result["_meta"]["upstream_attempts"][0]["outcome"],
+            "unusable"
+        );
+        for task in tasks {
+            task.abort();
+        }
+
+        // Counterweight: a reply with `repo_count` still merges its keys.
+        let (mut client, _local_calls, _server_calls, tasks) = fake_regex_hybrid(
+            RoutingMode::Merge,
+            FakeRegexReply::Body(local_body),
+            FakeRegexReply::Body(json!({"repo_count": 2, "org_only_key": 7}).to_string()),
+        )
+        .await;
+        let result = client
+            .query("brain_status", &json!({}))
+            .await
+            .expect("query");
+        assert_eq!(result["org_only_key"], 7, "{result}");
+        assert_eq!(result["_meta"]["sources"], json!(["local", "server"]));
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     /// nw-1015: the per-tool usability predicate.
     #[test]
     fn reply_usable_requires_the_tools_row_array() {
@@ -2930,7 +3104,10 @@ mod tests {
         assert!(!reply_usable("brain_search", &json!({})));
         assert!(reply_usable("brain_context", &json!({"connected": []})));
         assert!(!reply_usable("brain_context", &json!({"connected": 3})));
-        assert!(reply_usable("brain_status", &json!({})));
+        // nw-tw8v: a status document always carries a numeric `repo_count`.
+        assert!(!reply_usable("brain_status", &json!({})));
+        assert!(!reply_usable("brain_status", &json!({"results": "oops"})));
+        assert!(reply_usable("brain_status", &json!({"repo_count": 0})));
         assert!(!reply_usable("brain_status", &json!("text")));
         assert!(!reply_usable("brain_status", &Value::Null));
     }
