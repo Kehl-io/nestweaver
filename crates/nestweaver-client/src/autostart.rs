@@ -679,6 +679,15 @@ fn ensure_daemon_with_spawn_lock_impl(
     // database that does not exist yet, and a probe that fails for any other
     // reason all still spawn. See `db_wal_unreadable` for why each exclusion is
     // load-bearing rather than an oversight.
+    // nw-1109: a running snapshot replica owns its private working copy. A
+    // client pointed at `replica-work-*/graph.lbug` gets the anchor to use,
+    // and no second, writable daemon is spawned for the replica's store.
+    if let Some(refusal) = nestweaver_daemon::lifecycle::replica_working_copy_in_use(db_path) {
+        return Err(anyhow::Error::new(refusal).context(format!(
+            "refusing to start a daemon against the database at {}",
+            db_path.display()
+        )));
+    }
     if let Some(error) = nestweaver_daemon::lifecycle::db_wal_unreadable(db_path) {
         return Err(anyhow::Error::new(error).context(format!(
             "refusing to start a daemon against the database at {}",
@@ -853,7 +862,11 @@ fn daemon_start_command(
     ephemeral_timeout_secs: u64,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["daemon", "--db"]).arg(db_path).arg("start");
+    // nw-1076: `--db=<path>` is ONE argv word, so a relative path that starts
+    // with a dash is never read by the child as a flag cluster.
+    let mut db_arg = std::ffi::OsString::from("--db=");
+    db_arg.push(db_path);
+    cmd.arg("daemon").arg(db_arg).arg("start");
     // nw-729: a client start never rewrites an existing launch agent; it
     // starts what is registered. Only an explicit `daemon start` may change it.
     cmd.arg("--client-autostart");
@@ -1744,6 +1757,29 @@ credential_method = "gh"
         );
     }
 
+    /// nw-1076: the database travels as ONE `--db=<path>` word, so a relative
+    /// path that starts with a dash is never read as a flag by the child.
+    #[test]
+    fn daemon_start_command_passes_a_dash_leading_db_as_one_word() {
+        let command = daemon_start_command(
+            Path::new("/opt/nestweaver"),
+            Path::new("-dash.lbug"),
+            None,
+            DaemonUsage::LongRunning,
+            false,
+            DEFAULT_EPHEMERAL_IDLE_TIMEOUT_SECS,
+        );
+        let args = command
+            .get_args()
+            .map(std::ffi::OsStr::to_owned)
+            .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == "--db=-dash.lbug"), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg == "-dash.lbug" || arg == "--db"),
+            "no bare database word and no bare --db: {args:?}"
+        );
+    }
+
     #[test]
     fn daemon_start_command_marks_every_client_start() {
         // nw-729: the one flag that tells `daemon start` an existing launch
@@ -1759,8 +1795,8 @@ credential_method = "gh"
                 DEFAULT_EPHEMERAL_IDLE_TIMEOUT_SECS,
             );
             let args: Vec<_> = command.get_args().collect();
-            assert_eq!(args[3], "start");
-            assert_eq!(args[4], "--client-autostart");
+            assert_eq!(args[2], "start");
+            assert_eq!(args[3], "--client-autostart");
         }
     }
 
@@ -1791,8 +1827,7 @@ credential_method = "gh"
             args,
             [
                 "daemon",
-                "--db",
-                db.to_str().unwrap(),
+                &format!("--db={}", db.to_str().unwrap()),
                 "start",
                 "--client-autostart",
                 "--idle-timeout",
@@ -1841,8 +1876,7 @@ credential_method = "gh"
             args,
             [
                 "daemon",
-                "--db",
-                db.to_str().unwrap(),
+                &format!("--db={}", db.to_str().unwrap()),
                 "start",
                 "--client-autostart"
             ]
@@ -1881,8 +1915,7 @@ credential_method = "gh"
             args,
             [
                 "daemon",
-                "--db",
-                db.to_str().unwrap(),
+                &format!("--db={}", db.to_str().unwrap()),
                 "start",
                 "--client-autostart"
             ]
@@ -1918,8 +1951,7 @@ credential_method = "gh"
             args,
             [
                 "daemon",
-                "--db",
-                db.to_str().unwrap(),
+                &format!("--db={}", db.to_str().unwrap()),
                 "start",
                 "--client-autostart",
                 "--idle-timeout",
@@ -1949,8 +1981,7 @@ credential_method = "gh"
             args,
             [
                 "daemon",
-                "--db",
-                db.to_str().unwrap(),
+                &format!("--db={}", db.to_str().unwrap()),
                 "start",
                 "--client-autostart",
                 "--idle-timeout",
@@ -1993,8 +2024,7 @@ credential_method = "gh"
             args,
             [
                 "daemon",
-                "--db",
-                db.to_str().unwrap(),
+                &format!("--db={}", db.to_str().unwrap()),
                 "start",
                 "--client-autostart"
             ]
@@ -2031,8 +2061,7 @@ credential_method = "gh"
             args,
             [
                 "daemon",
-                "--db",
-                db.to_str().unwrap(),
+                &format!("--db={}", db.to_str().unwrap()),
                 "start",
                 "--client-autostart",
                 "--idle-timeout",

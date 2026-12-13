@@ -57,6 +57,15 @@ pub fn is_upstream_down(err: &anyhow::Error) -> bool {
     }
 }
 
+/// Whether `err` is a gRPC `PermissionDenied` from a live upstream: the caller's
+/// identity is known and refused (for example a repository-restricted token
+/// under per-repository authorization), not a bad token or an outage (nw-1110).
+pub fn is_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<tonic::Status>())
+        .is_some_and(|status| status.code() == tonic::Code::PermissionDenied)
+}
+
 /// Whether a raw gRPC status code means the upstream is down (vs a rejection from a live
 /// server). Shared by [`is_upstream_down`] and the paths that hold a `tonic::Status` directly.
 pub fn code_is_down(code: tonic::Code) -> bool {
@@ -436,6 +445,21 @@ pub async fn compute_stale_repos_with_checkout_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nw-1110: only `PermissionDenied` is a restricted-token refusal; a bad
+    /// token, an outage and a plain transport error are not.
+    #[test]
+    fn permission_denied_is_distinguished_from_bad_token_and_outage() {
+        let denied = anyhow::Error::new(tonic::Status::permission_denied("restricted"))
+            .context("brain_status RPC failed");
+        assert!(is_permission_denied(&denied));
+        assert!(!is_upstream_down(&denied));
+        let unauthenticated = anyhow::Error::new(tonic::Status::unauthenticated("bad token"));
+        assert!(!is_permission_denied(&unauthenticated));
+        let outage = anyhow::Error::new(tonic::Status::unavailable("down"));
+        assert!(!is_permission_denied(&outage));
+        assert!(!is_permission_denied(&anyhow::anyhow!("connection reset")));
+    }
 
     #[tokio::test]
     async fn fast_tool_does_not_shrink_an_unseen_heavy_tools_budget() {

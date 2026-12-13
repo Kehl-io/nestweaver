@@ -1,8 +1,9 @@
 import { fetchAfterInitialGraphBaseline } from "../sse/initialReadBarrier";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, apiErrorFromBody } from "../api/errors";
 import { isFileSelection, isNoteSelection, isTagSelection } from "../api/kinds";
 import { clearTagCatalog, lookupTag } from "./tagCatalog";
+import { fetchNote, fetchSource } from "../api/nodeQueries";
 import { fetchSymbol, isNotFoundError } from "../api/symbolQuery";
 import { useStore } from "../stores";
 import { useSymbolQueryGeneration } from "./useSymbolQuery";
@@ -43,10 +44,6 @@ async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-function noteUrl(uid: string): string {
-  return `/api/v1/brain/note/${encodeURIComponent(uid)}`;
-}
-
 function symbolsInFileUrl(path: string): string {
   return `/api/v1/symbols/file?path=${encodeURIComponent(path)}`;
 }
@@ -63,7 +60,8 @@ function sourceUrl(file: string, line?: number, context?: number, repo?: string)
 export function useNodePreview(
   nodeId: string | null,
   nodeKind: string | null,
-): { data: PreviewData; loading: boolean; error: string | null; notFound: boolean } {
+): { data: PreviewData; loading: boolean; error: string | null; notFound: boolean; retry: () => void } {
+  const [attempt, setAttempt] = useState(0);
   const [data, setData] = useState<PreviewData>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -122,7 +120,7 @@ export function useNodePreview(
     const fetchData = async () => {
       try {
         if (isNote) {
-          const detail = await fetchJson<NoteDetail>(noteUrl(nodeId), controller.signal);
+          const detail = await fetchNote(nodeId, controller.signal);
           const result: PreviewData = { type: "note", detail };
           if (isCurrent()) { cacheSet(nodeId, result); setData(result); }
         } else if (isTag) {
@@ -174,14 +172,12 @@ export function useNodePreview(
           }
           let sourceLines: string[] = [];
           try {
-            const source = await fetchJson<SourceResponse>(
-              sourceUrl(
-                detail.symbol.file_path,
-                detail.symbol.start_line,
-                5,
-                detail.symbol.repo_uid,
-              ),
+            const source = await fetchSource(
+              detail.symbol.file_path,
+              detail.symbol.start_line,
+              5,
               controller.signal,
+              detail.symbol.repo_uid,
             );
             sourceLines = source.lines ?? [];
           } catch (sourceError) {
@@ -208,7 +204,8 @@ export function useNodePreview(
 
     fetchData();
     return () => controller.abort();
-  }, [nodeId, nodeKind, symbolGeneration, graphEpoch, workspaceId]);
+  }, [nodeId, nodeKind, symbolGeneration, graphEpoch, workspaceId, attempt]);
 
-  return { data, loading, error, notFound };
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  return { data, loading, error, notFound, retry };
 }

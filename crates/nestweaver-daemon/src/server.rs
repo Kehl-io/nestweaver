@@ -222,6 +222,23 @@ fn grpc_status_bound_layer() -> tower::util::MapResponseLayer<GrpcResponseMap> {
     tower::util::MapResponseLayer::new(bound_grpc_response::<tonic::body::Body> as GrpcResponseMap)
 }
 
+/// An `InvalidArgument` status stamped with the `tool-arguments-invalid` code
+/// (nw-660), for the typed handlers that validate their own arguments instead
+/// of going through the schema validator. The CLI maps exactly that stamp to
+/// the usage exit code, so a hand-written refusal exits like a schema one.
+fn invalid_tool_arguments_status(message: impl Into<String>) -> Status {
+    let mut status = Status::invalid_argument(message.into());
+    if let Ok(value) =
+        nestweaver_mcp::tools::TOOL_ARGUMENTS_INVALID_CODE.parse::<MetadataValue<_>>()
+    {
+        status.metadata_mut().insert(
+            nestweaver_engine::node_scope::NW_ERROR_CODE_METADATA_KEY,
+            value,
+        );
+    }
+    status
+}
+
 fn dispatch_err_to_status_unbounded(tool_name: &str, e: anyhow::Error) -> Status {
     if e.chain().any(|cause| {
         cause.is::<nestweaver_mcp::tools::RepositoryScopeRefused>()
@@ -236,16 +253,7 @@ fn dispatch_err_to_status_unbounded(tool_name: &str, e: anyhow::Error) -> Status
     if e.chain()
         .any(|cause| cause.is::<nestweaver_mcp::tools::ToolArgumentsInvalid>())
     {
-        let mut status = Status::invalid_argument(format!("tool {tool_name} failed: {e}"));
-        if let Ok(value) =
-            nestweaver_mcp::tools::TOOL_ARGUMENTS_INVALID_CODE.parse::<MetadataValue<_>>()
-        {
-            status.metadata_mut().insert(
-                nestweaver_engine::node_scope::NW_ERROR_CODE_METADATA_KEY,
-                value,
-            );
-        }
-        return status;
+        return invalid_tool_arguments_status(format!("tool {tool_name} failed: {e}"));
     }
     if let Some(reason) = e
         .downcast_ref::<nestweaver_store::StoreError>()
@@ -409,6 +417,85 @@ thread_local! {
 /// full progress stream before it sets the cancel flag regardless.
 const INDEX_ANNOUNCEMENT_SEND_BOUND: Duration = Duration::from_secs(1);
 
+/// The progress stream of one index RPC, shared by the blocking index task
+/// and its timeout watchdog (nw-1016).
+///
+/// The client treats any event after a terminal one (`Done` or `Error`) as a
+/// protocol violation, so the two writers must agree on an order. Whoever
+/// takes the `terminal` lock first decides it: the task marks the stream
+/// terminal under the lock before it sends its terminal event, and the
+/// watchdog checks the mark under the same lock as it queues its
+/// announcement, through a slot it reserved beforehand. An announcement can
+/// therefore never be queued behind a terminal event. The lock is never held
+/// across an await or a blocking send.
+#[derive(Clone)]
+struct ProgressSender {
+    tx: tokio::sync::mpsc::Sender<Result<IndexProgress, Status>>,
+    terminal: Arc<std::sync::Mutex<bool>>,
+}
+
+impl ProgressSender {
+    fn new(tx: tokio::sync::mpsc::Sender<Result<IndexProgress, Status>>) -> Self {
+        Self {
+            tx,
+            terminal: Arc::new(std::sync::Mutex::new(false)),
+        }
+    }
+
+    /// Record that `item` ends the stream, before it is queued.
+    fn mark_if_terminal(&self, item: &Result<IndexProgress, Status>) {
+        let terminal = match item {
+            Ok(progress) => {
+                progress.phase == Phase::Done as i32 || progress.phase == Phase::Error as i32
+            }
+            Err(_) => true,
+        };
+        if terminal {
+            *self
+                .terminal
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = true;
+        }
+    }
+
+    /// `Sender::blocking_send` for the index task; a terminal event marks the
+    /// stream first.
+    #[allow(clippy::result_large_err)]
+    fn blocking_send(
+        &self,
+        item: Result<IndexProgress, Status>,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<Result<IndexProgress, Status>>> {
+        self.mark_if_terminal(&item);
+        self.tx.blocking_send(item)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::result_large_err)]
+    fn try_send(
+        &self,
+        item: Result<IndexProgress, Status>,
+    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<Result<IndexProgress, Status>>> {
+        self.mark_if_terminal(&item);
+        self.tx.try_send(item)
+    }
+
+    /// Queue a non-terminal announcement unless the stream already ended,
+    /// waiting at most `bound` for room. Returns once it is queued, dropped
+    /// or abandoned.
+    async fn announce(&self, bound: Duration, progress: IndexProgress) {
+        let Ok(Ok(permit)) = tokio::time::timeout(bound, self.tx.reserve()).await else {
+            return;
+        };
+        let ended = self
+            .terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !*ended {
+            permit.send(Ok(progress));
+        }
+    }
+}
+
 /// Cooperative cancellation for an otherwise uncancelable `spawn_blocking`
 /// index (IndexRepo and IndexVault, nw-977). A watchdog trips the returned flag
 /// when `expiry` resolves OR when the requesting client disconnects; the engine
@@ -417,7 +504,7 @@ const INDEX_ANNOUNCEMENT_SEND_BOUND: Duration = Duration::from_secs(1);
 /// finishes: dropping it releases the watchdog's extra stream sender, which
 /// would otherwise keep the client's response stream open forever.
 fn spawn_index_cancel_watchdog(
-    tx: &tokio::sync::mpsc::Sender<Result<IndexProgress, Status>>,
+    progress: &ProgressSender,
     index_timeout: std::time::Duration,
     expiry: IndexExpiry,
 ) -> (Arc<AtomicBool>, tokio::sync::oneshot::Sender<()>) {
@@ -427,7 +514,7 @@ fn spawn_index_cancel_watchdog(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     {
         let cancel = cancel.clone();
-        let watch_tx = tx.clone();
+        let watch_tx = progress.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = expiry => {
@@ -448,22 +535,25 @@ fn spawn_index_cancel_watchdog(
                     // aborted before writing or committed anyway.
                     // Bounded: a client that stopped draining its stream must not
                     // hold the cancel off. Past the bound the flag is set anyway.
-                    let _ = tokio::time::timeout(
-                        INDEX_ANNOUNCEMENT_SEND_BOUND,
-                        watch_tx.send(Ok(IndexProgress {
-                            message: format!(
-                                "index exceeded the {}s timeout and cancellation was requested \
-                                 (raise NESTWEAVER_INDEX_TIMEOUT_SECS). Cancellation is \
-                                 cooperative and is only observed at the next pre-write \
-                                 boundary, so this run may still commit — the final stream \
-                                 event will say whether it aborted before writing or \
-                                 committed anyway.",
-                                index_timeout.as_secs()
-                            ),
-                            ..Default::default()
-                        })),
-                    )
-                    .await;
+                    // nw-1016: the announcement is skipped when the run has
+                    // already queued its terminal event.
+                    watch_tx
+                        .announce(
+                            INDEX_ANNOUNCEMENT_SEND_BOUND,
+                            IndexProgress {
+                                message: format!(
+                                    "index exceeded the {}s timeout and cancellation was requested \
+                                     (raise NESTWEAVER_INDEX_TIMEOUT_SECS). Cancellation is \
+                                     cooperative and is only observed at the next pre-write \
+                                     boundary, so this run may still commit — the final stream \
+                                     event will say whether it aborted before writing or \
+                                     committed anyway.",
+                                    index_timeout.as_secs()
+                                ),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
                     // Queue the announcement BEFORE tripping the flag: the
                     // request can only act on the flag once it is set, so its
                     // cancel-caused terminal event can never overtake the
@@ -471,7 +561,7 @@ fn spawn_index_cancel_watchdog(
                     // after a terminal one).
                     cancel.store(true, Ordering::Relaxed);
                 }
-                _ = watch_tx.closed() => {
+                _ = watch_tx.tx.closed() => {
                     // Client dropped the progress stream — stop wasting CPU.
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -1682,7 +1772,7 @@ fn search_debt_after_prewrite_refusal(
         || error
             .downcast_ref::<nestweaver_engine::vault_registration::DuplicateVaultName>()
             .is_some()
-        // nw-977: cancelled before the write gate, so nothing was written.
+        // nw-977: cancelled before publishing, so nothing was written.
         || error
             .downcast_ref::<nestweaver_engine::index_md::VaultIndexCancelled>()
             .is_some();
@@ -2940,7 +3030,7 @@ fn load_daemon_instance_config(
                 let provenance = configured_provenance(path)?;
                 for warning in &warnings {
                     eprintln!(
-                        "[daemon] warning: --config {}: {warning} (`nestweaver config validate` \
+                        "[daemon] warning: config {}: {warning} (`nestweaver config validate` \
                          rejects this; the daemon starts anyway)",
                         path.display()
                     );
@@ -2987,34 +3077,114 @@ fn current_repo_eligibility_config(
     match &state.effective_config {
         EffectiveConfigProvenance::CompiledDefaults => Ok(state.instance_cfg.clone()),
         EffectiveConfigProvenance::Configured(path) => {
-            // nw-838: only the duplicate-url rule applies on this path. It
-            // never reads the weights, so a weight edit must not block `index`
-            // or `watch`. A rejected reload leaves the running config in place.
-            let config = nestweaver_engine::InstanceConfig::from_file(path).with_context(|| {
-                format!("reload repository eligibility from {}", path.display())
-            })?;
-            let duplicates: Vec<String> = config
-                .semantic_problems()
-                .into_iter()
-                .filter(|problem| problem.rule == nestweaver_engine::SemanticRule::DuplicateRepoUrl)
-                .map(|problem| problem.message)
-                .collect();
-            if !duplicates.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "{}; the running daemon keeps its startup config until the file is fixed",
-                    duplicates.join("; ")
-                ))
-                .with_context(|| format!("reload repository eligibility from {}", path.display()));
-            }
-            // Invalid patterns must fail before watcher registration can replace
-            // a healthy incumbent, rather than failing in the spawned worker.
-            for repo in &config.repos {
-                nestweaver_engine::content_reader::FilesystemReader::new(Path::new("."))
-                    .excluding(&repo.exclude)?;
-            }
-            Ok(Some(Arc::new(config)))
+            eligibility_config_for_file(path, &|p| std::fs::canonicalize(p)).map(Some)
         }
     }
+}
+
+/// One remembered verdict on a config file: the path, the SHA-256 of its
+/// content, and the outcome (the validated config, or the refusal text).
+type EligibilityVerdict = Result<Arc<nestweaver_engine::InstanceConfig>, String>;
+
+/// Single slot: only the daemon's own config path is ever asked about.
+#[derive(Default)]
+struct EligibilityCache(std::sync::Mutex<Option<(PathBuf, [u8; 32], EligibilityVerdict)>>);
+
+/// The validated eligibility config of `path`, parsed and checked at most once
+/// per content of the file (nw-1000).
+///
+/// Every index and watch admission, `brain_status` and manifest pass asks for
+/// this. Parsing the file and realpathing every absolute-path repository url
+/// on each ask touched other repositories' paths on every admission, so the
+/// outcome is cached under the SHA-256 of the file's bytes. The bytes are read
+/// once per ask (capped at the instance config limit) and that one read is
+/// both hashed and parsed, so a verdict is always stored under the content it
+/// was computed from. A hit skips the parse and every realpath, and no
+/// timestamp or inode race can serve a stale verdict: any edit, however
+/// small, changes the hash. A file that cannot be read or parsed is never
+/// cached.
+///
+/// Known limit: the verdict also depends on filesystem state outside the file
+/// (a symlink retargeted, a repository directory created later, a mount that
+/// appears), so a change to what a url resolves to is seen only at the next
+/// config edit, reload or daemon restart.
+///
+/// The first call and each edit still compute on the caller's thread, which
+/// may be an async worker; only the steady state avoids the filesystem walk.
+///
+/// The slot is a process-wide static rather than a `DaemonState` field so no
+/// state constructor changes; the daemon asks about one config path.
+fn eligibility_config_for_file(
+    path: &Path,
+    canonicalize: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> anyhow::Result<Arc<nestweaver_engine::InstanceConfig>> {
+    static CACHE: std::sync::OnceLock<EligibilityCache> = std::sync::OnceLock::new();
+    eligibility_config_cached(CACHE.get_or_init(Default::default), path, canonicalize)
+}
+
+fn eligibility_config_cached(
+    cache: &EligibilityCache,
+    path: &Path,
+    canonicalize: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> anyhow::Result<Arc<nestweaver_engine::InstanceConfig>> {
+    type Verdict = EligibilityVerdict;
+    use sha2::{Digest, Sha256};
+    let context = || format!("reload repository eligibility from {}", path.display());
+    // One bounded read (nw-838 rules: the opened handle must be a regular
+    // file, so a FIFO is never waited on). The hash and the parse both use
+    // these bytes, so a verdict is only ever cached under the content it was
+    // computed from, whatever the file holds a moment later.
+    let contents =
+        nestweaver_engine::config::read_instance_config_file(path).with_context(context)?;
+    let hash: [u8; 32] = Sha256::digest(contents.as_bytes()).into();
+    // The outer error is a parse failure, which says nothing about the
+    // file's content and is never cached; the inner one is a verdict on a
+    // parsed file.
+    let compute = || -> anyhow::Result<Verdict> {
+        // nw-838: only the duplicate-url rule applies on this path. It
+        // never reads the weights, so a weight edit must not block `index`
+        // or `watch`. A rejected reload leaves the running config in place.
+        let config = nestweaver_engine::InstanceConfig::from_file_contents(path, &contents)
+            .with_context(context)?;
+        let duplicates: Vec<String> = config
+            .semantic_problems_with(canonicalize)
+            .into_iter()
+            .filter(|problem| problem.rule == nestweaver_engine::SemanticRule::DuplicateRepoUrl)
+            .map(|problem| problem.message)
+            .collect();
+        if !duplicates.is_empty() {
+            let error = anyhow::anyhow!(
+                "{}; the running daemon keeps its startup config until the file is fixed",
+                duplicates.join("; ")
+            )
+            .context(context());
+            return Ok(Err(format!("{error:#}")));
+        }
+        // Invalid patterns must fail before watcher registration can replace
+        // a healthy incumbent, rather than failing in the spawned worker.
+        for repo in &config.repos {
+            if let Err(error) =
+                nestweaver_engine::content_reader::FilesystemReader::new(Path::new("."))
+                    .excluding(&repo.exclude)
+            {
+                return Ok(Err(format!("{error:#}")));
+            }
+        }
+        Ok(Ok(Arc::new(config)))
+    };
+    let into_result = |verdict: Verdict| verdict.map_err(|message| anyhow::anyhow!(message));
+    if let Ok(guard) = cache.0.lock()
+        && let Some((cached_path, cached_hash, verdict)) = guard.as_ref()
+        && cached_path == path
+        && *cached_hash == hash
+    {
+        return into_result(verdict.clone());
+    }
+    let verdict = compute()?;
+    if let Ok(mut guard) = cache.0.lock() {
+        *guard = Some((path.to_path_buf(), hash, verdict.clone()));
+    }
+    into_result(verdict)
 }
 
 /// The daemon's additions to a dispatched `brain_status` (both JSON routes).
@@ -3856,11 +4026,28 @@ fn resolve_request_note_limits(
     }
 }
 
+/// What a finished `IndexRepo` run says about itself beyond its raw counts
+/// (nw-1057). Both fields are facts the run already knows; the message only
+/// has to say them.
+#[derive(Clone, Copy, Debug, Default)]
+struct IndexRunNotes {
+    /// The run was not forced and updated an existing graph, so its file and
+    /// edge counts are what this run touched, not the repository's totals.
+    incremental: bool,
+    /// The repository's edges were not written by this binary's resolver
+    /// generation. An incremental run cannot repair that.
+    resolver_stale: bool,
+}
+
 /// Build the terminal `Phase::Done` message for `IndexRepo`. When
 /// cancellation was requested (timeout or client disconnect) but the run had
 /// already passed the point where it could abort safely, say so plainly: the
 /// index COMMITTED, and a plain `Done` would be a lie about what the caller
 /// asked for. Name the repair.
+///
+/// nw-1057: an incremental run labels its counts as the run's own (they are
+/// not the repository's totals), and a repository whose edges predate the
+/// running resolver is told that only `--force` rewrites them.
 fn index_done_message(
     files_count: usize,
     symbols_count: usize,
@@ -3868,28 +4055,63 @@ fn index_done_message(
     repo_path: &std::path::Path,
     cancelled: bool,
     skipped_count: usize,
+    notes: IndexRunNotes,
 ) -> String {
-    if cancelled {
+    // An incremental run's file and edge counts are its own; the symbol count
+    // is the repository's total (cached files' symbols are included).
+    let counts = if notes.incremental {
         format!(
-            "Done — {} files, {} symbols, {} edges. Cancellation was requested \
+            "incremental: {files_count} files changed, {edges_count} edges re-resolved \
+             ({symbols_count} symbols in the repository)"
+        )
+    } else {
+        format!("{files_count} files, {symbols_count} symbols, {edges_count} edges")
+    };
+    let mut message = if cancelled {
+        format!(
+            "Done — {counts}. Cancellation was requested \
              but the index had already passed its last cancellation point and \
              COMMITTED anyway. To discard this run and re-index from scratch, \
              run: nestweaver index --repo {} --force",
-            files_count,
-            symbols_count,
-            edges_count,
             repo_path.display()
         )
     } else if skipped_count > 0 {
-        format!(
-            "Done — DEGRADED — {} files, {} symbols, {} edges; {} eligible file(s) skipped",
-            files_count, symbols_count, edges_count, skipped_count
-        )
+        format!("Done — DEGRADED — {counts}; {skipped_count} eligible file(s) skipped")
     } else {
-        format!(
-            "Done — {} files, {} symbols, {} edges",
-            files_count, symbols_count, edges_count
-        )
+        format!("Done — {counts}")
+    };
+    // The cancelled variant already ends with the `--force` command.
+    if notes.resolver_stale && !cancelled {
+        message.push_str(&format!(
+            ". This graph was written by a different resolver generation and an \
+             incremental index does not rewrite it; run: nestweaver index --repo {} --force",
+            nestweaver_engine::shell_quote(&repo_path.display().to_string())
+        ));
+    }
+    message
+}
+
+/// Whether a finished `IndexRepo` run was incremental: it was not forced and
+/// the repository already had a graph, so its file and edge counts are the
+/// run's own rather than the repository's (nw-1057). This is the run mode, not
+/// a count: a run in which every file changed is still incremental.
+fn index_run_is_incremental(force: bool, prior_graph: bool) -> bool {
+    !force && prior_graph
+}
+
+/// The run-shape facts [`index_done_message`] reports for a finished
+/// `IndexRepo` (nw-1057). The generation is read after the run: a full run
+/// has just stamped the current one, an incremental run leaves the old stamp.
+fn index_run_notes(
+    db_path: &std::path::Path,
+    result: &nestweaver_engine::index::IndexResult,
+    incremental: bool,
+) -> IndexRunNotes {
+    IndexRunNotes {
+        incremental,
+        resolver_stale: nestweaver_engine::resolver_generation::load(db_path)
+            .generation_for(&result.repo_uid)
+            != nestweaver_engine::resolver_generation::RESOLVER_GENERATION,
     }
 }
 
@@ -3974,7 +4196,15 @@ mod index_done_message_tests {
 
     #[test]
     fn cancelled_variant_reports_commit_and_names_repair() {
-        let message = index_done_message(12, 340, 1500, std::path::Path::new("/tmp/repo"), true, 0);
+        let message = index_done_message(
+            12,
+            340,
+            1500,
+            std::path::Path::new("/tmp/repo"),
+            true,
+            0,
+            IndexRunNotes::default(),
+        );
         assert!(message.contains("COMMITTED"), "{message}");
         assert!(
             message.contains("nestweaver index --repo /tmp/repo --force"),
@@ -4007,15 +4237,138 @@ mod index_done_message_tests {
 
     #[test]
     fn uncancelled_variant_is_the_plain_done_line() {
-        let message =
-            index_done_message(12, 340, 1500, std::path::Path::new("/tmp/repo"), false, 0);
+        let message = index_done_message(
+            12,
+            340,
+            1500,
+            std::path::Path::new("/tmp/repo"),
+            false,
+            0,
+            IndexRunNotes::default(),
+        );
         assert_eq!(message, "Done — 12 files, 340 symbols, 1500 edges");
+    }
+
+    /// nw-1057: an incremental run labels its counts as its own, so a no-op
+    /// run's small numbers do not read as a loss against the first run's.
+    #[test]
+    fn an_incremental_run_labels_its_counts() {
+        let notes = IndexRunNotes {
+            incremental: true,
+            resolver_stale: false,
+        };
+        let message = index_done_message(
+            0,
+            36,
+            17,
+            std::path::Path::new("/tmp/repo"),
+            false,
+            0,
+            notes,
+        );
+        assert_eq!(
+            message,
+            "Done — incremental: 0 files changed, 17 edges re-resolved \
+             (36 symbols in the repository)"
+        );
+        assert!(!message.contains("--force"), "{message}");
+    }
+
+    /// nw-1057: an incremental run in which every file changed has no
+    /// unchanged file to count, and is still labelled by its run mode.
+    #[test]
+    fn an_incremental_run_where_every_file_changed_is_still_labelled() {
+        let notes = IndexRunNotes {
+            incremental: index_run_is_incremental(false, true),
+            resolver_stale: false,
+        };
+        let message = index_done_message(
+            4,
+            120,
+            9,
+            std::path::Path::new("/tmp/repo"),
+            false,
+            0,
+            notes,
+        );
+        assert_eq!(
+            message,
+            "Done — incremental: 4 files changed, 9 edges re-resolved \
+             (120 symbols in the repository)"
+        );
+        assert!(!index_run_is_incremental(true, true), "--force is full");
+        assert!(
+            !index_run_is_incremental(false, false),
+            "a first index is full"
+        );
+    }
+
+    /// nw-1057: the cancelled variant already names `--force`, so the stale
+    /// hint is not repeated; a repository path with a space is quoted.
+    #[test]
+    fn the_stale_hint_skips_the_cancelled_variant_and_quotes_the_path() {
+        let notes = IndexRunNotes {
+            incremental: true,
+            resolver_stale: true,
+        };
+        let cancelled = index_done_message(
+            1,
+            2,
+            3,
+            std::path::Path::new("/tmp/my repo"),
+            true,
+            0,
+            notes,
+        );
+        assert_eq!(cancelled.matches("--force").count(), 1, "{cancelled}");
+        assert!(!cancelled.contains("resolver generation"), "{cancelled}");
+        let plain = index_done_message(
+            1,
+            2,
+            3,
+            std::path::Path::new("/tmp/my repo"),
+            false,
+            0,
+            notes,
+        );
+        assert!(
+            plain.contains("nestweaver index --repo '/tmp/my repo' --force"),
+            "{plain}"
+        );
+    }
+
+    /// nw-1057: a repository whose edges predate the running resolver is told
+    /// why a plain index changed nothing and which command repairs it.
+    #[test]
+    fn a_resolver_stale_run_names_the_force_repair() {
+        let notes = IndexRunNotes {
+            incremental: true,
+            resolver_stale: true,
+        };
+        let message =
+            index_done_message(0, 0, 0, std::path::Path::new("/tmp/repo"), false, 0, notes);
+        assert!(
+            message.starts_with("Done — incremental: 0 files changed"),
+            "{message}"
+        );
+        assert!(message.contains("resolver"), "{message}");
+        assert!(
+            message.contains("nestweaver index --repo /tmp/repo --force"),
+            "{message}"
+        );
     }
 
     #[test]
     fn skipped_files_make_done_explicitly_degraded() {
-        let message =
-            index_done_message(12, 340, 1500, std::path::Path::new("/tmp/repo"), false, 2);
+        let message = index_done_message(
+            12,
+            340,
+            1500,
+            std::path::Path::new("/tmp/repo"),
+            false,
+            2,
+            IndexRunNotes::default(),
+        );
         assert!(message.contains("DEGRADED"), "{message}");
         assert!(message.contains("2 eligible file(s) skipped"), "{message}");
     }
@@ -5205,15 +5558,18 @@ impl DaemonService {
         let state = self.state.clone();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
+        // nw-1016: the task and the watchdog share one ordered stream.
+        let tx = ProgressSender::new(tx);
 
         let guard = ConnectionGuard::write(&self.state)?;
         let write_lock = self.state.write_gate.clone();
         // nw-977: the index watchdog. One flag per request, tripped on
         // client disconnect, or on the overall timeout when
         // NESTWEAVER_INDEX_TIMEOUT_SECS is set (IndexRepo always has one). The engine honours it
-        // only before the write gate is taken (parse throttle waits, the
-        // write-headroom reserve, and the gate acquisition below); once the
-        // gate is held it is never read again.
+        // only before publishing (parse throttle waits, the write-headroom
+        // reserve, the gate acquisition below, and a wait for another
+        // writer's publication after yielding the gate); once publication
+        // starts it is never read again.
         let (cancel, done_tx) = spawn_index_cancel_watchdog(&tx, index_timeout, expiry);
         tokio::task::spawn_blocking(move || {
             // Admission spans scan and write; the engine owns the gate so it
@@ -5284,7 +5640,7 @@ impl DaemonService {
                     )
                 },
             );
-            // nw-977: a request cancelled before the write gate wrote nothing.
+            // nw-977: a request cancelled before publishing wrote nothing.
             // It has no postflight to run and must not take the gate for one:
             // settle the debt it recorded for the attempt and end.
             if let Err(error) = &index_result
@@ -5295,7 +5651,7 @@ impl DaemonService {
                 search_debt_after_prewrite_refusal(&state, error, search_admission);
                 let _ = tx.blocking_send(Ok(IndexProgress {
                     phase: Phase::Error as i32,
-                    message: "IndexVault cancelled before the write gate (client disconnected or \
+                    message: "IndexVault cancelled before publishing (client disconnected or \
                               the index timeout elapsed); nothing was written"
                         .to_string(),
                     ..Default::default()
@@ -5358,6 +5714,7 @@ impl DaemonService {
                         coverage_status,
                         trigram_refresh: None,
                         exclusion_inventory: None,
+                        vault_name: None,
                     }));
 
                     let reconciliation = if later_full_search_rebuild_covers_vault_write(
@@ -5408,6 +5765,7 @@ impl DaemonService {
                             coverage_status,
                             trigram_refresh: None,
                             exclusion_inventory: None,
+                            vault_name: None,
                         }));
                         return;
                     }
@@ -5437,6 +5795,7 @@ impl DaemonService {
                                 coverage_status,
                                 trigram_refresh: None,
                                 exclusion_inventory: None,
+                                vault_name: None,
                             }));
                             return;
                         }
@@ -5474,6 +5833,7 @@ impl DaemonService {
                         invalid_utf8_notes: result.invalid_utf8_notes.clone(),
                         utf8_quality_complete: Some(result.utf8_quality_complete),
                         phase: Phase::Done as i32,
+                        vault_name: Some(result.index.vault_name.clone()),
                         message,
                         files_processed: result.index.notes_count as u64,
                         files_total: result.index.notes_count as u64,
@@ -7253,7 +7613,7 @@ fn run_full_vault_refresh_with_bridge_debt<T>(
     refresh: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let result = refresh();
-    // nw-977: a refresh cancelled before the write gate replaced nothing, so
+    // nw-977: a refresh cancelled before publishing replaced nothing, so
     // it owes no code-link rebuild.
     let cancelled_before_write = result.as_ref().err().is_some_and(|error| {
         error
@@ -9024,10 +9384,11 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
-        // The watcher's kind, target, start time and age say what is being
-        // watched and since when. Under an enabled policy only the
-        // administrator receives them; everyone else gets a constant marker.
-        let hide_watcher_detail = self.state.permission_source.is_enabled()
+        // The watcher's kind, target, start time and age, the database path
+        // and the path-bearing backing-file error are host detail. Under an
+        // enabled policy only the administrator receives them; everyone else
+        // gets a constant marker or an empty field.
+        let restricted = self.state.permission_source.is_enabled()
             && !matches!(
                 request
                     .extensions()
@@ -9048,7 +9409,13 @@ impl NestWeaverDaemon for DaemonService {
             version: env!("CARGO_PKG_VERSION").to_string(),
             resolver_generation: Some(nestweaver_engine::resolver_generation::RESOLVER_GENERATION),
             instance_id: self.state.instance_id.clone(),
-            db_path: self.state.selected_db_path.display().to_string(),
+            // A restricted caller matches its endpoint on the fingerprint and
+            // never receives the host path (nw-1098).
+            db_path: if restricted {
+                String::new()
+            } else {
+                self.state.selected_db_path.display().to_string()
+            },
             uptime_seconds: uptime,
             active_connections: active,
             // The daemon's own PID, so the CLI can cross-check a pidfile
@@ -9056,17 +9423,29 @@ impl NestWeaverDaemon for DaemonService {
             pid: std::process::id(),
             embedding_identity_repair: true,
             watcher: watcher_status(&self.state).map(|watcher| {
-                if hide_watcher_detail {
+                if restricted {
                     withheld_watcher_status()
                 } else {
                     watcher
                 }
             }),
-            supervision: lifecycle::process_supervision(std::process::id() as i32).to_string(),
+            supervision: lifecycle::self_supervision().to_string(),
             backing_file_valid: Some(backing_file_error.is_none()),
+            // The store's error text names the database file; a restricted
+            // caller gets a constant (`backing_file_valid` carries the verdict).
             backing_file_error: backing_file_error
-                .map(|error| error.to_string())
+                .map(|error| {
+                    if restricted {
+                        "database backing file failed verification; see the daemon host".to_string()
+                    } else {
+                        error.to_string()
+                    }
+                })
                 .unwrap_or_default(),
+            // nw-1013: lets a stdio MCP proxy hide the mutating tools this
+            // daemon would refuse anyway.
+            read_only: Some(self.state.read_only),
+            db_path_fingerprint: lifecycle::database_path_fingerprint(&self.state.selected_db_path),
         }))
     }
 
@@ -10154,6 +10533,8 @@ impl NestWeaverDaemon for DaemonService {
             .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
+        // nw-1016: the task and the watchdog share one ordered stream.
+        let tx = ProgressSender::new(tx);
 
         let guard = ConnectionGuard::write(&self.state)?;
         let write_lock = self.state.write_gate.clone();
@@ -10244,6 +10625,13 @@ impl NestWeaverDaemon for DaemonService {
                     return;
                 }
             };
+            let prior_graph = state
+                .store
+                .lookup_repo(&nestweaver_schema::uid::repo_uid(
+                    &effective_instance,
+                    &repo_url,
+                ))
+                .is_ok_and(|repo| repo.is_some());
             let index_result = nestweaver_engine::index::index_directory_with_store_opts(
                 &state.store,
                 &repo_path,
@@ -10326,6 +10714,11 @@ impl NestWeaverDaemon for DaemonService {
                         observed_paths: result.exclusion_inventory.observed_paths.clone(),
                     });
                     let skipped_count = result.skipped_files.len();
+                    let run_notes = index_run_notes(
+                        &state.db_path,
+                        &result,
+                        index_run_is_incremental(force, prior_graph),
+                    );
                     let skipped_files = index_skip_details(&result.skipped_files);
                     let coverage_status = if skipped_count == 0 {
                         CoverageStatus::Complete as i32
@@ -10357,6 +10750,7 @@ impl NestWeaverDaemon for DaemonService {
                         coverage_status,
                         trigram_refresh: None,
                         exclusion_inventory: exclusion_inventory.clone(),
+                        vault_name: None,
                     }));
 
                     // PageRank is deferred to first query (lazy evaluation
@@ -10388,6 +10782,7 @@ impl NestWeaverDaemon for DaemonService {
                                 &repo_path,
                                 true,
                                 skipped_count,
+                                run_notes,
                             ),
                             files_processed: result.files_count as u64,
                             files_total: result.files_count as u64,
@@ -10397,6 +10792,7 @@ impl NestWeaverDaemon for DaemonService {
                             coverage_status,
                             trigram_refresh: None,
                             exclusion_inventory: exclusion_inventory.clone(),
+                            vault_name: None,
                         }));
                         return;
                     }
@@ -10536,6 +10932,7 @@ impl NestWeaverDaemon for DaemonService {
                             &repo_path,
                             cancel_for_index.load(std::sync::atomic::Ordering::Acquire),
                             skipped_count,
+                            run_notes,
                         ),
                         files_processed: result.files_count as u64,
                         files_total: result.files_count as u64,
@@ -10545,6 +10942,7 @@ impl NestWeaverDaemon for DaemonService {
                         coverage_status,
                         trigram_refresh,
                         exclusion_inventory,
+                        vault_name: None,
                     }));
                 }
                 Err(e) => {
@@ -10771,6 +11169,7 @@ impl NestWeaverDaemon for DaemonService {
                                 coverage_status,
                                 trigram_refresh: None,
                                 exclusion_inventory: None,
+                                vault_name: None,
                             }));
                             return;
                         }
@@ -10803,6 +11202,7 @@ impl NestWeaverDaemon for DaemonService {
                         invalid_utf8_notes: result.invalid_utf8_notes.clone(),
                         utf8_quality_complete: Some(result.utf8_quality_complete),
                         phase: Phase::Done as i32,
+                        vault_name: Some(result.vault_name.clone()),
                         message,
                         files_processed: result.files_checked as u64,
                         files_total: result.files_checked as u64,
@@ -11864,7 +12264,7 @@ impl NestWeaverDaemon for DaemonService {
             write_holder_seconds,
             search_status: Some(search_status_proto(&search_status)),
             watcher: watcher_status(&self.state),
-            supervision: lifecycle::process_supervision(std::process::id() as i32).to_string(),
+            supervision: lifecycle::self_supervision().to_string(),
             skipped_notes,
             notes_near_size_limit,
             code_links: nestweaver_proto::code_links_from_status_json(&value),
@@ -11931,8 +12331,7 @@ impl NestWeaverDaemon for DaemonService {
             value["last_watcher_failure"] = last_watcher_failure_json(&self.state);
             value["watcher_pid"] =
                 serde_json::json!(watcher_status(&self.state).and_then(|w| w.controller_pid));
-            value["supervision"] =
-                serde_json::json!(lifecycle::process_supervision(std::process::id() as i32));
+            value["supervision"] = serde_json::json!(lifecycle::self_supervision());
             value["server_mode"] = serde_json::json!(self.state.server_mode);
             let rpc_repo = self
                 .state
@@ -12332,7 +12731,7 @@ impl NestWeaverDaemon for DaemonService {
         // request must answer InvalidArgument at once, not "busy" after the
         // bounded wait, and must not count as an active write in the drain.
         let args: serde_json::Value = serde_json::from_str(&req.args_json).map_err(|e| {
-            Status::invalid_argument(format!(
+            invalid_tool_arguments_status(format!(
                 "tool set_extension failed: invalid JSON in args_json: {e}"
             ))
         })?;
@@ -12340,21 +12739,23 @@ impl NestWeaverDaemon for DaemonService {
             .get("uid")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                Status::invalid_argument("tool set_extension failed: 'uid' must be a string")
+                invalid_tool_arguments_status("tool set_extension failed: 'uid' must be a string")
             })?
             .to_string();
         let key = args
             .get("key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                Status::invalid_argument("tool set_extension failed: 'key' must be a string")
+                invalid_tool_arguments_status("tool set_extension failed: 'key' must be a string")
             })?
             .to_string();
         let value = args.get("value").cloned().ok_or_else(|| {
-            Status::invalid_argument("tool set_extension failed: 'value' is required")
+            invalid_tool_arguments_status("tool set_extension failed: 'value' is required")
         })?;
         nestweaver_engine::extensions::validate_extension_write(&uid, &key, &value).map_err(
-            |problem| Status::invalid_argument(format!("tool set_extension failed: {problem}")),
+            |problem| {
+                invalid_tool_arguments_status(format!("tool set_extension failed: {problem}"))
+            },
         )?;
 
         self.run_metadata_mutation("set_extension", move || {
@@ -12406,26 +12807,26 @@ impl NestWeaverDaemon for DaemonService {
 
         // Validated before the write gate, like set_extension.
         let args: serde_json::Value = serde_json::from_str(&req.args_json).map_err(|e| {
-            Status::invalid_argument(format!(
+            invalid_tool_arguments_status(format!(
                 "tool unset_extension failed: invalid JSON in args_json: {e}"
             ))
         })?;
         // Exactly one of `uid` and `uid_digest` addresses the entry.
         let target =
             nestweaver_engine::extensions::UnsetTarget::from_args(&args).map_err(|problem| {
-                Status::invalid_argument(format!("tool unset_extension failed: {problem}"))
+                invalid_tool_arguments_status(format!("tool unset_extension failed: {problem}"))
             })?;
         let key = args
             .get("key")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                Status::invalid_argument("tool unset_extension failed: 'key' must be a string")
+                invalid_tool_arguments_status("tool unset_extension failed: 'key' must be a string")
             })?
             .to_string();
         // No UID length check here, on purpose: removing an oversized
         // entry written before the limit existed must stay possible.
         nestweaver_engine::extensions::refuse_reserved_extension_key(&key).map_err(|problem| {
-            Status::invalid_argument(format!("tool unset_extension failed: {problem}"))
+            invalid_tool_arguments_status(format!("tool unset_extension failed: {problem}"))
         })?;
 
         self.run_metadata_mutation("unset_extension", move || {
@@ -15072,11 +15473,7 @@ fn bind_addr_is_loopback(bind_addr: &str) -> bool {
 /// materialization — so the second boot never truncates a live sibling's copy.
 /// (Horizontal scale is still separate hosts/containers.)
 fn replica_working_dir(db_path: &Path, instance_id: &str) -> PathBuf {
-    let name = format!("replica-work-{instance_id}");
-    db_path
-        .parent()
-        .map(|p| p.join(&name))
-        .unwrap_or_else(|| PathBuf::from(name))
+    lifecycle::replica_working_dir(db_path, instance_id)
 }
 
 /// Claim the exclusive per-instance lock — the pidfile flock that makes an
@@ -16979,6 +17376,14 @@ pub async fn run_server(
         .as_ref()
         .and_then(|options| options.snapshot.as_ref())
         .is_some();
+    // nw-1109: a live snapshot replica owns its private working copy. Refuse
+    // a second daemon for that path before the publication root or any other
+    // file beside the replica's store is created, and name the anchor to use.
+    if !snapshot_replica
+        && let Some(refusal) = lifecycle::replica_working_copy_in_use(&requested_db_path)
+    {
+        return Err(anyhow::Error::new(refusal));
+    }
     let publication_root_lock = (!snapshot_replica)
         .then(|| nestweaver_engine::publication::PublicationRootLock::acquire(&publication_root))
         .transpose()?;
@@ -17103,6 +17508,11 @@ pub async fn run_server(
         Some(match lifecycle::acquire_db_write_lease(&db_path) {
             Ok(lease) => Arc::new(lease),
             Err(lifecycle::WriteLeaseError::Held) => {
+                // nw-1109: the holder may be the replica serving this path as
+                // its working copy (a race with the check above).
+                if let Some(refusal) = lifecycle::ReplicaWorkingCopyInUse::for_path(&db_path) {
+                    return Err(anyhow::Error::new(refusal));
+                }
                 anyhow::bail!(
                     "another process holds the write lease for {}. Stop it before starting a \
                      daemon — two writers against this store risk corruption — unless a \
@@ -17145,6 +17555,8 @@ pub async fn run_server(
         .and_then(|o| o.snapshot.as_ref())
         .is_some();
     let mut snapshot_receipt = None;
+    // Held for the daemon's whole life; see `claim_replica_working_copy`.
+    let mut replica_working_copy_lease = None;
     let db_path = if let Some(snapshot_dir) = server_opts.as_ref().and_then(|o| o.snapshot.clone())
     {
         let schema_hash = instance_cfg
@@ -17157,15 +17569,29 @@ pub async fn run_server(
         // co-located replicas (distinct `--db` under one parent) never share a
         // mutable path and clobber each other's materialized copy.
         let working_dir = replica_working_dir(&db_path, &instance_id);
+        // nw-1109: the replica owns its working copy for its whole life,
+        // including while it re-materialises over the copy an earlier run left
+        // behind: that previous copy is claimed (or refused, when another
+        // process holds it) before the snapshot is copied, and held until the
+        // swapped-in copy is claimed. The ordinary write lease, held until
+        // this function returns, makes a second daemon or a direct writable
+        // open of `replica-work-*/graph.lbug` refuse. The store below is still
+        // opened read-only.
         tracing::info!(snapshot = %snapshot_dir.display(), "booting as read-only snapshot replica");
-        let receipt = nestweaver_engine::snapshot::materialize_replica_snapshot(
-            &snapshot_dir,
-            &working_dir,
-            env!("CARGO_PKG_VERSION"),
-            schema_hash.as_deref(),
-            embedding_model,
-        )
-        .with_context(|| format!("failed to materialize snapshot {}", snapshot_dir.display()))?;
+        let (receipt, working_copy_lease) =
+            lifecycle::materialise_owned_replica_working_copy(&working_dir, &db_path, || {
+                nestweaver_engine::snapshot::materialize_replica_snapshot(
+                    &snapshot_dir,
+                    &working_dir,
+                    env!("CARGO_PKG_VERSION"),
+                    schema_hash.as_deref(),
+                    embedding_model,
+                )
+                .with_context(|| {
+                    format!("failed to materialize snapshot {}", snapshot_dir.display())
+                })
+            })?;
+        replica_working_copy_lease = Some(working_copy_lease);
         let path = receipt.db_path().to_path_buf();
         snapshot_receipt = Some(receipt);
         path
@@ -17268,6 +17694,27 @@ pub async fn run_server(
             logical_instance,
         )?;
     }
+    // nw-1109: the replica's read-only opens above (format checks, the engine
+    // open, binding the snapshot receipt) open and close descriptors on its
+    // working copy, and closing any of them drops this process's POSIX record
+    // lock on it: the half of the lease a plain writable open in another
+    // process checks. Re-arm it on the lease the replica holds, after the last
+    // of them, so a direct writable open of the working copy is refused.
+    if let Some(lease) = replica_working_copy_lease.as_ref() {
+        match lease.rearm_legacy_writer_exclusion() {
+            Ok(()) => {}
+            Err(lifecycle::WriteLeaseError::Held) => anyhow::bail!(
+                "another process took the write lock on the replica working copy {} while \
+                 the replica opened it; stop that process (clients must use the replica's \
+                 anchor, never its working copy) and start the replica again",
+                db_path.display()
+            ),
+            Err(lifecycle::WriteLeaseError::Unavailable(error)) => anyhow::bail!(
+                "could not re-assert ownership of the replica working copy {}: {error}",
+                db_path.display()
+            ),
+        }
+    }
     let store_open_ms = boot_started.elapsed().as_millis() as u64;
 
     // Load sidecars (PageRank, interaction scores).
@@ -17328,6 +17775,11 @@ pub async fn run_server(
 
     let idle_notify = Arc::new(Notify::new());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // Probe this process's supervision once, off the async workers: the probe
+    // may run `systemctl`, and health/status handlers only read the cached
+    // verdict afterwards.
+    let _ = tokio::task::spawn_blocking(lifecycle::self_supervision).await;
 
     // Load the InstanceConfig once at start if `--config` was supplied so
     // tool dispatch (e.g. F6 `[ranking]` priors in `brain_search`) can apply
@@ -18234,6 +18686,10 @@ pub async fn run_server(
             mcp_state.client_rate_limiter.clone(),
             shutdown_tx.subscribe(),
         );
+        nestweaver_mcp::http::spawn_bucket_sweeper(
+            mcp_state.auth_failure_limiter.clone(),
+            shutdown_tx.subscribe(),
+        );
         // Captured before `mcp_state` is moved into `router()` — used for the
         // T5.1 bind-time auth assertion below and to decide whether the network
         // `/metrics` route is gated (S.5).
@@ -18351,6 +18807,7 @@ pub async fn run_server(
                 allowed_repos: shared_allowed,
                 repo_branches: shared_branches,
                 repo_urls: shared_urls,
+                manual_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
             });
             mcp_router = mcp_router.route(
                 "/webhook",
@@ -21552,7 +22009,7 @@ credential_method = "gh"
     async fn index_watchdog_trips_the_flag_when_the_client_disconnects() {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
         let (flag, _done) = spawn_index_cancel_watchdog(
-            &tx,
+            &ProgressSender::new(tx.clone()),
             Duration::from_secs(1800),
             Box::pin(std::future::pending::<()>()),
         );
@@ -21574,7 +22031,7 @@ credential_method = "gh"
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
         let (fire, fired) = tokio::sync::oneshot::channel::<()>();
         let (flag, _done) = spawn_index_cancel_watchdog(
-            &tx,
+            &ProgressSender::new(tx.clone()),
             Duration::from_secs(1800),
             Box::pin(async move {
                 let _ = fired.await;
@@ -21590,7 +22047,7 @@ credential_method = "gh"
 
         let (tx, _rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(4);
         let (flag, done) = spawn_index_cancel_watchdog(
-            &tx,
+            &ProgressSender::new(tx.clone()),
             Duration::from_secs(1800),
             Box::pin(std::future::pending::<()>()),
         );
@@ -21614,7 +22071,7 @@ credential_method = "gh"
         .unwrap();
         let (fire, fired) = tokio::sync::oneshot::channel::<()>();
         let (flag, _done) = spawn_index_cancel_watchdog(
-            &tx,
+            &ProgressSender::new(tx.clone()),
             Duration::from_secs(1800),
             Box::pin(async move {
                 let _ = fired.await;
@@ -21636,6 +22093,164 @@ credential_method = "gh"
         assert!(eventually(|| flag.load(Ordering::Acquire)).await);
     }
 
+    /// nw-1016: when the task's terminal event and the timeout both become
+    /// ready before the watchdog runs, the announcement must not be queued
+    /// behind the terminal event. The old unbiased `select!` chose the expiry
+    /// arm about half the time, so 200 rounds fail it for certain.
+    #[tokio::test]
+    async fn index_watchdog_never_announces_after_a_terminal_event() {
+        for round in 0..200 {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
+            let progress = ProgressSender::new(tx);
+            let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+            let (_flag, done) = spawn_index_cancel_watchdog(
+                &progress,
+                Duration::from_secs(1800),
+                Box::pin(async move {
+                    let _ = fired.await;
+                }),
+            );
+            // Let the watchdog park in its `select!`.
+            tokio::task::yield_now().await;
+            progress
+                .try_send(Ok(IndexProgress {
+                    phase: Phase::Done as i32,
+                    message: "Done".to_string(),
+                    ..Default::default()
+                }))
+                .unwrap();
+            // Both arms are ready before the watchdog is polled again.
+            drop(done);
+            fire.send(()).unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            drop(progress);
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event.unwrap());
+            }
+            assert_eq!(
+                events.last().map(|event| event.phase),
+                Some(Phase::Done as i32),
+                "round {round}: the terminal event must be last: {events:?}"
+            );
+            assert_eq!(events.len(), 1, "round {round}: nothing queued after Done");
+        }
+    }
+
+    /// nw-1016: the real interleaving. The index task is a blocking thread
+    /// that sends its terminal event through the production
+    /// `blocking_send`, while the watchdog announces from an async worker.
+    /// A start barrier lines the two up over many rounds; every third round
+    /// the stream is full, so the task blocks in `blocking_send` while the
+    /// watchdog waits on a reserved slot. No announcement may follow `Done`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_watchdog_and_blocking_terminal_send_never_misorder() {
+        for round in 0..300 {
+            let full = round % 3 == 0;
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(1);
+            if full {
+                tx.try_send(Ok(IndexProgress {
+                    message: "filler".to_string(),
+                    ..Default::default()
+                }))
+                .unwrap();
+            }
+            let progress = ProgressSender::new(tx);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let sender = {
+                let progress = progress.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    progress
+                        .blocking_send(Ok(IndexProgress {
+                            phase: Phase::Done as i32,
+                            message: "Done".to_string(),
+                            ..Default::default()
+                        }))
+                        .is_ok()
+                })
+            };
+            let collector = tokio::spawn(async move {
+                if full {
+                    // Leave the stream full for a moment so both writers wait.
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let mut events = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    events.push(event.unwrap());
+                }
+                events
+            });
+            tokio::task::block_in_place(|| barrier.wait());
+            progress
+                .announce(
+                    Duration::from_secs(5),
+                    IndexProgress {
+                        message: "announcement".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(sender.join().unwrap(), "round {round}: Done was queued");
+            drop(progress);
+            let events = collector.await.unwrap();
+            let done_at = events
+                .iter()
+                .position(|event| event.phase == Phase::Done as i32)
+                .unwrap_or_else(|| panic!("round {round}: Done missing: {events:?}"));
+            assert_eq!(
+                done_at,
+                events.len() - 1,
+                "round {round}: an event followed Done: {events:?}"
+            );
+        }
+    }
+
+    /// nw-1016: an announcement that wins the order is still delivered, ahead
+    /// of the terminal event; an `Error` through the shared sender also ends
+    /// the stream for the watchdog.
+    #[tokio::test]
+    async fn index_watchdog_announcement_before_the_terminal_event_is_delivered() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
+        let progress = ProgressSender::new(tx);
+        let (fire, fired) = tokio::sync::oneshot::channel::<()>();
+        let (_flag, _done) = spawn_index_cancel_watchdog(
+            &progress,
+            Duration::from_secs(1800),
+            Box::pin(async move {
+                let _ = fired.await;
+            }),
+        );
+        fire.send(()).unwrap();
+        let announcement = rx.recv().await.unwrap().unwrap();
+        assert!(announcement.message.contains("exceeded the 1800s timeout"));
+        progress
+            .try_send(Ok(IndexProgress {
+                phase: Phase::Error as i32,
+                message: "failed".to_string(),
+                ..Default::default()
+            }))
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().phase, Phase::Error as i32);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<IndexProgress, Status>>(16);
+        let progress = ProgressSender::new(tx);
+        progress
+            .try_send(Ok(IndexProgress {
+                phase: Phase::Error as i32,
+                ..Default::default()
+            }))
+            .unwrap();
+        progress
+            .announce(Duration::from_secs(1), IndexProgress::default())
+            .await;
+        assert_eq!(rx.recv().await.unwrap().unwrap().phase, Phase::Error as i32);
+        assert!(rx.try_recv().is_err(), "no announcement after an Error");
+    }
+
     /// nw-977: a full progress stream that is never drained cannot hold the
     /// cancel off: once the bounded announcement send times out the flag is
     /// set anyway. Removing the timeout (awaiting the send unbounded) leaves
@@ -21651,7 +22266,7 @@ credential_method = "gh"
         .unwrap();
         let (fire, fired) = tokio::sync::oneshot::channel::<()>();
         let (flag, _done) = spawn_index_cancel_watchdog(
-            &tx,
+            &ProgressSender::new(tx.clone()),
             Duration::from_secs(1800),
             Box::pin(async move {
                 let _ = fired.await;
@@ -22147,6 +22762,87 @@ credential_method = "gh"
             done |= event.phase == Phase::Done as i32;
         }
         assert!(done, "index of {} completed", root.display());
+    }
+
+    /// The terminal `Done` message of one `IndexRepo` run.
+    async fn index_repo_done_message(state: &Arc<DaemonState>, root: &Path, force: bool) -> String {
+        let service = DaemonService::new(state.clone());
+        let mut request = Request::new(IndexRepoRequest {
+            repo_path: root.display().to_string(),
+            force,
+            ..Default::default()
+        });
+        request.extensions_mut().insert(crate::auth::IsAdmin(true));
+        let mut rx = service
+            .index_repo(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .into_inner();
+        let mut done = None;
+        while let Some(event) = rx.recv().await {
+            let event = event.unwrap();
+            assert_ne!(event.phase, Phase::Error as i32, "{}", event.message);
+            if event.phase == Phase::Done as i32 {
+                done = Some(event.message);
+            }
+        }
+        done.expect("the index finished with a Done event")
+    }
+
+    /// nw-1057: the Done line of an incremental no-op says it is incremental,
+    /// and a plain index of a resolver-stale repository says that only
+    /// `--force` repairs it. `--force` then rewrites it and the hint is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_repo_done_line_labels_incremental_runs_and_names_the_stale_resolver_repair() {
+        let state = test_state_with_writer();
+        let repos = tempfile::tempdir().unwrap();
+        let (alpha, _beta) = calling_repos(repos.path());
+
+        let first = index_repo_done_message(&state, &alpha, false).await;
+        assert!(
+            first.starts_with("Done — ") && !first.contains("incremental"),
+            "a first index reports totals: {first}"
+        );
+        assert!(!first.contains("--force"), "{first}");
+
+        let noop = index_repo_done_message(&state, &alpha, false).await;
+        assert!(noop.contains("incremental"), "{noop}");
+        assert!(noop.contains("edges re-resolved"), "{noop}");
+        assert!(
+            !noop.contains("--force"),
+            "a current graph needs no repair: {noop}"
+        );
+
+        // An older binary wrote this graph: its generation record is behind.
+        let uid = state.store.list_repos(None).unwrap().remove(0).uid;
+        let mut generations = nestweaver_engine::resolver_generation::load(&state.db_path);
+        generations.repos.insert(
+            uid,
+            nestweaver_engine::resolver_generation::RESOLVER_GENERATION - 1,
+        );
+        std::fs::write(
+            nestweaver_engine::sidecar_path(
+                &state.db_path,
+                nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+            ),
+            serde_json::to_string(&generations).unwrap(),
+        )
+        .unwrap();
+        let stale = index_repo_done_message(&state, &alpha, false).await;
+        assert!(stale.contains("incremental"), "{stale}");
+        assert!(stale.contains("resolver"), "{stale}");
+        assert!(
+            stale.contains(&format!(
+                "nestweaver index --repo {} --force",
+                alpha.display()
+            )),
+            "{stale}"
+        );
+
+        let forced = index_repo_done_message(&state, &alpha, true).await;
+        assert!(!forced.contains("--force"), "{forced}");
+        assert!(!forced.contains("incremental"), "{forced}");
     }
 
     /// Two repositories that call into each other.
@@ -23770,6 +24466,90 @@ repos = ["alpha"]
             "a finished derivation is no longer in progress: {after}"
         );
         assert_eq!(after["vault_derivation"]["pending_or_blocked_vaults"], 0);
+        state.shutdown_started.store(true, Ordering::Release);
+        status_snapshot::drain_status_refresh(&state).await;
+    }
+
+    /// nw-1066: a cached observation captured before the migration began has
+    /// no `re_deriving` mark on the vault's refresh row. The cache-hit path
+    /// overlays the live `in_progress` entry, so it must reconcile the row
+    /// with it too; otherwise status keeps asking for a manual refresh next
+    /// to a derivation the daemon is running.
+    #[tokio::test]
+    async fn cached_brain_status_marks_the_vault_the_daemon_is_re_deriving() {
+        let state = test_state_with_writer();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::write(root.join("A.md"), "# A\nsee [[B]]\n").unwrap();
+        std::fs::write(root.join("B.md"), "# B\n").unwrap();
+        index_vault_via_rpc(&state, &root).await;
+        std::fs::remove_file(nestweaver_engine::markdown_derivation::record_path(
+            &state.db_path,
+        ))
+        .unwrap();
+        let vault_uid = vault_derivation::inspect_next(&state)
+            .unwrap()
+            .expect("a vault with no record is due for derivation");
+
+        let service = DaemonService::new(Arc::clone(&state));
+        service.prewarm_status_observations().await;
+        // The observation predates the migration: its row carries no mark.
+        service
+            .state
+            .status_snapshots
+            .rewrite_observations_for_test(|value| {
+                value["index_compatibility"] = serde_json::json!({
+                    "resolver_incompatible_repos": [],
+                    "incomplete_repos": [],
+                    "vault_refresh_required": [{
+                        "vault_uid": vault_uid,
+                        "remedy": "Run a full brain refresh for this vault under its matching configuration",
+                    }],
+                });
+            });
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_state = Arc::clone(&state);
+        let worker_uid = vault_uid.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _lease = worker_state.write_gate.blocking_lock("vault_derivation");
+            let reached = std::sync::Mutex::new(Some((reached_tx, release_rx)));
+            vault_derivation::tests::set_phase_hook(Some(Box::new(move |phase| {
+                if phase == "refreshing notes"
+                    && let Some((reached, release)) = reached.lock().unwrap().take()
+                {
+                    reached.send(()).unwrap();
+                    release.recv().unwrap();
+                }
+            })));
+            let result = vault_derivation::migrate_named(&worker_state, &worker_uid);
+            vault_derivation::tests::set_phase_hook(None);
+            result
+        });
+        tokio::task::spawn_blocking(move || reached_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let json = tokio::time::timeout(
+            Duration::from_secs(30),
+            service.brain_status_json(Request::new(JsonRequest {
+                args_json: "{}".into(),
+            })),
+        )
+        .await
+        .expect("status must not wait for the derivation")
+        .expect("status must answer during a derivation")
+        .into_inner();
+        let value: serde_json::Value = serde_json::from_str(&json.result_json).unwrap();
+        assert_eq!(value["status_observation"]["cached"], true, "{value}");
+        let row = &value["index_compatibility"]["vault_refresh_required"][0];
+        assert_eq!(row["vault_uid"], vault_uid.as_str(), "{value}");
+        assert_eq!(row["re_deriving"], true, "{row}");
+        assert_eq!(row["phase"], "refreshing notes", "{row}");
+
+        release_tx.send(()).unwrap();
+        worker.await.unwrap().unwrap();
         state.shutdown_started.store(true, Ordering::Release);
         status_snapshot::drain_status_refresh(&state).await;
     }
@@ -33465,6 +34245,9 @@ credential_method = "gh"
                 fallback_used: false,
             });
         let service = DaemonService::new(state);
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
 
         let response = service
             .brain_status(Request::new(BrainStatusRequest {}))
@@ -33532,6 +34315,9 @@ credential_method = "gh"
             !state.indexing_active.load(Ordering::Relaxed),
             "queue worker stays idle"
         );
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
         let typed = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
@@ -34030,7 +34816,11 @@ credential_method = "gh"
         let mut state = test_state_with_writer();
         Arc::get_mut(&mut state).unwrap().effective_config =
             configured_provenance(&noncanonical).unwrap();
-        let response = DaemonService::new(state)
+        let service = DaemonService::new(state);
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
+        let response = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
             .expect("typed brain status")
@@ -34252,6 +35042,117 @@ credential_method = "gh"
         );
     }
 
+    /// A config file whose `[[repos]]` urls are the given absolute paths.
+    fn eligibility_config_with_repo_dirs(config_path: &Path, root: &Path, dirs: &[PathBuf]) {
+        write_provenance_test_config(config_path, root);
+        let tables: String = dirs
+            .iter()
+            .map(|dir| format!("\n[[repos]]\nurl = \"{}\"\n", dir.display()))
+            .collect();
+        provenance_config_with(config_path, &tables);
+    }
+
+    /// nw-1000: an unchanged config file is parsed and its absolute-path urls
+    /// are realpathed once, not on every admission.
+    #[test]
+    fn eligibility_reload_does_not_recanonicalise_an_unchanged_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos: Vec<PathBuf> = (0..3)
+            .map(|n| {
+                let repo = dir.path().join(format!("repo{n}"));
+                std::fs::create_dir_all(&repo).unwrap();
+                repo
+            })
+            .collect();
+        let config_path = dir.path().join("instance.toml");
+        eligibility_config_with_repo_dirs(&config_path, dir.path(), &repos);
+
+        let cache = EligibilityCache::default();
+        let lookups = std::sync::atomic::AtomicUsize::new(0);
+        let count = |path: &Path| {
+            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::fs::canonicalize(path)
+        };
+        for _ in 0..5 {
+            let config = eligibility_config_cached(&cache, &config_path, &count).unwrap();
+            assert_eq!(config.repos.len(), 3);
+        }
+        let total = lookups.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            total <= 3,
+            "five calls on an unchanged file made {total} realpath lookups"
+        );
+    }
+
+    /// nw-1000: an edit changes the file's identity, so the next call checks
+    /// the new content in full and a duplicate url is refused again.
+    #[test]
+    fn eligibility_reload_recomputes_after_the_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("repo0");
+        let second = dir.path().join("repo1");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let config_path = dir.path().join("instance.toml");
+        let real = |path: &Path| std::fs::canonicalize(path);
+        let cache = EligibilityCache::default();
+        eligibility_config_with_repo_dirs(
+            &config_path,
+            dir.path(),
+            &[first.clone(), second.clone()],
+        );
+        eligibility_config_cached(&cache, &config_path, &real).unwrap();
+        eligibility_config_cached(&cache, &config_path, &real).unwrap();
+
+        eligibility_config_with_repo_dirs(
+            &config_path,
+            dir.path(),
+            &[first.clone(), second, first.clone()],
+        );
+        let error = eligibility_config_cached(&cache, &config_path, &real).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("duplicate [[repos]] url"), "{message}");
+        // The refusal is itself remembered, and fixing the file clears it.
+        let again = eligibility_config_cached(&cache, &config_path, &real).unwrap_err();
+        assert_eq!(format!("{again:#}"), message);
+        eligibility_config_with_repo_dirs(&config_path, dir.path(), &[first]);
+        assert!(eligibility_config_cached(&cache, &config_path, &real).is_ok());
+    }
+
+    /// nw-1000: the cache key is the file's content, so an edit that keeps the
+    /// length and is made within one timestamp tick is still seen.
+    #[test]
+    fn eligibility_reload_sees_a_same_length_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("repo0");
+        let second = dir.path().join("repo1");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let config_path = dir.path().join("instance.toml");
+        let real = |path: &Path| std::fs::canonicalize(path);
+        let cache = EligibilityCache::default();
+        eligibility_config_with_repo_dirs(&config_path, dir.path(), &[first.clone(), second]);
+        assert!(eligibility_config_cached(&cache, &config_path, &real).is_ok());
+        // `repo1` becomes `repo0`: same length, now a duplicate url.
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        let edited = text.replace("repo1", "repo0");
+        assert_eq!(text.len(), edited.len());
+        let before = std::fs::metadata(&config_path).unwrap();
+        std::fs::write(&config_path, edited).unwrap();
+        // Put the old modified time back, as a coarse clock would leave it.
+        std::fs::File::options()
+            .write(true)
+            .open(&config_path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let error = eligibility_config_cached(&cache, &config_path, &real).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("duplicate [[repos]] url"),
+            "{error:#}"
+        );
+    }
+
     /// nw-838: a FIFO given as --config is refused without blocking.
     #[cfg(unix)]
     #[test]
@@ -34269,6 +35170,55 @@ credential_method = "gh"
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("daemon config load blocked on a FIFO");
         assert!(format!("{:#}", result.unwrap_err()).contains("regular file"));
+    }
+
+    /// nw-1000: the eligibility reload reads the config through the bounded
+    /// reader, so a FIFO at the config path is refused without blocking and
+    /// nothing is cached for it.
+    #[cfg(unix)]
+    #[test]
+    fn eligibility_reload_refuses_a_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("instance.toml");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cache = EligibilityCache::default();
+            let real = |path: &Path| std::fs::canonicalize(path);
+            let result = eligibility_config_cached(&cache, &fifo, &real).map(|_| ());
+            let cached = cache.0.lock().unwrap().is_some();
+            let _ = tx.send((result, cached));
+        });
+        let (result, cached) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("eligibility reload blocked on a FIFO");
+        assert!(format!("{:#}", result.unwrap_err()).contains("regular file"));
+        assert!(!cached, "a refused read must not be cached");
+    }
+
+    /// nw-1000: the cached verdict is keyed by the SHA-256 of the very bytes
+    /// it was computed from.
+    #[test]
+    fn eligibility_reload_caches_under_the_hash_of_the_parsed_bytes() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo0");
+        std::fs::create_dir_all(&repo).unwrap();
+        let config_path = dir.path().join("instance.toml");
+        eligibility_config_with_repo_dirs(&config_path, dir.path(), &[repo]);
+        let real = |path: &Path| std::fs::canonicalize(path);
+        let cache = EligibilityCache::default();
+        let config = eligibility_config_cached(&cache, &config_path, &real).unwrap();
+        let bytes = std::fs::read(&config_path).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&bytes).into();
+        let guard = cache.0.lock().unwrap();
+        let (cached_path, cached_hash, verdict) = guard.as_ref().expect("verdict cached");
+        assert_eq!(cached_path, &config_path);
+        assert_eq!(*cached_hash, expected);
+        let cached_config = verdict.as_ref().expect("cached verdict accepts the file");
+        assert!(Arc::ptr_eq(cached_config, &config));
     }
 
     /// nw-483: build a `test_state_with_writer()` state whose `instance_cfg`
@@ -35232,6 +36182,9 @@ external_model = "external-model"
             .health_check(Request::new(HealthCheckRequest {}))
             .await
             .expect("a non-semantic RPC must remain usable while a repair is downloading");
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
         let status = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
@@ -36256,6 +37209,9 @@ accelerator = "cpu"
             .health_check(Request::new(HealthCheckRequest {}))
             .await
             .expect("a non-semantic RPC must remain usable");
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
         let typed = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
@@ -36327,7 +37283,11 @@ external_model = "unavailable-test-model"
         assert!(model.is_none(), "failed probe must not publish a model");
 
         // The daemon state remains usable after the failed probe.
-        let typed = DaemonService::new(state)
+        let service = DaemonService::new(state);
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
+        let typed = service
             .brain_status(Request::new(BrainStatusRequest {}))
             .await
             .expect("status handler must remain healthy")
@@ -36883,6 +37843,9 @@ external_model = "unavailable-test-model"
             .unwrap()
             .into_inner();
         assert!(preview.result_json.contains("private-canary"));
+        // status cache starts cold under test_state_with_writer; production prewarms
+        // before serving (`status_service.prewarm_status_observations()` at startup).
+        service.prewarm_status_observations().await;
         assert!(
             service
                 .brain_status(nw415_request(BrainStatusRequest {}, Identity::Admin))
@@ -37972,6 +38935,11 @@ external_model = "unavailable-test-model"
             serde_json::json!({ "uid": "sym:x", "key": "own\u{0}er", "value": 1 }),
             serde_json::json!({ "uid": "sym:x", "key": "own\ner", "value": 1 }),
             serde_json::json!({ "uid": "sym:x", "key": long_key, "value": 1 }),
+            // nw-1083: blank and invisible/bidi keys are refused on set.
+            serde_json::json!({ "uid": "sym:x", "key": "  ", "value": 1 }),
+            serde_json::json!({ "uid": "sym:x", "key": "\t\u{3000}", "value": 1 }),
+            serde_json::json!({ "uid": "sym:x", "key": "own\u{202E}er", "value": 1 }),
+            serde_json::json!({ "uid": "sym:x", "key": "own\u{200B}er", "value": 1 }),
         ] {
             let mut req = Request::new(JsonRequest {
                 args_json: args.to_string(),
@@ -37991,6 +38959,66 @@ external_model = "unavailable-test-model"
         });
         req.extensions_mut().insert(crate::auth::IsAdmin(true));
         service.set_extension(req).await.expect("an ordinary set");
+
+        // Counterweight: unset can still remove an odd key written before the
+        // rule existed (nw-1083), here seeded straight into the sidecar.
+        let mut store = nestweaver_engine::extensions::load_extensions(&state.db_path);
+        for odd in ["own\u{200B}er", "  "] {
+            nestweaver_engine::extensions::set_property(
+                &mut store,
+                "sym:x",
+                odd,
+                serde_json::json!(1),
+            );
+        }
+        nestweaver_engine::extensions::save_extensions(&state.db_path, &store).unwrap();
+        for odd in ["own\u{200B}er", "  "] {
+            let body = service
+                .unset_extension(admin_json_request(
+                    serde_json::json!({ "uid": "sym:x", "key": odd }),
+                ))
+                .await
+                .expect("a legacy odd key stays removable")
+                .into_inner()
+                .result_json;
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["removed"], true, "{odd:?}: {body}");
+        }
+    }
+
+    /// nw-1074: the handler's own validation refusals carry the
+    /// `tool-arguments-invalid` stamp, so the CLI exits with the usage code
+    /// for them like it does for a schema violation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extension_validation_refusals_carry_the_invalid_arguments_stamp() {
+        let state = test_state_with_writer();
+        let service = DaemonService::new(state.clone());
+        let stamp = |status: &Status| {
+            status
+                .metadata()
+                .get(nestweaver_engine::node_scope::NW_ERROR_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let expected = Some(nestweaver_mcp::tools::TOOL_ARGUMENTS_INVALID_CODE.to_string());
+        for args in [
+            serde_json::json!({ "uid": "", "key": "owner", "value": 1 }),
+            serde_json::json!({ "uid": "sym:x", "key": "last_indexed_at", "value": 1 }),
+        ] {
+            let status = service
+                .set_extension(admin_json_request(args))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+            assert_eq!(stamp(&status), expected, "{status:?}");
+        }
+        let status = service
+            .unset_extension(admin_json_request(
+                serde_json::json!({ "uid": "sym:x", "key": "last_indexed_at" }),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(stamp(&status), expected, "{status:?}");
     }
 
     fn admin_json_request(args: serde_json::Value) -> Request<JsonRequest> {
@@ -39853,6 +40881,8 @@ external_model = "unavailable-test-model"
         assert_eq!(resp.pid, std::process::id());
         assert_eq!(resp.db_path, physical_path.display().to_string());
         assert!(resp.embedding_identity_repair);
+        // nw-1013: a writable daemon says so explicitly.
+        assert_eq!(resp.read_only, Some(false));
     }
 
     #[tokio::test]
@@ -39889,6 +40919,8 @@ external_model = "unavailable-test-model"
         assert_eq!(state.store.db_path(), Some(physical_path.as_path()));
         assert_eq!(health.backing_file_valid, Some(true));
         assert!(health.backing_file_error.is_empty());
+        // nw-1013: the replica reports itself read-only to stdio proxies.
+        assert_eq!(health.read_only, Some(true));
         state.store.verify_backing_file().unwrap();
 
         // Endpoint identity must not turn backing-file health into an anchor
@@ -41360,6 +42392,99 @@ external_model = "unavailable-test-model"
                 assert_eq!(watcher.controller_pid, Some(4242));
                 assert!(watcher.id > 0 && watcher.started_unix_seconds > 0);
             }
+        }
+    }
+
+    /// nw-1098: `HealthCheck` withholds the host database path (and the
+    /// path-bearing backing-file error) from a restricted identity but always
+    /// carries the path fingerprint, so a client can still match its endpoint.
+    #[tokio::test]
+    async fn health_check_withholds_the_db_path_for_a_restricted_identity() {
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
+        async fn health_for(
+            service: &DaemonService,
+            identity: Option<Identity>,
+        ) -> HealthCheckResponse {
+            let mut request = Request::new(HealthCheckRequest {});
+            if let Some(identity) = identity {
+                request.extensions_mut().insert(identity);
+            }
+            service
+                .health_check(request)
+                .await
+                .expect("health check")
+                .into_inner()
+        }
+
+        let mut state = test_state_with_writer();
+        let selected = state.selected_db_path.clone();
+        let physical = state.db_path.clone();
+        let expected = lifecycle::database_path_fingerprint(&selected);
+        let restricted_source = Arc::new(StaticConfigPermissionSource::new(
+            [(
+                NW415_TOKEN.to_string(),
+                vec!["repo:nw415-visible".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        Arc::get_mut(&mut state).unwrap().permission_source = restricted_source;
+        let restricted = DaemonService::new(state.clone());
+        let token = || Some(Identity::Token(NW415_TOKEN.to_string()));
+
+        // Healthy: restricted callers (token and unauthenticated) get no path
+        // but keep the fingerprint, instance id, backing verdict and the
+        // nw-1013 read_only probe.
+        for identity in [token(), None] {
+            let health = health_for(&restricted, identity).await;
+            assert_eq!(health.db_path, "");
+            assert_eq!(health.db_path_fingerprint, expected);
+            assert!(!health.instance_id.is_empty());
+            assert_eq!(health.read_only, Some(false));
+            assert_eq!(health.backing_file_valid, Some(true));
+        }
+
+        // Unhealthy backing file: the error text names the path, so a
+        // restricted caller gets a constant instead.
+        std::fs::remove_file(&physical).unwrap();
+        let path_text = physical.display().to_string();
+        for identity in [token(), None] {
+            let health = health_for(&restricted, identity).await;
+            assert_eq!(health.backing_file_valid, Some(false));
+            assert_eq!(
+                health.backing_file_error,
+                "database backing file failed verification; see the daemon host"
+            );
+            assert!(
+                !health.backing_file_error.contains(&path_text),
+                "{}",
+                health.backing_file_error
+            );
+        }
+        // The administrator sees everything.
+        let health = health_for(&restricted, Some(Identity::Admin)).await;
+        assert_eq!(health.db_path, selected.display().to_string());
+        assert_eq!(health.db_path_fingerprint, expected);
+        assert!(health.backing_file_error.contains(&path_text));
+
+        // An install without a policy is unrestricted for every caller.
+        let open_state = test_state_with_writer();
+        let open_selected = open_state.selected_db_path.clone();
+        let open_physical = open_state.db_path.clone();
+        let open = DaemonService::new(open_state);
+        std::fs::remove_file(&open_physical).unwrap();
+        for identity in [None, Some(Identity::Anonymous)] {
+            let health = health_for(&open, identity).await;
+            assert_eq!(health.db_path, open_selected.display().to_string());
+            assert_eq!(
+                health.db_path_fingerprint,
+                lifecycle::database_path_fingerprint(&open_selected)
+            );
+            assert!(
+                health
+                    .backing_file_error
+                    .contains(&open_physical.display().to_string())
+            );
         }
     }
 

@@ -141,8 +141,10 @@ pub struct ListNotesParams {
     /// [`LIST_NOTES_LIMIT_MAX`]. Cannot be combined with `offset`.
     pub after: Option<String>,
     /// nw-988: restrict to the notes carrying this tag (its uid), directly or
-    /// through a section. Pages by `after` like a vault listing, and
-    /// `X-Total-Count` is the tag's true note count. An unknown tag is 404.
+    /// through a section. Pages by `after` like a vault listing.
+    /// `X-Total-Count` is the tag's true note count, sent on the first page
+    /// only; cursor pages (`after` set) omit it, so a "Load more" does not
+    /// recount the tag. An unknown tag is 404.
     /// Cannot be combined with `offset`.
     pub tag: Option<String>,
 }
@@ -243,7 +245,13 @@ pub async fn list_notes(
                 vault.unwrap_or_default()
             )));
         }
-        let total = state.store.count_notes_for_tag(tag_uid)?;
+        // nw-1139: the count is first-page-only; a cursor page skips it and
+        // the header, and the client keeps the first page's total.
+        let total = if params.after.is_none() {
+            Some(state.store.count_notes_for_tag(tag_uid)?)
+        } else {
+            None
+        };
         let page = state
             .store
             .list_notes_for_tag_after(tag_uid, params.after.as_deref(), limit)?;
@@ -275,15 +283,17 @@ pub async fn list_notes(
                 .list_notes_after(vault, params.after.as_deref(), limit)?;
             (page.notes, page.next_after)
         };
-        (total, notes, next_after)
+        (Some(total), notes, next_after)
     };
     let json = serde_json::to_value(&notes)?;
     let mut response = Json(json).into_response();
     let headers = response.headers_mut();
-    headers.insert(
-        LIST_NOTES_TOTAL_HEADER,
-        axum::http::HeaderValue::from(total),
-    );
+    if let Some(total) = total {
+        headers.insert(
+            LIST_NOTES_TOTAL_HEADER,
+            axum::http::HeaderValue::from(total),
+        );
+    }
     if let Some(next) = next_after {
         let encoded: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
         // Form-urlencoded output is visible ASCII, so this cannot fail; if it

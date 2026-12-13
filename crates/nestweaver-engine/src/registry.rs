@@ -8,6 +8,12 @@ pub struct RegistryEntry {
     pub snapshot_path: Option<String>,
 }
 
+/// `Registry::remove` named an instance the registry does not hold. Typed so
+/// the CLI can answer "not found" (exit 2) like its sibling remove commands.
+#[derive(Debug, thiserror::Error)]
+#[error("instance '{0}' not found in registry")]
+pub struct InstanceNotFound(pub String);
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct Registry {
     #[serde(skip)]
@@ -57,7 +63,7 @@ impl Registry {
         let len_before = self.instances.len();
         self.instances.retain(|e| e.id != id);
         if self.instances.len() == len_before {
-            anyhow::bail!("instance '{}' not found in registry", id);
+            return Err(InstanceNotFound(id.to_string()).into());
         }
         self.save()
     }

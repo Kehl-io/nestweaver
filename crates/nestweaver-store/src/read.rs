@@ -1153,8 +1153,8 @@ impl GraphStore {
         let svc_cols = "svc.uid, svc.name, svc.repo_uid, svc.summary, svc.summary_hash";
         let result = if let Some(iid) = instance_id {
             let q = format!(
-                "MATCH (svc:Service) WHERE svc.repo_uid IN \
-                 (MATCH (r:Repo {{instance_id: $iid}}) RETURN r.uid) \
+                "MATCH (r:Repo {{instance_id: $iid}}) \
+                 MATCH (svc:Service) WHERE svc.repo_uid = r.uid \
                  RETURN DISTINCT {svc_cols}"
             );
             let mut stmt = conn
@@ -2089,13 +2089,13 @@ impl GraphStore {
     ///
     /// Cost: a direct read by tag, never a context expansion. Each of the two
     /// queries starts at the one `Tag` node (primary-key match), walks only
-    /// that tag's incoming edges and returns at most `limit` rows. The work
+    /// that tag's incoming edges and returns at most `limit + 1` rows. The work
     /// is bounded by the number of notes carrying the tag (the tag's carriers
     /// are read and ordered on every page, so it is proportional to them, not
     /// to the page size) and never follows links, so it does not depend on
-    /// what those notes link to. The page's `next_after` follows the same
-    /// rule as [`Self::list_notes_after`]: it is the last uid reached, `None`
-    /// when fewer than `limit` notes were left.
+    /// what those notes link to. The page's `next_after` is the last uid
+    /// returned, `None` when no note remains beyond the page (the queries fetch
+    /// `limit + 1`, so an exact multiple of `limit` ends cleanly).
     pub fn list_notes_for_tag_after(
         &self,
         tag_uid: &str,
@@ -2132,8 +2132,8 @@ impl GraphStore {
     }
 
     /// The page behind [`Self::list_notes_for_tag_after`], plus how many rows
-    /// the two queries returned: at most `2 * limit`, and exactly the number of
-    /// carriers when the tag has fewer than `limit`. The count is what the
+    /// the two queries returned: at most `2 * (limit + 1)`, and exactly the number of
+    /// carriers when the tag has at most `limit`. The count is what the
     /// cost guard asserts on, instead of a wall-clock bound.
     fn tagged_notes_page(
         &self,
@@ -2154,16 +2154,20 @@ impl GraphStore {
             None => ("", ""),
         };
         // LIMIT is inlined (Ladybug/Kuzu does not bind it); a usize from code.
+        // One extra row tells a full last page from a page with more behind it.
+        let fetch = limit + 1;
         let direct = format!(
             "MATCH (n:Note)-[:NOTE_TAGGED_WITH]->(t:Tag {{uid: $tid}}) {note_filter} \
-             RETURN {NOTE_COLUMNS} ORDER BY n.uid LIMIT {limit}"
+             RETURN {NOTE_COLUMNS} ORDER BY n.uid LIMIT {fetch}"
         );
         // Distinct note uids first (a note with several tagged sections is
-        // one carrier), cut to the page, and only then read the note rows.
+        // one carrier), joined to `Note` before the cut so a carrier with no
+        // note row cannot take a slot, then cut to `limit + 1`.
         let inline = format!(
             "MATCH (s:Section)-[:SECTION_TAGGED_WITH]->(t:Tag {{uid: $tid}}) {section_filter} \
-             WITH DISTINCT s.note_uid AS carrier ORDER BY carrier LIMIT {limit} \
-             MATCH (n:Note {{uid: carrier}}) RETURN {NOTE_COLUMNS} ORDER BY n.uid"
+             WITH DISTINCT s.note_uid AS carrier \
+             MATCH (n:Note {{uid: carrier}}) \
+             RETURN {NOTE_COLUMNS} ORDER BY n.uid LIMIT {fetch}"
         );
         let mut scanned = 0usize;
         let mut reached: std::collections::BTreeMap<String, Result<Note, StoreError>> =
@@ -2186,9 +2190,10 @@ impl GraphStore {
                 }
             }
         }
-        // Both queries are cut at `limit`, so the first `limit` uids of their
-        // union are exactly the page.
-        let more = reached.len() >= limit;
+        // Both queries are cut at `limit + 1` after the join to `Note`, so the
+        // first `limit` uids of their union are exactly the page, and a
+        // `limit + 1`th uid means more notes remain.
+        let more = reached.len() > limit;
         let mut next_after = None;
         let mut rows = Vec::with_capacity(limit.min(reached.len()));
         for (uid, note) in reached.into_iter().take(limit) {
@@ -3785,14 +3790,30 @@ impl GraphStore {
 
     /// Returns all Symbol nodes and code-level edges for clustering.
     pub fn load_code_symbols_and_edges(&self) -> Result<CodeGraph, StoreError> {
+        self.load_code_symbols_and_edges_hooked(|| {})
+    }
+
+    /// [`Self::load_code_symbols_and_edges`] with `after_query` called each
+    /// time a query returns and before its rows are walked. Production passes
+    /// a no-op; a test uses it to let a read deadline lapse mid-load.
+    pub(crate) fn load_code_symbols_and_edges_hooked(
+        &self,
+        mut after_query: impl FnMut(),
+    ) -> Result<CodeGraph, StoreError> {
         let conn = self.conn()?;
 
         let q = "MATCH (s:Symbol) RETURN s.uid, s.name, s.file_path, s.kind, s.repo_uid";
-        let result = conn
-            .query(q)
-            .map_err(|e| StoreError::Query(e.to_string()))?;
+        let result = conn.query(q).map_err(|e| {
+            // An engine timeout surfaces as a query error: classify it first.
+            if let Err(cancelled) = GraphStore::check_read_deadline() {
+                return cancelled;
+            }
+            StoreError::Query(e.to_string())
+        })?;
+        after_query();
         let mut symbols = Vec::new();
         for row in result {
+            GraphStore::check_read_deadline()?;
             let uid = extract_string(&row, 0)?;
             let name = extract_string(&row, 1)?;
             let file_path = extract_string(&row, 2)?;
@@ -3815,16 +3836,22 @@ impl GraphStore {
         for et in &edge_types {
             let q =
                 format!("MATCH (a:Symbol)-[r:{et}]->(b:Symbol) RETURN a.uid, b.uid, r.confidence");
+            GraphStore::check_read_deadline()?;
             let result = match conn.query(&q) {
                 Ok(r) => r,
                 Err(e) => {
+                    // An engine timeout or interrupt is not a missing table:
+                    // surface it instead of returning a partial edge list.
+                    GraphStore::check_read_deadline()?;
                     tracing::trace!(
                         "load_code_symbols_and_edges: edge type {et} skipped (table may not exist): {e}"
                     );
                     continue;
                 }
             };
+            after_query();
             for row in result {
+                GraphStore::check_read_deadline()?;
                 let src = extract_string(&row, 0)?;
                 let dst = extract_string(&row, 1)?;
                 let confidence = extract_f64(&row, 2)?;
@@ -6106,6 +6133,53 @@ mod tag_listing_tests {
             }
         }
         panic!("paging did not reach the end");
+    }
+
+    /// nw-1139: a tagged section whose note row is absent must not take a
+    /// slot in the page, nor end paging early.
+    #[test]
+    fn a_dangling_tagged_section_does_not_shorten_or_end_the_page() {
+        let limit = 5;
+        let store = store_with_tag(limit + 3, 0..0, 0..limit + 3);
+        let dangling = Section {
+            uid: format!("sec:{VAULT}:dangling"),
+            note_uid: format!("note:{VAULT}:0000"),
+            ..section(0)
+        };
+        store
+            .batch_insert_sections(std::slice::from_ref(&dangling))
+            .unwrap();
+        store
+            .batch_insert_section_tag_edges(&[(dangling.uid.as_str(), TAG)])
+            .unwrap();
+
+        let first = store.list_notes_for_tag_after(TAG, None, limit).unwrap();
+        assert_eq!(
+            first.notes.len(),
+            limit,
+            "the dangling carrier takes no slot"
+        );
+        assert!(first.next_after.is_some(), "more notes remain");
+        let second = store
+            .list_notes_for_tag_after(TAG, first.next_after.as_deref(), limit)
+            .unwrap();
+        assert_eq!(second.notes.len(), 3);
+        assert!(second.next_after.is_none());
+    }
+
+    /// nw-1139: a tag with exactly `limit` notes has no next page.
+    #[test]
+    fn a_tag_with_exactly_limit_notes_offers_no_next_page() {
+        let limit = 5;
+        let store = store_with_tag(limit, 0..limit, 0..0);
+        let page = store.list_notes_for_tag_after(TAG, None, limit).unwrap();
+        assert_eq!(page.notes.len(), limit);
+        assert!(page.next_after.is_none(), "no empty final page is offered");
+
+        let store = store_with_tag(limit, 0..0, 0..limit);
+        let page = store.list_notes_for_tag_after(TAG, None, limit).unwrap();
+        assert_eq!(page.notes.len(), limit);
+        assert!(page.next_after.is_none());
     }
 
     #[test]

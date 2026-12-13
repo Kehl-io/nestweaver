@@ -125,7 +125,7 @@ fn classify_token_response(
 
 /// Build an HTTP client, trusting an optional self-signed CA (matching the
 /// `--ca-cert` used for the gRPC connection).
-fn build_http_client(ca_cert: Option<&std::path::Path>) -> Result<reqwest::Client> {
+pub fn build_http_client(ca_cert: Option<&std::path::Path>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
     if let Some(ca_path) = ca_cert {
         let pem = std::fs::read(ca_path)

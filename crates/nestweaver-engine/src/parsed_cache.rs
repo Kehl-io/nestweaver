@@ -83,7 +83,9 @@ use serde::{Deserialize, Serialize};
 ///      local and C/C++ object-like #define symbol repairs; discard earlier facts.
 /// 20 — TS export-clause visibility, C/C++ and Go value reads, C/C++
 ///      macro aliases, and Go/C# explicit generic calls change parser facts.
-const CACHE_VERSION: u32 = 22; // Stable JS/TS same-line declaration ownership.
+/// 23 — nw-809: destructured whole-module bindings and App/Main roots change
+///      parser facts; discard earlier facts.
+const CACHE_VERSION: u32 = 23; // Whole-module destructured names and App/Main roots.
 
 /// A log larger than this (and than the base) is folded into the base.
 const LOG_COMPACT_MIN_BYTES: u64 = 64 * 1024 * 1024;

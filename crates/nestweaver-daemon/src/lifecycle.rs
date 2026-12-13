@@ -1182,6 +1182,197 @@ pub fn db_frozen_checkpoint_applied(db_path: &Path) -> Option<nestweaver_store::
     }
 }
 
+// ── Snapshot replica working copy (nw-1109) ─────────────────────────────────
+//
+// A snapshot replica is addressed by its anchor (the `--db` it was started
+// with) and serves a private working copy materialised next to it at
+// `<anchor parent>/replica-work-<instance id>/graph.lbug`. The working copy is
+// owned by the replica for the replica's whole life: the replica holds the
+// ordinary database write lease on it, so no second daemon or direct writer
+// can open it writable. Everything that knows the working-copy layout lives in
+// this section, so callers ask "is this a replica's working copy, and whose?"
+// here instead of re-deriving the path shape.
+
+/// Directory-name prefix of a replica's private working directory.
+const REPLICA_WORKING_DIR_PREFIX: &str = "replica-work-";
+/// File name of the materialised graph inside a replica working directory.
+const REPLICA_WORKING_GRAPH_FILE: &str = "graph.lbug";
+
+/// The private working directory of the replica anchored at `anchor_db`.
+///
+/// Keyed on the anchor's instance id so two co-located replicas (distinct
+/// `--db` under one parent) never share a mutable path.
+pub fn replica_working_dir(anchor_db: &Path, instance_id: &str) -> PathBuf {
+    let name = format!("{REPLICA_WORKING_DIR_PREFIX}{instance_id}");
+    anchor_db
+        .parent()
+        .map(|parent| parent.join(&name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// The materialised graph inside a replica working directory.
+pub fn replica_working_graph(working_dir: &Path) -> PathBuf {
+    working_dir.join(REPLICA_WORKING_GRAPH_FILE)
+}
+
+/// The anchor instance id when `db_path` is shaped like a replica working
+/// copy (`.../replica-work-<8 hex>/graph.lbug`). Shape only: it says nothing
+/// about whether a replica is running.
+pub fn replica_working_copy_instance(db_path: &Path) -> Option<String> {
+    let db_path = canonical_db_path(db_path);
+    if db_path.file_name()? != REPLICA_WORKING_GRAPH_FILE {
+        return None;
+    }
+    let directory = db_path.parent()?.file_name()?.to_str()?;
+    let instance = directory.strip_prefix(REPLICA_WORKING_DIR_PREFIX)?;
+    (instance.len() == 8
+        && instance
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| instance.to_string())
+}
+
+/// Refusal for a client or daemon that names a live replica's working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaWorkingCopyInUse {
+    /// The working copy that was named.
+    pub working_copy: PathBuf,
+    /// The replica's anchor, when its daemon recorded one.
+    pub anchor: Option<PathBuf>,
+}
+
+impl ReplicaWorkingCopyInUse {
+    /// Describe `working_copy` as a replica working copy, naming the anchor
+    /// from the replica daemon's own metadata record when there is one.
+    /// `None` when the path is not shaped like a working copy.
+    pub fn for_path(working_copy: &Path) -> Option<Self> {
+        let instance = replica_working_copy_instance(working_copy)?;
+        let anchor = read_daemon_meta(&log_dir(&instance)).map(|meta| meta.db);
+        Some(Self {
+            working_copy: working_copy.to_path_buf(),
+            anchor,
+        })
+    }
+}
+
+impl std::fmt::Display for ReplicaWorkingCopyInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is a snapshot replica's private working copy, held by another process \
+             (normally the running replica); it is not a client path and cannot be opened \
+             writable while it is held. ",
+            self.working_copy.display()
+        )?;
+        match &self.anchor {
+            Some(anchor) => write!(
+                f,
+                "Use the replica's anchor {} (the --db it was started with) or its HTTP endpoint",
+                anchor.display()
+            ),
+            None => f.write_str(
+                "Use the replica's anchor (the --db it was started with) or its HTTP endpoint",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplicaWorkingCopyInUse {}
+
+/// Is `db_path` the working copy of a replica that holds it right now?
+///
+/// The autostart and `daemon start` preflights and a daemon's own boot ask
+/// this before anything opens or creates files beside the database, so a
+/// mistaken `--db <replica-work-…/graph.lbug>` is refused with the anchor to
+/// use instead of a second writable daemon on the replica's store. A working
+/// copy whose replica has stopped is an ordinary file again and is not refused.
+pub fn replica_working_copy_in_use(db_path: &Path) -> Option<ReplicaWorkingCopyInUse> {
+    replica_working_copy_instance(db_path)?;
+    if !db_path.is_file() {
+        return None;
+    }
+    (nestweaver_store::write_lease_state(db_path) == nestweaver_store::WriteLeaseState::Held)
+        .then(|| ReplicaWorkingCopyInUse::for_path(db_path))
+        .flatten()
+}
+
+/// Take ownership of a freshly materialised replica working copy for the
+/// replica's whole life (nw-1109).
+///
+/// This is the ordinary database write lease, the same claim a writable
+/// daemon holds on its database: while it is held, a second daemon for the
+/// working copy refuses to start and a direct writable open fails. The replica
+/// itself still opens the store read-only. Dropping the lease (normal shutdown
+/// or process exit) releases the working copy.
+pub fn claim_replica_working_copy(working_copy: &Path) -> anyhow::Result<DbWriteLease> {
+    match nestweaver_store::acquire_existing_db_write_lease(working_copy) {
+        Ok(lease) => Ok(lease),
+        Err(WriteLeaseError::Held) => anyhow::bail!(
+            "another process holds the replica working copy {} open for writing; stop the \
+             process that opened it (clients must use the replica's anchor, never its \
+             working copy) and start the replica again",
+            working_copy.display()
+        ),
+        Err(WriteLeaseError::Unavailable(error)) => anyhow::bail!(
+            "could not take ownership of the replica working copy {}: {error}. Refusing to \
+             serve a working copy another process could open writable.",
+            working_copy.display()
+        ),
+    }
+}
+
+/// Materialise a replica's working copy without ever leaving it unowned
+/// (nw-1109).
+///
+/// A working copy left at `working_dir` by an earlier run of this replica is
+/// claimed with the ordinary write lease before `materialise` runs and held
+/// while it copies, verifies and swaps in the new copy, so no other process
+/// can open the old copy writable in the meantime and then be left on a tree
+/// the swap removes. A previous copy another process already holds is refused
+/// with the anchor to use. The returned lease owns the new working copy for
+/// the replica's whole life (see [`claim_replica_working_copy`]).
+///
+/// The lease registry admits one claim per canonical path in a process, and
+/// the new copy has the same path as the old one, so the old claim is dropped
+/// immediately before the new copy is claimed. A writer that slips into that
+/// gap holds the new copy, which no swap removes, and the replica's own claim
+/// then fails, so the replica refuses to start rather than share its store.
+pub fn materialise_owned_replica_working_copy<T>(
+    working_dir: &Path,
+    anchor: &Path,
+    materialise: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<(T, DbWriteLease)> {
+    let working_copy = replica_working_graph(working_dir);
+    let previous_copy_lease = if working_copy.is_file() {
+        match nestweaver_store::acquire_existing_db_write_lease(&working_copy) {
+            Ok(lease) => Some(lease),
+            Err(WriteLeaseError::Held) => anyhow::bail!(
+                "another process holds the replica working copy {} open for writing; stop the \
+                 process that opened it (clients must use the replica's anchor {}, never its \
+                 working copy) and start the replica again",
+                working_copy.display(),
+                anchor.display()
+            ),
+            Err(WriteLeaseError::Unavailable(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(WriteLeaseError::Unavailable(error)) => anyhow::bail!(
+                "could not take ownership of the previous replica working copy {}: {error}. \
+                 Refusing to replace a working copy another process could hold open writable.",
+                working_copy.display()
+            ),
+        }
+    } else {
+        None
+    };
+    let materialised = materialise()?;
+    drop(previous_copy_lease);
+    let lease = claim_replica_working_copy(&working_copy)?;
+    Ok((materialised, lease))
+}
+
 /// nw-367. Distinguish a LIVE checkpoint from the debris a crashed one leaves.
 ///
 /// The engine raises one message —
@@ -6947,6 +7138,196 @@ mod tests {
         );
     }
 
+    /// nw-1109: a running snapshot replica owns its private working copy.
+    /// A child process plays the replica exactly as `run_server` does (claim
+    /// the working copy, then open it read-only and read); the parent plays a
+    /// client, a second daemon and a direct writer pointed at the working copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_replica_working_copy_refuses_a_second_writer_until_the_replica_exits() {
+        const HOLDER: &str = "NW_TEST_REPLICA_WORKING_COPY_HOLDER";
+        if let Some(working) = std::env::var_os(HOLDER) {
+            let working = PathBuf::from(working);
+            let lease = claim_replica_working_copy(&working).unwrap();
+            let store =
+                nestweaver_store::GraphStore::open_read_only_without_migration(&working).unwrap();
+            store.list_repos(None).unwrap();
+            let mut ready = working.clone().into_os_string();
+            ready.push(".replica-ready");
+            std::fs::write(PathBuf::from(ready), b"").unwrap();
+            // Serve until the parent closes stdin, then shut down normally.
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+            drop(store);
+            drop(lease);
+            // SAFETY: test-only child exits without running the harness.
+            unsafe { libc::_exit(0) };
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let anchor = canonical_db_path(&dir.path().join("rep1").join("brain.lbug"));
+        let instance = instance_id_from_db_path(&anchor);
+        let working_dir = replica_working_dir(&anchor, &instance);
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let working = replica_working_graph(&working_dir);
+        drop(nestweaver_store::GraphStore::open_or_create(&working).unwrap());
+        assert_eq!(
+            replica_working_copy_instance(&working).as_deref(),
+            Some(instance.as_str())
+        );
+        assert_eq!(replica_working_copy_instance(&anchor), None);
+        // A working copy no replica holds is an ordinary file.
+        assert_eq!(replica_working_copy_in_use(&working), None);
+
+        // Control: an independent replica beside it has its own working copy.
+        let other_anchor = canonical_db_path(&dir.path().join("rep1").join("other.lbug"));
+        let other_dir =
+            replica_working_dir(&other_anchor, &instance_id_from_db_path(&other_anchor));
+        assert_ne!(other_dir, working_dir);
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other = replica_working_graph(&other_dir);
+        drop(nestweaver_store::GraphStore::open_or_create(&other).unwrap());
+
+        let mut replica = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lifecycle::tests::a_replica_working_copy_refuses_a_second_writer_until_the_replica_exits",
+            ])
+            .env(HOLDER, &working)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ready = working.clone().into_os_string();
+        ready.push(".replica-ready");
+        let ready = PathBuf::from(ready);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !ready.exists() {
+            if let Some(status) = replica.try_wait().unwrap() {
+                panic!("replica child exited before claiming its working copy: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "replica child never claimed its working copy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            // A client (autostart, `daemon start`, a daemon's own boot) is
+            // refused before anything is spawned, and told the anchor.
+            let refusal =
+                replica_working_copy_in_use(&working).expect("a held working copy must be refused");
+            let message = refusal.to_string();
+            assert!(
+                message.contains("snapshot replica's private working copy")
+                    && message.contains("not a client path"),
+                "{message}"
+            );
+            // With the replica daemon's metadata record, the anchor is named.
+            let state_dir = log_dir(&instance);
+            std::fs::create_dir_all(&state_dir).unwrap();
+            write_daemon_meta(&state_dir, &anchor, None, None).unwrap();
+            let message = replica_working_copy_in_use(&working)
+                .expect("still held")
+                .to_string();
+            assert!(
+                message.contains(&format!("anchor {}", anchor.display())),
+                "{message}"
+            );
+        });
+
+        // A second daemon's lease claim and a direct writable open both fail.
+        assert!(matches!(
+            acquire_db_write_lease(&working),
+            Err(WriteLeaseError::Held)
+        ));
+        assert!(nestweaver_store::GraphStore::open_or_create(&working).is_err());
+        // The independent replica's working copy is not affected.
+        assert_eq!(replica_working_copy_in_use(&other), None);
+        drop(acquire_db_write_lease(&other).unwrap());
+
+        // Normal replica shutdown releases the working copy.
+        drop(replica.stdin.take());
+        assert!(replica.wait().unwrap().success());
+        assert_eq!(replica_working_copy_in_use(&working), None);
+        drop(acquire_db_write_lease(&working).unwrap());
+    }
+
+    /// nw-1109: a replica that materialises over the working copy an earlier
+    /// run left behind owns that copy for the whole copy-and-swap (a probe
+    /// followed by an unowned copy left a window for a second writer), refuses
+    /// a previous copy another holder has, and ends owning the new copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_replica_owns_its_previous_working_copy_while_it_materialises_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = canonical_db_path(&dir.path().join("rep1").join("brain.lbug"));
+        let working_dir = replica_working_dir(&anchor, &instance_id_from_db_path(&anchor));
+        let working = replica_working_graph(&working_dir);
+        let materialise_new_copy = || {
+            // Swap a complete new directory in, as the engine's publish does.
+            let staging = dir.path().join("rep1").join("staging");
+            std::fs::create_dir_all(&staging).unwrap();
+            drop(
+                nestweaver_store::GraphStore::open_or_create(&staging.join("graph.lbug")).unwrap(),
+            );
+            if working_dir.exists() {
+                std::fs::remove_dir_all(&working_dir).unwrap();
+            }
+            std::fs::rename(&staging, &working_dir).unwrap();
+        };
+
+        // First start: no previous copy; the new copy is owned once claimed.
+        let ((), lease) = materialise_owned_replica_working_copy(&working_dir, &anchor, || {
+            materialise_new_copy();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            acquire_db_write_lease(&working),
+            Err(WriteLeaseError::Held)
+        ));
+        drop(lease);
+
+        // A previous copy another holder has is refused before anything is
+        // materialised, and the anchor is named.
+        let holder = acquire_db_write_lease(&working).unwrap();
+        let mut materialised = false;
+        let error = materialise_owned_replica_working_copy(&working_dir, &anchor, || {
+            materialised = true;
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(!materialised, "materialised over a held working copy");
+        assert!(
+            error.contains(&format!("anchor {}", anchor.display()))
+                && error.contains("never its working copy"),
+            "{error}"
+        );
+        drop(holder);
+
+        // Restart: the previous copy stays owned while the new one is copied
+        // and swapped in, and the new copy is owned afterwards.
+        let ((), lease) = materialise_owned_replica_working_copy(&working_dir, &anchor, || {
+            assert!(
+                matches!(acquire_db_write_lease(&working), Err(WriteLeaseError::Held)),
+                "the previous working copy was unowned while the new one was materialised"
+            );
+            materialise_new_copy();
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            acquire_db_write_lease(&working),
+            Err(WriteLeaseError::Held)
+        ));
+        drop(lease);
+        drop(acquire_db_write_lease(&working).unwrap());
+    }
+
     /// nw-729: supervision must not depend on which spelling of a database a
     /// caller used. A symlink from a real directory into a temp root names a
     /// database whose identity (`canonical_db_path`) is under that temp root,
@@ -7730,6 +8111,13 @@ mod tests {
 /// Supervision observed from the live process, never from installed unit files.
 /// Linux cgroup membership is read between two process-generation snapshots so
 /// a reused PID cannot supply another process's supervision evidence.
+///
+/// Being inside a user service's cgroup is not enough: a daemon launched
+/// directly by the CLI from within an unrelated user service (a terminal
+/// multiplexer, a remote-control service) inherits that cgroup. `systemd-user`
+/// is reported only when the user manager confirms that the enclosing unit's
+/// main process is this very daemon. When that cannot be established the
+/// answer is `unknown/unverifiable` (nw-1157).
 pub fn process_supervision(pid: i32) -> &'static str {
     #[cfg(target_os = "linux")]
     {
@@ -7743,15 +8131,21 @@ pub fn process_supervision(pid: i32) -> &'static str {
             .ok()
             .and_then(|s| generation(&s));
         let groups = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+        let Ok(groups) = groups else {
+            return "unknown/unverifiable";
+        };
+        // Resolve ownership before the second snapshot so a PID reused while
+        // the user manager is being asked cannot lend its evidence to us.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let verdict = supervision_from_cgroups(&groups, pid, uid, &user_unit_main_pid);
         let after = std::fs::read_to_string(&stat)
             .ok()
             .and_then(|s| generation(&s));
         if before.is_none() || before != after {
             return "unknown/unverifiable";
         }
-        groups
-            .map(|groups| supervision_from_cgroups(&groups))
-            .unwrap_or("unknown/unverifiable")
+        verdict
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -7760,8 +8154,77 @@ pub fn process_supervision(pid: i32) -> &'static str {
     }
 }
 
+static SELF_SUPERVISION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Return the cached verdict, computing it with `probe` only on first use.
+fn cached_verdict(
+    cell: &std::sync::OnceLock<&'static str>,
+    probe: impl FnOnce() -> &'static str,
+) -> &'static str {
+    cell.get_or_init(probe)
+}
+
+/// Supervision of this daemon process, computed once per process: a running
+/// daemon's supervisor cannot change during its life, and the probe may spawn
+/// `systemctl`. The server primes it at startup on a blocking thread
+/// ([`self_supervision`] from a request handler would otherwise block a
+/// runtime worker on first use).
+pub fn self_supervision() -> &'static str {
+    cached_verdict(&SELF_SUPERVISION, || {
+        process_supervision(std::process::id() as i32)
+    })
+}
+
+/// Ask the calling user's systemd manager for a unit's main PID. Any failure
+/// (no `systemctl`, no user manager reachable, timeout, unparsable output) is
+/// `None`: ownership is then unverifiable, never assumed.
 #[cfg(target_os = "linux")]
-fn supervision_from_cgroups(groups: &str) -> &'static str {
+fn user_unit_main_pid(unit: &str) -> Option<i32> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=MainPID",
+            "--value",
+            "--",
+            unit,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    out.trim().parse::<i32>().ok().filter(|main| *main > 0)
+}
+
+/// Classify a process from its `/proc/<pid>/cgroup` text.
+///
+/// `main_pid_of` reports the main PID of a user unit as the user manager sees
+/// it. `systemd-user` requires the innermost service of the user manager's
+/// subtree to belong to `uid` and to name `pid` as its main process.
+#[cfg(target_os = "linux")]
+fn supervision_from_cgroups(
+    groups: &str,
+    pid: i32,
+    uid: u32,
+    main_pid_of: &dyn Fn(&str) -> Option<i32>,
+) -> &'static str {
     let mut observed = false;
     for line in groups.lines() {
         let Some(path) = line.splitn(3, ':').nth(2) else {
@@ -7776,14 +8239,19 @@ fn supervision_from_cgroups(groups: &str) -> &'static str {
             .iter()
             .rev()
             .find(|unit| unit.ends_with(".service") && !unit.starts_with("user@"));
-        if service.is_some() {
-            return if units.contains(&"user.slice")
-                && units
-                    .iter()
-                    .any(|unit| unit.starts_with("user@") && unit.ends_with(".service"))
-            {
+        if let Some(service) = service {
+            let manager = format!("user@{uid}.service");
+            let in_own_user_manager =
+                units.contains(&"user.slice") && units.contains(&manager.as_str());
+            if !in_own_user_manager {
+                return "unknown/unverifiable";
+            }
+            return if main_pid_of(service) == Some(pid) {
                 "systemd-user"
             } else {
+                // The enclosing unit exists but does not run this process as
+                // its main process: it may be a wrapper that supervises it or
+                // an unrelated service that merely hosts a direct launch.
                 "unknown/unverifiable"
             };
         }
@@ -7798,27 +8266,90 @@ fn supervision_from_cgroups(groups: &str) -> &'static str {
 #[cfg(all(test, target_os = "linux"))]
 mod supervision_tests {
     use super::*;
+
+    const OWN_UNIT: &str =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nestweaver.service";
+    const UNRELATED: &str =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/codex-remote-control.service";
+
     #[test]
     fn supervision_requires_live_process_cgroup_evidence() {
+        let own = |unit: &str| (unit == "nestweaver.service").then_some(4242);
         assert_eq!(
-            supervision_from_cgroups(
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nestweaver.service"
-            ),
+            supervision_from_cgroups(OWN_UNIT, 4242, 1000, &own),
             "systemd-user"
         );
         assert_eq!(
-            supervision_from_cgroups("0::/user.slice/user-1000.slice/session-2.scope"),
+            supervision_from_cgroups(
+                "0::/user.slice/user-1000.slice/session-2.scope",
+                4242,
+                1000,
+                &own
+            ),
             "ad-hoc"
         );
         assert_eq!(
-            supervision_from_cgroups("0::/system.slice/nestweaver.service"),
+            supervision_from_cgroups("0::/system.slice/nestweaver.service", 4242, 1000, &own),
             "unknown/unverifiable"
         );
         assert_eq!(
-            supervision_from_cgroups("unreadable"),
+            supervision_from_cgroups("unreadable", 4242, 1000, &own),
             "unknown/unverifiable"
         );
         assert_eq!(process_supervision(i32::MAX), "unknown/unverifiable");
+    }
+
+    /// nw-1157: a daemon started directly by the CLI inside an unrelated user
+    /// service inherits that service's cgroup. The service's main process is
+    /// someone else, so the daemon must not be called systemd-supervised.
+    #[test]
+    fn unrelated_user_service_cgroup_is_not_reported_as_supervision() {
+        let unrelated_main = |unit: &str| (unit == "codex-remote-control.service").then_some(77);
+        assert_eq!(
+            supervision_from_cgroups(UNRELATED, 4242, 1000, &unrelated_main),
+            "unknown/unverifiable"
+        );
+    }
+
+    /// nw-1157: the same unit that runs the daemon as its main process is
+    /// verified; the verdict follows the manager's answer, not the unit name.
+    #[test]
+    fn own_user_unit_with_the_daemon_as_main_process_is_verified() {
+        let manager = |unit: &str| (unit == "codex-remote-control.service").then_some(4242);
+        assert_eq!(
+            supervision_from_cgroups(UNRELATED, 4242, 1000, &manager),
+            "systemd-user"
+        );
+    }
+
+    /// nw-1157: the daemon's own verdict is probed once, however often it is read.
+    #[test]
+    fn self_verdict_is_computed_once() {
+        let cell = std::sync::OnceLock::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            "systemd-user"
+        };
+        assert_eq!(cached_verdict(&cell, probe), "systemd-user");
+        assert_eq!(cached_verdict(&cell, probe), "systemd-user");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// nw-1157: no answer from the user manager (no systemctl, no bus, stale
+    /// unit) and a manager belonging to another account are both unverifiable.
+    #[test]
+    fn unavailable_or_foreign_ownership_evidence_is_unverifiable() {
+        let unavailable = |_: &str| None;
+        assert_eq!(
+            supervision_from_cgroups(OWN_UNIT, 4242, 1000, &unavailable),
+            "unknown/unverifiable"
+        );
+        let answers = |_: &str| Some(4242);
+        assert_eq!(
+            supervision_from_cgroups(OWN_UNIT, 4242, 1001, &answers),
+            "unknown/unverifiable"
+        );
     }
 }
 

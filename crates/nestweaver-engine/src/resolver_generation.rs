@@ -402,7 +402,10 @@ use std::path::Path;
 ///      persisted symbols and resolver edges.
 /// 26 — JS package imports and entry points, TS export-clause visibility,
 ///      C/C++ and Go value reads, C/C++ macro aliases, and Go/C# generic calls.
-pub const RESOLVER_GENERATION: u32 = 28; // Stable JS/TS same-line declaration ownership.
+/// 29 — nw-809: names destructured from whole-module JS/TS bindings resolve,
+///      and any-case App/Main entry files are roots. Cache 23 reparses facts;
+///      force reindex once to publish the new CALLS edges and entry roots.
+pub const RESOLVER_GENERATION: u32 = 29; // Whole-module destructured names and App/Main roots.
 
 /// An unrecorded repo reads as generation 0, so the current generation must
 /// stay above it — otherwise the pre-fix data this module exists to flag would
@@ -1063,6 +1066,29 @@ pub fn staleness_note_for(stale: &[String], total: Option<usize>) -> Option<Stri
          cannot be trusted: rankings may be wrong, and edge families may be absent entirely. \
          Upgrading the binary does not repair data already on disk. Re-index each one with \
          `nestweaver index --repo <path> --force`."
+    ))
+}
+
+/// nw-1115. Caveat for repositories whose index did not finish.
+///
+/// Such a repository is generation-stale only because its generation entry is
+/// recorded when an index completes: an interrupted first index has none and
+/// reads as generation 0, and an interrupted re-index may still carry an old
+/// one. The cause is an unfinished run, not the resolver, and the incremental
+/// path completes it, so a plain `index` suffices (unlike
+/// [`staleness_note_for`], whose `--force` remedy is for a repository already
+/// at HEAD).
+pub fn incomplete_index_note(unfinished: &[String], total: Option<usize>) -> Option<String> {
+    if unfinished.is_empty() {
+        return None;
+    }
+    let scope = match total {
+        Some(total) => format!("{} of {total} repo(s) have", unfinished.len()),
+        None => format!("{} repo(s) are known to have", unfinished.len()),
+    };
+    Some(format!(
+        "{scope} an incomplete index: indexing did not finish, so results may be missing \
+         or empty. Run `nestweaver index --repo <path>` to complete it."
     ))
 }
 

@@ -868,16 +868,25 @@ pub fn load_manifests_for_dead_code(
                 load_error,
             }
         }
-        Err(error) => DeadCodeManifests {
-            manifests: HashMap::new(),
-            load_error: Some(format!(
-                "manifest sidecar {} could not be read ({error:#}); manifest-declared entry \
-                 files did NOT seed the reachability walk, so code reachable only from a \
-                 package entry point may appear unreachable. The daemon reports manifest \
-                 reconciliation progress through the suggestions endpoint.",
-                manifest_cache_path(db_path).display()
-            )),
-        },
+        Err(error) => {
+            // nw-1125: say what will happen next. A retryable cause (missing,
+            // stale, mid-publication) is rebuilt by the daemon on its own; for
+            // the rest the remedy is nw-922's open decision, so claim none.
+            let advice = if error.retryable {
+                "If the daemon is running it rebuilds this file in the background; re-run in a few seconds."
+            } else {
+                "The file needs attention."
+            };
+            DeadCodeManifests {
+                manifests: HashMap::new(),
+                load_error: Some(format!(
+                    "manifest sidecar {} could not be read ({error:#}); manifest-declared entry \
+                     files did NOT seed the reachability walk, so code reachable only from a \
+                     package entry point may appear unreachable. {advice}",
+                    manifest_cache_path(db_path).display()
+                )),
+            }
+        }
     }
 }
 
@@ -2601,6 +2610,49 @@ dependencies = ["requests>=2.28", "pydantic>=2.0"]
             corrupt.manifests.is_empty(),
             "the walk still runs, degraded, rather than refusing"
         );
+    }
+
+    /// nw-1125: a sidecar the daemon is rebuilding says to retry and names no
+    /// endpoint a CLI user cannot call; a corrupt one gets no retry promise.
+    #[test]
+    fn manifest_disclosure_advises_retry_only_when_the_daemon_will_heal_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("brain.lbug");
+        let store = nestweaver_store::GraphStore::create(&db_path).unwrap();
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:canonical".into(),
+                url: "https://example.test/canonical".into(),
+                indexed_sha: "sha".into(),
+                staleness_commits_behind: 0,
+                instance_id: "test".into(),
+                name: Some("canonical".into()),
+                root_path: None,
+            })
+            .unwrap();
+
+        // MISSING with a repo indexed: retryable, the daemon rebuilds it.
+        let problem = current_manifest_snapshot(&store, &db_path).unwrap_err();
+        assert!(problem.retryable, "{problem:?}");
+        let missing = load_manifests_for_dead_code(&store, &db_path);
+        let text = missing
+            .disclosure()
+            .expect("a missing sidecar is disclosed");
+        assert!(text.contains("re-run in a few seconds"), "{text}");
+        assert!(text.contains("If the daemon is running"), "{text}");
+        assert!(!text.contains("suggestions endpoint"), "{text}");
+
+        // CORRUPT: not retryable, so no retry sentence and no endpoint.
+        std::fs::write(manifest_cache_path(&db_path), b"{ not an envelope").unwrap();
+        let problem = current_manifest_snapshot(&store, &db_path).unwrap_err();
+        assert!(!problem.retryable, "{problem:?}");
+        let corrupt = load_manifests_for_dead_code(&store, &db_path);
+        let text = corrupt
+            .disclosure()
+            .expect("a corrupt sidecar is disclosed");
+        assert!(!text.contains("re-run in a few seconds"), "{text}");
+        assert!(!text.contains("suggestions endpoint"), "{text}");
+        assert!(text.contains("needs attention"), "{text}");
     }
 
     #[test]

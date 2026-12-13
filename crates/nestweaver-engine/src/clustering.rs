@@ -49,23 +49,34 @@ pub fn canonical_graph<'a>(
         uid_to_canon.entry(uids[orig]).or_insert(canon);
     }
 
-    let mut pairs: std::collections::BTreeMap<(usize, usize), Vec<f64>> =
-        std::collections::BTreeMap::new();
+    // One flat buffer of (a, b, weight) triples, sorted so equal pairs form
+    // runs in ascending (a, b) order with ascending weights inside each run:
+    // the same grouping, visit order and summation order as a per-pair map,
+    // without a heap allocation per distinct pair (nw-1017).
+    let edges = edges.into_iter();
+    let mut triples: Vec<(usize, usize, f64)> = Vec::with_capacity(edges.size_hint().0);
     for (src, dst, w) in edges {
         if let (Some(&a), Some(&b)) = (uid_to_canon.get(src), uid_to_canon.get(dst)) {
-            pairs.entry((a.min(b), a.max(b))).or_default().push(w);
+            triples.push((a.min(b), a.max(b), w));
         }
     }
+    triples.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.total_cmp(&y.2)));
 
     let n = uids.len();
     let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
     let mut total_weight = 0.0_f64;
-    for ((a, b), mut ws) in pairs {
-        ws.sort_by(f64::total_cmp);
-        let w: f64 = ws.iter().sum();
+    let mut start = 0;
+    while start < triples.len() {
+        let (a, b, _) = triples[start];
+        let mut end = start + 1;
+        while end < triples.len() && (triples[end].0, triples[end].1) == (a, b) {
+            end += 1;
+        }
+        let w: f64 = triples[start..end].iter().map(|t| t.2).sum();
         neighbors[a].push((b, w));
         neighbors[b].push((a, w));
         total_weight += w;
+        start = end;
     }
     // Pairs were visited in ascending (a, b) order, so each list is already
     // ascending in the first-seen direction; sort for the mixed case where a
@@ -612,6 +623,180 @@ mod tests {
         uids.reverse();
         let (ids, _, r) = build(&uids, &edges);
         assert_eq!((ids, r.assignment), (ids0, r0.assignment.clone()));
+    }
+
+    /// Counts allocations made on the current thread while a test has armed
+    /// it, so the fold's allocation behaviour can be asserted (nw-1017).
+    struct CountingAlloc;
+
+    thread_local! {
+        static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    // SAFETY: delegates every call to `System`; the bookkeeping only touches
+    // const-initialised thread-locals and never allocates.
+    unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            if ARMED.with(|a| a.get()) {
+                ALLOCS.with(|c| c.set(c.get() + 1));
+            }
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+            if ARMED.with(|a| a.get()) {
+                ALLOCS.with(|c| c.set(c.get() + 1));
+            }
+            unsafe { std::alloc::System.realloc(ptr, layout, new) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: CountingAlloc = CountingAlloc;
+
+    /// The pre-nw-1017 fold, kept as the reference the sort-and-fold must
+    /// match bit for bit: one `BTreeMap` slot and `Vec` per distinct pair.
+    fn canonical_graph_reference<'a>(
+        uids: &[&str],
+        edges: impl IntoIterator<Item = (&'a str, &'a str, f64)>,
+    ) -> CanonicalGraph {
+        let mut order: Vec<usize> = (0..uids.len()).collect();
+        order.sort_by(|&a, &b| uids[a].cmp(uids[b]).then(a.cmp(&b)));
+        let mut uid_to_canon: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(uids.len());
+        for (canon, &orig) in order.iter().enumerate() {
+            uid_to_canon.entry(uids[orig]).or_insert(canon);
+        }
+        let mut pairs: std::collections::BTreeMap<(usize, usize), Vec<f64>> =
+            std::collections::BTreeMap::new();
+        for (src, dst, w) in edges {
+            if let (Some(&a), Some(&b)) = (uid_to_canon.get(src), uid_to_canon.get(dst)) {
+                pairs.entry((a.min(b), a.max(b))).or_default().push(w);
+            }
+        }
+        let n = uids.len();
+        let mut neighbors: Vec<Vec<(usize, f64)>> = vec![vec![]; n];
+        let mut total_weight = 0.0_f64;
+        for ((a, b), mut ws) in pairs {
+            ws.sort_by(f64::total_cmp);
+            let w: f64 = ws.iter().sum();
+            neighbors[a].push((b, w));
+            neighbors[b].push((a, w));
+            total_weight += w;
+        }
+        for list in &mut neighbors {
+            list.sort_by_key(|&(j, _)| j);
+        }
+        CanonicalGraph {
+            graph: Graph {
+                n,
+                neighbors,
+                total_weight,
+            },
+            order,
+        }
+    }
+
+    /// nw-1017: on a random multigraph with parallel and antiparallel edges,
+    /// self-loops, duplicate uids and unknown endpoints, the sort-and-fold
+    /// equals the old per-pair fold exactly, down to the float bits.
+    #[test]
+    fn canonical_graph_matches_the_reference_fold_bit_for_bit() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        for round in 0..20 {
+            let n = 5 + (next() % 40) as usize;
+            let mut uids: Vec<String> = (0..n).map(|i| format!("u{i:03}")).collect();
+            if round % 4 == 0 {
+                uids.push("u000".to_string()); // duplicate uid
+            }
+            let m = (next() % 600) as usize;
+            let edges: Vec<(String, String, f64)> = (0..m)
+                .map(|_| {
+                    let a = (next() as usize) % (n + 2); // may name an unknown uid
+                    let b = if next() % 8 == 0 {
+                        a
+                    } else {
+                        (next() as usize) % n
+                    };
+                    // Weights of mixed magnitude make summation order visible.
+                    let w = (next() % 1000) as f64 / 7.0 * 10f64.powi((next() % 7) as i32 - 3);
+                    (format!("u{a:03}"), format!("u{b:03}"), w)
+                })
+                .collect();
+            let refs: Vec<&str> = uids.iter().map(String::as_str).collect();
+            let view = || {
+                edges
+                    .iter()
+                    .map(|(a, b, w)| (a.as_str(), b.as_str(), *w))
+                    .collect::<Vec<_>>()
+            };
+            let got = canonical_graph(&refs, view());
+            let want = canonical_graph_reference(&refs, view());
+            assert_eq!(got.order, want.order, "round {round}: order");
+            assert_eq!(got.graph.n, want.graph.n);
+            assert_eq!(
+                got.graph.total_weight.to_bits(),
+                want.graph.total_weight.to_bits(),
+                "round {round}: total_weight"
+            );
+            let bits = |g: &Graph| {
+                g.neighbors
+                    .iter()
+                    .map(|l| l.iter().map(|&(j, w)| (j, w.to_bits())).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                bits(&got.graph),
+                bits(&want.graph),
+                "round {round}: neighbors"
+            );
+        }
+    }
+
+    /// nw-1017: the fold must not allocate once per distinct node pair. With
+    /// about a million distinct pairs the old map made about a million
+    /// allocations; the sort-and-fold needs a bounded number (one triple
+    /// buffer plus the neighbour lists' own growth).
+    #[test]
+    fn canonical_graph_fold_does_not_allocate_per_pair() {
+        const N: usize = 1500;
+        const EDGES: usize = 1_000_000;
+        let uids: Vec<String> = (0..N).map(|i| format!("n{i:05}")).collect();
+        let refs: Vec<&str> = uids.iter().map(String::as_str).collect();
+        let mut state = 12345_u64;
+        let ends: Vec<(usize, usize, f64)> = (0..EDGES)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let a = ((state >> 33) as usize) % N;
+                let b = ((state >> 13) as usize) % N;
+                (a, b, 0.5)
+            })
+            .collect();
+        ALLOCS.with(|c| c.set(0));
+        ARMED.with(|a| a.set(true));
+        let canon = canonical_graph(&refs, ends.iter().map(|&(a, b, w)| (refs[a], refs[b], w)));
+        ARMED.with(|a| a.set(false));
+        let allocs = ALLOCS.with(|c| c.get());
+        let pairs: usize = canon.graph.neighbors.iter().map(Vec::len).sum::<usize>() / 2;
+        assert!(
+            pairs > 500_000,
+            "fixture must have many distinct pairs: {pairs}"
+        );
+        assert!(
+            allocs < 50_000,
+            "{allocs} allocations for {pairs} distinct pairs: the fold allocates per pair"
+        );
     }
 
     /// Community ids are (size desc, lowest member index asc).

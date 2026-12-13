@@ -388,7 +388,9 @@ impl HybridClient {
                 // Try to enrich with upstream status data (best-effort).
                 if self.has_upstreams() {
                     let timeout = self.upstream_timeout(tool_name, params);
-                    if let Ok(server) = self.query_upstream(tool_name, params, timeout).await {
+                    if let Ok(server) = self.query_upstream(tool_name, params, timeout).await
+                        && reply_usable(tool_name, &server)
+                    {
                         // Merge scalar/missing keys from server into local result.
                         if let (Some(local_obj), Some(server_obj)) =
                             (result.as_object_mut(), server.as_object())
@@ -534,6 +536,14 @@ impl HybridClient {
             "fallback: local results sparse or stale, querying server"
         );
         match self.query_upstream(tool_name, params, timeout).await {
+            Ok(server_result) if !reply_usable(tool_name, &server_result) => {
+                debug!(
+                    tool = tool_name,
+                    "fallback: upstream reply is not a usable answer, returning local-only results"
+                );
+                inject_or_wrap_provenance(&mut local_result, &["local"], &[]);
+                Ok(local_result)
+            }
             Ok(server_result) => {
                 let mappings = find_upstream_for_repo(&self.upstreams, extract_repo_hint(params))
                     .map(|u| u.vault_mappings.clone())
@@ -672,6 +682,15 @@ impl HybridClient {
         };
 
         match server_result {
+            Ok(Ok(server)) if !reply_usable(tool_name, &server) => {
+                debug!(
+                    tool = tool_name,
+                    "merge: upstream reply is not a usable answer, using local only"
+                );
+                let mut result = local;
+                inject_or_wrap_provenance(&mut result, &["local"], &[]);
+                Ok(result)
+            }
             Ok(Ok(server)) => {
                 let mappings = selected_idx
                     .map(|i| &self.upstreams[i].vault_mappings)
@@ -746,12 +765,21 @@ impl HybridClient {
         let timeout = self.upstream_timeout(tool_name, params);
         let local = self.query_local(tool_name, params).await?;
         match self.query_upstream(tool_name, params, timeout).await {
-            Ok(server) => {
+            Ok(server) if reply_usable(tool_name, &server) => {
                 let mut merged = nestweaver_federation::results::compose_fanout_results(
                     tool_name, &local, &server,
                 );
                 inject_or_wrap_provenance(&mut merged, &["local", "server"], &[]);
                 Ok(merged)
+            }
+            Ok(_) => {
+                debug!(
+                    tool = tool_name,
+                    "fanout: upstream reply is not a usable answer, using local only"
+                );
+                let mut result = local;
+                inject_or_wrap_provenance(&mut result, &["local"], &[]);
+                Ok(result)
             }
             Err(_) => {
                 let mut result = local;
@@ -1382,20 +1410,44 @@ fn local_lookup_succeeded(tool: &str, result: &Value) -> bool {
         == nestweaver_federation::results::LookupDisposition::Found
 }
 
-fn log_upstream_rejection(upstream: &str, err: &anyhow::Error) {
-    match classify_upstream_rejection(err) {
+/// The log text for a rejection from a healthy upstream. `PermissionDenied`
+/// means the identity is known and not allowed (nw-1110), so it must never
+/// send the operator to check a token that is correct.
+fn upstream_rejection_message(rejection: &UpstreamRejection) -> &'static str {
+    match rejection {
         UpstreamRejection::TargetNotFound => {
-            debug!(upstream, error = %format!("{err:#}"), "upstream has no match for this query (server healthy)");
+            "upstream has no match for this query (server healthy)"
         }
         UpstreamRejection::Auth => {
-            warn!(upstream, error = %format!("{err:#}"), "upstream rejected credentials (server healthy — not ejecting); check the auth token");
+            "upstream rejected credentials (server healthy — not ejecting); check the auth token"
         }
         UpstreamRejection::PermissionDenied => {
-            warn!(upstream, error = %format!("{err:#}"), "upstream refused this request for this token (server healthy — not ejecting); vault content is not available to a restricted token");
+            "upstream refused this call for the configured token (the token is valid but restricted; per-repository authorization is enabled upstream — not ejecting); use an administrator token, or a command the restricted token may call"
         }
-        UpstreamRejection::Other => {
-            warn!(upstream, error = %format!("{err:#}"), "upstream rejected query (server healthy — not ejecting)");
+        UpstreamRejection::Other => "upstream rejected query (server healthy — not ejecting)",
+    }
+}
+
+fn log_upstream_rejection(upstream: &str, err: &anyhow::Error) {
+    let rejection = classify_upstream_rejection(err);
+    let message = upstream_rejection_message(&rejection);
+    match rejection {
+        UpstreamRejection::TargetNotFound => {
+            debug!(upstream, error = %format!("{err:#}"), "{message}");
         }
+        _ => warn!(upstream, error = %format!("{err:#}"), "{message}"),
+    }
+}
+
+/// Whether an upstream's `Ok` reply is a usable answer for `tool` (nw-1015).
+/// A body that is not JSON arrives as a bare string, and a JSON object can
+/// still lack the row array the tool returns; neither contributed anything, so
+/// the result must not be stamped as if the server had.
+fn reply_usable(tool: &str, reply: &Value) -> bool {
+    match tool {
+        "regex_search" | "brain_search" => reply.get("results").is_some_and(Value::is_array),
+        "brain_context" | "project_context" => reply.get("connected").is_some_and(Value::is_array),
+        _ => reply.is_object() || reply.is_array(),
     }
 }
 
@@ -2591,7 +2643,7 @@ mod tests {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(Health, request)
                         .await
-                } else if path.ends_with("/RegexSearch") {
+                } else if path.ends_with("/RegexSearch") || path.ends_with("/SearchSymbols") {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(Regex(fake), request)
                         .await
@@ -2808,10 +2860,90 @@ mod tests {
             assert_eq!(result["posting_hits"], 7, "{label}");
             assert_eq!(result["truncated"], false, "{label}");
             assert_eq!(result["stale_index"], true, "{label}");
+            // nw-1015: the server contributed nothing usable, so provenance
+            // must not claim it did.
+            assert_eq!(result["_meta"]["sources"], json!(["local"]), "{label}");
+            assert_eq!(result["_meta"]["scope"], "local", "{label}");
             for task in tasks {
                 task.abort();
             }
         }
+    }
+
+    /// nw-1015: a merge-mode and a fallback-mode query whose upstream answers
+    /// `Ok` with a body that is not JSON keep the local rows and stamp only
+    /// `local`. A valid but EMPTY server reply is a real contribution and still
+    /// stamps both sources (counterweight).
+    #[tokio::test]
+    async fn malformed_upstream_body_is_not_stamped_as_a_server_contribution() {
+        let local_rows = json!({"results": [fake_regex_row("local/a.rs")]}).to_string();
+        let sparse_local = json!({"results": []}).to_string();
+        for (label, mode, local_body) in [
+            ("merge", RoutingMode::Merge, local_rows.clone()),
+            ("fallback", RoutingMode::Fallback, sparse_local),
+        ] {
+            let (mut client, _local_calls, server_calls, tasks) = fake_regex_hybrid(
+                mode,
+                FakeRegexReply::Body(local_body),
+                FakeRegexReply::Body("not json".to_string()),
+            )
+            .await;
+            let result = client
+                .query("search_symbols", &json!({"query": "needle"}))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: query must degrade, not fail: {e:#}"));
+            assert_eq!(calls(&server_calls), 1, "{label}: upstream was asked");
+            assert_eq!(result["_meta"]["sources"], json!(["local"]), "{label}");
+            for task in tasks {
+                task.abort();
+            }
+        }
+
+        // Counterweight: an empty but well-formed reply still counts.
+        let (mut client, _local_calls, server_calls, tasks) = fake_regex_hybrid(
+            RoutingMode::Merge,
+            FakeRegexReply::Body(local_regex_body().to_string()),
+            FakeRegexReply::Body(json!({"results": []}).to_string()),
+        )
+        .await;
+        let result = client
+            .query("regex_search", &json!({"pattern": "needle"}))
+            .await
+            .expect("query");
+        assert_eq!(calls(&server_calls), 1);
+        assert_eq!(result["_meta"]["sources"], json!(["local", "server"]));
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    /// nw-1015: the per-tool usability predicate.
+    #[test]
+    fn reply_usable_requires_the_tools_row_array() {
+        assert!(reply_usable("regex_search", &json!({"results": []})));
+        assert!(!reply_usable("regex_search", &json!({"results": "oops"})));
+        assert!(!reply_usable("regex_search", &json!("not json")));
+        assert!(reply_usable(
+            "brain_search",
+            &json!({"results": [{"a": 1}]})
+        ));
+        assert!(!reply_usable("brain_search", &json!({})));
+        assert!(reply_usable("brain_context", &json!({"connected": []})));
+        assert!(!reply_usable("brain_context", &json!({"connected": 3})));
+        assert!(reply_usable("brain_status", &json!({})));
+        assert!(!reply_usable("brain_status", &json!("text")));
+        assert!(!reply_usable("brain_status", &Value::Null));
+    }
+
+    /// nw-1110: a restricted-but-valid token is not told to check its token.
+    #[test]
+    fn permission_denied_advice_does_not_blame_the_token() {
+        assert!(
+            upstream_rejection_message(&UpstreamRejection::Auth).contains("check the auth token")
+        );
+        let denied = upstream_rejection_message(&UpstreamRejection::PermissionDenied);
+        assert!(!denied.contains("check the auth token"), "{denied}");
+        assert!(denied.contains("restricted"), "{denied}");
     }
 
     #[tokio::test]

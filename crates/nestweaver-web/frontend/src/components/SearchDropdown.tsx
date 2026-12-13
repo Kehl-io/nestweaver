@@ -12,6 +12,8 @@ import {
 import { GlassPanel } from "./panels/GlassPanel";
 import { KindBadge } from "./shared/KindBadge";
 
+export const SEARCH_LISTBOX_ID = "search-results-listbox";
+
 interface SearchDropdownProps {
   onSelect: (uid: string, kind: string) => void;
   activeDescendant?: string;
@@ -197,9 +199,9 @@ export function SearchDropdown({ onSelect, activeDescendant }: SearchDropdownPro
 
   return (
     <GlassPanel
+      id={SEARCH_LISTBOX_ID}
       role="listbox"
       aria-label="Search results"
-      aria-activedescendant={activeDescendant}
       className="absolute top-full left-0 right-0 max-sm:left-2 max-sm:right-2 sm:max-[899px]:fixed sm:max-[899px]:top-12 sm:max-[899px]:left-4 sm:max-[899px]:right-4 z-50 mt-1 max-h-80 min-h-[10rem] overflow-y-auto rounded-md border border-[var(--color-border)] bg-[var(--color-surface)] shadow-lg pointer-events-auto"
     >
       {searchAvailability.length > 0 && <div role="status" aria-label="Search availability" className="border-b border-[var(--color-border)] px-3 py-2 text-xs text-[var(--color-text-muted)]">
@@ -273,16 +275,17 @@ export function SearchDropdown({ onSelect, activeDescendant }: SearchDropdownPro
           <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-muted)]">
             Symbols
           </div>
-          {symbols.map((s) => (
+          {symbols.map((s, index) => (
             <div
               key={s.uid}
-              id={`search-option-${s.uid}`}
+              id={`search-option-sym-${index}`}
+              data-uid={s.uid}
               role="option"
               tabIndex={0}
-              aria-selected={activeDescendant === `search-option-${s.uid}`}
+              aria-selected={activeDescendant === `search-option-sym-${index}`}
               onClick={() => onSelect(s.uid, s.kind)}
               onKeyDown={(event) => activateFocusedOption(event, s.uid, s.kind)}
-              className="flex min-w-0 w-full flex-col items-stretch gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-surface-alt)]"
+              className="flex min-w-0 w-full flex-col items-stretch gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-surface-alt)] aria-selected:bg-[var(--color-surface-alt)] aria-selected:ring-2 aria-selected:ring-inset aria-selected:ring-[var(--color-graph-selection)]"
             >
               <button
                 type="button"
@@ -345,16 +348,17 @@ export function SearchDropdown({ onSelect, activeDescendant }: SearchDropdownPro
           <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-muted)]">
             Notes &amp; Tags
           </div>
-          {notes.map((n) => (
+          {notes.map((n, index) => (
             <div
               key={n.uid}
-              id={`search-option-${n.uid}`}
+              id={`search-option-note-${index}`}
+              data-uid={n.uid}
               role="option"
               tabIndex={0}
-              aria-selected={activeDescendant === `search-option-${n.uid}`}
+              aria-selected={activeDescendant === `search-option-note-${index}`}
               onClick={() => onSelect(n.uid, n.kind)}
               onKeyDown={(event) => activateFocusedOption(event, n.uid, n.kind)}
-              className="flex min-w-0 w-full flex-col items-stretch gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-surface-alt)]"
+              className="flex min-w-0 w-full flex-col items-stretch gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-surface-alt)] aria-selected:bg-[var(--color-surface-alt)] aria-selected:ring-2 aria-selected:ring-inset aria-selected:ring-[var(--color-graph-selection)]"
             >
               <button
                 type="button"

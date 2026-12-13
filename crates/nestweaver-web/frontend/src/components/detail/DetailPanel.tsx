@@ -1,4 +1,6 @@
 import { isFileSelection, isNoteSelection, isSymbolKind, isTagSelection } from "../../api/kinds";
+import { useEffect, useState } from "react";
+import { fetchNote } from "../../api/nodeQueries";
 import { useStore } from "../../stores";
 import { GlassPanel } from "../panels/GlassPanel";
 import { DiffDetail } from "./DiffDetail";
@@ -11,8 +13,38 @@ import { PathDetail } from "./PathDetail";
 import { SymbolDetail } from "./SymbolDetail";
 import { TagDetail } from "./TagDetail";
 import { NodeActionBar } from "../actions/NodeActionBar";
+import type { NodeActionId } from "../actions/useNodeActions";
 import { LensSummaryPanel } from "../workspace/LensSummaryPanel";
 import { useSymbolQuery } from "../../hooks/useSymbolQuery";
+
+// nw-531: DetailPanel owns the one action strip and offers every action that
+// applies to the kind (the union of the old top and inner bars, so Compare
+// stays). An upstream (federated) result is read-only and keeps only what
+// works without a local index.
+const FEDERATED_SYMBOL_IDS: NodeActionId[] = ["impact", "copyLink"];
+const FEDERATED_NOTE_IDS: NodeActionId[] = ["copyLink"];
+
+/** Title and federation of the selected note, through the shared note read. */
+function useNoteHeader(uid: string | null): { title?: string; federated: boolean } {
+  const workspaceId = useStore((s) => s.activeWorkspaceId);
+  const graphEpoch = useStore((s) => s.graphEpoch);
+  const [loaded, setLoaded] = useState<{ uid: string; title: string; federated: boolean } | null>(null);
+  useEffect(() => {
+    if (!uid) return;
+    const controller = new AbortController();
+    fetchNote(uid, controller.signal)
+      .then((detail) => {
+        if (!controller.signal.aborted) {
+          setLoaded({ uid, title: detail.note.title, federated: Boolean(detail._federation) });
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [uid, workspaceId, graphEpoch]);
+  return loaded && loaded.uid === uid
+    ? { title: loaded.title, federated: loaded.federated }
+    : { federated: false };
+}
 
 function uidDisplayName(uid: string): string {
   // repo:<instance>:<name> / svc:repo:<instance>:<name>:<hash>
@@ -65,6 +97,10 @@ export function DetailPanel() {
   // Shared with SymbolDetail/Evidence/breadcrumb: one request per selection.
   const symbolQuery = useSymbolQuery(isSymbolSelection ? selectedNodeId : null);
 
+  const noteHeader = useNoteHeader(
+    selectedNodeId && isNoteSelection(selectedNodeId, selectedNodeKind) ? selectedNodeId : null,
+  );
+
   if (!selectedNodeId) {
     return (
       <GlassPanel data-testid="detail-panel" className="flex h-full flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)] p-4 text-sm text-[var(--color-text-muted)]">
@@ -109,6 +145,18 @@ export function DetailPanel() {
   const isFile = isFileSelection(selectedNodeId, selectedNodeKind);
   const isTag = isTagSelection(selectedNodeId, selectedNodeKind);
 
+  const actionIds =
+    isSymbol && symbolQuery.detail?._federation
+      ? FEDERATED_SYMBOL_IDS
+      : isNote && noteHeader.federated
+        ? FEDERATED_NOTE_IDS
+        : undefined;
+  const actionLabel = isNote
+    ? noteHeader.title
+    : isFile
+      ? selectedNodeId.split("/").pop() || selectedNodeId
+      : symbolQuery.detail?.symbol.name;
+
   return (
     <GlassPanel data-testid="detail-panel" className="flex h-full flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)]">
       <div className="border-b border-[var(--color-border)] p-2">
@@ -116,9 +164,10 @@ export function DetailPanel() {
           node={{
             uid: selectedNodeId,
             kind: selectedNodeKind,
-            label: symbolQuery.detail?.symbol.name,
+            label: actionLabel,
             missing: symbolQuery.status === "missing",
           }}
+          ids={actionIds}
           compact
         />
       </div>

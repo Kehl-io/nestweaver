@@ -2195,6 +2195,10 @@ pub fn tool_list_page(lite: bool, read_only: bool, cursor: Option<&str>) -> Resu
                         ("investigate", "scope") => "project:/repo:; all noop",
                         ("brain_guide", "format") => "markdown/agent format",
                         ("blast_radius", "format") => "json or sarif",
+                        ("dead_code", "expected_generation") => {
+                            "Required with page_token when offset > 0"
+                        }
+                        ("dead_code", "page_token") => "From the previous page",
                         ("query_extensions", "key") => "Property name filter",
                         ("query_extensions", "value") => "Exact/member JSON match",
                         ("cross_repo_contracts", "symbol") => "name alias",
@@ -5059,7 +5063,9 @@ pub fn dispatch_cancellable(
     // Tools that do not consult PageRank still succeed during a dirty
     // publication, so the classification is applied to the ERROR rather than
     // used to fail early.
-    result.map_err(|error| classify_index_publication_error(store, error))
+    // A repository-restricted caller must not receive host paths (nw-1098).
+    let redact_host_paths = redacts_host_paths(visible);
+    result.map_err(|error| classify_index_publication_error_for(store, error, redact_host_paths))
 }
 
 /// Completeness preflight shared by MCP and direct CLI. These tools traverse
@@ -5144,9 +5150,14 @@ pub fn index_compatibility_json(
         Some(nestweaver_engine::authz::VisibleRepos::Only(_))
     ) && let Some(db_path) = store.db_path()
     {
-        let identity = store.publication_identity()?.context(
-            "vault compatibility disclosure requires a database-bound publication identity",
-        )?;
+        // The database path is shown only because `VisibleRepos::Only` callers
+        // skip this check above; do not widen the condition.
+        let identity = store.publication_identity()?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "database {} has no publication identity; reopen it writable with this NestWeaver version to initialize it (for example by starting the daemon)",
+                db_path.display()
+            )
+        })?;
         let instance = store
             .data_instance_id()?
             .unwrap_or_else(|| "default".to_string());
@@ -5270,6 +5281,27 @@ pub fn wait_out_index_publication(
 /// gives it the identical marker-pid/age/remedy disclosure `hubs`/`bridges`
 /// get, rather than leaving it with the bare, un-actionable `StoreError` text.
 pub fn classify_index_publication_error(store: &GraphStore, error: anyhow::Error) -> anyhow::Error {
+    classify_index_publication_error_for(store, error, false)
+}
+
+/// Whether an index-publication error must hide host paths from this caller:
+/// a repository-restricted caller gets path-free wording (nw-1098).
+fn redacts_host_paths(visible: Option<&nestweaver_engine::authz::VisibleRepos>) -> bool {
+    matches!(
+        visible,
+        Some(nestweaver_engine::authz::VisibleRepos::Only(_))
+    )
+}
+
+/// [`classify_index_publication_error`] with an explicit `redact_host_paths`.
+/// When set, the marker path and the repair or stop command (which embeds the
+/// database path) are replaced by path-free wording; the state, writer pid,
+/// ownership and age are kept (nw-1098).
+pub fn classify_index_publication_error_for(
+    store: &GraphStore,
+    error: anyhow::Error,
+    redact_host_paths: bool,
+) -> anyhow::Error {
     // Covers both fail-closed strings: "PageRank unavailable during dirty
     // index publication" and "graph generation exhausted during index
     // publication".
@@ -5307,14 +5339,28 @@ pub fn classify_index_publication_error(store: &GraphStore, error: anyhow::Error
     };
     let preamble = "This is an index PUBLICATION window, not a dirty git working tree — \
                     editing files in a repo does not cause it.";
+    let marker_text = if redact_host_paths {
+        "the index-publication marker".to_string()
+    } else {
+        status.marker_path.to_string()
+    };
     if status.is_wedged() {
-        let repair = status.repair_command_for(&db_path);
+        let repair = if redact_host_paths {
+            // Same repair, without the host's database path.
+            if status.needs_forced_repair() {
+                "ask the operator to run `nestweaver repair --force` on the daemon host".to_string()
+            } else {
+                "ask the operator to run `nestweaver repair` on the daemon host".to_string()
+            }
+        } else {
+            status.repair_command_for(&db_path)
+        };
         anyhow!(
             "index publication WEDGED: ranked queries are failing closed because {} exists \
              and {writer}; {ownership} (marker age {age}). {preamble} The PageRank and generation sidecars \
              may predate the committed graph, so serving them would return wrong ranks. \
              A HUMAN must recover with (there is no MCP tool for this): {repair}{}",
-            status.marker_path,
+            marker_text,
             if status.writer_reason.as_deref()
                 == Some(nestweaver_store::index_publication::MARKER_REASON_CANCELLED)
             {
@@ -5330,9 +5376,16 @@ pub fn classify_index_publication_error(store: &GraphStore, error: anyhow::Error
             "index publication OWNER INACTIVE: ranked queries are failing closed because {} \
              remains dirty but this daemon holds no in-process publisher lease (marker age {age}). \
              {preamble} The daemon can attempt recovery after its grace period. If it remains \
-             dirty, stop the daemon with `nestweaver daemon --db {} stop`, then retry.{}",
-            status.marker_path,
-            nestweaver_engine::shell_quote(&db_path.to_string_lossy()),
+             dirty, {}, then retry.{}",
+            marker_text,
+            if redact_host_paths {
+                "ask the operator to stop the daemon on the daemon host".to_string()
+            } else {
+                format!(
+                    "stop the daemon with `nestweaver daemon --db {} stop`",
+                    nestweaver_engine::shell_quote(&db_path.to_string_lossy())
+                )
+            },
             if marker.is_deliberately_dirty() {
                 " The publication was left dirty after cancellation and the graph may be incomplete; \
                  follow up with `nestweaver index --repo <path> --force`."
@@ -7885,7 +7938,7 @@ mod output_budget_tests {
     /// to a tool's wire text or schema changes it; update this number in the
     /// same commit so the cost and the remaining headroom are visible in
     /// review. `CATALOGUE_BYTES` stays the hard ceiling.
-    const CATALOGUE_WIRE_BYTES: usize = 39_449;
+    const CATALOGUE_WIRE_BYTES: usize = 39_470;
 
     #[test]
     fn catalogue_wire_size_is_recorded_exactly() {
@@ -7959,6 +8012,30 @@ mod output_budget_tests {
                 }
             }
         }
+    }
+
+    /// nw-1082: the compacted `dead_code` catalogue must tell agents that
+    /// `expected_generation` is required to continue past the first page.
+    #[test]
+    fn dead_code_wire_schema_says_expected_generation_is_required_for_continuation() {
+        let page = tool_list_page(false, false, None).unwrap();
+        let tool = page["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "dead_code")
+            .unwrap();
+        let text = tool["inputSchema"]["properties"]["expected_generation"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("Required") && text.contains("offset > 0"),
+            "{text}"
+        );
+        let token = tool["inputSchema"]["properties"]["page_token"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(token.contains("previous page"), "{token}");
     }
 
     fn escaped_bytes(value: &Value) -> usize {
@@ -9925,6 +10002,13 @@ fn tool_brain_search(
         if let Some(canonical_id) = &sym.canonical_id {
             row["canonical_id"] = json!(canonical_id);
         }
+        // nw-1057: present only when the symbol rows span several repositories.
+        if let Some(repo) = &sym.repo {
+            row["repo"] = json!(repo);
+        }
+        if let Some(repo_uid) = &sym.repo_uid {
+            row["repo_uid"] = json!(repo_uid);
+        }
         note_results.push(row);
     }
 
@@ -10715,6 +10799,60 @@ mod brain_search_total_contract_tests {
         );
     }
 
+    /// nw-1087: when the MCP byte budget trims `results`, `returned_matches`
+    /// must count the rows left, not the rows the tool built.
+    #[test]
+    fn brain_search_returned_matches_counts_rows_left_after_the_byte_cut() {
+        let store = GraphStore::in_memory().unwrap();
+        let padding = "x".repeat(200);
+        for i in 0..300 {
+            store
+                .insert_symbol(&symbol(
+                    &format!("sym:cut-{i:04}"),
+                    "repo:visible",
+                    &format!("Searchneedle{i:04}{padding}"),
+                ))
+                .unwrap();
+        }
+        let built = dispatch(
+            &store,
+            None,
+            "brain_search",
+            json!({ "query": QUERY, "limit": 1000 }),
+            None,
+        )
+        .unwrap();
+        let built_rows = built["results"].as_array().unwrap().len();
+        assert!(built_rows > 100, "fixture must exceed the byte budget");
+        assert_eq!(built["returned_matches"], json!(built_rows));
+
+        let wrapped = crate::output_budget::finalize(wrap_tool_result(built));
+        let payload = &wrapped["structuredContent"];
+        let delivered = payload["results"].as_array().unwrap().len();
+        assert!(delivered < built_rows, "the byte cap must have cut rows");
+        assert_eq!(payload["returned_matches"], json!(delivered), "{payload}");
+        assert_eq!(payload["truncated"], json!(true));
+        assert_eq!(
+            payload["output_budget"]["cuts"]["/results"]["items_omitted"],
+            json!(built_rows - delivered)
+        );
+
+        // Counterweight: a small, uncut answer keeps its count.
+        let small = crate::output_budget::finalize(wrap_tool_result(
+            dispatch(
+                &store,
+                None,
+                "brain_search",
+                json!({ "query": QUERY, "limit": 3 }),
+                None,
+            )
+            .unwrap(),
+        ));
+        let small = &small["structuredContent"];
+        assert_eq!(small["returned_matches"], json!(3));
+        assert_eq!(small["results"].as_array().unwrap().len(), 3);
+    }
+
     #[test]
     fn brain_search_concise_rows_keep_stable_uids_without_detailed_scores() {
         let store = search_fixture();
@@ -10782,6 +10920,63 @@ mod brain_search_total_contract_tests {
                 assert!(row.get("score").is_none());
             }
         }
+    }
+
+    /// nw-1057: symbol rows name their repository only when the symbol rows
+    /// span several, as on every other search surface; a single-repository
+    /// answer keeps its shape.
+    #[test]
+    fn brain_search_symbol_rows_name_repositories_only_when_they_span_several() {
+        let mk_repo = |uid: &str| nestweaver_schema::Repo {
+            uid: uid.to_string(),
+            url: format!("https://example.test/{uid}"),
+            indexed_sha: "sha".to_string(),
+            staleness_commits_behind: 0,
+            instance_id: "local".to_string(),
+            name: Some("client".to_string()),
+            root_path: None,
+        };
+        let store = GraphStore::in_memory().unwrap();
+        for uid in ["repo:one", "repo:two"] {
+            store.insert_repo(&mk_repo(uid)).unwrap();
+            let mut sym = symbol(&format!("sym:{uid}"), uid, "RepoNeedleSymbol");
+            sym.file_path = "x.js".to_string();
+            store.insert_symbol(&sym).unwrap();
+        }
+        let result = dispatch(
+            &store,
+            None,
+            "brain_search",
+            json!({ "query": "RepoNeedleSymbol", "limit": 10 }),
+            None,
+        )
+        .unwrap();
+        let rows = result["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{result}");
+        assert!(
+            rows.iter()
+                .all(|row| row["repo"] == "client" && row["repo_uid"].is_string()),
+            "{result}"
+        );
+
+        let single = GraphStore::in_memory().unwrap();
+        single.insert_repo(&mk_repo("repo:one")).unwrap();
+        single
+            .insert_symbol(&symbol("sym:only", "repo:one", "RepoNeedleSymbol"))
+            .unwrap();
+        let result = dispatch(
+            &single,
+            None,
+            "brain_search",
+            json!({ "query": "RepoNeedleSymbol", "limit": 10 }),
+            None,
+        )
+        .unwrap();
+        let row = &result["results"].as_array().unwrap()[0];
+        assert!(
+            row.get("repo").is_none() && row.get("repo_uid").is_none(),
+            "{result}"
+        );
     }
 
     #[test]
@@ -19874,7 +20069,7 @@ fn tool_schema_set_extension() -> Value {
                     "type": "string",
                     "maxLength": nestweaver_engine::extensions::MAX_EXTENSION_KEY_BYTES,
                     "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$",
-                    "description": "Property name (e.g. \"team_owner\", \"deprecated\", \"review_needed\", \"priority\"). At most 256 bytes, no control characters."
+                    "description": "Property name (e.g. \"team_owner\", \"deprecated\", \"review_needed\", \"priority\"). At most 256 bytes, not blank, and no control or invisible format/bidi characters."
                 },
                 "value": {
                     "description": "Property value — any JSON value (string, number, boolean, object, array). Overwrites any existing value for this key on this node. At most 64 KiB once serialized as JSON; a larger value is refused."
@@ -30192,6 +30387,95 @@ mod cache_dispatch_tests {
             message.contains("not a dirty git working tree"),
             "the message must correct the wrong conclusion the reporter drew: {message}"
         );
+    }
+
+    /// nw-1098: a repository-restricted caller keeps the state, pid and age
+    /// of a wedged publication but never receives the marker path, the
+    /// database path or the `--db` repair command.
+    #[test]
+    fn a_wedged_publication_error_redacts_host_paths_for_restricted_callers() {
+        reset_session();
+        let (_dir, db_path) = index_on_disk();
+        set_current_db_path(db_path.clone());
+        let dead = reaped_child_pid();
+        write_marker(&db_path, dead as u32, None);
+        let store = GraphStore::open(&db_path).unwrap();
+        let marker_path = nestweaver_engine::index_publication::status(&db_path).marker_path;
+        let db_text = db_path.to_string_lossy().into_owned();
+        let fail = || anyhow!("PageRank unavailable during dirty index publication");
+
+        let redacted = format!(
+            "{:#}",
+            classify_index_publication_error_for(&store, fail(), true)
+        );
+        assert!(redacted.contains("WEDGED"), "{redacted}");
+        assert!(redacted.contains(&format!("{dead}")), "{redacted}");
+        assert!(
+            redacted.contains("the index-publication marker"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("nestweaver repair"), "{redacted}");
+        assert!(!redacted.contains(&db_text), "{redacted}");
+        assert!(!redacted.contains(&marker_path), "{redacted}");
+        assert!(!redacted.contains("--db"), "{redacted}");
+
+        // Counterweight: without redaction the operator detail is unchanged.
+        let open = format!(
+            "{:#}",
+            classify_index_publication_error_for(&store, fail(), false)
+        );
+        assert!(open.contains(&marker_path), "{open}");
+        assert!(open.contains("--db"), "{open}");
+        assert!(open.contains(&db_text), "{open}");
+        assert_eq!(
+            open,
+            format!("{:#}", classify_index_publication_error(&store, fail()))
+        );
+    }
+
+    /// nw-1098: the same for the OWNER INACTIVE branch, whose stop command
+    /// embeds the database path.
+    #[test]
+    fn an_owner_inactive_publication_error_redacts_host_paths_for_restricted_callers() {
+        let (_dir, db_path) = index_on_disk();
+        let authority = nestweaver_store::acquire_db_write_lease(&db_path).unwrap();
+        let store = GraphStore::open_or_create_with_authority(&db_path, &authority).unwrap();
+        write_marker(&db_path, std::process::id(), None);
+        let marker_path = nestweaver_engine::index_publication::status(&db_path).marker_path;
+        let db_text = db_path.to_string_lossy().into_owned();
+        let fail = || anyhow!("PageRank unavailable during dirty index publication");
+
+        let open = format!(
+            "{:#}",
+            classify_index_publication_error_for(&store, fail(), false)
+        );
+        assert!(open.contains("OWNER INACTIVE"), "{open}");
+        assert!(open.contains("daemon --db"), "{open}");
+        assert!(open.contains(&marker_path), "{open}");
+
+        let redacted = format!(
+            "{:#}",
+            classify_index_publication_error_for(&store, fail(), true)
+        );
+        assert!(redacted.contains("OWNER INACTIVE"), "{redacted}");
+        assert!(!redacted.contains("--db"), "{redacted}");
+        assert!(!redacted.contains(&db_text), "{redacted}");
+        assert!(!redacted.contains(&marker_path), "{redacted}");
+        assert!(redacted.contains("ask the operator"), "{redacted}");
+    }
+
+    /// nw-1098: only a repository-restricted caller gets path-free
+    /// publication errors; the administrator and an unscoped caller keep the
+    /// operator detail. Pinned at the predicate because both vault and ranked
+    /// tools refuse a restricted caller before any publication check; the
+    /// classifier tests pin the redacted text itself.
+    #[test]
+    fn only_repository_restricted_callers_get_redacted_publication_errors() {
+        use nestweaver_engine::authz::VisibleRepos;
+        let only = VisibleRepos::Only(["repo:visible".to_string()].into_iter().collect());
+        assert!(redacts_host_paths(Some(&only)));
+        assert!(!redacts_host_paths(Some(&VisibleRepos::All)));
+        assert!(!redacts_host_paths(None));
     }
 
     /// note_get reads through a LIVE publication, but an ABANDONED marker (its
@@ -43318,6 +43602,33 @@ mod compatibility_regressions {
             unrestricted["incomplete_repos"],
             unrestricted["_meta"]["index_compatibility"]["incomplete_repos"]
         );
+    }
+
+    /// nw-991: a database with no publication identity (written before identity
+    /// creation and never reopened writable) names its path and the remedy,
+    /// instead of an unexplained internal sentence.
+    #[test]
+    fn compatibility_without_a_publication_identity_names_the_path_and_the_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("brain.lbug");
+        let store = GraphStore::create(&db).unwrap();
+        let conn = store.begin_transaction().unwrap();
+        conn.query(
+            "MATCH (m:Meta) WHERE m.key = 'publication.brain_uuid' \
+             OR m.key = 'publication.publication_uuid' DETACH DELETE m",
+        )
+        .unwrap();
+        store.commit_transaction(&conn).unwrap();
+        drop(conn);
+        assert!(store.publication_identity().unwrap().is_none());
+
+        let error = index_compatibility_json(&store, None)
+            .unwrap_err()
+            .to_string();
+        let shown = store.db_path().unwrap().display().to_string();
+        assert!(error.contains(&shown), "{error}");
+        assert!(error.contains("no publication identity"), "{error}");
+        assert!(error.contains("reopen it writable"), "{error}");
     }
 
     #[test]

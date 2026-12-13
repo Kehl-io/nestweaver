@@ -1335,6 +1335,83 @@ impl GraphStore {
         Ok(edges)
     }
 
+    /// Every impact edge whose source and target are both in `uids`, fetched
+    /// with one connection and one query per impact edge type (not per node).
+    /// Returns `(source_uid, edge)` pairs. A missing rel table is skipped, as
+    /// in [`Self::outgoing_impact_edges`].
+    pub fn impact_edges_among(
+        &self,
+        uids: &[String],
+        min_confidence: f32,
+    ) -> Result<Vec<(String, ImpactEdge)>, StoreError> {
+        let mut out = Vec::new();
+        if uids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn()?;
+        let min_conf = min_confidence as f64;
+
+        for edge_type in IMPACT_EDGE_TYPES
+            .iter()
+            .map(|edge_type| edge_type.rel_table_name())
+        {
+            let q = format!(
+                "UNWIND $uids AS u \
+                 MATCH (s:Symbol {{uid: u}})-[r:{et}]->(t:Symbol) \
+                 WHERE r.confidence >= $min_conf AND t.uid IN $uids \
+                 RETURN s.uid, t.uid, r.confidence",
+                et = edge_type,
+            );
+            let mut stmt = match conn.prepare(&q) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::trace!(
+                        "impact_edges_among: edge type {edge_type} skipped (table may not exist): {e}"
+                    );
+                    continue;
+                }
+            };
+            let list = lbug::Value::List(
+                lbug::LogicalType::String,
+                uids.iter()
+                    .map(|uid| lbug::Value::String(uid.clone()))
+                    .collect(),
+            );
+            let result = match conn.execute(
+                &mut stmt,
+                vec![("uids", list), ("min_conf", lbug::Value::Double(min_conf))],
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::trace!("impact_edges_among: edge type {edge_type} query failed: {e}");
+                    continue;
+                }
+            };
+            for row in result {
+                use lbug::Value;
+                let (Value::String(source_uid), Value::String(target_uid)) = (&row[0], &row[1])
+                else {
+                    continue;
+                };
+                let confidence = match &row[2] {
+                    Value::Float(f) => *f,
+                    Value::Double(f) => *f as f32,
+                    _ => 0.0,
+                };
+                out.push((
+                    source_uid.clone(),
+                    ImpactEdge {
+                        target_uid: target_uid.clone(),
+                        edge_type: edge_type.to_string(),
+                        confidence,
+                    },
+                ));
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Snapshot the generation and consult the cache while serialized with
     /// dirty-marker transitions. The publication barrier is always acquired
     /// before `symbol_name_cache`, matching cache invalidation's lock order.
@@ -1877,6 +1954,66 @@ mod tests {
             }),
             "outgoing impact helper must match traversal edge types; got: {edges:?}"
         );
+    }
+
+    /// nw-1132: the batched edge fetch equals the per-node oracle restricted
+    /// to the set, across edge types, and honours `min_confidence`.
+    #[test]
+    fn impact_edges_among_matches_per_node_edges_within_the_set() {
+        use nestweaver_schema::{EdgeType, ResolvedEdge};
+
+        let store = GraphStore::in_memory().unwrap();
+        for uid in ["a", "b", "c", "outside"] {
+            store.insert_symbol(&make_symbol(uid, uid)).unwrap();
+        }
+        let edge = |s: &str, t: &str, et: EdgeType, c: f32| ResolvedEdge {
+            source_uid: s.to_string(),
+            target_uid: t.to_string(),
+            edge_type: et,
+            confidence: c,
+            link_type: None,
+            evidence: Vec::new(),
+        };
+        store
+            .insert_edge(&edge("a", "b", EdgeType::Extends, 0.88))
+            .unwrap();
+        store
+            .insert_edge(&edge("b", "c", EdgeType::Extends, 0.30))
+            .unwrap();
+        store
+            .insert_edge(&edge("c", "a", EdgeType::Extends, 0.90))
+            .unwrap();
+        store
+            .insert_edge(&edge("a", "outside", EdgeType::Extends, 0.90))
+            .unwrap();
+
+        let set: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        for min_conf in [0.0_f32, 0.5] {
+            let mut expected: Vec<(String, String, String)> = Vec::new();
+            for source in &set {
+                for e in store.outgoing_impact_edges(source, min_conf).unwrap() {
+                    if set.contains(&e.target_uid) {
+                        expected.push((source.clone(), e.target_uid, e.edge_type));
+                    }
+                }
+            }
+            let mut actual: Vec<(String, String, String)> = store
+                .impact_edges_among(&set, min_conf)
+                .unwrap()
+                .into_iter()
+                .map(|(s, e)| (s, e.target_uid, e.edge_type))
+                .collect();
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected, "min_conf {min_conf}");
+        }
+        let all = store.impact_edges_among(&set, 0.0).unwrap();
+        assert_eq!(
+            all.len(),
+            3,
+            "edge to the outside node must be dropped: {all:?}"
+        );
+        assert!(store.impact_edges_among(&[], 0.0).unwrap().is_empty());
     }
 
     /// A pre-tripped cancel flag must make the impact BFS return `Cancelled`

@@ -17010,6 +17010,110 @@ func Call() { r := (inner.New()); r.Ping() }
             );
         }
     }
+
+    /// nw-809: `const { wrapHandler: aliasedWrap } = mod` where `mod` is a
+    /// whole-module binding (`import * as mod` / `const mod = require(..)`)
+    /// resolves the alias call to the exported function, in JS and TS.
+    #[test]
+    fn destructured_alias_of_namespace_import_resolves() {
+        for (language, extension) in [(Language::JavaScript, "js"), (Language::TypeScript, "ts")] {
+            for header in [
+                format!("import * as mod from './a.{extension}';"),
+                format!("const mod = require('./a.{extension}');"),
+            ] {
+                let destructure = "const { wrapHandler: aliasedWrap } = mod;";
+                let a_path = format!("a.{extension}");
+                let b_path = format!("b.{extension}");
+                let b = format!("{header}\n{destructure}\nfunction run() {{ aliasedWrap(); }}\n");
+                let (files, edges) = review_edges(
+                    &[
+                        (&a_path, "export function wrapHandler() {}\n"),
+                        (&b_path, &b),
+                    ],
+                    language,
+                );
+                assert!(
+                    edges.iter().any(|e| e.edge_type == EdgeType::Calls
+                        && e.source_uid == uid(&files, &b_path, "run")
+                        && e.target_uid == uid(&files, &a_path, "wrapHandler")),
+                    "{extension}: {header} {destructure}: {edges:#?}"
+                );
+                // Shorthand form binds the exported name itself.
+                let a_path = format!("a.{extension}");
+                let b_path = format!("b.{extension}");
+                let b = format!(
+                    "{header}\nconst {{ wrapHandler }} = mod;\nfunction run() {{ wrapHandler(); }}\n"
+                );
+                let (files, edges) = review_edges(
+                    &[
+                        (&a_path, "export function wrapHandler() {}\n"),
+                        (&b_path, &b),
+                    ],
+                    language,
+                );
+                assert!(
+                    edges.iter().any(|e| e.edge_type == EdgeType::Calls
+                        && e.source_uid == uid(&files, &b_path, "run")
+                        && e.target_uid == uid(&files, &a_path, "wrapHandler")),
+                    "{extension}: {header} shorthand: {edges:#?}"
+                );
+            }
+        }
+    }
+
+    /// nw-809 negative controls: a shadowed `mod`, or a local object literal
+    /// that is not a module binding, gives the destructured alias no edge.
+    #[test]
+    fn destructured_alias_of_shadowed_or_plain_object_does_not_resolve() {
+        let a = "export function wrapHandler() {}\n";
+        let cases = [
+            // `mod` shadowed inside the function before the destructuring.
+            "import * as mod from './a.js';\nfunction run() { const mod = {}; const { wrapHandler: aliasedWrap } = mod; aliasedWrap(); }\n",
+            // `mod` is a plain local object literal (value data-flow).
+            "import { wrapHandler } from './a.js';\nconst mod = { wrapHandler };\nconst { wrapHandler: aliasedWrap } = mod;\nfunction run() { aliasedWrap(); }\n",
+        ];
+        for (index, b) in cases.iter().enumerate() {
+            let (files, edges) = review_edges(&[("a.js", a), ("b.js", b)], Language::JavaScript);
+            let callers = review_callers(&files, &edges, "a.js", "wrapHandler");
+            assert!(
+                !callers.contains(&uid(&files, "b.js", "run")),
+                "case {index}: {edges:#?}"
+            );
+        }
+    }
+
+    /// nw-809: aliases of external builtins stay unresolved. `const
+    /// originalWarn = console.warn` is a local binding, and `console.warn()`
+    /// never binds to a same-file `warn`.
+    #[test]
+    fn aliased_builtin_stays_external() {
+        let source = "function warn() {}\nconst originalWarn = console.warn;\nfunction run() { originalWarn('x'); console.warn('y'); }\n";
+        let (files, edges) = review_edges(&[("log.js", source)], Language::JavaScript);
+        let run = uid(&files, "log.js", "run");
+        let warn = uid(&files, "log.js", "warn");
+        assert!(
+            !edges.iter().any(|e| e.edge_type == EdgeType::Calls
+                && e.source_uid == run
+                && e.target_uid == warn),
+            "run must not call the local warn: {edges:#?}"
+        );
+        // No resolved CALLS edge leaves `run` at all: both `originalWarn` and
+        // `console.warn` stay external. Unresolved placeholder edges (target
+        // `unresolved:..`) are the expected, honest outcome.
+        let resolved_from_run: Vec<_> = edges
+            .iter()
+            .filter(|e| {
+                e.edge_type == EdgeType::Calls
+                    && e.source_uid == run
+                    && !e.target_uid.starts_with("unresolved:")
+            })
+            .collect();
+        assert!(
+            resolved_from_run.is_empty(),
+            "no resolved CALLS edge from run: {resolved_from_run:#?}"
+        );
+    }
+
     #[test]
     fn anonymous_default_body_and_import_calls_have_exact_owners() {
         for (language, extension) in [(Language::JavaScript, "js"), (Language::TypeScript, "ts")] {

@@ -1508,7 +1508,18 @@ impl InstanceConfig {
 
     pub fn from_file(path: &std::path::Path) -> Result<Self, anyhow::Error> {
         let contents = read_bounded_config(path)?;
-        let mut config = Self::from_toml_str(&contents)?;
+        Self::from_file_contents(path, &contents)
+    }
+
+    /// Parse `contents` as the config file at `path`: [`Self::from_file`]
+    /// without the read. A caller that must hash or compare the exact bytes it
+    /// parses reads them once with [`read_instance_config_file`] and passes
+    /// them here, so no second read can see a different file.
+    pub fn from_file_contents(
+        path: &std::path::Path,
+        contents: &str,
+    ) -> Result<Self, anyhow::Error> {
+        let mut config = Self::from_toml_str(contents)?;
         if let Some(db) = config.db.as_deref() {
             config.db = Some(
                 file_database_path(db, path, dirs::home_dir().as_deref())?
@@ -1584,6 +1595,16 @@ impl InstanceConfig {
     /// against `b`, a relative path against its absolute spelling, case on
     /// macOS, `.git` on local paths) are accepted; a false refusal is not.
     pub fn semantic_problems(&self) -> Vec<SemanticProblem> {
+        self.semantic_problems_with(&|path| std::fs::canonicalize(path))
+    }
+
+    /// [`Self::semantic_problems`] with the realpath step supplied by the
+    /// caller, so a test can count the filesystem lookups a check makes
+    /// (nw-1000).
+    pub fn semantic_problems_with(
+        &self,
+        canonicalize: &dyn Fn(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+    ) -> Vec<SemanticProblem> {
         let mut problems = Vec::new();
         let embedding = &self.embedding;
         let weights = [
@@ -1604,8 +1625,9 @@ impl InstanceConfig {
             problems.push(SemanticProblem {
                 rule: SemanticRule::WeightSum,
                 message: format!(
-                    "[embedding] weight_ppr + weight_bm25 + weight_semantic = {sum}, but the \
-                     weights must sum to 1.0"
+                    "[embedding] weight_ppr + weight_bm25 + weight_semantic = {}, but the \
+                     weights must sum to 1.0",
+                    bounded_number(sum)
                 ),
             });
         }
@@ -1621,7 +1643,7 @@ impl InstanceConfig {
                     message: format!("duplicate [[repos]] name {name:?}"),
                 });
             }
-            match urls.entry(repo_url_duplicate_key(&repo.url)) {
+            match urls.entry(repo_url_duplicate_key(&repo.url, canonicalize)) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(repo.url.as_str());
                 }
@@ -1643,6 +1665,19 @@ impl InstanceConfig {
             }
         }
         problems
+    }
+}
+
+/// A number for a message: plain with at most six decimals (trailing zeros
+/// dropped) in the ordinary range, scientific notation outside it, so an
+/// extreme value never prints hundreds of digits.
+fn bounded_number(value: f64) -> String {
+    let magnitude = value.abs();
+    if magnitude == 0.0 || (1e-3..1e6).contains(&magnitude) {
+        let text = format!("{value:.6}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        format!("{value:e}")
     }
 }
 
@@ -1683,7 +1718,10 @@ enum RepoUrlKey {
 /// [`InstanceConfig::semantic_problems`] for the three key spaces. Reads the
 /// filesystem only through `canonicalize` (realpath), which never opens the
 /// target, and falls back to the lexical form when that fails.
-fn repo_url_duplicate_key(url: &str) -> RepoUrlKey {
+fn repo_url_duplicate_key(
+    url: &str,
+    canonicalize: &dyn Fn(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+) -> RepoUrlKey {
     use std::path::Component;
     if url.contains("://") || url.starts_with('~') {
         return RepoUrlKey::Verbatim(url.to_string());
@@ -1695,7 +1733,7 @@ fn repo_url_duplicate_key(url: &str) -> RepoUrlKey {
     }
     let path = std::path::Path::new(url);
     if path.is_absolute()
-        && let Ok(canonical) = std::fs::canonicalize(path)
+        && let Ok(canonical) = canonicalize(path)
     {
         return RepoUrlKey::Absolute(canonical);
     }
@@ -1719,6 +1757,14 @@ fn repo_url_duplicate_key(url: &str) -> RepoUrlKey {
 /// bound exists so `--config /dev/zero` (or a mistyped multi-GB file) fails
 /// promptly instead of reading until memory runs out.
 pub const MAX_INSTANCE_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The bytes of the instance config file at `path`, read once under the same
+/// rules as [`InstanceConfig::from_file`]: a regular file (judged on the opened
+/// handle, so a FIFO is never waited on), at most
+/// [`MAX_INSTANCE_CONFIG_BYTES`], valid UTF-8.
+pub fn read_instance_config_file(path: &std::path::Path) -> Result<String, anyhow::Error> {
+    read_bounded_config(path)
+}
 
 fn read_bounded_config(path: &std::path::Path) -> Result<String, anyhow::Error> {
     use std::io::Read;
@@ -3554,6 +3600,33 @@ path_deboost = []
         InstanceConfig::from_toml_str(&format!("{MINIMAL_TOML}{extra}"))
             .unwrap()
             .semantic_problems()
+    }
+
+    /// nw-1112: the sum is printed with bounded precision, so an extreme
+    /// weight cannot put hundreds of digits in a warning.
+    #[test]
+    fn weight_sum_warning_is_short_for_extreme_sums() {
+        for weights in [
+            "weight_ppr = 1e308\nweight_bm25 = 0.0\nweight_semantic = 0.0\n",
+            "weight_ppr = 1e-300\nweight_bm25 = 0.0\nweight_semantic = 0.0\n",
+        ] {
+            let problems = semantic_problems(&format!("[embedding]\n{weights}"));
+            let sum = problems
+                .iter()
+                .find(|problem| problem.rule == SemanticRule::WeightSum)
+                .unwrap_or_else(|| panic!("a sum warning is expected: {problems:?}"));
+            assert!(
+                sum.message.len() < 200,
+                "{} chars: {}",
+                sum.message.len(),
+                sum.message
+            );
+            assert!(sum.message.contains("must sum to 1.0"), "{}", sum.message);
+        }
+        let ordinary = semantic_problems(
+            "[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
+        );
+        assert!(ordinary[0].message.contains("= 1.5,"), "{ordinary:?}");
     }
 
     #[test]

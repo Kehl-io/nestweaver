@@ -28,6 +28,7 @@ import { loadImpactLens } from "./impactLens";
 import { appendWorkspaceParam } from "./workspaces";
 import { normalizeBrainContext } from "./context";
 import { apiErrorFromBody } from "./errors";
+import type { Capabilities } from "./capabilities";
 
 /** Page size the notes route allows (`LIST_NOTES_LIMIT_MAX`). */
 export const NOTES_PAGE_SIZE = 1000;
@@ -63,6 +64,15 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     throw apiErrorFromBody(res.status, body, res.statusText);
   }
   return res.json() as Promise<T>;
+}
+
+/** Like `request`, for routes that answer with no body (204 No Content). */
+async function requestVoid(url: string, init?: RequestInit): Promise<void> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ error: res.statusText }));
+    throw apiErrorFromBody(res.status, body, res.statusText);
+  }
 }
 
 function get<T>(url: string, init?: RequestInit): Promise<T> {
@@ -257,8 +267,16 @@ export const api = {
     return get<GapReport>("/api/v1/gaps");
   },
 
+  capabilities() {
+    return get<Capabilities>("/api/v1/capabilities");
+  },
+
   perspectives() {
     return get<Perspective[]>("/api/v1/perspectives");
+  },
+
+  deletePerspective(id: string) {
+    return requestVoid(`/api/v1/perspectives/${encodeURIComponent(id)}`, { method: "DELETE" });
   },
 
   createPerspective(name: string, config: Record<string, unknown>) {

@@ -279,7 +279,7 @@ pub(crate) fn run_brain(
                     return finish_vault_refresh(
                         true,
                         false,
-                        &vault_name,
+                        &effective_vault_name(terminal.as_ref(), &vault_name),
                         false,
                         &message,
                         &skipped,
@@ -613,7 +613,12 @@ pub(crate) fn run_brain(
                         .get("index_compatibility")
                         .or_else(|| value.pointer("/_meta/index_compatibility"))
                     {
-                        print_index_compatibility(compatibility);
+                        print_index_compatibility(
+                            compatibility,
+                            value
+                                .get("status_observation")
+                                .filter(|observation| observation.is_object()),
+                        );
                     }
                     println!("  Database:  {}", db_path.display());
                     let vault_count = value
@@ -928,9 +933,10 @@ pub(crate) fn run_brain(
                 return Ok((EXIT_SUCCESS, None));
             } else {
                 println!("Brain status:");
-                print_index_compatibility(&nestweaver_mcp::tools::index_compatibility_json(
-                    &store, None,
-                )?);
+                print_index_compatibility(
+                    &nestweaver_mcp::tools::index_compatibility_json(&store, None)?,
+                    None,
+                );
                 println!("  Database:  {}", db_path.display());
                 println!("  Vaults:    {}", vaults.len());
                 // When two rows share a name + root_path we surface
@@ -1633,7 +1639,7 @@ pub(crate) fn run_brain(
                 return finish_vault_refresh(
                     json,
                     fail_on_skip,
-                    &vault_name,
+                    &effective_vault_name(Some(&terminal), &vault_name),
                     since.is_some(),
                     &terminal.message,
                     &skipped,
@@ -1668,6 +1674,9 @@ pub(crate) fn run_brain(
                 Vec<RefreshSkipRow>,
                 (bool, Vec<String>),
             );
+            // nw-1063: the name the engine registered the vault under, which
+            // keeps a stored name when `--name` was omitted.
+            let effective_name: String;
             let incremental = since.is_some();
             let mut full_refresh = None;
             let mut clean_incremental = false;
@@ -1732,6 +1741,7 @@ pub(crate) fn run_brain(
                 if !json {
                     println!("{message}");
                 }
+                effective_name = result.vault_name.clone();
                 refresh_outcome = (
                     message,
                     result
@@ -1777,6 +1787,7 @@ pub(crate) fn run_brain(
                 if !json {
                     println!("{message}");
                 }
+                effective_name = result.index.vault_name.clone();
                 refresh_outcome = (
                     message,
                     result
@@ -1855,7 +1866,7 @@ pub(crate) fn run_brain(
             finish_vault_refresh(
                 json,
                 fail_on_skip,
-                &vault_name,
+                &effective_name,
                 incremental,
                 &message,
                 &skipped,
@@ -3659,6 +3670,37 @@ fn normalize_stale_check(value: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+/// nw-1115. The stderr warnings for a normalized `stale-check` document.
+///
+/// A generation-stale row that never recorded an indexed commit (or reads
+/// `incomplete`) is an interrupted first index, not an old resolver: it gets
+/// the incomplete-index note and a plain `index` remedy. Rows with an indexed
+/// commit keep the resolver note and its `--force` remedy.
+fn stale_check_warnings(normalized: &serde_json::Value) -> Vec<String> {
+    let rows = normalized["repos"].as_array().cloned().unwrap_or_default();
+    let (mut unfinished, mut resolver) = (Vec::new(), Vec::new());
+    for row in rows
+        .iter()
+        .filter(|r| r["resolver_stale"].as_bool().unwrap_or(false))
+    {
+        let Some(url) = row["url"].as_str().map(String::from) else {
+            continue;
+        };
+        let never_indexed = row["indexed_sha"].as_str().is_some_and(str::is_empty)
+            || row["status"].as_str() == Some("incomplete");
+        if never_indexed {
+            unfinished.push(url);
+        } else {
+            resolver.push(url);
+        }
+    }
+    let total = normalized["repo_count"].as_u64().map(|n| n as usize);
+    nestweaver_engine::resolver_generation::staleness_note_for(&resolver, total)
+        .into_iter()
+        .chain(nestweaver_engine::resolver_generation::incomplete_index_note(&unfinished, total))
+        .collect()
+}
+
 /// Render a `stale_check` tool payload (from either route) and return the
 /// exit code: `EXIT_NEEDS_REINDEX` when any repo needs re-indexing.
 fn render_stale_check(value: &serde_json::Value, json: bool) -> anyhow::Result<i32> {
@@ -3691,18 +3733,7 @@ fn render_stale_check(value: &serde_json::Value, json: bool) -> anyhow::Result<i
     // nw-370: the remedy, on stderr in BOTH modes — the same channel and the
     // same renderer `hubs`/`bridges` use. A `--json` gate reads
     // `resolver_stale_repos`; stdout stays pure JSON either way.
-    let resolver_stale_names: Vec<String> = normalized["resolver_stale_repos"]
-        .as_array()
-        .map(|urls| {
-            urls.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(note) = nestweaver_engine::resolver_generation::staleness_note_for(
-        &resolver_stale_names,
-        normalized["repo_count"].as_u64().map(|n| n as usize),
-    ) {
+    for note in stale_check_warnings(&normalized) {
         eprintln!("warning: {note}");
     }
     // Stale-check is a freshness gate — exit non-zero when stale.
@@ -3785,6 +3816,86 @@ mod stale_check_tests {
         assert_eq!(document["any_needs_reindex"], true, "{document}");
     }
 
+    /// nw-991: a file-backed store with one repo and the resolver-generation
+    /// sidecar in the given state (`None` leaves the file absent), checked
+    /// through the direct route so the sidecar logic is really exercised.
+    fn direct_stale_check_with_sidecar(sidecar: Option<String>) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().display().to_string();
+        let db = dir.path().join("db.lbug");
+        let store = nestweaver_store::GraphStore::create(&db).unwrap();
+        store
+            .insert_repo(&repo(
+                "repo:one",
+                "https://example.test/one",
+                // An empty SHA keeps the row out of the git-derived
+                // `incomplete` state, so only the sidecar decides `status`.
+                "",
+                Some(&root_path),
+            ))
+            .unwrap();
+        let sidecar_file = nestweaver_engine::sidecar_path(
+            &db,
+            nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+        );
+        match sidecar {
+            Some(bytes) => std::fs::write(&sidecar_file, bytes).unwrap(),
+            None => assert!(
+                !sidecar_file.exists(),
+                "a fresh store must not write the sidecar"
+            ),
+        }
+        direct_stale_check_document(&store, &db).unwrap()
+    }
+
+    fn assert_every_repo_outdated_resolver(document: &serde_json::Value) {
+        let rows = document["repos"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{document}");
+        for row in rows {
+            assert_eq!(row["status"], "outdated_resolver", "{document}");
+            assert_eq!(row["needs_reindex"], true, "{document}");
+        }
+        assert_eq!(document["any_needs_reindex"], true, "{document}");
+    }
+
+    /// nw-991: a MISSING sidecar means every repo predates the record.
+    #[test]
+    fn direct_stale_check_reports_outdated_resolver_for_a_missing_sidecar() {
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(None));
+    }
+
+    /// nw-991: an unparsable sidecar reads as an empty record, so every repo
+    /// is stale rather than `ok`.
+    #[test]
+    fn direct_stale_check_reports_outdated_resolver_for_a_corrupt_sidecar() {
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(Some(
+            "{malformed".to_string(),
+        )));
+    }
+
+    /// nw-991: a generation ABOVE the running resolver is not current either.
+    #[test]
+    fn direct_stale_check_reports_outdated_resolver_for_a_future_generation_sidecar() {
+        let future = nestweaver_engine::resolver_generation::RESOLVER_GENERATION + 1;
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(Some(
+            json!({"repos": {"repo:one": future}}).to_string(),
+        )));
+    }
+
+    /// Counterweight for the three tests above: the current generation is not
+    /// reported as outdated, so they cannot pass by flagging everything.
+    #[test]
+    fn direct_stale_check_does_not_flag_a_current_generation_sidecar() {
+        let current = nestweaver_engine::resolver_generation::RESOLVER_GENERATION;
+        let document = direct_stale_check_with_sidecar(Some(
+            json!({"repos": {"repo:one": current}}).to_string(),
+        ));
+        let row = &document["repos"][0];
+        assert_ne!(row["status"], "outdated_resolver", "{document}");
+        assert_eq!(row["resolver_stale"], false, "{document}");
+    }
+
     /// The renderer's normaliser derives the URL lists from the rows, so a
     /// payload's own (possibly contradictory) summaries cannot leak through.
     #[test]
@@ -3865,6 +3976,69 @@ mod stale_check_tests {
             stale_check_row_line(&row("outdated_resolver", false, head(), json!(0))),
             format!("  [OLD-RESOLVER] {base}  (edges built by an older resolver — re-index)")
         );
+    }
+
+    /// nw-1115. An interrupted first index (no indexed commit, or status
+    /// `incomplete`) must not be described as a resolver problem or told to
+    /// `--force`; a repo with an indexed commit and an old generation keeps
+    /// both.
+    #[test]
+    fn stale_check_warning_separates_an_interrupted_first_index_from_an_old_resolver() {
+        let document = |rows: serde_json::Value| {
+            normalize_stale_check(
+                &json!({"repo_count": 2, "any_needs_reindex": true, "repos": rows}),
+            )
+        };
+        let interrupted = json!({"uid": "a", "url": "https://example.test/a", "indexed_sha": "",
+            "status": "incomplete", "is_stale": false, "needs_reindex": true,
+            "resolver_stale": true});
+        let old_resolver = json!({"uid": "b", "url": "https://example.test/b",
+            "indexed_sha": "abcdef0123", "status": "outdated_resolver", "is_stale": false,
+            "needs_reindex": true, "resolver_stale": true});
+
+        let only_interrupted = stale_check_warnings(&document(json!([interrupted])));
+        let text = only_interrupted.join("\n");
+        assert!(!text.contains("incompatible with this resolver"), "{text}");
+        assert!(!text.contains("--force"), "{text}");
+        assert!(text.contains("incomplete"), "{text}");
+
+        // An interrupted RE-index: the repo has an indexed commit and an old
+        // generation, but its status is `incomplete`. Same note, no `--force`,
+        // and wording that is true for a repo with a partly searchable graph.
+        let interrupted_reindex = json!({"uid": "c", "url": "https://example.test/c",
+            "indexed_sha": "abcdef0123", "status": "incomplete", "is_stale": false,
+            "needs_reindex": true, "resolver_stale": true});
+        let reindex = stale_check_warnings(&document(json!([interrupted_reindex])));
+        assert_eq!(reindex.len(), 1, "{reindex:?}");
+        assert!(
+            reindex[0].contains("indexing did not finish"),
+            "{reindex:?}"
+        );
+        assert!(
+            !reindex[0].contains("incompatible with this resolver"),
+            "{reindex:?}"
+        );
+        assert!(!reindex[0].contains("--force"), "{reindex:?}");
+        assert!(!reindex[0].contains("first index"), "{reindex:?}");
+        assert!(
+            !reindex[0].contains("not a resolver problem"),
+            "{reindex:?}"
+        );
+        assert!(
+            reindex[0].contains("nestweaver index --repo <path>"),
+            "{reindex:?}"
+        );
+
+        let only_old = stale_check_warnings(&document(json!([old_resolver])));
+        assert_eq!(only_old.len(), 1, "{only_old:?}");
+        assert!(
+            only_old[0].contains("incompatible with this resolver"),
+            "{only_old:?}"
+        );
+        assert!(only_old[0].contains("--force"), "{only_old:?}");
+
+        let both = stale_check_warnings(&document(json!([interrupted, old_resolver])));
+        assert_eq!(both.len(), 2, "{both:?}");
     }
 
     #[test]
@@ -4594,7 +4768,82 @@ fn render_broken_links_payload(value: &serde_json::Value, offset: usize) -> anyh
 }
 
 /// Separate compatibility causes from Git HEAD freshness in human status too.
-fn print_index_compatibility(value: &serde_json::Value) {
+///
+/// `observation` is the daemon's `status_observation` object when the status
+/// came from a cached observation. The block is computed when that
+/// observation was captured, so while it is stale the lines are labelled as
+/// of that observation instead of reading as current instructions (nw-1124).
+fn print_index_compatibility(value: &serde_json::Value, observation: Option<&serde_json::Value>) {
+    for line in render_index_compatibility(value, observation) {
+        println!("{line}");
+    }
+}
+
+fn compatibility_row_text(row: &serde_json::Value) -> String {
+    match row {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Object(object) => {
+            let identity = ["vault_uid", "repo_uid"]
+                .iter()
+                .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str));
+            let detail = object
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .filter(|url| !url.is_empty());
+            let remedy = object.get("remedy").and_then(serde_json::Value::as_str);
+            let Some(identity) = identity else {
+                return row.to_string();
+            };
+            let mut text = identity.to_string();
+            if let Some(detail) = detail {
+                text.push_str(&format!(" ({detail})"));
+            }
+            if let Some(remedy) = remedy {
+                text.push_str(&format!(": {remedy}"));
+            }
+            if let Some(hint) = object.get("hint").and_then(serde_json::Value::as_str) {
+                text.push_str(&format!(" ({hint})"));
+            }
+            text
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A vault row the daemon marked as being re-derived by itself, with the
+/// progress it knows (nw-1066).
+fn re_deriving_row_text(row: &serde_json::Value) -> String {
+    let uid = row
+        .get("vault_uid")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("(unnamed)");
+    let mut detail = vec!["re-deriving".to_string()];
+    if let Some(phase) = row.get("phase").and_then(serde_json::Value::as_str) {
+        detail.push(format!("phase {phase}"));
+    }
+    if let Some(notes) = row.get("indexed_notes").and_then(serde_json::Value::as_u64) {
+        detail.push(format!("{notes} notes indexed"));
+    }
+    if let Some(seconds) = row
+        .get("elapsed_seconds")
+        .and_then(serde_json::Value::as_u64)
+    {
+        detail.push(format!("{seconds}s elapsed"));
+    }
+    format!(
+        "{uid}: {}; the daemon is doing this itself and it clears by itself",
+        detail.join(", ")
+    )
+}
+
+fn render_index_compatibility(
+    value: &serde_json::Value,
+    observation: Option<&serde_json::Value>,
+) -> Vec<String> {
+    let is_re_deriving = |row: &serde_json::Value| {
+        row.get("re_deriving").and_then(serde_json::Value::as_bool) == Some(true)
+    };
+    let mut lines = Vec::new();
     for (key, label) in [
         (
             "resolver_incompatible_repos",
@@ -4603,14 +4852,173 @@ fn print_index_compatibility(value: &serde_json::Value) {
         ("incomplete_repos", "Incomplete repository publications"),
         ("vault_refresh_required", "Vaults requiring a full refresh"),
     ] {
-        if let Some(rows) = value.get(key).and_then(serde_json::Value::as_array)
-            && !rows.is_empty()
-        {
-            println!("  {label}: {}", rows.len());
-            for row in rows {
-                println!("    {}", row);
+        let Some(rows) = value.get(key).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        if key == "vault_refresh_required" {
+            let active: Vec<_> = rows.iter().filter(|row| is_re_deriving(row)).collect();
+            if !active.is_empty() {
+                lines.push(format!(
+                    "  Vaults re-deriving after an upgrade: {}",
+                    active.len()
+                ));
+                lines.extend(
+                    active
+                        .iter()
+                        .map(|row| format!("    {}", re_deriving_row_text(row))),
+                );
             }
         }
+        let actionable: Vec<_> = rows
+            .iter()
+            .filter(|row| key != "vault_refresh_required" || !is_re_deriving(row))
+            .collect();
+        if !actionable.is_empty() {
+            lines.push(format!("  {label}: {}", actionable.len()));
+            lines.extend(
+                actionable
+                    .iter()
+                    .map(|row| format!("    {}", compatibility_row_text(row))),
+            );
+        }
+    }
+    if !lines.is_empty()
+        && let Some(observation) = observation
+        && observation
+            .get("stale")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        lines.insert(
+            0,
+            format!(
+                "  As of generation {} (stale observation may be out of date; re-run in a few seconds):",
+                observation
+                    .get("as_of_generation")
+                    .map_or_else(|| "?".to_string(), ToString::to_string)
+            ),
+        );
+    }
+    lines
+}
+
+#[cfg(test)]
+mod index_compatibility_render_tests {
+    use super::render_index_compatibility;
+    use serde_json::json;
+
+    fn compat() -> serde_json::Value {
+        json!({
+            "resolver_incompatible_repos": ["repo:a"],
+            "incomplete_repos": [],
+            "vault_refresh_required": [
+                {"vault_uid": "vlt:stale", "remedy": "Run a full brain refresh for this vault under its matching configuration"}
+            ]
+        })
+    }
+
+    #[test]
+    fn rows_print_as_text_not_json() {
+        let text = render_index_compatibility(&compat(), None).join("\n");
+        assert!(
+            text.contains("Vaults requiring a full refresh: 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("vlt:stale: Run a full brain refresh"),
+            "{text}"
+        );
+        assert!(!text.contains("{\""), "no raw JSON object: {text}");
+        assert!(
+            !text.contains("\"repo:a\""),
+            "no quoted JSON string: {text}"
+        );
+        assert!(text.contains("    repo:a"), "{text}");
+    }
+
+    #[test]
+    fn a_vault_the_daemon_is_re_deriving_is_not_a_refresh_instruction() {
+        let mut value = compat();
+        value["vault_refresh_required"] = json!([
+            {"vault_uid": "vlt:active", "re_deriving": true, "phase": "recording",
+             "indexed_notes": 12, "elapsed_seconds": 7, "remedy": "x"},
+            {"vault_uid": "vlt:blocked", "remedy": "Run a full brain refresh for this vault under its matching configuration"}
+        ]);
+        let text = render_index_compatibility(&value, None).join("\n");
+        assert!(
+            text.contains("vlt:active: re-deriving, phase recording, 12 notes indexed, 7s elapsed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Vaults requiring a full refresh: 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("vlt:blocked: Run a full brain refresh"),
+            "{text}"
+        );
+        assert!(!text.contains("{\"remedy\""), "{text}");
+
+        let mut only_active = compat();
+        only_active["resolver_incompatible_repos"] = json!([]);
+        only_active["vault_refresh_required"] = json!([
+            {"vault_uid": "vlt:active", "re_deriving": true, "phase": "recording"}
+        ]);
+        let text = render_index_compatibility(&only_active, None).join("\n");
+        assert!(!text.contains("Vaults requiring a full refresh"), "{text}");
+        assert!(!text.contains("{\"remedy\""), "{text}");
+        assert!(text.contains("re-deriving"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_row_shape_falls_back_to_its_compact_json() {
+        let mut value = compat();
+        value["vault_refresh_required"] = json!([{"surprise": "shape", "n": 3}]);
+        let text = render_index_compatibility(&value, None).join("\n");
+        assert!(text.contains(r#"{"n":3,"surprise":"shape"}"#), "{text}");
+        assert!(!text.contains("(unnamed)"), "{text}");
+    }
+
+    #[test]
+    fn a_queued_vault_keeps_its_row_with_the_hint() {
+        let mut value = compat();
+        value["vault_refresh_required"] = json!([
+            {"vault_uid": "vlt:queued", "queued": true, "remedy": "Run a full brain refresh",
+             "hint": "the daemon normally re-derives this after an upgrade; if it does not clear, run a full refresh"}
+        ]);
+        let text = render_index_compatibility(&value, None).join("\n");
+        assert!(
+            text.contains("Vaults requiring a full refresh: 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("vlt:queued: Run a full brain refresh (the daemon normally re-derives this after an upgrade; if it does not clear, run a full refresh)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_stale_observation_labels_the_block_and_a_completed_one_does_not() {
+        let stale = json!({"stale": true, "as_of_generation": 8});
+        let lines = render_index_compatibility(&compat(), Some(&stale));
+        assert!(
+            lines[0].starts_with("  As of generation 8 (stale observation"),
+            "marker precedes the block: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("observation may be out of date; re-run in a few seconds"),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("refresh in progress"), "{lines:?}");
+
+        let fresh = json!({"stale": false, "as_of_generation": 15});
+        let text = render_index_compatibility(&compat(), Some(&fresh)).join("\n");
+        assert!(!text.contains("As of generation"), "{text}");
+        let text = render_index_compatibility(&compat(), None).join("\n");
+        assert!(!text.contains("As of generation"), "{text}");
+
+        let empty = json!({"resolver_incompatible_repos": [], "incomplete_repos": [], "vault_refresh_required": []});
+        assert!(render_index_compatibility(&empty, Some(&stale)).is_empty());
     }
 }
 
@@ -4974,6 +5382,20 @@ fn print_brain_json(value: &serde_json::Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// nw-1063: the vault name the daemon registered the run under (its terminal
+/// event), falling back to the CLI's own name for an older daemon that sends
+/// none.
+fn effective_vault_name(
+    terminal: Option<&nestweaver_proto::IndexProgress>,
+    cli_name: &str,
+) -> String {
+    terminal
+        .and_then(|done| done.vault_name.as_deref())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(cli_name)
+        .to_string()
+}
+
 /// The rows and message for a daemon-routed `brain add --json`: the Done event
 /// when the daemon sent one with rows, else the rows seen on any event and the
 /// stream's own terminal message (an older daemon).
@@ -5250,5 +5672,24 @@ mod brain_json_document_tests {
         let (message, skipped, _) = add_json_rows_from_daemon(Some(&done), &seen, "done");
         assert_eq!(message, "from done");
         assert_eq!(skipped.len(), 1);
+    }
+
+    /// nw-1063: the daemon's stored name wins; an older daemon (no name) or an
+    /// empty one falls back to the CLI-derived name.
+    #[test]
+    fn effective_vault_name_prefers_the_daemon_name_and_falls_back() {
+        assert_eq!(effective_vault_name(None, "from-cli"), "from-cli");
+        let unnamed = nestweaver_proto::IndexProgress::default();
+        assert_eq!(effective_vault_name(Some(&unnamed), "from-cli"), "from-cli");
+        let empty = nestweaver_proto::IndexProgress {
+            vault_name: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(effective_vault_name(Some(&empty), "from-cli"), "from-cli");
+        let named = nestweaver_proto::IndexProgress {
+            vault_name: Some("two-d".into()),
+            ..Default::default()
+        };
+        assert_eq!(effective_vault_name(Some(&named), "from-cli"), "two-d");
     }
 }

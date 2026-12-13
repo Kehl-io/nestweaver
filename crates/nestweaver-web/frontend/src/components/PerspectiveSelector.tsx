@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import { api } from "../api/client";
+import { READ_ONLY_PERSPECTIVE_MESSAGE } from "../api/capabilities";
+import { ApiError } from "../api/errors";
 import type { Perspective } from "../api/types";
+import { useReadOnlyReplica } from "../hooks/useCapabilities";
 import { useStore } from "../stores";
 
 export function PerspectiveSelector() {
@@ -9,6 +12,13 @@ export function PerspectiveSelector() {
   const [saving, setSaving] = useState(false);
   const [newName, setNewName] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  // Where focus lands once a deleted row has left the DOM: a perspective id
+  // (its restore button) or null (the Perspectives toggle).
+  const [focusAfterDelete, setFocusAfterDelete] = useState<{ id: string | null } | null>(null);
+  // nw-1013: a read-only snapshot replica refuses every perspective write,
+  // so its Save and Delete controls are disabled and say why.
+  const readOnly = useReadOnlyReplica();
 
   const perspectives = useStore((s) => s.perspectives);
   const activePerspectiveId = useStore((s) => s.activePerspectiveId);
@@ -80,6 +90,18 @@ export function PerspectiveSelector() {
     setNewName("");
   });
 
+  // The deleted row's buttons are gone after the list updates, so focus would
+  // fall to <body>; hand it to the neighbouring row, else the toggle.
+  useEffect(() => {
+    if (!focusAfterDelete) return;
+    const { id } = focusAfterDelete;
+    setFocusAfterDelete(null);
+    const target = id
+      ? containerRef.current?.querySelector<HTMLElement>(`[data-restore-id="${CSS.escape(id)}"]`)
+      : null;
+    (target ?? toggleRef.current)?.focus();
+  }, [focusAfterDelete]);
+
   const activePerspective = perspectives.find(
     (p) => p.id === activePerspectiveId,
   );
@@ -110,13 +132,37 @@ export function PerspectiveSelector() {
     setOpen(false);
   }
 
+  function notifyReadOnly(title: string) {
+    useStore.getState().notify({
+      kind: "warning",
+      title,
+      message: READ_ONLY_PERSPECTIVE_MESSAGE,
+    });
+  }
+
   async function deletePerspective(id: string) {
+    if (readOnly) {
+      notifyReadOnly("Delete failed");
+      return;
+    }
     try {
-      await fetch(`/api/v1/perspectives/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      });
-      setPerspectives(perspectives.filter((p) => p.id !== id));
-      if (activePerspectiveId === id) {
+      try {
+        await api.deletePerspective(id);
+      } catch (error) {
+        // 404: already deleted elsewhere, so the view is gone either way.
+        if (!(error instanceof ApiError && error.status === 404)) throw error;
+      }
+      // Read the store at resolve time: a list captured when the handler was
+      // created would restore views deleted while this request was in flight.
+      const current = useStore.getState();
+      const index = current.perspectives.findIndex((p) => p.id === id);
+      const remaining = current.perspectives.filter((p) => p.id !== id);
+      setPerspectives(remaining);
+      if (index >= 0) {
+        const neighbour = remaining[index] ?? remaining[index - 1];
+        setFocusAfterDelete({ id: neighbour?.id ?? null });
+      }
+      if (current.activePerspectiveId === id) {
         setActivePerspectiveId(null);
       }
     } catch (error) {
@@ -130,6 +176,14 @@ export function PerspectiveSelector() {
 
   async function saveCurrentView() {
     const name = newName.trim();
+    if (readOnly) {
+      // The replica flag can arrive after the input opened: say why nothing
+      // was saved and close the input rather than returning silently.
+      notifyReadOnly("Save failed");
+      setNewName("");
+      setSaving(false);
+      return;
+    }
     if (!name) return;
 
     try {
@@ -158,6 +212,7 @@ export function PerspectiveSelector() {
   return (
     <div ref={containerRef} className="relative">
       <button
+        ref={toggleRef}
         type="button"
         onClick={() => setOpen(!open)}
         className="shrink-0 rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] px-2 py-1.5 text-xs outline-none hover:bg-[var(--color-surface)]"
@@ -184,6 +239,7 @@ export function PerspectiveSelector() {
               <button
                 type="button"
                 onClick={() => restorePerspective(p)}
+                data-restore-id={p.id}
                 className="flex-1 px-3 py-1.5 text-left text-sm"
               >
                 {p.name}
@@ -191,10 +247,16 @@ export function PerspectiveSelector() {
               <button
                 type="button"
                 onClick={() => deletePerspective(p.id)}
-                className="mr-2 hidden px-1 text-xs text-[var(--color-text-muted)] hover:text-red-400 group-hover:inline-block"
-                title="Delete perspective"
+                aria-disabled={readOnly}
+                aria-label={
+                  readOnly
+                    ? `Delete perspective ${p.name}, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}`
+                    : `Delete perspective ${p.name}`
+                }
+                className="mr-1 flex min-h-7 min-w-7 items-center justify-center px-2 text-sm text-[var(--color-text-muted)] hover:text-red-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:text-[var(--color-text-muted)]"
+                title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : "Delete perspective"}
               >
-                X
+                <span aria-hidden="true">×</span>
               </button>
             </div>
           ))}
@@ -220,7 +282,12 @@ export function PerspectiveSelector() {
                 <button
                   type="button"
                   onClick={saveCurrentView}
-                  className="rounded bg-[var(--color-graph-selection)] px-2 py-1 text-xs text-white opacity-90 hover:opacity-100"
+                  aria-disabled={readOnly}
+                  aria-label={
+                    readOnly ? `Save, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}` : undefined
+                  }
+                  title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : undefined}
+                  className="rounded bg-[var(--color-graph-selection)] px-2 py-1 text-xs text-white opacity-90 hover:opacity-100 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                 >
                   Save
                 </button>
@@ -228,8 +295,21 @@ export function PerspectiveSelector() {
             ) : (
               <button
                 type="button"
-                onClick={() => setSaving(true)}
-                className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-graph-selection)] hover:bg-[var(--color-surface-alt)]"
+                onClick={() => {
+                  if (readOnly) {
+                    notifyReadOnly("Save failed");
+                    return;
+                  }
+                  setSaving(true);
+                }}
+                aria-disabled={readOnly}
+                aria-label={
+                  readOnly
+                    ? `Save current view, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}`
+                    : undefined
+                }
+                title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : undefined}
+                className="w-full px-3 py-1.5 text-left text-sm text-[var(--color-graph-selection)] hover:bg-[var(--color-surface-alt)] aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:bg-transparent"
               >
                 Save current view
               </button>

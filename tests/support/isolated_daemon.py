@@ -193,6 +193,18 @@ class IsolatedDaemon:
         return len(positional) >= 2 and positional[:2] in (["daemon", "run"], ["daemon", "start"])
 
     @staticmethod
+    def proc_executable(link):
+        """Split a Linux /proc/<pid>/exe link into (path, deleted).
+
+        A process whose binary was replaced or unlinked (npm update, cargo
+        relink) reports "<path> (deleted)". Strip exactly one suffix so the
+        daemon stays in the inventory (nw-847)."""
+        suffix = " (deleted)"
+        if link.endswith(suffix):
+            return link[:-len(suffix)], True
+        return link, False
+
+    @staticmethod
     def daemons():
         if sys.platform.startswith("linux"):
             found = {}
@@ -206,7 +218,8 @@ class IsolatedDaemon:
                     birth = stat_fields[19]  # field 22, after pid and comm
                     raw = (entry / "cmdline").read_bytes()
                     argv = [os.fsdecode(x) for x in raw.split(b"\0") if x]
-                    executable = os.readlink(entry / "exe")
+                    executable, exe_deleted = IsolatedDaemon.proc_executable(
+                        os.readlink(entry / "exe"))
                     again = (entry / "stat").read_text().rsplit(")", 1)[1].split()[19]
                     if birth != again:
                         raise RuntimeError(f"process {entry.name} changed during inventory")
@@ -218,7 +231,8 @@ class IsolatedDaemon:
                         raise RuntimeError(f"cannot identify daemon process {entry.name}")
                     continue
                 if IsolatedDaemon.daemon_argv(executable, argv):
-                    found[entry.name] = {"exe": executable, "argv": argv, "birth": birth}
+                    found[entry.name] = {"exe": executable, "argv": argv, "birth": birth,
+                                         "exe_deleted": exe_deleted}
             return found
         # macOS remains the existing conservative ps provider until qualified.
         result = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,

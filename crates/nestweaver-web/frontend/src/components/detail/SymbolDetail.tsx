@@ -1,6 +1,5 @@
 import { useSymbolQuery } from "../../hooks/useSymbolQuery";
 import { useStore } from "../../stores";
-import { NodeActionBar } from "../actions/NodeActionBar";
 import { Collapsible } from "../shared/Collapsible";
 import { KindBadge } from "../shared/KindBadge";
 import { NodeNotFound } from "../shared/NodeNotFound";
@@ -59,7 +58,7 @@ export function SymbolDetail({ uid }: SymbolDetailProps) {
           {symbol.file_path}:{symbol.start_line}
         </div>
         {symbol.signature && (
-          <pre className="mb-2 overflow-x-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-xs">
+          <pre tabIndex={0} role="region" aria-label="Symbol signature" className="mb-2 overflow-x-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-xs">
             {symbol.signature}
           </pre>
         )}
@@ -69,12 +68,6 @@ export function SymbolDetail({ uid }: SymbolDetailProps) {
             Refs: {refCount}
           </span>
         </div>
-        <NodeActionBar
-          node={{ uid: symbol.uid, kind: symbol.kind, label: symbol.name }}
-          ids={detail._federation ? ["impact", "copyLink"] : ["open", "explore", "impact", "trace", "path", "related", "ask", "copyLink"]}
-          compact
-          className="mt-3"
-        />
       </div>
 
       {/* Middle: Callers & Callees */}

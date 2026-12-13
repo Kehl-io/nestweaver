@@ -2523,6 +2523,452 @@ fn cli_snapshot_build_and_verify() {
         .stderr(contains("colon"));
 }
 
+/// Kills and reaps a spawned replica when dropped.
+struct SnapshotReplica(std::process::Child);
+impl Drop for SnapshotReplica {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Indexes a one-file repo, builds a snapshot of it, and starts a real
+/// `daemon run --server --snapshot` replica whose anchor (`rep1/brain.lbug`)
+/// has no database file. Returns the replica guard, the anchor's directory,
+/// the replica's gRPC port and its private working-copy directory. `dir` is a
+/// scratch directory owned by the caller.
+fn spawn_snapshot_replica(
+    dir: &std::path::Path,
+) -> (SnapshotReplica, std::path::PathBuf, u16, std::path::PathBuf) {
+    let repo_dir = dir.join("repo");
+    let origin = dir.join("origin.lbug");
+    let snapshot_dir = dir.join("snap1");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@test.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        StdCommand::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+    }
+    std::fs::write(
+        repo_dir.join("main.js"),
+        "function greet(name) { return name; }",
+    )
+    .unwrap();
+    for args in [&["add", "."][..], &["commit", "-m", "init"]] {
+        StdCommand::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+    }
+    nestweaver_cmd()
+        .args(["index", "--repo"])
+        .arg(&repo_dir)
+        .arg("--db")
+        .arg(&origin)
+        .assert()
+        .success();
+    // A local build indexes through an autostarted daemon, and a raw snapshot
+    // refuses a database a daemon is serving. Stop it (a no-op on the direct
+    // route).
+    let _ = nestweaver_cmd()
+        .arg("daemon")
+        .arg("--db")
+        .arg(&origin)
+        .arg("stop")
+        .output()
+        .unwrap();
+    nestweaver_cmd()
+        .args(["snapshot", "build", "--db"])
+        .arg(&origin)
+        .arg("--output")
+        .arg(&snapshot_dir)
+        .assert()
+        .success();
+
+    let replica_dir = dir.join("rep1");
+    let anchor = replica_dir.join("brain.lbug");
+    let port_file = dir.join("replica.port");
+    let replica_log = std::fs::File::create(dir.join("replica.stderr")).unwrap();
+    let mut replica = SnapshotReplica(
+        StdCommand::new(assert_cmd::cargo::cargo_bin("nestweaver"))
+            .arg("daemon")
+            .arg("--db")
+            .arg(&anchor)
+            .args(["run", "--server", "--bind", "127.0.0.1:0", "--snapshot"])
+            .arg(&snapshot_dir)
+            .arg("--port-file")
+            .arg(&port_file)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(replica_log)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let grpc_port = loop {
+        if let Some(port) = std::fs::read_to_string(&port_file)
+            .ok()
+            .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok())
+        {
+            break port;
+        }
+        if let Some(status) = replica.0.try_wait().unwrap() {
+            panic!(
+                "replica exited before serving ({status}): {}",
+                std::fs::read_to_string(dir.join("replica.stderr")).unwrap_or_default()
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replica never wrote its port file: {}",
+            std::fs::read_to_string(dir.join("replica.stderr")).unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let working_dir = std::fs::read_dir(&replica_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("replica-work-"))
+        })
+        .expect("the replica materialised a private working copy");
+    (replica, replica_dir, grpc_port, working_dir)
+}
+
+/// nw-1109: a running snapshot replica owns its private working copy. Pointing
+/// stdio `mcp` at `replica-work-*/graph.lbug` is refused with the anchor to use,
+/// and no second daemon is started on the replica's store; the replica keeps
+/// serving reads and releases the working copy when it shuts down.
+///
+/// Route: stdio `mcp` takes the daemon route here on purpose (the no-daemon
+/// variables are removed), which is the route that used to autostart a second
+/// writable daemon. The replica is a real `daemon run --server --snapshot`.
+/// The same replica also refuses `daemon run` and `daemon start` on the
+/// working copy, each with the replica message, and a direct writable open of
+/// the working copy fails.
+/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
+#[test]
+fn daemon_mcp_refuses_a_running_replicas_working_copy_and_starts_no_second_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut replica, replica_dir, grpc_port, working_dir) = spawn_snapshot_replica(dir.path());
+    let working = working_dir.join("graph.lbug");
+    assert!(working.is_file());
+    let anchor = std::fs::canonicalize(&replica_dir)
+        .unwrap()
+        .join("brain.lbug");
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"nw-1109","version":"0"}}}"#;
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .arg("mcp")
+        .arg("--db")
+        .arg(&working)
+        .write_stdin(format!("{init}\n"))
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "mcp must refuse: {text}");
+    let says_replica_working_copy = |text: &str| {
+        text.contains("snapshot replica's private working copy")
+            && text.contains("not a client path")
+            && text.contains(&anchor.display().to_string())
+    };
+    assert!(
+        says_replica_working_copy(&text),
+        "the refusal must say the path is a replica working copy and name the anchor {}: {text}",
+        anchor.display()
+    );
+
+    // `daemon run` reaches `run_server`'s own refusal (no client preflight runs
+    // on this route).
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .arg("daemon")
+        .arg("--db")
+        .arg(&working)
+        .arg("run")
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "daemon run must refuse: {text}");
+    assert!(says_replica_working_copy(&text), "daemon run: {text}");
+
+    // `daemon start` refuses before it spawns. Linux only: there it is a plain
+    // background spawn, never a service-manager registration.
+    #[cfg(target_os = "linux")]
+    {
+        let output = nestweaver_cmd()
+            .env_remove("NESTWEAVER_NO_DAEMON")
+            .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+            .arg("daemon")
+            .arg("--db")
+            .arg(&working)
+            .arg("start")
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "daemon start must refuse: {text}");
+        assert!(says_replica_working_copy(&text), "daemon start: {text}");
+    }
+    // No second daemon: nothing serves the working copy's instance, and no
+    // writable open left its files beside the replica's store.
+    let working_instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&working);
+    assert_eq!(
+        nestweaver_daemon::lifecycle::accepting_daemon_socket(&working_instance),
+        None,
+        "a daemon was started on the replica working copy"
+    );
+    assert!(!working_dir.join("publications").exists());
+    assert!(!working_dir.join("graph.lbug.extensions.json").exists());
+
+    // The replica still serves reads from its snapshot.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let found = rt.block_on(async {
+        let mut client =
+            nestweaver_proto::nest_weaver_daemon_client::NestWeaverDaemonClient::connect(format!(
+                "http://127.0.0.1:{grpc_port}"
+            ))
+            .await
+            .unwrap();
+        client
+            .search(nestweaver_proto::BrainSearchRequest {
+                query: "greet".to_string(),
+                limit: 5,
+                response_format: None,
+                include_bodies: false,
+                prf: false,
+                rerank: false,
+                root: None,
+            })
+            .await
+            .expect("a replica read")
+            .into_inner()
+    });
+    assert!(
+        found
+            .results
+            .iter()
+            .any(|item| item.title.contains("greet")),
+        "replica search found nothing: {found:?}"
+    );
+
+    // A direct writable open of the working copy fails while the replica runs,
+    // after it has served reads. A plain `GraphStore::open` checks only the
+    // POSIX lock on the graph file, which the replica re-arms on its lease
+    // after its own read-only opens.
+    assert!(
+        nestweaver_store::GraphStore::open_or_create(&working).is_err(),
+        "a direct writable open of a running replica's working copy must fail"
+    );
+    assert!(!working_dir.join("graph.lbug.extensions.json").exists());
+
+    // Normal shutdown releases the working copy.
+    assert_eq!(
+        unsafe { libc::kill(replica.0.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while replica.0.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replica did not shut down"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        nestweaver_daemon::lifecycle::replica_working_copy_in_use(&working),
+        None
+    );
+}
+
+/// nw-1085: stdio `mcp --db <anchor>` attaches to a verified read-only replica
+/// whose anchor path has no database file. It answers `initialize` and a
+/// `brain_search` call from the replica, creates no anchor file and starts no
+/// second daemon.
+///
+/// Route: the daemon route on every build (the no-daemon variables are
+/// removed), so the replica probe in the `Commands::Mcp` arm runs. The replica
+/// is the real `daemon run --server --snapshot` fixture shared with the
+/// nw-1109 test above.
+/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
+#[test]
+fn daemon_mcp_attaches_to_a_verified_replica_whose_anchor_has_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_replica, replica_dir, _grpc_port, _working_dir) = spawn_snapshot_replica(dir.path());
+    let anchor = std::fs::canonicalize(&replica_dir)
+        .unwrap()
+        .join("brain.lbug");
+    assert!(!anchor.exists(), "the anchor must have no database file");
+    let instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&anchor);
+    let sockets_before: Vec<_> = nestweaver_daemon::lifecycle::daemon_socket_candidates(&instance)
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"nw-1085","version":"0"}}}"#;
+    let search = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"brain_search","arguments":{"query":"greet"}}}"#;
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .arg("mcp")
+        .arg("--db")
+        .arg(&anchor)
+        .write_stdin(format!("{init}\n{search}\n"))
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let frame = |id: u64| {
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|frame| frame["id"] == id)
+            .unwrap_or_else(|| panic!("no frame with id {id} in: {stdout}\nstderr: {stderr}"))
+    };
+    let init_frame = frame(1);
+    assert!(
+        init_frame.get("error").is_none() && init_frame["result"].is_object(),
+        "initialize must succeed: {init_frame}"
+    );
+    let search_frame = frame(2);
+    assert!(
+        search_frame.get("error").is_none(),
+        "brain_search must not error: {search_frame}"
+    );
+    assert_ne!(search_frame["result"]["isError"], true, "{search_frame}");
+    assert!(
+        search_frame["result"].to_string().contains("greet"),
+        "the replica's search result must contain the indexed symbol: {search_frame}"
+    );
+    assert!(!anchor.exists(), "no database file may be created");
+    let sockets_after: Vec<_> = nestweaver_daemon::lifecycle::daemon_socket_candidates(&instance)
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect();
+    assert_eq!(
+        sockets_before, sockets_after,
+        "the attach must not start a daemon"
+    );
+}
+
+/// nw-1106: commands pointed at a running replica's file-less anchor must not
+/// answer `db_not_found`. `list-repos` (a plain read) lists the replica's
+/// repositories; the commands that write, or need a local database file, name
+/// the read-only replica instead. With no daemon and no file the typed
+/// `db_not_found` and its remedy are unchanged.
+///
+/// Route: the daemon route on every build (the no-daemon variables are
+/// removed), against the real `daemon run --server --snapshot` fixture.
+/// Named `daemon_` so CI runs it in the daemon job, not the parallel main job.
+#[test]
+fn daemon_replica_anchor_commands_name_the_read_only_replica_not_db_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_replica, replica_dir, _grpc_port, _working_dir) = spawn_snapshot_replica(dir.path());
+    let anchor = std::fs::canonicalize(&replica_dir)
+        .unwrap()
+        .join("brain.lbug");
+    assert!(!anchor.exists(), "the anchor must have no database file");
+    let run = |args: &[&str]| {
+        let output = nestweaver_cmd()
+            .env_remove("NESTWEAVER_NO_DAEMON")
+            .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+            .args(args)
+            .arg("--db")
+            .arg(&anchor)
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.success(), text)
+    };
+
+    let (ok, text) = run(&["list-repos"]);
+    assert!(ok, "list-repos must read from the replica: {text}");
+    assert!(
+        text.contains("Instance:") && !text.contains("db_not_found"),
+        "list-repos must list the replica's repositories: {text}"
+    );
+
+    let archive = dir.path().join("out.tar").display().to_string();
+    let refusals: [Vec<&str>; 6] = [
+        vec!["remove-repo", "repo"],
+        vec!["prune-stale"],
+        vec!["compact-embeddings"],
+        vec!["embed"],
+        vec!["brain", "reindex-search"],
+        vec!["backup", "save", archive.as_str()],
+    ];
+    for args in refusals {
+        let (ok, text) = run(&args);
+        assert!(!ok, "{args:?} must be refused on a replica anchor: {text}");
+        assert!(
+            text.contains("read-only snapshot replica"),
+            "{args:?} must name the read-only replica: {text}"
+        );
+        assert!(
+            text.contains("nestweaver::read_only_replica_anchor"),
+            "{args:?} must carry the stable replica-anchor code: {text}"
+        );
+        assert!(
+            !text.contains("list-repos"),
+            "{args:?} must not advise the command that is refused: {text}"
+        );
+        assert!(
+            !text.contains("db_not_found") && !text.contains("nestweaver index --repo"),
+            "{args:?} must not answer db_not_found or its remedy: {text}"
+        );
+    }
+    assert!(!anchor.exists(), "no database file may be created");
+
+    // Unchanged: no daemon and no file is still `db_not_found` with its remedy.
+    let missing = dir.path().join("no-daemon").join("brain.lbug");
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .args(["list-repos", "--db"])
+        .arg(&missing)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("db_not_found") && text.contains("nestweaver index --repo"),
+        "a missing database with no daemon keeps its typed diagnostic: {text}"
+    );
+}
+
 #[test]
 fn cli_snapshot_push_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -5986,6 +6432,53 @@ fn list_repos_and_stale_check_json_carry_uid_and_display_name() {
     );
 }
 
+/// nw-1057: two repositories that share a display name and a relative path
+/// must print distinguishable `search` rows, and `list-repos` text must carry
+/// the display name its JSON form already has.
+#[test]
+fn search_and_list_repos_text_tell_same_named_repositories_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("dup.lbug");
+    for side in ["a", "b"] {
+        let repo_dir = dir.path().join(side).join("client");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("x.js"), "function shared() {}\n").unwrap();
+        nestweaver_cmd()
+            .args(["index", "--repo"])
+            .arg(&repo_dir)
+            .arg("--db")
+            .arg(&db_path)
+            .assert()
+            .success();
+    }
+    let text = |args: &[&str]| {
+        let out = nestweaver_cmd()
+            .args(args)
+            .arg("--db")
+            .arg(&db_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let search = text(&["search", "shared"]);
+    let rows: Vec<&str> = search
+        .lines()
+        .filter(|line| line.contains("shared (Function)"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{search}");
+    assert_ne!(rows[0], rows[1], "rows must be distinguishable:\n{search}");
+    assert!(rows.iter().all(|row| row.contains("client")), "{search}");
+
+    let listing = text(&["list-repos"]);
+    assert_eq!(
+        listing.matches("Name:     client").count(),
+        2,
+        "list-repos text prints the display name of each repository:\n{listing}"
+    );
+}
+
 /// nw-560: `investigate-expand` with an OMITTED `--root`, run from a working
 /// directory OUTSIDE every indexed repo, must still return a non-empty body
 /// by resolving the symbol's owning repo's recorded `local_root` — not by
@@ -6959,6 +7452,63 @@ fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
         snapshot(scratch.path()),
         before,
         "a dry run must change nothing, including creating no runtime directory"
+    );
+}
+
+/// nw-1114. A registry root that is not private is a warning for the real
+/// `daemon gc` (exit 0), and the dry run previews the same sweep, so it warns
+/// the same way and exits 0 rather than failing.
+///
+/// Route: the CLI binary directly (`daemon gc` never goes through the daemon).
+/// Every root, `HOME` and the registry are scratch. Debug builds only: a
+/// release build ignores `NESTWEAVER_AUTHORITY_DIR`.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn daemon_gc_dry_run_warns_about_a_non_private_registry_and_exits_zero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let state = scratch.path().join("state");
+    let runtime = scratch.path().join("runtime");
+    let fallback = scratch.path().join("fallback");
+    let home = scratch.path().join("home");
+    let authority = scratch.path().join("authority");
+    for dir in [&state, &runtime, &fallback, &home, &authority] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::set_permissions(&authority, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let run = |extra: &[&str]| {
+        let mut args = vec!["daemon", "gc"];
+        args.extend_from_slice(extra);
+        nestweaver_cmd()
+            .args(args)
+            .env_remove("NESTWEAVER_DB")
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("NESTWEAVER_SOCK_FALLBACK_DIR", &fallback)
+            .env("NESTWEAVER_AUTHORITY_DIR", &authority)
+            .output()
+            .expect("daemon gc must run")
+    };
+    let dry = run(&["--dry-run"]);
+    let real = run(&[]);
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    let real_err = String::from_utf8_lossy(&real.stderr);
+    assert!(real.status.success(), "real run: {real_err}");
+    assert!(
+        real_err.contains("authority registry not swept"),
+        "the real run warns: {real_err}"
+    );
+    assert!(
+        dry.status.success(),
+        "the dry run must exit 0 like the real run; stderr: {dry_err}"
+    );
+    assert!(
+        dry_err.contains("authority registry not swept"),
+        "the dry run carries the same warning: {dry_err}"
     );
 }
 
@@ -8783,6 +9333,287 @@ fn extensions_unset_separates_nothing_to_remove_from_success() {
     );
 }
 
+/// nw-996: a legacy uid over the 1,024-byte limit is addressed by its digest.
+fn oversized_extension_fixture(
+    len: usize,
+) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db_path).unwrap());
+    let uid = format!("sym:legacy:{}", "u".repeat(len - "sym:legacy:".len()));
+    assert_eq!(uid.len(), len);
+    std::fs::write(
+        sidecar_path(&db_path, ".extensions.json"),
+        serde_json::json!({ uid.clone(): {"team": "core"}, "sym:other": {"team": "x"} })
+            .to_string(),
+    )
+    .unwrap();
+    let digest = nestweaver_engine::extensions::uid_digest(&uid);
+    (dir, db_path, uid, digest)
+}
+
+#[test]
+fn extensions_unset_by_uid_digest_removes_an_oversized_entry_and_list_omits_it() {
+    let (_dir, db_path, uid, digest) = oversized_extension_fixture(2_000);
+    let db = db_path.display().to_string();
+
+    // `list` prints a short handle, never the whole uid.
+    let listed = nestweaver_cmd()
+        .args(["extensions", "list", "--db", &db])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        !stdout.contains(&uid),
+        "the oversized uid must not be printed in full"
+    );
+    assert!(stdout.contains(&format!("uid_digest={digest}")), "{stdout}");
+    assert!(stdout.contains("bytes=2000"), "{stdout}");
+    assert!(stdout.contains("prefix=sym:legacy:"), "{stdout}");
+
+    let removed = nestweaver_cmd()
+        .args([
+            "extensions",
+            "unset",
+            "--uid-digest",
+            &digest,
+            "team",
+            "--db",
+            &db,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(removed.status.code(), Some(0), "{removed:?}");
+    let text = String::from_utf8_lossy(&removed.stdout);
+    assert!(text.contains("Removed extension property 'team'"), "{text}");
+    assert!(text.contains(&digest), "{text}");
+    let after = std::fs::read_to_string(sidecar_path(&db_path, ".extensions.json")).unwrap();
+    assert!(!after.contains(&uid), "the entry must be gone");
+    assert!(after.contains("sym:other"));
+
+    let listed = nestweaver_cmd()
+        .args(["extensions", "list", "--db", &db])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(!stdout.contains(&digest), "a later list omits it: {stdout}");
+}
+
+#[test]
+fn extensions_unset_by_a_digest_that_matches_nothing_leaves_the_sidecar_alone() {
+    let (_dir, db_path, _uid, _digest) = oversized_extension_fixture(2_000);
+    let db = db_path.display().to_string();
+    let sidecar = sidecar_path(&db_path, ".extensions.json");
+    let before = std::fs::read(&sidecar).unwrap();
+    let nothing = "0".repeat(64);
+    let output = nestweaver_cmd()
+        .args([
+            "extensions",
+            "unset",
+            "--uid-digest",
+            &nothing,
+            "team",
+            "--db",
+            &db,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No extension property"));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+}
+
+/// The digest route matches only uids strictly over the limit.
+#[test]
+fn extensions_unset_by_digest_does_not_remove_a_uid_at_the_limit() {
+    let (_dir, db_path, _uid, digest) = oversized_extension_fixture(1_024);
+    let db = db_path.display().to_string();
+    let sidecar = sidecar_path(&db_path, ".extensions.json");
+    let before = std::fs::read(&sidecar).unwrap();
+    let output = nestweaver_cmd()
+        .args([
+            "extensions",
+            "unset",
+            "--uid-digest",
+            &digest,
+            "team",
+            "--db",
+            &db,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No extension property"));
+    assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+}
+
+#[test]
+fn extensions_unset_refuses_both_a_uid_and_a_digest() {
+    let (_dir, db_path, _uid, digest) = oversized_extension_fixture(2_000);
+    let db = db_path.display().to_string();
+    let (code, stderr) = exit_code_of(&[
+        "extensions",
+        "unset",
+        "sym:other",
+        "--uid-digest",
+        &digest,
+        "team",
+        "--db",
+        &db,
+    ]);
+    assert_eq!(code, Some(64), "{stderr}");
+    // Neither form is also a usage error.
+    let (code, stderr) = exit_code_of(&["extensions", "unset", "--db", &db]);
+    assert_eq!(code, Some(64), "{stderr}");
+}
+
+// ── nw-1074 / nw-1012: missing or blank arguments exit 64, unknown targets 2 ──
+
+fn exit_code_of(args: &[&str]) -> (Option<i32>, String) {
+    let output = nestweaver_cmd().args(args).output().unwrap();
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[test]
+fn hooks_without_an_action_is_a_usage_error() {
+    assert_eq!(exit_code_of(&["hooks"]).0, Some(64));
+}
+
+#[test]
+fn investigate_expand_without_targets_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let db = db.display().to_string();
+    assert_eq!(
+        exit_code_of(&["investigate-expand", "x", "--db", &db]).0,
+        Some(64)
+    );
+    // Counterweight: with targets the usage check passes (the lookup then
+    // answers on its own terms, never as a usage error).
+    assert_ne!(
+        exit_code_of(&["investigate-expand", "x", "--targets", "uid", "--db", &db]).0,
+        Some(64)
+    );
+}
+
+#[test]
+fn instance_remove_of_an_unknown_id_is_not_found_and_an_existing_one_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_home = dir.path().join("config");
+    std::fs::create_dir_all(config_home.join("nestweaver")).unwrap();
+    let registry = config_home.join("nestweaver").join("registry.json");
+    std::fs::write(
+        &registry,
+        r#"{"instances":[{"id":"present","config_path":"/unused","snapshot_path":null}]}"#,
+    )
+    .unwrap();
+    let run = |id: &str| {
+        nestweaver_cmd()
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("HOME", dir.path())
+            .args(["instance", "remove", id])
+            .output()
+            .unwrap()
+    };
+    let missing = run("nope");
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("not found in registry"),
+        "{missing:?}"
+    );
+    // `dirs::config_dir` ignores XDG_CONFIG_HOME on macOS, so the seeded
+    // registry is only found on other platforms.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let present = run("present");
+        assert_eq!(present.status.code(), Some(0), "{present:?}");
+    }
+}
+
+#[test]
+fn extensions_set_with_a_refused_argument_is_a_usage_error_before_any_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let db = db.display().to_string();
+    let (code, stderr) = exit_code_of(&["extensions", "set", "", "k", "1", "--db", &db]);
+    assert_eq!(code, Some(64), "{stderr}");
+    assert!(!stderr.contains("RPC failed"), "{stderr}");
+    let (code, stderr) = exit_code_of(&[
+        "extensions",
+        "set",
+        "sym:a",
+        "last_indexed_at",
+        "1",
+        "--db",
+        &db,
+    ]);
+    assert_eq!(code, Some(64), "{stderr}");
+    assert!(!stderr.contains("RPC failed"), "{stderr}");
+}
+
+/// nw-1012: a blank positional selector is a usage error on every command that
+/// used to resolve it to the first candidate, to "not found", or to an
+/// internal error. `cluster "a"` is the counterweight (still resolves).
+#[test]
+fn blank_positional_selectors_are_usage_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let db = db.display().to_string();
+    for args in [
+        vec!["cluster", ""],
+        vec!["cluster", "   "],
+        vec!["remove-project", ""],
+        vec!["service-summary", ""],
+        vec!["remove-repo", ""],
+        vec!["ranking", "rank", ""],
+        vec!["ranking", "explain", ""],
+        vec!["extensions", "unset", "", "k"],
+        vec!["extensions", "unset", "sym:a", ""],
+        vec!["extensions", "set", "", "k", "1"],
+        vec!["extensions", "set", "sym:a", "", "1"],
+        vec!["extensions", "set", "sym:a", " ", "1"],
+        vec!["extensions", "unset", "   ", "k"],
+        vec!["cross-repo-contracts", ""],
+        vec!["cross-repo-contracts", "   "],
+    ] {
+        let mut full = args.clone();
+        full.extend(["--db", &db]);
+        let (code, stderr) = exit_code_of(&full);
+        assert_eq!(code, Some(64), "{args:?}: {stderr}");
+    }
+    assert_ne!(exit_code_of(&["cluster", "a", "--db", &db]).0, Some(64));
+    // nw-1012/nw-1083: `unset` refuses only the empty key, so a legacy
+    // whitespace-only key stays removable (the daemon accepts it); a blank
+    // uid is still refused above.
+    assert_ne!(
+        exit_code_of(&["extensions", "unset", "sym:a", " ", "--db", &db]).0,
+        Some(64)
+    );
+}
+
+/// nw-1012: an admission refusal under `--json` carries its own code, the
+/// shipped `nestweaver::db_unusable`.
+#[test]
+fn json_envelope_for_a_non_database_file_carries_the_admission_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "this is not a database, just some prose\n").unwrap();
+    let output = nestweaver_cmd()
+        .args(["symbol", "x", "--json", "--db"])
+        .arg(&notes)
+        .output()
+        .unwrap();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("a JSON envelope on stdout");
+    assert_eq!(envelope["code"], "nestweaver::db_unusable", "{envelope}");
+}
+
 // ── nw-295: `--since` was never parsed ────────────────────────────────────
 //
 // `since` went straight into `WHERE n.modified_at >= $since`. `modified_at` is
@@ -9368,6 +10199,122 @@ fn a_diagnostic_phrase_survives_a_narrow_render() {
         "{}",
         String::from_utf8_lossy(&ambient.stderr)
     );
+}
+
+/// nw-1072: a report written to a pipe is not hard-wrapped, so a long path and
+/// the `nestweaver <command>` remedy stay in one piece for whatever reads the
+/// pipe. Fails while the handler wraps at miette's default 80 columns.
+#[test]
+fn a_piped_error_report_keeps_a_long_path_and_remedy_on_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir
+        .path()
+        .join("a-deliberately-long-directory-name-to-pass-eighty-columns")
+        .join("does-not-exist-with-a-long-enough-name.lbug");
+
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_DIAGNOSTIC_WIDTH")
+        .args(["hubs", "--db"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        raw.contains(&missing.display().to_string()),
+        "the path must stay on one line: {raw}"
+    );
+    assert!(
+        raw.contains("`nestweaver index --repo <path>`"),
+        "the remedy must stay in one piece: {raw}"
+    );
+}
+
+/// nw-1072: `--no-color` and `--plain` turn colour off in clap's own usage
+/// errors, not just in tracing. `CLICOLOR_FORCE` makes clap colour a pipe, so
+/// the test needs no terminal; the control proves the colour is really there.
+#[test]
+fn no_color_and_plain_flags_remove_colour_from_usage_errors() {
+    let run = |extra: &[&str]| {
+        let output = nestweaver_cmd()
+            .env("CLICOLOR_FORCE", "1")
+            .env_remove("NO_COLOR")
+            .args(extra)
+            .args(["search", "--bogus"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(64));
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+    assert!(
+        run(&[]).contains('\x1b'),
+        "control: a forced-colour usage error carries escapes"
+    );
+    for flag in ["--no-color", "--plain"] {
+        let before = run(&[flag]);
+        assert!(
+            !before.contains('\x1b'),
+            "{flag} before the command: {before:?}"
+        );
+        // The flag is global: after the subcommand it counts too.
+        let after = nestweaver_cmd()
+            .env("CLICOLOR_FORCE", "1")
+            .env_remove("NO_COLOR")
+            .args(["search", "--bogus", flag])
+            .output()
+            .unwrap();
+        assert_eq!(after.status.code(), Some(64));
+        assert!(
+            !String::from_utf8_lossy(&after.stderr).contains('\x1b'),
+            "{flag} after the command: {after:?}"
+        );
+        // Counterweight: after `--` the token is a positional, not the flag.
+        let positional = nestweaver_cmd()
+            .env("CLICOLOR_FORCE", "1")
+            .env_remove("NO_COLOR")
+            .args(["search", "--bogus", "--", flag])
+            .output()
+            .unwrap();
+        assert_eq!(positional.status.code(), Some(64));
+        assert!(
+            String::from_utf8_lossy(&positional.stderr).contains('\x1b'),
+            "{flag} after `--` must not count: {positional:?}"
+        );
+    }
+}
+
+/// nw-1072: `main()` really hands the flags and `NO_COLOR` to the error-report
+/// handler. `FORCE_COLOR` makes miette colour a pipe (control), and `--no-color`,
+/// `--plain` and `NO_COLOR` each beat it.
+#[test]
+fn error_report_colour_follows_flags_and_no_color_over_force_color() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent.lbug");
+    let run = |extra: &[&str], no_color: Option<&str>| {
+        let mut cmd = nestweaver_cmd();
+        cmd.env("FORCE_COLOR", "1")
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR_FORCE");
+        if let Some(value) = no_color {
+            cmd.env("NO_COLOR", value);
+        }
+        let output = cmd
+            .args(extra)
+            .args(["hubs", "--db"])
+            .arg(&missing)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+    assert!(
+        run(&[], None).contains('\x1b'),
+        "control: a forced-colour report carries escapes"
+    );
+    for flag in ["--no-color", "--plain"] {
+        let report = run(&[flag], None);
+        assert!(!report.contains('\x1b'), "{flag}: {report:?}");
+    }
+    let report = run(&[], Some("1"));
+    assert!(!report.contains('\x1b'), "NO_COLOR=1: {report:?}");
 }
 
 /// nw-259(a). A token-budget cut must not tell the caller it hit `--limit`.
@@ -13960,6 +14907,50 @@ fn mcp_invalid_config_answers_initialize_with_a_jsonrpc_error() {
     );
 }
 
+/// nw-1085 counterweight: the stdio MCP arm looks for a verified replica
+/// before refusing an anchor with no database file. With no replica and no
+/// file it must still answer the client's request with the typed
+/// `database not found` error, create no file and start no daemon.
+///
+/// Route: the daemon route on every build (the no-daemon variables are
+/// removed), so the replica probe runs and finds no endpoint.
+#[test]
+fn mcp_on_a_missing_database_without_a_replica_refuses_and_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("missing.lbug");
+    let instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db);
+    let initialize = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n";
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .args(["mcp", "--db"])
+        .arg(&db)
+        .write_stdin(initialize)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let frame: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(frame["id"], 7, "{frame}");
+    assert!(
+        frame["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("database not found"),
+        "{frame}"
+    );
+    assert!(!db.exists(), "no database may be created");
+    assert!(
+        !nestweaver_daemon::lifecycle::pidfile_path(&instance).exists(),
+        "no daemon may be started"
+    );
+    assert!(
+        nestweaver_daemon::lifecycle::daemon_socket_candidates(&instance)
+            .iter()
+            .all(|path| !path.exists())
+    );
+}
+
 /// nw-612: a stdio `mcp` session that sends `tools/list` before `initialize`
 /// gets JSON-RPC -32600, and the same session still serves `tools/list` once
 /// `initialize` has succeeded.
@@ -14191,6 +15182,113 @@ fn brain_add_json_through_the_daemon_matches_the_direct_shape() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_brain_add_json_shape(&one_json_document(&output));
+}
+
+/// nw-1063: a vault registered as `two-d` and re-added or refreshed through a
+/// symlinked path WITHOUT `--name` keeps its stored name, and `--json` must
+/// report that stored name, not the final component of the path given.
+fn assert_json_reports_stored_vault_name(
+    command: impl Fn() -> Command,
+    db: &std::path::Path,
+    link: &std::path::Path,
+    vault: &std::path::Path,
+) {
+    let run = |args: &[&str]| {
+        command()
+            .args(args)
+            .arg(link)
+            .arg("--db")
+            .arg(db)
+            .arg("--json")
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap()
+    };
+    let register = command()
+        .args(["brain", "add"])
+        .arg(vault)
+        .args(["--name", "two-d", "--db"])
+        .arg(db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert!(
+        register.status.success(),
+        "{}",
+        String::from_utf8_lossy(&register.stderr)
+    );
+    for args in [&["brain", "add"][..], &["brain", "refresh"][..]] {
+        let output = run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let payload = one_json_document(&output);
+        assert_eq!(payload["vault"], "two-d", "{args:?}: {payload}");
+    }
+    // The incremental refresh is a separate daemon RPC and a separate engine
+    // call; it shares the JSON builder and must agree.
+    let output = command()
+        .args(["brain", "refresh"])
+        .arg(link)
+        .args(["--since", "2020-01-02T00:00:00Z", "--db"])
+        .arg(db)
+        .arg("--json")
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "--since stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = one_json_document(&output);
+    assert_eq!(payload["vault"], "two-d", "--since: {payload}");
+    // The registered name, as `brain list` shows it.
+    let list = command()
+        .args(["brain", "list", "--json", "--db"])
+        .arg(db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let vaults: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let rows = vaults
+        .as_array()
+        .or_else(|| vaults["vaults"].as_array())
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{vaults}");
+    assert_eq!(rows[0]["name"], payload["vault"], "{vaults}");
+    assert_eq!(rows[0]["name"], "two-d", "{vaults}");
+}
+
+/// Route: the daemon route locally and the direct route only in
+/// `ci-direct-tests` builds; the direct-refresh arm is pinned by the
+/// `ci-direct-tests` run alone.
+#[cfg(unix)]
+#[test]
+fn brain_add_and_refresh_json_report_the_stored_vault_name_on_the_direct_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault2");
+    let link = dir.path().join("vault2-link");
+    let db = dir.path().join("brain.lbug");
+    write_json_test_vault(&vault);
+    std::os::unix::fs::symlink(&vault, &link).unwrap();
+    assert_json_reports_stored_vault_name(nestweaver_cmd, &db, &link, &vault);
+}
+
+#[cfg(unix)]
+#[test]
+fn brain_add_and_refresh_json_report_the_stored_vault_name_through_the_daemon() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap();
+    let vault = root.join("vault2");
+    let link = root.join("vault2-link");
+    write_json_test_vault(&vault);
+    std::os::unix::fs::symlink(&vault, &link).unwrap();
+    assert_json_reports_stored_vault_name(|| fixture.command(), &fixture.db, &link, &vault);
 }
 
 #[test]
@@ -16646,9 +17744,27 @@ impl ExistingDbCliFixture {
             .unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         for name in [
-            "home", "config", "cache", "data", "state", "run", "sock", "cwd",
+            "home",
+            "config",
+            "cache",
+            "data",
+            "state",
+            "run",
+            "sock",
+            "cwd",
+            "authority",
         ] {
             std::fs::create_dir(root.join(name)).unwrap();
+        }
+        // The registry refuses an authority directory that is not private.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join("authority"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
         }
         let db = root.join("target.lbug");
         let config = root.join("instance.toml");
@@ -16690,6 +17806,11 @@ impl ExistingDbCliFixture {
         ] {
             cmd.env(key, root.join(folder));
         }
+        // The scrub above also removed the redirect cargo injects through
+        // `.cargo/config.toml`; without it the CLI child and the daemon it
+        // autostarts write records into the account registry (nw-1141). Point
+        // it inside the fixture so the records vanish with it.
+        cmd.env("NESTWEAVER_AUTHORITY_DIR", root.join("authority"));
         cmd.current_dir(root.join("cwd"))
             .env("NESTWEAVER_DIAGNOSTIC_WIDTH", "1000")
             .env("NESTWEAVER_DAEMON_BOOT_TIMEOUT_SECS", "10")
@@ -16765,6 +17886,19 @@ impl ExistingDbCliFixture {
     }
 }
 
+/// Whether a process command line is a daemon owned by the fixture rooted at
+/// `root`. Linux autostart forks in-process and keeps the `daemon --db <db>
+/// start --client-autostart` arguments, while macOS spawns `daemon run`, so
+/// both verbs count. The unique fixture root is always required.
+fn is_fixture_daemon_command(root: &str, command: &str) -> bool {
+    command.contains(root)
+        && command.contains("nestweaver")
+        && command.contains("daemon")
+        && command
+            .split_whitespace()
+            .any(|word| word == "run" || word == "start")
+}
+
 impl Drop for ExistingDbCliFixture {
     fn drop(&mut self) {
         // Only reap a process whose command proves ownership of this unique
@@ -16787,26 +17921,18 @@ impl Drop for ExistingDbCliFixture {
             let Some((pid, command)) = line.split_once(char::is_whitespace) else {
                 continue;
             };
-            if pid.parse::<u32>().is_ok()
-                && command.contains(root.as_ref())
-                && command.contains("nestweaver")
-                && command.contains("daemon")
-                && command.split_whitespace().any(|word| word == "run")
-            {
+            if pid.parse::<u32>().is_ok() && is_fixture_daemon_command(root.as_ref(), command) {
                 let _ = StdCommand::new("kill").args(["-TERM", pid]).status();
             }
         }
         // Wait for a graceful owned shutdown before removing its graph.
         // Preserve evidence rather than unlink files from a still-live daemon.
-        for _ in 0..20 {
+        for _ in 0..100 {
             let output = StdCommand::new("ps").args(["-axo", "command="]).output();
             let alive = output.as_ref().map_or(true, |out| {
-                String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                    line.contains(root.as_ref())
-                        && line.contains("nestweaver")
-                        && line.contains("daemon")
-                        && line.split_whitespace().any(|word| word == "run")
-                })
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|line| is_fixture_daemon_command(root.as_ref(), line))
             });
             if !alive {
                 return;
@@ -16817,6 +17943,97 @@ impl Drop for ExistingDbCliFixture {
             eprintln!("preserved owned daemon fixture: {}", dir.keep().display());
         }
     }
+}
+
+// nw-1141: the fixture scrubs `NESTWEAVER_*` from its children, which used to
+// drop the authority redirect cargo injects and let records reach the account
+// registry.
+#[test]
+fn existing_db_fixture_command_keeps_authority_records_inside_the_fixture() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap().to_path_buf();
+    let command = fixture.command();
+    let authority = command
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new("NESTWEAVER_AUTHORITY_DIR"))
+        .and_then(|(_, value)| value)
+        .expect("the fixture command must carry NESTWEAVER_AUTHORITY_DIR");
+    let authority = std::path::Path::new(authority);
+    assert!(
+        authority.starts_with(&root) && authority.is_dir(),
+        "authority dir {} must be an existing directory inside the fixture root {}",
+        authority.display(),
+        root.display()
+    );
+}
+
+#[test]
+fn existing_db_fixture_reaper_matches_start_and_run_daemons_of_its_own_root_only() {
+    let root = "/tmp/nw-cli-abc123";
+    // Linux autostart keeps the `start --client-autostart` arguments.
+    assert!(is_fixture_daemon_command(
+        root,
+        "nestweaver daemon --db /tmp/nw-cli-abc123/target.lbug start --client-autostart"
+    ));
+    // macOS spawns `daemon run`.
+    assert!(is_fixture_daemon_command(
+        root,
+        "/x/nestweaver daemon --db /tmp/nw-cli-abc123/target.lbug run"
+    ));
+    // Another fixture, a non-daemon command and a non-nestweaver process stay alone.
+    assert!(!is_fixture_daemon_command(
+        root,
+        "nestweaver daemon --db /tmp/nw-cli-zzz999/target.lbug start --client-autostart"
+    ));
+    assert!(!is_fixture_daemon_command(
+        root,
+        "nestweaver brain add /tmp/nw-cli-abc123/vault --db /tmp/nw-cli-abc123/target.lbug"
+    ));
+    assert!(!is_fixture_daemon_command(
+        root,
+        "tail -f /tmp/nw-cli-abc123/nestweaver-daemon.log restart"
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn existing_db_fixture_autostart_writes_only_inside_its_root_and_is_reaped() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap().to_path_buf();
+    let authority = root.join("authority");
+    fixture
+        .command()
+        .args(["daemon", "--db"])
+        .arg(&fixture.db)
+        .arg("start")
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success();
+    let records = std::fs::read_dir(&authority).unwrap().count();
+    assert!(
+        records > 0,
+        "the daemon start must record its authority inside {}",
+        authority.display()
+    );
+    let root_text = root.to_string_lossy().into_owned();
+    let alive = |root_text: &str| {
+        let ps = StdCommand::new("ps")
+            .args(["-axo", "command="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .any(|line| is_fixture_daemon_command(root_text, line))
+    };
+    assert!(
+        alive(&root_text),
+        "the started daemon must be visible to the reaper before the fixture drops"
+    );
+    drop(fixture);
+    assert!(
+        !alive(&root_text),
+        "dropping the fixture must reap the daemon it started"
+    );
 }
 
 #[test]

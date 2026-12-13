@@ -145,6 +145,16 @@ const MAX_RESULTS: u64 = 5_000;
 /// Requests allowed per session per minute before rate limiting kicks in.
 const RATE_LIMIT_PER_MIN: u64 = 120;
 
+/// Failed-authentication attempts allowed per peer per minute (nw-1107). Smaller
+/// than [`RATE_LIMIT_PER_MIN`] so a stream of wrong tokens is throttled well
+/// before it could matter, while a legitimate client behind the same address
+/// still has headroom for a mistyped token or two.
+const AUTH_FAILURE_LIMIT_PER_MIN: u64 = 30;
+
+/// Seconds a client should wait when a window-based limit (the per-session
+/// count) refuses a request.
+const RATE_LIMIT_WINDOW_SECS: u64 = 60;
+
 /// Maximum live MCP sessions, including administrators. Capacity is separate
 /// from request-rate limiting: an administrator may issue requests without a
 /// rate cap, but cannot exhaust the session registry. Anonymous clients share
@@ -380,7 +390,14 @@ impl HttpRateLimiter {
         }
     }
 
+    #[cfg(test)]
     fn check(&self, client_key: &str) -> bool {
+        self.try_acquire(client_key).is_ok()
+    }
+
+    /// Take one token for `client_key`. On refusal returns the whole seconds
+    /// (at least 1) until a token is available, for a `Retry-After` header.
+    fn try_acquire(&self, client_key: &str) -> Result<(), u64> {
         let now = (self.clock)();
         let mut bucket = self
             .buckets
@@ -396,9 +413,10 @@ impl HttpRateLimiter {
 
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
-            true
+            Ok(())
         } else {
-            false
+            let wait = (1.0 - bucket.tokens) / self.refill_per_sec;
+            Err((wait.ceil() as u64).max(1))
         }
     }
 
@@ -472,6 +490,9 @@ pub struct McpHttpState {
     /// operator configures repo-scoping.
     pub permission_source: Arc<dyn nestweaver_engine::authz::PermissionSource>,
     pub client_rate_limiter: Arc<HttpRateLimiter>,
+    /// Per-peer budget for requests whose bearer token failed authentication
+    /// (nw-1107). Server mode only; failures never touch `client_rate_limiter`.
+    pub auth_failure_limiter: Arc<HttpRateLimiter>,
     /// Per-tool-call deadline ([`DEFAULT_TOOL_TIMEOUT_SECS`] unless a test
     /// shortens it). Per-state so a test seam cannot affect other tests.
     pub tool_timeout: Duration,
@@ -598,6 +619,7 @@ impl McpHttpState {
             admin_token: None,
             permission_source,
             client_rate_limiter: Arc::new(HttpRateLimiter::new(RATE_LIMIT_PER_MIN)),
+            auth_failure_limiter: Arc::new(HttpRateLimiter::new(AUTH_FAILURE_LIMIT_PER_MIN)),
             tool_timeout: Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
             #[cfg(test)]
             test_dispatch_delay: None,
@@ -640,6 +662,7 @@ impl McpHttpState {
             admin_token,
             permission_source,
             client_rate_limiter: Arc::new(HttpRateLimiter::new(RATE_LIMIT_PER_MIN)),
+            auth_failure_limiter: Arc::new(HttpRateLimiter::new(AUTH_FAILURE_LIMIT_PER_MIN)),
             tool_timeout: Duration::from_secs(DEFAULT_TOOL_TIMEOUT_SECS),
             #[cfg(test)]
             test_dispatch_delay: None,
@@ -962,6 +985,27 @@ fn jsonrpc_http_response(
     }
 }
 
+/// Add a `Retry-After` header (whole seconds) to a response.
+fn with_retry_after(mut response: Response, seconds: u64) -> Response {
+    if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.max(1).to_string()) {
+        response.headers_mut().insert("retry-after", value);
+    }
+    response
+}
+
+/// Seconds until the per-session request window resets (at least 1).
+fn session_window_retry_after(sessions: &McpSessions, session_id: &str) -> u64 {
+    let entries = sessions.entries.lock().unwrap_or_else(|e| e.into_inner());
+    entries
+        .get(session_id)
+        .map(|entry| {
+            RATE_LIMIT_WINDOW_SECS
+                .saturating_sub(entry.rate_window_start.elapsed().as_secs())
+                .max(1)
+        })
+        .unwrap_or(RATE_LIMIT_WINDOW_SECS)
+}
+
 fn jsonrpc_http_error(
     notification: bool,
     status: axum::http::StatusCode,
@@ -992,14 +1036,36 @@ fn authenticate_bearer(state: &McpHttpState, provided: Option<&str>) -> Option<b
     (query_matches || admin_matches).then_some(admin_matches)
 }
 
+/// nw-1107: count one failed authentication against the peer (server mode
+/// only). Returns the `Retry-After` seconds when the peer has exhausted its
+/// failure budget. The bucket is keyed by the peer alone: the presented token
+/// is attacker-chosen. Shared by `POST /mcp` and `DELETE /mcp`.
+fn auth_failure_throttle(state: &McpHttpState, peer_ip: Option<std::net::IpAddr>) -> Option<u64> {
+    if !state.server_mode {
+        return None;
+    }
+    let key = http_client_rate_limit_key(None, peer_ip, false);
+    state.auth_failure_limiter.try_acquire(&key).err()
+}
+
 /// Explicit session termination (MCP Streamable HTTP session management).
 /// Closing registry membership does not cancel or abort an admitted mutation.
-async fn close_mcp_session(State(state): State<Arc<McpHttpState>>, headers: HeaderMap) -> Response {
+async fn close_mcp_session(
+    State(state): State<Arc<McpHttpState>>,
+    OptionalPeerAddr(peer_addr): OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(nestweaver_schema::http_auth::bearer_token);
     let Some(admin) = authenticate_bearer(&state, bearer) else {
+        if let Some(retry_after) = auth_failure_throttle(&state, peer_addr.map(|a| a.ip())) {
+            return with_retry_after(
+                axum::http::StatusCode::TOO_MANY_REQUESTS.into_response(),
+                retry_after,
+            );
+        }
         return axum::http::StatusCode::UNAUTHORIZED.into_response();
     };
     let Some(id) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) else {
@@ -1039,6 +1105,18 @@ async fn handle_mcp(
                 .ok()
                 .and_then(|Json(value)| crate::protocol::validate_request(value.clone()).ok())
                 .is_some_and(|request| request.id.is_none());
+            if let Some(retry_after) = auth_failure_throttle(&state, peer_ip) {
+                return with_retry_after(
+                    jsonrpc_http_error(
+                        notification,
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        Value::Null,
+                        error_code::INVALID_REQUEST,
+                        "rate limit exceeded: too many failed authentication attempts per minute",
+                    ),
+                    retry_after,
+                );
+            }
             return jsonrpc_http_error(
                 notification,
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -1059,14 +1137,21 @@ async fn handle_mcp(
             return None;
         }
         let client_key = http_client_rate_limit_key(provided_bearer, peer_ip, false);
-        (!state.client_rate_limiter.check(&client_key)).then(|| {
-            jsonrpc_error(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                Value::Null,
-                error_code::INVALID_REQUEST,
-                "rate limit exceeded: too many requests per minute",
-            )
-        })
+        state
+            .client_rate_limiter
+            .try_acquire(&client_key)
+            .err()
+            .map(|retry_after| {
+                with_retry_after(
+                    jsonrpc_error(
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        Value::Null,
+                        error_code::INVALID_REQUEST,
+                        "rate limit exceeded: too many requests per minute",
+                    ),
+                    retry_after,
+                )
+            })
     };
 
     let raw_request = match raw_request {
@@ -1152,13 +1237,18 @@ async fn handle_mcp(
         let client_key =
             http_client_rate_limit_key(provided_bearer, peer_ip, admin_bypass_rate_limit);
 
-        if !admin_bypass_rate_limit && !state.client_rate_limiter.check(&client_key) {
-            return jsonrpc_http_error(
-                notification,
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                Value::Null,
-                error_code::INVALID_REQUEST,
-                "rate limit exceeded: too many requests per minute",
+        if !admin_bypass_rate_limit
+            && let Err(retry_after) = state.client_rate_limiter.try_acquire(&client_key)
+        {
+            return with_retry_after(
+                jsonrpc_http_error(
+                    notification,
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    Value::Null,
+                    error_code::INVALID_REQUEST,
+                    "rate limit exceeded: too many requests per minute",
+                ),
+                retry_after,
             );
         }
 
@@ -1173,12 +1263,15 @@ async fn handle_mcp(
             && !check_session_rate_limit(&state.sessions, sid)
             && !admin_bypass_rate_limit
         {
-            return jsonrpc_http_error(
-                notification,
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                Value::Null,
-                error_code::INVALID_REQUEST,
-                "rate limit exceeded: too many requests per session per minute",
+            return with_retry_after(
+                jsonrpc_http_error(
+                    notification,
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    Value::Null,
+                    error_code::INVALID_REQUEST,
+                    "rate limit exceeded: too many requests per session per minute",
+                ),
+                session_window_retry_after(&state.sessions, sid),
             );
         }
     } else if req.method != "initialize"
@@ -2224,6 +2317,218 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    fn ping_request(bearer: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json");
+        if let Some(bearer) = bearer {
+            builder = builder.header("authorization", format!("Bearer {bearer}"));
+        }
+        builder
+            .body(Body::from(
+                br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.as_slice(),
+            ))
+            .unwrap()
+    }
+
+    /// nw-1107: the request that crosses the per-client limit is a 429 that
+    /// tells the client when to retry.
+    #[tokio::test]
+    async fn rate_limit_429_carries_retry_after() {
+        let app = test_server_app();
+        for n in 1..=RATE_LIMIT_PER_MIN {
+            let response = app.clone().oneshot(ping_request(None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "request {n}");
+        }
+        let response = app.oneshot(ping_request(None)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry: u64 = response
+            .headers()
+            .get("retry-after")
+            .expect("429 must carry Retry-After")
+            .to_str()
+            .unwrap()
+            .parse()
+            .expect("Retry-After is whole seconds");
+        assert!((1..=60).contains(&retry), "{retry}");
+    }
+
+    /// nw-1107: failed authentication is counted against the peer, so a
+    /// stream of wrong tokens is throttled instead of answered 401 forever.
+    #[tokio::test]
+    async fn failed_authentication_is_rate_limited_with_retry_after() {
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        let state = Arc::new(McpHttpState::with_auth(
+            false,
+            store,
+            None,
+            PathBuf::from("/tmp/test.lbug"),
+            None,
+            true,
+            "shared-query-token".to_string(),
+            Some("admin-token".to_string()),
+        ));
+        let app = router(state);
+        let mut statuses = Vec::new();
+        let mut last = None;
+        for n in 0..200 {
+            let response = app
+                .clone()
+                .oneshot(ping_request(Some(&format!("wrong-token-{n}"))))
+                .await
+                .unwrap();
+            statuses.push(response.status());
+            last = Some(response);
+        }
+        assert_eq!(statuses[0], StatusCode::UNAUTHORIZED);
+        assert_eq!(statuses[199], StatusCode::TOO_MANY_REQUESTS, "{statuses:?}");
+        let retry_after: u64 = last
+            .unwrap()
+            .headers()
+            .get("retry-after")
+            .expect("429 must carry Retry-After")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Real clock: 30-token bucket refilling 0.5/s, so 1 or 2 seconds.
+        assert!((1..=2).contains(&retry_after), "{retry_after}");
+        let unauthorized = statuses
+            .iter()
+            .filter(|s| **s == StatusCode::UNAUTHORIZED)
+            .count();
+        assert!(
+            (1..200).contains(&unauthorized),
+            "only the first failures answer 401, got {unauthorized}"
+        );
+
+        // A correct token from the same peer is not throttled by the failures.
+        let ok = app
+            .oneshot(ping_request(Some("shared-query-token")))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+
+    /// nw-1107: the first refusal of the failure bucket (capacity 30, refill
+    /// 0.5/s) asks for exactly 2 seconds; the 120/min bucket asks for 1.
+    #[test]
+    fn try_acquire_reports_exact_retry_after_seconds() {
+        let frozen = Instant::now();
+        let failures =
+            HttpRateLimiter::new_with_clock(AUTH_FAILURE_LIMIT_PER_MIN, Arc::new(move || frozen));
+        for _ in 0..AUTH_FAILURE_LIMIT_PER_MIN {
+            assert_eq!(failures.try_acquire("peer"), Ok(()));
+        }
+        assert_eq!(failures.try_acquire("peer"), Err(2));
+
+        let requests =
+            HttpRateLimiter::new_with_clock(RATE_LIMIT_PER_MIN, Arc::new(move || frozen));
+        for _ in 0..RATE_LIMIT_PER_MIN {
+            assert_eq!(requests.try_acquire("peer"), Ok(()));
+        }
+        assert_eq!(requests.try_acquire("peer"), Err(1));
+    }
+
+    /// nw-1107: the per-session window's Retry-After is the time left in the
+    /// fixed window, and a full window when the session is unknown.
+    #[test]
+    fn session_window_retry_after_is_the_time_left_in_the_window() {
+        let sessions = McpSessions::new();
+        let now = Instant::now();
+        sessions.insert(
+            "sid".to_string(),
+            McpSession {
+                id: "sid".to_string(),
+                principal: SessionPrincipal::authenticated(None, false, false),
+                active_requests: 0,
+                created_at: now,
+                last_active: now,
+                request_count: RATE_LIMIT_PER_MIN,
+                rate_window_start: now - Duration::from_secs(20),
+            },
+        );
+        assert_eq!(
+            session_window_retry_after(&sessions, "sid"),
+            RATE_LIMIT_WINDOW_SECS - 20
+        );
+        assert_eq!(
+            session_window_retry_after(&sessions, "missing"),
+            RATE_LIMIT_WINDOW_SECS
+        );
+    }
+
+    /// nw-1107: wrong-token `DELETE /mcp` requests are counted in the same
+    /// failure bucket as `POST /mcp` and get 429 + Retry-After past the limit.
+    #[tokio::test]
+    async fn wrong_token_delete_mcp_is_counted_and_rate_limited() {
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        let mut state = McpHttpState::with_auth(
+            false,
+            store,
+            None,
+            PathBuf::from("/tmp/test.lbug"),
+            None,
+            true,
+            "shared-query-token".to_string(),
+            Some("admin-token".to_string()),
+        );
+        let frozen = Instant::now();
+        state.auth_failure_limiter = Arc::new(HttpRateLimiter::new_with_clock(
+            AUTH_FAILURE_LIMIT_PER_MIN,
+            Arc::new(move || frozen),
+        ));
+        let app = router(Arc::new(state));
+        let delete = |bearer: &str| {
+            Request::builder()
+                .method("DELETE")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("mcp-session-id", "none")
+                .body(Body::empty())
+                .unwrap()
+        };
+        for n in 0..AUTH_FAILURE_LIMIT_PER_MIN {
+            let response = app.clone().oneshot(delete("wrong-token")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "failure {n}");
+        }
+        let response = app.clone().oneshot(delete("wrong-token")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers().get("retry-after").map(|v| v.as_bytes()),
+            Some(b"2".as_slice())
+        );
+
+        // POST failures draw on the same bucket.
+        let response = app
+            .clone()
+            .oneshot(ping_request(Some("wrong-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // A valid token never touches the failure bucket.
+        let response = app.oneshot(delete("shared-query-token")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// nw-1107: the documented per-minute figure for MCP equals the constant.
+    #[test]
+    fn documented_mcp_rate_limit_matches_the_constant() {
+        let docs = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/server-mode.md"
+        ))
+        .expect("read docs/server-mode.md");
+        let normalized = docs.split_whitespace().collect::<Vec<_>>().join(" ");
+        let phrase = format!("share its {RATE_LIMIT_PER_MIN} requests/minute");
+        assert!(
+            normalized.contains(&phrase),
+            "docs/server-mode.md must state \"{phrase}\" for the MCP query-token limit"
+        );
     }
 
     #[tokio::test]

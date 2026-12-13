@@ -650,24 +650,30 @@ fn build_layered_edges(
         layers.insert(node.uid.as_str(), node.depth);
     }
 
+    let node_depths: HashMap<&str, u32> = nodes
+        .iter()
+        .map(|node| (node.uid.as_str(), node.depth))
+        .collect();
+    let mut uids: Vec<String> = nodes.iter().map(|node| node.uid.clone()).collect();
+    uids.push(target_uid.to_string());
+    let among = state.store.impact_edges_among(&uids, min_confidence)?;
+
     let mut edges = Vec::new();
-    for node in nodes {
-        let outgoing_edges = state
-            .store
-            .outgoing_impact_edges(&node.uid, min_confidence)?;
-        for edge in outgoing_edges {
-            let Some(target_layer) = layers.get(edge.target_uid.as_str()).copied() else {
-                continue;
-            };
-            edges.push(ImpactGraphEdge {
-                source: node.uid.clone(),
-                target: edge.target_uid,
-                edge_type: edge.edge_type,
-                confidence: edge.confidence,
-                source_layer: node.depth,
-                target_layer,
-            });
-        }
+    for (source, edge) in among {
+        let Some(source_layer) = node_depths.get(source.as_str()).copied() else {
+            continue;
+        };
+        let Some(target_layer) = layers.get(edge.target_uid.as_str()).copied() else {
+            continue;
+        };
+        edges.push(ImpactGraphEdge {
+            source,
+            target: edge.target_uid,
+            edge_type: edge.edge_type,
+            confidence: edge.confidence,
+            source_layer,
+            target_layer,
+        });
     }
 
     edges.sort_by(|left, right| {

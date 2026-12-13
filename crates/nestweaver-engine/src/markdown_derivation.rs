@@ -228,6 +228,13 @@ fn admission_remedy(reason: AdmissionReason) -> &'static str {
         AdmissionReason::SourceBlocked | AdmissionReason::RecordInvalid => {
             "; run a full `nestweaver brain refresh <vault>` to re-derive it"
         }
+        // nw-1066: after an upgrade the daemon re-derives each vault itself,
+        // so a pending migration is normally a short wait; the text stays
+        // true on routes with no daemon.
+        AdmissionReason::MigrationPending => {
+            "; a pending migration is normally re-derived by the daemon after an upgrade, \
+             retry shortly (if it persists, run a full refresh)"
+        }
         _ => "",
     }
 }
@@ -1825,6 +1832,27 @@ mod tests {
         let reused =
             admit_vault(Some(&records), &expected, &vault, &source, &legacy, false).unwrap_err();
         assert_eq!(reused.reason, AdmissionReason::MigrationPending);
+    }
+
+    /// nw-1066: a pending migration names the wait instead of printing only
+    /// the reason name.
+    #[test]
+    fn migration_pending_error_names_the_wait() {
+        let error = DerivationUnavailable {
+            code: "derivation_unavailable",
+            reason: AdmissionReason::MigrationPending,
+            retryable: true,
+            expected_version: DERIVATION_VERSION,
+        };
+        let message = error.to_string();
+        assert!(message.contains("MigrationPending"), "{message}");
+        assert!(
+            message.contains("normally re-derived by the daemon"),
+            "{message}"
+        );
+        assert!(message.contains("retry shortly"), "{message}");
+        assert!(message.contains("run a full refresh"), "{message}");
+        assert!(!message.contains("clears by itself"), "{message}");
     }
 
     #[test]

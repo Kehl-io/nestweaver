@@ -2538,13 +2538,12 @@ fn is_disallowed_format_char(c: char) -> bool {
     )
 }
 
-/// Refuse an extension property the sidecar should not hold: an empty, over-long
-/// or control-character key, or an over-large value. Checked before the
-/// sidecar is loaded, so a refusal writes nothing.
+/// Refuse an extension property the sidecar should not hold: an empty, blank,
+/// over-long, control-character or invisible-format-character key, or an
+/// over-large value. Checked before the sidecar is loaded, so a refusal writes
+/// nothing.
 pub fn validate_extension_property(key: &str, value: &serde_json::Value) -> Result<(), String> {
-    if key.is_empty() {
-        return Err("'key' must not be empty".to_string());
-    }
+    refuse_blank("key", key)?;
     if key.len() > MAX_EXTENSION_KEY_BYTES {
         return Err(format!(
             "'key' is {} bytes; the maximum is {MAX_EXTENSION_KEY_BYTES}",
@@ -2554,6 +2553,15 @@ pub fn validate_extension_property(key: &str, value: &serde_json::Value) -> Resu
     if let Some(c) = key.chars().find(|c| c.is_control()) {
         return Err(format!(
             "'key' must not contain control characters (found {})",
+            c.escape_unicode()
+        ));
+    }
+    // nw-1083: the same invisible-character rule as a uid. Applied on set only
+    // (`validate_extension_write`); unset and query must stay able to name an
+    // odd key written earlier.
+    if let Some(c) = key.chars().find(|c| is_disallowed_format_char(*c)) {
+        return Err(format!(
+            "'key' must not contain invisible format or bidi characters (found {})",
             c.escape_unicode()
         ));
     }
@@ -2591,6 +2599,17 @@ pub const MAX_EXTENSION_SIDECAR_BYTES: usize = 32 * 1024 * 1024;
 /// staleness, which reads it back (`get_last_indexed_at`).
 pub const RESERVED_EXTENSION_KEYS: &[&str] = &["last_indexed_at"];
 
+/// An empty or whitespace-only `uid` or `key`: the one blank check both share.
+fn refuse_blank(name: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("'{name}' must not be empty"));
+    }
+    if value.trim().is_empty() {
+        return Err(format!("'{name}' must not be only whitespace"));
+    }
+    Ok(())
+}
+
 /// Refuse a UID no extension should be written under: empty or only
 /// whitespace, over [`MAX_EXTENSION_UID_BYTES`], or containing a control
 /// character or an invisible format/bidi character
@@ -2601,12 +2620,7 @@ pub const RESERVED_EXTENSION_KEYS: &[&str] = &["last_indexed_at"];
 /// graph UIDs, and graph-shaped keys whose node is absent until the next
 /// index, are supported metadata and must survive a merge or restart.
 pub fn validate_extension_uid(uid: &str) -> Result<(), String> {
-    if uid.is_empty() {
-        return Err("'uid' must not be empty".to_string());
-    }
-    if uid.trim().is_empty() {
-        return Err("'uid' must not be only whitespace".to_string());
-    }
+    refuse_blank("uid", uid)?;
     if uid.len() > MAX_EXTENSION_UID_BYTES {
         return Err(format!(
             "'uid' is {} bytes; the maximum is {MAX_EXTENSION_UID_BYTES}",
@@ -4418,6 +4432,52 @@ mod write_bound_tests {
                 "{uid:?}"
             );
         }
+    }
+
+    /// nw-1083: a key follows the uid rules for blank and invisible characters.
+    #[test]
+    fn a_blank_or_format_character_key_is_refused_on_set_only() {
+        let value = serde_json::json!("x");
+        for key in ["  ", "\t\u{3000}", "\u{2003}"] {
+            let error = validate_extension_write("sym:a", key, &value).unwrap_err();
+            assert!(
+                error.contains("'key'") && error.contains("whitespace"),
+                "{key:?}: {error}"
+            );
+        }
+        for key in [
+            "team\u{202E}",
+            "\u{200B}",
+            "a\u{2066}b",
+            "\u{FEFF}k",
+            "k\u{00AD}",
+        ] {
+            let error = validate_extension_write("sym:a", key, &value).unwrap_err();
+            assert!(
+                error.contains("'key'") && error.contains("format or bidi"),
+                "{key:?}: {error}"
+            );
+        }
+        // Joiners and ordinary non-ASCII keys stay allowed, as for uids.
+        for key in ["team_owner", "caf\u{e9} owner", "a\u{200D}b", "a\u{200C}b"] {
+            assert!(
+                validate_extension_write("sym:a", key, &value).is_ok(),
+                "{key:?}"
+            );
+        }
+
+        // Counterweight: an existing odd key stays removable (unset does not
+        // run the set-time key rules).
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.lbug");
+        let mut store = ExtensionStore::new();
+        set_property(&mut store, "sym:a", "\u{200B}", serde_json::json!(1));
+        set_property(&mut store, "sym:a", "keep", serde_json::json!(2));
+        save_extensions(&db_path, &store).unwrap();
+        assert!(remove_extension_key_durable(&db_path, "sym:a", "\u{200B}").unwrap());
+        let after = load_extensions(&db_path);
+        assert!(!after["sym:a"].contains_key("\u{200B}"));
+        assert!(after["sym:a"].contains_key("keep"));
     }
 
     /// The sidecar is compact JSON, so the per-value cap (measured compact)

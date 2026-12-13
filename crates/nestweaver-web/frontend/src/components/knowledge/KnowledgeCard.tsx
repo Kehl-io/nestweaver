@@ -181,7 +181,7 @@ export function KnowledgeCard({
           </h3>
           {data?.type === "symbol" && data.sourceState === "unsupported" && <p role="status" className="mt-1 text-xs text-[var(--color-text-muted)]">Remote source evidence unsupported · {data.detail._federation?.source} · freshness unknown · read only.</p>}
           {isCode ? (
-            <pre className="mt-1 max-h-28 overflow-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-[11px] leading-5 text-[var(--color-text)]">
+            <pre tabIndex={0} role="region" aria-label="Source excerpt" className="mt-1 max-h-28 overflow-auto rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] p-2 text-[11px] leading-5 text-[var(--color-text)]">
               <code>{excerpt}</code>
             </pre>
           ) : (

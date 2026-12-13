@@ -999,9 +999,12 @@ pub(crate) fn hybrid_search_candidates_from_value(
 
 /// Catalogue routing is independent of an established graph connection.
 /// Keep the request cursor and correlation at the actual hybrid wire seam.
+/// `read_only` is the session's one-time replica probe (nw-1013): a
+/// read-only snapshot replica's catalogue leaves out the mutating tools.
 pub(crate) fn hybrid_catalogue_reply(
     request: &nestweaver_mcp::protocol::Request,
     lite: bool,
+    read_only: bool,
 ) -> serde_json::Value {
     let id = request.id.clone().unwrap_or(serde_json::Value::Null);
     let cursor = request
@@ -1009,7 +1012,7 @@ pub(crate) fn hybrid_catalogue_reply(
         .as_ref()
         .and_then(|params| params.get("cursor"))
         .and_then(serde_json::Value::as_str);
-    match nestweaver_mcp::tools::tool_list_page(lite, false, cursor) {
+    match nestweaver_mcp::tools::tool_list_page(lite, read_only, cursor) {
         Ok(page) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":page}),
         Err(message) => {
             serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}})
@@ -1027,6 +1030,7 @@ pub(crate) fn dispatch_hybrid_mcp_request(
     hybrid: &mut nestweaver_client::hybrid::HybridClient,
     rt: &tokio::runtime::Runtime,
     lite: bool,
+    read_only: bool,
     write_tools: &std::collections::HashSet<&str>,
     request: &nestweaver_mcp::protocol::Request,
     cancel: &nestweaver_mcp::session::CancelFlag,
@@ -1049,7 +1053,7 @@ pub(crate) fn dispatch_hybrid_mcp_request(
         "notifications/initialized" | "initialized" => serde_json::json!({
             "jsonrpc": "2.0", "id": id, "result": null
         }),
-        "tools/list" => hybrid_catalogue_reply(request, lite),
+        "tools/list" => hybrid_catalogue_reply(request, lite, read_only),
         "tools/call" => {
             let params = request.params.as_ref().unwrap_or(&serde_json::Value::Null);
             let name = params
@@ -1179,6 +1183,43 @@ pub(crate) fn process_hybrid_mcp_envelope(
     }
 }
 
+/// nw-1085. Stdio MCP admission for an anchor path that has no database file.
+///
+/// A snapshot replica serves reads for an anchor that never had a file, so the
+/// `database not found` gate must not refuse before looking for it. This makes
+/// the same attach the CLI read path makes (`connect_existing_verified_read`):
+/// it dials only an already-running endpoint, verifies it, and never starts,
+/// restarts or creates anything. `Ok(None)` means no live endpoint (the caller
+/// keeps its typed `database not found` refusal); `Err` is an endpoint that
+/// failed verification, which the caller must also refuse.
+///
+/// The returned client is for the hybrid stdio loop ([`run_mcp_hybrid`]), not
+/// the daemon-proxy loop: only the latter records the database path that
+/// `reconnect_stdio_daemon` uses to autostart a replacement after a lost
+/// socket, which would turn an exit of the replica into a writable daemon.
+/// The verified-read client has no per-call deadline of its own and starts no
+/// idle-timeout-bearing process, so it suits a long-lived session.
+///
+/// The endpoint is verified once, at attach. If the replica is lost, the
+/// client's channel re-dials the same socket path on the next call without
+/// re-verifying, so a later daemon on that path would be reached unverified.
+pub(crate) fn attach_stdio_to_verified_replica(
+    rt: &tokio::runtime::Runtime,
+    db_path: &Path,
+    config: Option<&Path>,
+    start_dir: &Path,
+) -> anyhow::Result<Option<nestweaver_client::hybrid::HybridClient>> {
+    let effective = nestweaver_client::RestartConfig::for_automatic_cold_start(db_path, config)
+        .context("load explicit instance config or persisted intent before replica attach")?;
+    rt.block_on(
+        nestweaver_client::hybrid::HybridClient::connect_existing_verified_read(
+            db_path,
+            effective.as_path(),
+            start_dir,
+        ),
+    )
+}
+
 pub(crate) fn run_mcp_hybrid(
     mut hybrid: nestweaver_client::hybrid::HybridClient,
     rt: tokio::runtime::Runtime,
@@ -1227,10 +1268,26 @@ pub(crate) fn run_mcp_hybrid(
         .copied()
         .collect();
 
+    // nw-1013: the local daemon may be a read-only snapshot replica (the
+    // nw-1085 attach always is one). Ask it once and keep the mutating tools
+    // it would refuse out of the catalogue, as HTTP MCP does.
+    let read_only = nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt);
+    if read_only {
+        tracing::info!("local daemon is a read-only snapshot replica; mutating tools are hidden");
+    }
+
     let mut gate = nestweaver_mcp::session::InitGate::new();
     nestweaver_mcp::session::run_stdio(|request, cancel| {
         gate.run(request, || {
-            dispatch_hybrid_mcp_request(&mut hybrid, &rt, lite, &write_tools, request, cancel)
+            dispatch_hybrid_mcp_request(
+                &mut hybrid,
+                &rt,
+                lite,
+                read_only,
+                &write_tools,
+                request,
+                cancel,
+            )
         })
     })
 }
@@ -1369,7 +1426,7 @@ mod hybrid_catalogue_tests {
             "jsonrpc":"2.0", "id":"page-0", "method":"tools/list", "params":{}
         }))
         .unwrap();
-        let reply = hybrid_catalogue_reply(&request, false);
+        let reply = hybrid_catalogue_reply(&request, false, false);
         assert_eq!(reply["jsonrpc"], "2.0");
         assert_eq!(reply["id"], "page-0");
         assert!(reply.get("error").is_none(), "{reply}");
@@ -1393,7 +1450,7 @@ mod hybrid_catalogue_tests {
             assert_wire_tool_contract(wire, full);
         }
         let request = nestweaver_mcp::protocol::validate_request(json!({"jsonrpc":"2.0","id":"bad-cursor","method":"tools/list","params":{"cursor":"broken"}})).unwrap();
-        let error = hybrid_catalogue_reply(&request, false);
+        let error = hybrid_catalogue_reply(&request, false, false);
         assert_eq!(error["jsonrpc"], "2.0");
         assert_eq!(error["id"], "bad-cursor");
         assert_eq!(error["error"]["code"], -32602);
@@ -1612,9 +1669,18 @@ mod replica_existing_read_tests {
         query_error: Arc<Mutex<Option<tonic::Status>>>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
+        // Last field, so it is released after Drop has removed the runtime
+        // dir. The fixture resolves its pidfile, socket and config binding
+        // from `XDG_RUNTIME_DIR`, which `RuntimeDirGuard` tests in this binary
+        // change process-wide; holding the shared lock keeps every path the
+        // test reads in the same runtime dir.
+        _runtime_env: std::sync::MutexGuard<'static, ()>,
     }
     impl Replica {
         fn new() -> Self {
+            let runtime_env = crate::XDG_RUNTIME_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let dir = tempfile::tempdir().unwrap();
             let anchor = dir.path().join("absent-replica-anchor.lbug");
             let backing = dir.path().join("materialized.lbug");
@@ -1725,6 +1791,7 @@ mod replica_existing_read_tests {
                 query_error,
                 stop: Some(stop),
                 thread: Some(thread),
+                _runtime_env: runtime_env,
             }
         }
         fn stop(&mut self) {
@@ -2298,6 +2365,177 @@ credential_method = "ssh"
             "no replacement pidfile"
         );
         drop(hybrid);
+    }
+
+    fn mcp_request(
+        id: i64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> nestweaver_mcp::protocol::Request {
+        nestweaver_mcp::protocol::Request {
+            jsonrpc: "2.0".into(),
+            id: Some(serde_json::json!(id)),
+            method: method.into(),
+            params: Some(params),
+        }
+    }
+
+    // nw-1085: stdio MCP on an anchor path with no file attaches to the
+    // verified replica, answers `initialize` and a `brain_search` call from
+    // it, and creates no file and no pidfile of its own.
+    #[test]
+    fn stdio_mcp_attaches_to_a_verified_replica_whose_anchor_has_no_file() {
+        let replica = Replica::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut hybrid =
+            attach_stdio_to_verified_replica(&rt, &replica.anchor, None, replica.dir.path())
+                .unwrap()
+                .expect("verified replica endpoint");
+        let write_tools: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let init = dispatch_hybrid_mcp_request(
+            &mut hybrid,
+            &rt,
+            false,
+            false,
+            &write_tools,
+            &mcp_request(0, "initialize", serde_json::json!({})),
+            &cancel,
+        );
+        assert_eq!(init["id"], 0);
+        assert!(init["result"]["serverInfo"].is_object(), "{init}");
+        let search = dispatch_hybrid_mcp_request(
+            &mut hybrid,
+            &rt,
+            false,
+            false,
+            &write_tools,
+            &mcp_request(
+                1,
+                "tools/call",
+                serde_json::json!({"name": "brain_search", "arguments": {"query": "RemoteTransportNote"}}),
+            ),
+            &cancel,
+        );
+        assert!(search.get("error").is_none(), "{search}");
+        assert_ne!(search["result"]["isError"], true, "{search}");
+        assert!(
+            search.to_string().contains("RemoteTransportNote"),
+            "the replica must answer the search: {search}"
+        );
+        assert!(
+            replica
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| path == "Search"),
+            "the search must reach the replica"
+        );
+        assert!(!replica.anchor.exists(), "no direct graph may be created");
+        assert_eq!(
+            std::fs::read_to_string(nestweaver_daemon::lifecycle::pidfile_path(
+                &nestweaver_daemon::lifecycle::instance_id_from_db_path(&replica.anchor),
+            ))
+            .unwrap()
+            .trim(),
+            std::process::id().to_string(),
+            "no daemon of its own"
+        );
+    }
+
+    // nw-1013: the stdio session attached to a verified replica asks the
+    // replica once whether it is read-only and then leaves the mutating tools
+    // out of `tools/list`, as HTTP MCP does. The same endpoint reporting
+    // writable (or, like an older daemon, nothing) keeps the full catalogue.
+    #[test]
+    fn stdio_mcp_on_a_read_only_replica_does_not_list_mutating_tools() {
+        let replica = Replica::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut hybrid =
+            attach_stdio_to_verified_replica(&rt, &replica.anchor, None, replica.dir.path())
+                .unwrap()
+                .expect("verified replica endpoint");
+        let write_tools: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listed = |hybrid: &mut nestweaver_client::hybrid::HybridClient| {
+            let read_only =
+                nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt);
+            let reply = dispatch_hybrid_mcp_request(
+                hybrid,
+                &rt,
+                false,
+                read_only,
+                &write_tools,
+                &mcp_request(2, "tools/list", serde_json::json!({})),
+                &cancel,
+            );
+            assert!(reply.get("error").is_none(), "{reply}");
+            reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        replica.health.lock().unwrap().read_only = Some(true);
+        let on_replica = listed(&mut hybrid);
+        for mutator in nestweaver_mcp::http::MUTATING_TOOLS {
+            assert!(
+                !on_replica.iter().any(|name| name == mutator),
+                "a read-only replica session advertised {mutator}"
+            );
+        }
+        assert!(on_replica.iter().any(|name| name == "brain_search"));
+
+        for reported in [Some(false), None] {
+            replica.health.lock().unwrap().read_only = reported;
+            let writable = listed(&mut hybrid);
+            for mutator in nestweaver_mcp::http::MUTATING_TOOLS {
+                assert!(
+                    writable.iter().any(|name| name == mutator),
+                    "read_only={reported:?} hid {mutator}"
+                );
+            }
+        }
+    }
+
+    // nw-1085: an endpoint that fails verification is refused, not attached.
+    #[test]
+    fn stdio_mcp_refuses_an_unverified_replica_endpoint() {
+        let replica = Replica::new();
+        replica.health.lock().unwrap().backing_file_valid = Some(false);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(
+            attach_stdio_to_verified_replica(&rt, &replica.anchor, None, replica.dir.path())
+                .is_err()
+        );
+        assert!(replica.requests.lock().unwrap().is_empty());
+        assert!(!replica.anchor.exists());
+    }
+
+    // nw-1085 counterweight: no endpoint and no file means no attach (the
+    // caller then refuses with `database not found`), and the probe starts
+    // nothing and creates nothing.
+    #[test]
+    fn stdio_mcp_without_a_replica_attaches_nothing_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = dir.path().join("typo.lbug");
+        let instance = nestweaver_daemon::lifecycle::instance_id_from_db_path(&anchor);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(
+            attach_stdio_to_verified_replica(&rt, &anchor, None, dir.path())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!anchor.exists());
+        assert!(!nestweaver_daemon::lifecycle::pidfile_path(&instance).exists());
+        assert!(
+            nestweaver_daemon::lifecycle::daemon_socket_candidates(&instance)
+                .iter()
+                .all(|p| !p.exists())
+        );
     }
 
     #[test]

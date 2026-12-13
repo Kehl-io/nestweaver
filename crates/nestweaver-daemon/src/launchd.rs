@@ -87,6 +87,16 @@ pub fn parse_flag_from_plist(content: &str, flag: &str) -> Option<String> {
     strings.get(position + 1).cloned()
 }
 
+/// The value of one `EnvironmentVariables` entry in a launch agent plist.
+fn parse_env_value_from_plist(content: &str, key: &str) -> Option<String> {
+    let env = content.split_once("<key>EnvironmentVariables</key>")?.1;
+    let env = env.split_once("</dict>")?.0;
+    let after = env.split_once(&format!("<key>{key}</key>"))?.1;
+    let after = after.split_once("<string>")?.1;
+    let value = after.split_once("</string>")?.0;
+    Some(xml_unescape(value))
+}
+
 /// What an explicit `daemon start` is about to change in an existing launch
 /// agent, one line per changed field (nw-729). Rewriting is that command's
 /// job, but it should never be silent.
@@ -105,8 +115,17 @@ pub fn describe_agent_change(old: &str, new: &str) -> Vec<String> {
             parse_flag_from_plist(new, "--config"),
         ),
     ];
+    // The baked index environment (nw-1024): a reinstall that adds, changes or
+    // drops a value must be visible, not silent.
+    let env = |plist: &str, key: &str| parse_env_value_from_plist(plist, key);
+    let env_fields = [
+        "NESTWEAVER_INDEX_CPU_PERCENT",
+        "NESTWEAVER_INDEX_TIMEOUT_SECS",
+    ]
+    .map(|key| (key, env(old, key), env(new, key)));
     fields
         .into_iter()
+        .chain(env_fields)
         .filter(|(_, before, after)| before != after)
         .map(|(name, before, after)| {
             let show = |value: Option<String>| value.unwrap_or_else(|| "(none)".to_string());
@@ -632,6 +651,44 @@ pub fn generate_plist_with_config(
     config_path: Option<&Path>,
     start_at_login: bool,
 ) -> String {
+    generate_plist_with_env(
+        instance_id,
+        binary_path,
+        db_path,
+        log_path,
+        BakedEnv {
+            index_cpu_percent,
+            index_timeout_secs: None,
+        },
+        config_path,
+        start_at_login,
+    )
+}
+
+/// Values read from the installing shell's environment and baked into the
+/// plist, because launchd gives the daemon no shell environment. Each is baked
+/// only when set and valid, so a machine that never sets one keeps a
+/// byte-identical plist.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BakedEnv<'a> {
+    /// `NESTWEAVER_INDEX_CPU_PERCENT`; the caller has validated it as numeric.
+    pub index_cpu_percent: Option<&'a str>,
+    /// `NESTWEAVER_INDEX_TIMEOUT_SECS` as the installer saw it. Validated here:
+    /// only a positive integer is baked, matching what the daemon accepts.
+    pub index_timeout_secs: Option<&'a str>,
+}
+
+/// [`generate_plist_with_config`] with the baked environment as one value
+/// (nw-1024) instead of one positional parameter per variable.
+pub fn generate_plist_with_env(
+    instance_id: &str,
+    binary_path: &Path,
+    db_path: &Path,
+    log_path: &Path,
+    baked: BakedEnv<'_>,
+    config_path: Option<&Path>,
+    start_at_login: bool,
+) -> String {
     // The ceiling is read from the environment exactly once, here, and passed
     // down explicitly. Keeping the read out of the renderer is what lets the
     // ceiling/ExitTimeOut/baked-env relationship be tested without a test
@@ -642,7 +699,7 @@ pub fn generate_plist_with_config(
         binary_path,
         db_path,
         log_path,
-        index_cpu_percent,
+        baked,
         config_path,
         start_at_login,
         nestweaver_schema::drain_ceiling_from_env(),
@@ -658,7 +715,7 @@ fn render_plist(
     binary_path: &Path,
     db_path: &Path,
     log_path: &Path,
-    index_cpu_percent: Option<&str>,
+    baked: BakedEnv<'_>,
     config_path: Option<&Path>,
     start_at_login: bool,
     drain_ceiling: u64,
@@ -721,8 +778,19 @@ fn render_plist(
     }
     // Index CPU-throttle knob, baked when it was set (and validated) at install
     // time. Value is validated numeric by the caller.
-    if let Some(v) = index_cpu_percent {
+    if let Some(v) = baked.index_cpu_percent {
         env_entries.push(("NESTWEAVER_INDEX_CPU_PERCENT", xml_escape(v.trim())));
+    }
+    // nw-1024: the explicit index timeout. The daemon ignores zero and
+    // non-numeric values, so only a positive integer is worth baking; the
+    // parsed number is what gets written, which also keeps the value free of
+    // anything that needs XML escaping.
+    if let Some(secs) = baked
+        .index_timeout_secs
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+    {
+        env_entries.push(("NESTWEAVER_INDEX_TIMEOUT_SECS", secs.to_string()));
     }
     let env_block = if env_entries.is_empty() {
         String::new()
@@ -1821,7 +1889,7 @@ mod tests {
             Path::new("/usr/local/bin/nestweaver"),
             Path::new("/Users/k/dev/repo/brain.lbug"),
             Path::new("/tmp/log"),
-            None,
+            BakedEnv::default(),
             None,
             false,
             60,
@@ -1840,6 +1908,59 @@ mod tests {
             )),
             "and the deadline must match that same ceiling: {plist}"
         );
+    }
+
+    /// nw-1024: launchd gives the daemon no shell environment, so the explicit
+    /// index timeout has to be baked in like the CPU knob.
+    #[test]
+    fn plist_bakes_index_timeout_when_set() {
+        let plist = generate_plist_with_env(
+            "abc123",
+            Path::new("/usr/local/bin/nestweaver"),
+            Path::new("/Users/k/dev/repo/brain.lbug"),
+            Path::new("/tmp/log"),
+            BakedEnv {
+                index_cpu_percent: None,
+                index_timeout_secs: Some(" 3600 "),
+            },
+            None,
+            false,
+        );
+        assert!(
+            plist.contains(
+                "<key>NESTWEAVER_INDEX_TIMEOUT_SECS</key>\n        <string>3600</string>"
+            ),
+            "{plist}"
+        );
+        assert_eq!(
+            parse_db_path_from_plist(&plist),
+            Some(PathBuf::from("/Users/k/dev/repo/brain.lbug"))
+        );
+    }
+
+    /// nw-1024: the daemon ignores zero and non-numeric values, so the plist
+    /// must not carry them; an unset or invalid value leaves the plist
+    /// byte-identical to one from a machine that never set it.
+    #[test]
+    fn plist_omits_index_timeout_when_unset_or_invalid() {
+        let render = |timeout: Option<&str>| {
+            generate_plist_with_env(
+                "abc123",
+                Path::new("/usr/local/bin/nestweaver"),
+                Path::new("/Users/k/dev/repo/brain.lbug"),
+                Path::new("/tmp/log"),
+                BakedEnv {
+                    index_cpu_percent: None,
+                    index_timeout_secs: timeout,
+                },
+                None,
+                false,
+            )
+        };
+        let baseline = render(None);
+        for invalid in ["", "0", "abc", "1&2", "-5", "1.5"] {
+            assert_eq!(render(Some(invalid)), baseline, "{invalid:?}");
+        }
     }
 
     #[test]
@@ -2143,6 +2264,47 @@ mod tests {
             parse_flag_from_plist(&old, "--db").as_deref(),
             Some("/b/brain.lbug")
         );
+    }
+
+    /// nw-1024: a reinstall that adds, changes or drops the baked index
+    /// environment must say so, or the user gets no confirmation it took effect.
+    #[test]
+    fn an_explicit_rewrite_reports_a_change_in_the_baked_index_env() {
+        let render = |cpu: Option<&str>, timeout: Option<&str>| {
+            generate_plist_with_env(
+                "c37ccf01",
+                Path::new("/usr/local/bin/nestweaver"),
+                Path::new("/b/brain.lbug"),
+                Path::new("/tmp/x.log"),
+                BakedEnv {
+                    index_cpu_percent: cpu,
+                    index_timeout_secs: timeout,
+                },
+                None,
+                false,
+            )
+        };
+        let none = render(None, None);
+        let t1800 = render(None, Some("1800"));
+        let t3600 = render(None, Some("3600"));
+        let cpu = render(Some("45"), None);
+        assert_eq!(
+            describe_agent_change(&none, &t1800),
+            vec!["NESTWEAVER_INDEX_TIMEOUT_SECS: (none) -> 1800".to_string()]
+        );
+        assert_eq!(
+            describe_agent_change(&t1800, &t3600),
+            vec!["NESTWEAVER_INDEX_TIMEOUT_SECS: 1800 -> 3600".to_string()]
+        );
+        assert_eq!(
+            describe_agent_change(&t1800, &none),
+            vec!["NESTWEAVER_INDEX_TIMEOUT_SECS: 1800 -> (none)".to_string()]
+        );
+        assert_eq!(
+            describe_agent_change(&none, &cpu),
+            vec!["NESTWEAVER_INDEX_CPU_PERCENT: (none) -> 45".to_string()]
+        );
+        assert!(describe_agent_change(&t1800, &t1800).is_empty());
     }
 
     /// nw-729: a client starts an existing agent as written, so it must be

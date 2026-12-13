@@ -521,6 +521,36 @@ enum CliDiagnostic {
     )]
     DatabaseNotFound { path: String },
 
+    /// nw-1106. The anchor of a running read-only snapshot replica has no
+    /// database file by design, so `db_not_found` and its remedy (`index`,
+    /// which the replica refuses) are both wrong for it. The help names only
+    /// reads that work on the anchor, never the command that just failed.
+    #[error(
+        "{path} is served by a read-only snapshot replica and has no database file, so this \
+         command cannot run on it"
+    )]
+    #[diagnostic(
+        code(nestweaver::read_only_replica_anchor),
+        help(
+            "Read with `nestweaver brain status`, `nestweaver brain search` or the HTTP API. \
+             To change data, index the origin database and build a new snapshot."
+        )
+    )]
+    ReadOnlyReplicaAnchor { path: String },
+
+    /// nw-1012. `--db` names something that is not a usable database (a
+    /// directory, an unreadable file, a file whose header is not `LBUG`, a
+    /// device). Its own code so a `--json` consumer can tell a refusal that can
+    /// never succeed from a generic failure it might retry. The code is
+    /// `nestweaver::db_unusable`, the `--json` envelope code these refusals
+    /// have always carried, so scripts matching it keep working.
+    #[error("{message}")]
+    #[diagnostic(
+        code(nestweaver::db_unusable),
+        help("Point --db at a NestWeaver database file you can read.")
+    )]
+    DatabaseAdmissionRefused { message: String },
+
     #[error("Repository path does not exist: {path}")]
     #[diagnostic(
         code(nestweaver::repo_not_found),
@@ -1175,6 +1205,23 @@ mod query_database_diagnostic_tests {
     }
 
     #[test]
+    fn a_read_only_replica_anchor_refusal_keeps_a_json_envelope() {
+        // nw-1106: the refusal replaced `db_not_found`, which `--json` callers
+        // received as an envelope; the typed refusal must not print nothing.
+        let report = into_diagnostic(anyhow::Error::new(CliDiagnostic::ReadOnlyReplicaAnchor {
+            path: "/replica/anchor.lbug".into(),
+        }));
+        let json = db_problem_json_envelope(false, &report).unwrap();
+        assert_eq!(json["code"], "nestweaver::read_only_replica_anchor");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("/replica/anchor.lbug")
+        );
+    }
+
+    #[test]
     fn inner_store_path_is_authoritative_over_any_outer_query_identity() {
         for outer in [
             QueryDatabaseIdentity::Local(PathBuf::from("/outer/query.lbug"), "RPC failed".into()),
@@ -1470,6 +1517,18 @@ fn corruption_diagnostic(
 /// into a `miette::Report` with rich diagnostic information (help text, error
 /// code). Falls back to a plain `miette::Report` for unrecognised errors.
 fn into_diagnostic(err: anyhow::Error) -> miette::Report {
+    // nw-1012. A database admission refusal is a plain string error raised at
+    // several sites; give every one of them its own code here.
+    if err.chain().any(|cause| {
+        cause.is::<DbAdmissionRefused>()
+            || cause.is::<nestweaver_engine::publication::SpecialDatabaseAnchor>()
+    }) {
+        return CliDiagnostic::DatabaseAdmissionRefused {
+            message: redact_build_paths(&format!("{err:#}")),
+        }
+        .into();
+    }
+
     // nw-360. An error that ALREADY IS a `CliDiagnostic` passes through
     // unchanged. A call site that knows exactly which condition it has should
     // be able to say so rather than composing prose for the classifier to
@@ -1512,6 +1571,16 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
             // nw-974. Raised directly by `pr-impact` before any database work.
             CliDiagnostic::NotAGitRepository { path } => {
                 CliDiagnostic::NotAGitRepository { path: path.clone() }.into()
+            }
+            // nw-1106. Raised directly when a replica anchor has no file.
+            CliDiagnostic::ReadOnlyReplicaAnchor { path } => {
+                CliDiagnostic::ReadOnlyReplicaAnchor { path: path.clone() }.into()
+            }
+            CliDiagnostic::DatabaseAdmissionRefused { message } => {
+                CliDiagnostic::DatabaseAdmissionRefused {
+                    message: message.clone(),
+                }
+                .into()
             }
             // Every other variant is currently produced BY this function rather
             // than raised as an error, so there is nothing to pass through.
@@ -3252,11 +3321,36 @@ fn parse_query_intent(value: &str) -> Result<String, String> {
     value.parse::<QueryIntent>().map(|_| value.to_string())
 }
 
+/// A value that must not be blank: the one implementation behind
+/// [`parse_non_blank_seed`] and [`parse_non_blank_value`], which differ only in
+/// the message they give.
+fn require_non_blank(value: &str, message: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err(message.to_string())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
 /// A symbol name, UID or seed: blank is a usage error (exit 64), not a lookup
 /// that fails as "not found" (2) or as an internal error (1).
 fn parse_non_blank_seed(value: &str) -> Result<String, String> {
-    if value.trim().is_empty() {
-        Err("an empty symbol name, UID or seed is not allowed".to_string())
+    require_non_blank(value, "an empty symbol name, UID or seed is not allowed")
+}
+
+/// A positional name, selector or key: blank is a usage error (exit 64), not a
+/// lookup that matches the first candidate (`cluster ""`), fails as "not found"
+/// (2) or reaches the daemon and fails as an internal error (1) (nw-1012).
+fn parse_non_blank_value(value: &str) -> Result<String, String> {
+    require_non_blank(value, "must not be empty or only whitespace")
+}
+
+/// An extension property key to remove: only the empty string is refused, as
+/// the daemon does, so a legacy key the write rules would now refuse (a
+/// whitespace-only or invisible-character key, nw-1083) stays removable.
+fn parse_non_empty_key(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        Err("must not be empty".to_string())
     } else {
         Ok(value.to_string())
     }
@@ -7924,6 +8018,7 @@ enum Commands {
     RemoveRepo {
         /// Repo name, remote URL, filesystem path, file:// URL, or UID —
         /// including the exact `URL:` and UID lines `list-repos` prints
+        #[arg(value_parser = parse_non_blank_value)]
         target: String,
         #[arg(
             long,
@@ -7937,6 +8032,7 @@ enum Commands {
     )]
     RemoveProject {
         /// Project name or UID
+        #[arg(value_parser = parse_non_blank_value)]
         target: String,
         #[arg(
             long,
@@ -8094,6 +8190,7 @@ enum Commands {
     /// Show a service summary with entry points
     ServiceSummary {
         /// Service name or UID to look up
+        #[arg(value_parser = parse_non_blank_value)]
         name: String,
         #[arg(long, help = "Filter by instance ID")]
         instance: Option<String>,
@@ -8544,6 +8641,7 @@ enum Commands {
     )]
     CrossRepoContracts {
         /// Symbol name or UID
+        #[arg(value_parser = parse_non_blank_value)]
         symbol: String,
         #[arg(
             long,
@@ -9259,6 +9357,7 @@ enum Commands {
     )]
     Cluster {
         /// Cluster ID (number) or name prefix
+        #[arg(value_parser = parse_non_blank_value)]
         id_or_name: String,
         #[arg(long, help = "Output as JSON")]
         json: bool,
@@ -9532,6 +9631,7 @@ enum Commands {
         bundle_id: String,
         #[arg(
             long,
+            required = true,
             value_delimiter = ',',
             help = "Comma-separated asset_ids (from the map) or node uids to expand"
         )]
@@ -10163,7 +10263,8 @@ enum Commands {
     /// as CI. Advisory by design: it never blocks the push (fail-open) unless you
     /// install with `--strict`, and it stays silent on a trivial change.
     #[command(
-        after_help = "Examples:\n  nestweaver hooks --install\n  nestweaver hooks --install --strict\n  nestweaver hooks --uninstall"
+        after_help = "Examples:\n  nestweaver hooks --install\n  nestweaver hooks --install --strict\n  nestweaver hooks --uninstall",
+        group(clap::ArgGroup::new("hook_action").required(true).args(["install", "uninstall"]))
     )]
     Hooks {
         /// Install the pre-push hook in the current git repo
@@ -10234,7 +10335,7 @@ enum ServerAction {
     },
     /// Query a running server's status over its admin HTTP API
     #[command(
-        after_help = "Examples:\n  nestweaver server status --url http://nestweaver.internal:9379\n  NESTWEAVER_ADMIN_TOKEN=secret nestweaver server status --url https://nestweaver.internal:9379"
+        after_help = "Examples:\n  nestweaver server status --url http://nestweaver.internal:9379\n  NESTWEAVER_ADMIN_TOKEN=secret nestweaver server status --url https://nestweaver.internal:9379\n  nestweaver server status --url https://nestweaver.internal:9379 --ca-cert ./tls/ca.pem   # server certificate from a private CA"
     )]
     Status {
         /// Admin/MCP HTTP base URL (the gRPC port + 1), e.g. http://host:9379
@@ -10243,6 +10344,10 @@ enum ServerAction {
         /// Admin bearer token (defaults to the NESTWEAVER_ADMIN_TOKEN env var)
         #[arg(long, env = "NESTWEAVER_ADMIN_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Path to a CA certificate PEM to trust (for a server whose certificate
+        /// comes from `server init-tls` or another private CA)
+        #[arg(long, env = "NESTWEAVER_CA_CERT")]
+        ca_cert: Option<PathBuf>,
     },
 }
 
@@ -10270,6 +10375,15 @@ struct ServerStatusResponse {
 #[derive(serde::Deserialize, Default)]
 struct ServerSymbolStats {
     total: usize,
+}
+
+/// True when a failed `server status` request died on certificate trust, so the
+/// error can name `--ca-cert` as the remedy.
+fn server_status_is_certificate_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let text = cause.to_string().to_ascii_lowercase();
+        text.contains("certificate") || text.contains("unknownissuer")
+    })
 }
 
 /// Render a concise, human-readable summary of a server's status.
@@ -10604,6 +10718,7 @@ enum RankingCommands {
     /// the last matching glob rule (last-match-wins), and prints the math.
     Explain {
         /// UID of the node to explain (e.g. `sym:...`, `note:...`).
+        #[arg(value_parser = parse_non_blank_value)]
         uid: String,
         #[arg(long, help = "Output as JSON")]
         json: bool,
@@ -10627,6 +10742,7 @@ enum RankingCommands {
     /// `<db>.gitactivity.json` sidecar is loaded for the symbol's file.
     Rank {
         /// UID or name of the symbol to explain.
+        #[arg(value_parser = parse_non_blank_value)]
         uid: String,
         #[arg(long, help = "Output as JSON")]
         json: bool,
@@ -10724,8 +10840,10 @@ enum ExtensionCommands {
     /// Set one annotation through the daemon write gate. VALUE must be JSON.
     Set {
         /// Node UID.
+        #[arg(value_parser = parse_non_blank_value)]
         uid: String,
-        /// Property key to set.
+        /// Property key to set. The shared write rules (checked before any RPC)
+        /// decide what is acceptable.
         key: String,
         /// JSON value; quote strings as JSON (for example '"reviewed"').
         #[arg(
@@ -10773,11 +10891,29 @@ enum ExtensionCommands {
     // expressible, and the only existing delete removes ALL of a uid's
     // properties and is reachable solely from daemon reindex paths. That is
     // why the command exists; it is not what it does.
+    //
+    // nw-996: a legacy uid over the uid limit is addressed by `--uid-digest`
+    // (the handle `extensions list` prints) instead of by `UID`. Both
+    // positionals are optional so `unset --uid-digest HEX KEY` parses (clap
+    // fills positionals in order, so KEY then lands in the first slot);
+    // `run` sorts the combinations out and refuses the invalid ones with 64
+    // (including a blank UID: the first slot may hold a KEY, so it only
+    // refuses the empty string here, like KEY).
+    #[command(
+        after_help = "Examples:\n  nestweaver extensions unset sym:repo:...:abc:42 team\n  nestweaver extensions unset --uid-digest 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef team\n\nWith --uid-digest the single positional is the KEY."
+    )]
     Unset {
-        /// Node UID.
-        uid: String,
+        /// Node UID (omit with `--uid-digest`, then the one positional is the KEY).
+        #[arg(value_name = "UID", value_parser = parse_non_empty_key)]
+        uid: Option<String>,
         /// Property key to remove.
-        key: String,
+        #[arg(value_name = "KEY", value_parser = parse_non_empty_key)]
+        key: Option<String>,
+        /// Address a legacy oversized uid (over 1,024 bytes) by the digest
+        /// `extensions list` prints, instead of passing the uid. Exactly one
+        /// positional (the KEY) then follows.
+        #[arg(long, value_name = "HEX")]
+        uid_digest: Option<String>,
         #[arg(
             long,
             help = "Path to the database file [env: NESTWEAVER_DB] [default: ./nestweaver.lbug]"
@@ -16220,10 +16356,12 @@ fn daemon_restart_start_args(
     idle_timeout: u64,
     restart_config: &nestweaver_client::RestartConfig,
 ) -> Vec<std::ffi::OsString> {
+    // nw-1076: one `--db=<path>` word, so a leading dash survives.
+    let mut db_arg = std::ffi::OsString::from("--db=");
+    db_arg.push(db_path);
     let mut args = vec![
         "daemon".into(),
-        "--db".into(),
-        db_path.as_os_str().to_owned(),
+        db_arg,
         "start".into(),
         "--idle-timeout".into(),
         idle_timeout.to_string().into(),
@@ -16765,9 +16903,67 @@ fn repo_matches_resolved_target(repo: &nestweaver_schema::Repo, target: &Resolve
 /// phrased so `into_diagnostic` maps it to `CliDiagnostic::DatabaseNotFound`.
 fn require_existing_db(db_path: &std::path::Path) -> anyhow::Result<()> {
     if selected_existing_database(db_path)?.is_none() {
-        anyhow::bail!("database not found at {}", db_path.display());
+        return Err(database_not_found_error(db_path));
     }
     Ok(())
+}
+
+/// Whether `db_path` is the file-less anchor of a live, verified, read-only
+/// snapshot replica (nw-1106). Looks only at an already-running endpoint:
+/// nothing is started, restarted or created. `false` whenever the anchor has a
+/// database, no daemon socket exists, or the endpoint fails verification or is
+/// not a read-only replica.
+fn anchor_served_by_read_only_replica(db_path: &Path) -> bool {
+    /// Bound on the attach. The attach's own first health check has no
+    /// timeout, and a daemon that holds the socket but never answers must not
+    /// turn an immediate `db_not_found` into an unbounded wait.
+    const ATTACH_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+    if !matches!(selected_existing_database(db_path), Ok(None)) || !daemon_socket_present(db_path) {
+        return false;
+    }
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return false;
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let Ok(effective) = nestweaver_client::RestartConfig::for_automatic_cold_start(db_path, None)
+    else {
+        return false;
+    };
+    // The timer is created inside the runtime, as `block_on_bounded` does; the
+    // client must outlive the attach, so the runtime is kept rather than
+    // using that helper, which drops its runtime on return.
+    let attached = rt.block_on(async {
+        tokio::time::timeout(
+            ATTACH_BOUND,
+            nestweaver_client::hybrid::HybridClient::connect_existing_verified_read(
+                db_path,
+                effective.as_path(),
+                &cwd,
+            ),
+        )
+        .await
+    });
+    match attached {
+        Ok(Ok(Some(mut hybrid))) => {
+            nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt)
+        }
+        _ => false,
+    }
+}
+
+/// The refusal for an anchor with no database file. When a verified read-only
+/// replica serves the anchor the file is absent by design, so the typed
+/// `database not found` diagnostic (whose remedy, `index`, the replica itself
+/// refuses) is replaced by a typed diagnostic that says what is serving the
+/// path.
+fn database_not_found_error(db_path: &Path) -> anyhow::Error {
+    if anchor_served_by_read_only_replica(db_path) {
+        return anyhow::Error::new(CliDiagnostic::ReadOnlyReplicaAnchor {
+            path: db_path.display().to_string(),
+        });
+    }
+    anyhow::anyhow!("database not found at {}", db_path.display())
 }
 
 /// The file that holds the database `db_path` names, or `None` when there is
@@ -16862,14 +17058,18 @@ fn db_problem_json_envelope(
 ) -> Option<serde_json::Value> {
     let typed = admission_refused;
     let code = report.code().map(|code| code.to_string());
-    let db_code = code
-        .as_deref()
-        .is_some_and(|code| code.starts_with("nestweaver::db_") || code == "nestweaver::empty_db");
+    let db_code = code.as_deref().is_some_and(|code| {
+        code.starts_with("nestweaver::db_")
+            || code == "nestweaver::empty_db"
+            || code == "nestweaver::read_only_replica_anchor"
+    });
     if !typed && !db_code {
         return None;
     }
     Some(serde_json::json!({
         "error": "database unavailable",
+        // `into_diagnostic` gives every admission refusal its own code, and a
+        // database code is the only other way in, so a code is always present.
         "code": code.unwrap_or_else(|| "nestweaver::db_unusable".to_string()),
         "message": report.to_string(),
     }))
@@ -16885,7 +17085,7 @@ fn argv_requests_json() -> bool {
 
 fn require_openable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
     let Some(selected) = selected_existing_database(db_path)? else {
-        anyhow::bail!("database not found at {}", db_path.display());
+        return Err(database_not_found_error(db_path));
     };
     let db_path = selected.as_path();
     if db_path.is_dir() {
@@ -18312,9 +18512,12 @@ fn macos_temp_daemon_command(
     idle_timeout: u64,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
+    // One `--db=<path>` word so a dash-leading path is not read as a flag.
+    let mut db_arg = std::ffi::OsString::from("--db=");
+    db_arg.push(db_path);
     command
-        .args(["daemon", "--db"])
-        .arg(db_path)
+        .arg("daemon")
+        .arg(db_arg)
         .arg("run")
         .arg("--idle-timeout")
         .arg(idle_timeout.to_string());
@@ -18438,6 +18641,58 @@ fn search_json_payload(results: serde_json::Value, limit: usize) -> serde_json::
         "limit": limit,
         "truncated": search_truncation_note(returned, limit).is_some(),
     })
+}
+
+/// The text rows of a `search` answer, one per candidate (nw-1057).
+///
+/// A candidate that names its repository (the engine does so only when the
+/// result spans several) prints it in brackets before the location. When two
+/// of those repositories share a display name the repository UID follows the
+/// name, so two rows can never print the same line. The name is shown only
+/// when the engine supplied one, and the UID only when two names collide
+/// within the page: a `--limit` page that holds one of two same-named
+/// repositories prints `[name]` alone, with no hint that another exists.
+fn search_text_rows(candidates: &[nestweaver_engine::SymbolCandidate]) -> Vec<String> {
+    let mut uids_by_name: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
+    for candidate in candidates {
+        if let Some(name) = candidate.repo.as_deref() {
+            uids_by_name
+                .entry(name)
+                .or_default()
+                .insert(candidate.repo_uid.as_deref().unwrap_or(""));
+        }
+    }
+    candidates
+        .iter()
+        .map(|c| {
+            let repo = match (c.repo.as_deref(), c.repo_uid.as_deref()) {
+                (Some(name), Some(uid)) if uids_by_name.get(name).is_some_and(|u| u.len() > 1) => {
+                    format!(" [{name} {uid}]")
+                }
+                (Some(name), _) => format!(" [{name}]"),
+                _ => String::new(),
+            };
+            format!(
+                "  {} ({}){} {}:{}",
+                c.name, c.kind, repo, c.file_path, c.start_line
+            )
+        })
+        .collect()
+}
+
+/// One `list-repos` text entry: UID, then the display name the `--repo`
+/// selector accepts, URL, SHA and instance (nw-1057). The JSON route already
+/// carries `display_name`; this prints the same resolved value.
+fn repo_text_block(repo: &nestweaver_schema::Repo) -> String {
+    format!(
+        "{}\n  Name:     {}\n  URL:     {}\n  SHA:     {}\n  Instance: {}\n",
+        repo.uid,
+        nestweaver_engine::repo_display_name(repo),
+        repo.url,
+        repo.indexed_sha,
+        repo.instance_id
+    )
 }
 
 fn print_search_truncation_note(returned: usize, limit: usize) {
@@ -18894,52 +19149,193 @@ fn diagnostic_width() -> Option<usize> {
         .filter(|width| *width > 0)
 }
 
-/// Long names of every hidden argument in the command tree that is not also
-/// visible somewhere (nw-975).
-fn hidden_long_args(root: &clap::Command) -> std::collections::HashSet<String> {
-    let mut hidden = std::collections::HashSet::new();
-    let mut visible = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    while let Some(command) = stack.pop() {
+/// Whether the command line asked for `--no-color` or `--plain` (before any
+/// `--`), read without clap so it is known before parsing and for usage errors.
+fn argv_requests_no_color() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--no-color" || arg == "--plain")
+}
+
+/// How the error-report handler is configured (nw-1072): colour off under
+/// `--no-color`, `--plain` or `NO_COLOR` (each beating `FORCE_COLOR`), and
+/// otherwise left to miette's own detection. Reports are
+/// never hard-wrapped when stderr is not a terminal, so a long path or a
+/// `nestweaver <command>` remedy stays in one piece for whatever reads the
+/// pipe; `NESTWEAVER_DIAGNOSTIC_WIDTH` still pins a width and wins.
+fn diagnostic_handler_opts(
+    stderr_is_terminal: bool,
+    no_color_flag: bool,
+    no_color_env: bool,
+    width: Option<usize>,
+) -> miette::MietteHandlerOpts {
+    let mut opts = miette::MietteHandlerOpts::new();
+    // Colour is only ever forced OFF here. Otherwise miette's own detection
+    // decides (a terminal, `TERM=dumb`, `FORCE_COLOR`, `CLICOLOR_FORCE`). So
+    // `--no-color`, `--plain` and a non-empty `NO_COLOR` all beat `FORCE_COLOR`.
+    if no_color_flag || no_color_env {
+        opts = opts.color(false);
+    }
+    match width {
+        Some(width) => opts = opts.width(width),
+        None if !stderr_is_terminal => opts = opts.wrap_lines(false),
+        None => {}
+    }
+    opts
+}
+
+/// Every hidden long flag in the command tree as (command path, long name),
+/// the path being the space-joined subcommand names below the root (empty for
+/// the root itself). Test-only: it pins the set of hidden flags (nw-1010).
+#[cfg(test)]
+fn hidden_command_args(root: &clap::Command) -> std::collections::BTreeSet<(String, String)> {
+    let mut hidden = std::collections::BTreeSet::new();
+    let mut stack = vec![(String::new(), root)];
+    while let Some((path, command)) = stack.pop() {
         for arg in command.get_arguments() {
-            let Some(long) = arg.get_long() else { continue };
-            if arg.is_hide_set() {
-                hidden.insert(long.to_string());
-            } else {
-                visible.insert(long.to_string());
+            if let Some(long) = arg.get_long()
+                && arg.is_hide_set()
+            {
+                hidden.insert((path.clone(), long.to_string()));
             }
         }
-        stack.extend(command.get_subcommands());
+        for sub in command.get_subcommands() {
+            let sub_path = if path.is_empty() {
+                sub.get_name().to_string()
+            } else {
+                format!("{path} {}", sub.get_name())
+            };
+            stack.push((sub_path, sub));
+        }
     }
-    hidden.retain(|long| !visible.contains(long));
     hidden
 }
 
-/// Drop clap's "similar argument exists" suggestion when it names a hidden
+/// The command chain (root first) a clap error was raised for, read from the
+/// `Usage: <bin> <sub> <sub> ...` line clap attaches to it. Falls back to the
+/// root alone when the usage is missing or names nothing.
+fn error_command_chain<'a>(root: &'a clap::Command, error: &clap::Error) -> Vec<&'a clap::Command> {
+    use clap::error::{ContextKind, ContextValue};
+    let mut chain = vec![root];
+    let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) else {
+        return chain;
+    };
+    let usage = usage.to_string();
+    let words = usage
+        .trim_start()
+        .trim_start_matches("Usage:")
+        .split_whitespace()
+        // The first word is the binary name.
+        .skip(1);
+    for word in words {
+        let Some(current) = chain.last().copied() else {
+            break;
+        };
+        match current.find_subcommand(word) {
+            Some(sub) => chain.push(sub),
+            None => break,
+        }
+    }
+    chain
+}
+
+/// Whether `command` or an ancestor declares a hidden `--long`, nearest first
+/// (a global flag is declared once, on an ancestor).
+fn hidden_long_on(chain: &[&clap::Command], long: &str) -> bool {
+    chain
+        .iter()
+        .rev()
+        .find_map(|command| {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(long))
+                .map(|arg| arg.is_hide_set())
+        })
+        .unwrap_or(false)
+}
+
+/// Drop clap's "similar argument exists" suggestions when they name a hidden
 /// flag, so unknown-argument errors do not advertise CI-only options (nw-975).
+/// Covers both forms clap builds: the same-command `SuggestedArg`, and the
+/// sibling-subcommand tip `'<sub> --<flag>' exists` (nw-1010). Hiddenness is
+/// judged on the command the suggestion points at, not on the whole tree.
 fn strip_hidden_arg_suggestion(error: &mut clap::Error) {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     if error.kind() != ErrorKind::UnknownArgument {
         return;
     }
-    let Some(ContextValue::String(suggested)) = error.get(ContextKind::SuggestedArg) else {
+    let root = Cli::command();
+    let chain = error_command_chain(&root, error);
+
+    let drop_same_command = match error.get(ContextKind::SuggestedArg) {
+        Some(ContextValue::String(suggested)) => {
+            hidden_long_on(&chain, suggested.trim_start_matches('-'))
+        }
+        _ => false,
+    };
+    if drop_same_command {
+        error.remove(ContextKind::SuggestedArg);
+    }
+
+    let Some(ContextValue::StyledStrs(tips)) = error.get(ContextKind::Suggested) else {
         return;
     };
-    let long = suggested.trim_start_matches('-').to_string();
-    if hidden_long_args(&Cli::command()).contains(&long) {
-        error.remove(ContextKind::SuggestedArg);
+    let current = chain.last().copied().unwrap_or(&root);
+    let kept: Vec<_> = tips
+        .iter()
+        .filter(|tip| {
+            let text = tip.to_string();
+            let Some(inner) = text
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix("' exists"))
+            else {
+                return true;
+            };
+            let Some((sub, flag)) = inner.split_once(' ') else {
+                return true;
+            };
+            let Some(long) = flag.strip_prefix("--") else {
+                return true;
+            };
+            let Some(sub) = current.find_subcommand(sub) else {
+                return true;
+            };
+            !hidden_long_on(&[sub], long)
+        })
+        .cloned()
+        .collect();
+    if kept.len() != tips.len() {
+        if kept.is_empty() {
+            error.remove(ContextKind::Suggested);
+        } else {
+            error.insert(ContextKind::Suggested, ContextValue::StyledStrs(kept));
+        }
     }
 }
 
 fn main() {
     // Install miette as the global error/panic report handler for rich
     // diagnostics (colours, help text, error codes) on supported terminals.
+    //
+    // `--no-color`/`--plain` are recorded from the raw argument list first: the
+    // handler is built per report, and a usage error is printed before clap's
+    // parsed flags exist.
+    if argv_requests_no_color() {
+        CLI_NO_COLOR.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     miette::set_hook(Box::new(|_| {
-        let mut opts = miette::MietteHandlerOpts::new();
-        if let Some(width) = diagnostic_width() {
-            opts = opts.width(width);
-        }
-        Box::new(opts.build())
+        use std::io::IsTerminal;
+        Box::new(
+            diagnostic_handler_opts(
+                std::io::stderr().is_terminal(),
+                CLI_NO_COLOR.load(std::sync::atomic::Ordering::Relaxed),
+                // no-color.org: "present and not an empty string".
+                std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
+                diagnostic_width(),
+            )
+            .build(),
+        )
     }))
     .ok();
 
@@ -18956,7 +19352,18 @@ fn main() {
     // other exit statuses that random programs may already return". `--help`
     // and `--version` still exit 0 — they are successful requests, and clap
     // already prints them to stdout.
-    let cli = match Cli::try_parse() {
+    let parsed = if argv_requests_no_color() {
+        // clap picks its colour before it knows `--no-color` exists, so a usage
+        // error would still be coloured on a terminal. Parse with colour off.
+        use clap::FromArgMatches;
+        Cli::command()
+            .color(clap::ColorChoice::Never)
+            .try_get_matches()
+            .and_then(|matches| Cli::from_arg_matches(&matches))
+    } else {
+        Cli::try_parse()
+    };
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(mut error) => {
             strip_hidden_arg_suggestion(&mut error);
@@ -19580,12 +19987,21 @@ fn render_daemon_gc_report(
             report.unidentified.len()
         );
     } else {
+        // nw-1114: count instances, as kept/spared/unidentified do; one
+        // instance can occupy up to three directories.
+        let removed_instances = report
+            .removed
+            .iter()
+            .map(|(_, instance)| instance.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         push_line!(
             out,
-            "{} {} orphaned daemon director(ies), reclaiming {} \
+            "{} {} instance(s) ({} director(ies)), reclaiming {} \
              ({} state, {} runtime, {} socket-fallback); \
              kept {}, spared {}, {} unidentified.",
             if dry_run { "Would remove" } else { "Removed" },
+            removed_instances,
             report.removed.len(),
             format_bytes(report.reclaimed_bytes),
             count_in(nestweaver_daemon::lifecycle::GcRoot::PersistentState),
@@ -19631,6 +20047,9 @@ fn render_daemon_gc_report(
             "  spared (spawn handshake active): {}",
             report.spared_spawnlock.len()
         );
+        for instance in &report.spared_spawnlock {
+            push_line!(out, "    {instance}");
+        }
     }
     if !report.spared_pidfile_lock.is_empty() {
         push_line!(
@@ -19638,6 +20057,9 @@ fn render_daemon_gc_report(
             "  spared (pidfile lock held): {}",
             report.spared_pidfile_lock.len()
         );
+        for instance in &report.spared_pidfile_lock {
+            push_line!(out, "    {instance}");
+        }
     }
     // nw-088 leg (1). These are ALREADY counted in `spared` and, usually,
     // `spared_pidfile_lock` above — this line adds the one fact those could
@@ -19668,6 +20090,9 @@ fn render_daemon_gc_report(
             "  spared (database lock state unreadable — spared conservatively): {}",
             report.spared_database_unreadable.len()
         );
+        for instance in &report.spared_database_unreadable {
+            push_line!(out, "    {instance}");
+        }
     }
     // Surfaced rather than folded into "kept": these are
     // instances the sweep could not identify, so they will
@@ -19778,7 +20203,21 @@ fn render_agent_gc_items(plan: &nestweaver_daemon::launchd::AgentGcPlan) -> Stri
 fn render_daemon_gc_items(plan: &nestweaver_daemon::lifecycle::DaemonGcPlan) -> String {
     use nestweaver_daemon::lifecycle::{DaemonGcDisposition, GcRoot};
     let mut out = String::new();
-    for item in plan.items() {
+    // nw-1078: its own lead-in, so no earlier heading adopts the list, and the
+    // entries a person acts on (would remove) come first.
+    if plan.items().is_empty() {
+        return out;
+    }
+    push_line!(out, "  per instance:");
+    let rank = |disposition: DaemonGcDisposition| match disposition {
+        DaemonGcDisposition::Remove => 0,
+        DaemonGcDisposition::Spare => 1,
+        DaemonGcDisposition::Unidentified => 2,
+        DaemonGcDisposition::Keep => 3,
+    };
+    let mut items: Vec<_> = plan.items().iter().collect();
+    items.sort_by_key(|item| rank(item.disposition()));
+    for item in items {
         let verb = match item.disposition() {
             DaemonGcDisposition::Remove if item.pidfile_lock_checked_at_apply() => {
                 "would remove unless locked"
@@ -19844,12 +20283,20 @@ fn render_daemon_gc_plan_preview(plan: &nestweaver_daemon::lifecycle::DaemonGcPl
         );
     }
     out.push_str(&render_daemon_gc_items(plan));
-    push_line!(
-        out,
-        "  not predicted: a spawn handshake, a pidfile lock or an ownership change; the real \
-         run takes the spawn handshake and probes both locks immediately before deleting each \
-         instance, and spares it if anything holds it."
-    );
+    // nw-1114: the caveat is about what the real run may still spare, so it
+    // only makes sense when the plan has something to remove.
+    if plan
+        .items()
+        .iter()
+        .any(|item| item.disposition() == nestweaver_daemon::lifecycle::DaemonGcDisposition::Remove)
+    {
+        push_line!(
+            out,
+            "  not predicted: a spawn handshake, a pidfile lock or an ownership change; the real \
+             run takes the spawn handshake and probes both locks immediately before deleting each \
+             instance, and spares it if anything holds it."
+        );
+    }
     out
 }
 
@@ -19875,7 +20322,11 @@ fn run_daemon_gc(
     }
     if dry_run {
         print!("{}", render_daemon_gc_dry_run(db.as_deref())?);
-        print_authority_gc(db.as_deref(), true, None)?;
+        // nw-1114: the same contract as the real run: a registry the sweep
+        // refuses is a warning, not a failed preview.
+        if let Some(warning) = authority_gc_warning(db.as_deref(), true, None) {
+            eprintln!("warning: {warning}");
+        }
         return Ok((EXIT_SUCCESS, None));
     }
     #[cfg(target_os = "macos")]
@@ -19898,7 +20349,7 @@ fn run_daemon_gc(
     }
     .context("sweep orphaned daemon directories")?;
     print!("{}", render_daemon_gc_report(&report, false));
-    if let Some(warning) = authority_gc_warning(db.as_deref(), None) {
+    if let Some(warning) = authority_gc_warning(db.as_deref(), false, None) {
         eprintln!("warning: {warning}");
     }
     Ok((EXIT_SUCCESS, None))
@@ -19907,8 +20358,12 @@ fn run_daemon_gc(
 /// The registry sweep as the last step of a full `daemon gc`: a failure (an
 /// unsafe registry root, an unreadable directory) is a warning, not a gc
 /// failure, because the launch-agent and directory sweeps already succeeded.
-fn authority_gc_warning(db: Option<&Path>, registry: Option<&Path>) -> Option<String> {
-    print_authority_gc(db, false, registry)
+fn authority_gc_warning(
+    db: Option<&Path>,
+    dry_run: bool,
+    registry: Option<&Path>,
+) -> Option<String> {
+    print_authority_gc(db, dry_run, registry)
         .err()
         .map(|error| format!("authority registry not swept: {error:#}"))
 }
@@ -19981,10 +20436,7 @@ mod daemon_gc_preview_tests {
         let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
         let text = render_daemon_gc_plan_preview(&plan);
 
-        assert!(
-            text.contains("Would remove 1 orphaned daemon director(ies)"),
-            "{text}"
-        );
+        assert!(text.contains("Would remove 1 instance(s)"), "{text}");
         assert!(text.contains("would remove: aaaaaaaa ("), "{text}");
         assert!(
             text.contains("keep: bbbbbbbb (database still present)"),
@@ -20001,6 +20453,164 @@ mod daemon_gc_preview_tests {
             roots.state.join("aaaaaaaa").exists(),
             "a dry run removes nothing"
         );
+    }
+
+    /// nw-1114. The summary counts instances (and says how many directories
+    /// they occupy), and every spared proof line names its instances, so the
+    /// totals can be checked against the lines. One instance holding two locks
+    /// appears under both, once each.
+    #[test]
+    fn daemon_gc_report_counts_instances_and_names_every_spared_one() {
+        use nestweaver_daemon::lifecycle::{DaemonGcReport, GcRoot};
+        let report = DaemonGcReport {
+            removed: vec![
+                (GcRoot::PersistentState, "rrrrrrr1".into()),
+                (GcRoot::RuntimeDir, "rrrrrrr1".into()),
+                (GcRoot::PersistentState, "rrrrrrr2".into()),
+            ],
+            kept: vec!["kkkkkkkk".into()],
+            spared: vec![
+                "bothlock".into(),
+                "pidonly1".into(),
+                "spawn001".into(),
+                "unread01".into(),
+            ],
+            spared_database_unreadable: vec!["unread01".into()],
+            spared_database_write_lock: vec![("bothlock".into(), Some(5))],
+            spared_pidfile_lock: vec!["bothlock".into(), "pidonly1".into()],
+            spared_spawnlock: vec!["spawn001".into()],
+            ..DaemonGcReport::default()
+        };
+        let text = render_daemon_gc_report(&report, false);
+        assert!(text.contains("Removed 2 instance(s)"), "{text}");
+        assert!(text.contains("3 director"), "{text}");
+        assert!(text.contains("spared 4"), "{text}");
+        let section = |heading: &str| -> Vec<String> {
+            text.lines()
+                .skip_while(|line| !line.contains(heading))
+                .skip(1)
+                .take_while(|line| line.starts_with("    "))
+                .map(|line| line.trim().to_string())
+                .collect()
+        };
+        let pidfile = section("spared (pidfile lock held): 2");
+        assert_eq!(pidfile.len(), 2, "{text}");
+        assert!(
+            pidfile.iter().any(|line| line.starts_with("bothlock")),
+            "{text}"
+        );
+        assert!(
+            pidfile.iter().any(|line| line.starts_with("pidonly1")),
+            "{text}"
+        );
+        let spawn = section("spared (spawn handshake active): 1");
+        assert_eq!(spawn.len(), 1, "{text}");
+        assert!(spawn[0].starts_with("spawn001"), "{text}");
+        let write = section("spared (database write lock held): 1");
+        assert_eq!(write.len(), 1, "{text}");
+        assert!(write[0].starts_with("bothlock"), "{text}");
+        let unreadable = section("spared (database lock state unreadable");
+        assert_eq!(unreadable.len(), 1, "{text}");
+        assert!(unreadable[0].starts_with("unread01"), "{text}");
+        // Every spared instance is named under some proof line.
+        for instance in &report.spared {
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with("    ") && line.trim().starts_with(instance)),
+                "spared instance {instance} is not named: {text}"
+            );
+        }
+    }
+
+    /// nw-1114. The "not predicted" footer belongs to a plan that has
+    /// something to remove; a dry run with nothing to remove does not print it.
+    #[test]
+    fn daemon_gc_dry_run_prints_no_not_predicted_footer_without_candidates() {
+        let scratch = tempfile::tempdir().unwrap();
+        let roots = DaemonGcRoots {
+            state: scratch.path().join("state"),
+            runtime: Some(scratch.path().join("runtime")),
+            socket_fallback: scratch.path().join("fallback"),
+        };
+        std::fs::create_dir_all(&roots.state).unwrap();
+        let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+        let text = render_daemon_gc_plan_preview(&plan);
+        assert!(!text.contains("not predicted"), "{text}");
+    }
+
+    /// nw-1078 (folded into nw-1114). The per-instance list has its own
+    /// lead-in, groups the entries a person acts on first, and the
+    /// `left alone` heading is not followed by keep or would-remove lines.
+    #[test]
+    fn daemon_gc_dry_run_groups_the_instance_list_by_decision() {
+        let scratch = tempfile::tempdir().unwrap();
+        let roots = DaemonGcRoots {
+            state: scratch.path().join("state"),
+            runtime: Some(scratch.path().join("runtime")),
+            socket_fallback: scratch.path().join("fallback"),
+        };
+        for (id, boot) in [
+            ("aaaaaaaa", Some("/bin/sh")),
+            ("bbbbbbbb", Some("/nonexistent-root-31337/brain.lbug")),
+            ("cccccccc", None),
+        ] {
+            let dir = roots.state.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(db) = boot {
+                std::fs::write(
+                    dir.join("daemon.log"),
+                    format!("[daemon] starting for {db} (instance label-{id})\n"),
+                )
+                .unwrap();
+            }
+        }
+        let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+        let text = render_daemon_gc_plan_preview(&plan);
+        assert!(text.contains("per instance:"), "{text}");
+        let remove = text
+            .find("would remove: bbbbbbbb")
+            .expect("would remove line");
+        let keep = text.find("keep: aaaaaaaa").expect("keep line");
+        assert!(
+            remove < keep,
+            "would-remove group comes before keep: {text}"
+        );
+        // Entries are grouped by decision: the ranks of the `    <verb>:` lines
+        // never decrease (would remove, spare, unidentified, keep).
+        let rank_of = |line: &str| -> Option<u8> {
+            let entry = line.strip_prefix("    ")?;
+            if entry.starts_with(' ') {
+                return None;
+            }
+            [
+                ("would remove", 0),
+                ("spare:", 1),
+                ("unidentified:", 2),
+                ("keep:", 3),
+            ]
+            .into_iter()
+            .find(|(verb, _)| entry.starts_with(verb))
+            .map(|(_, rank)| rank)
+        };
+        let ranks: Vec<u8> = text.lines().filter_map(rank_of).collect();
+        assert_eq!(ranks.len(), 3, "{text}");
+        assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]), "{text}");
+        // The `left alone` heading is a summary line above the list: its own
+        // lead-in sits between it and the first entry, so it never adopts one.
+        let lines: Vec<&str> = text.lines().collect();
+        let heading = lines
+            .iter()
+            .position(|line| line.contains("left alone (database not identifiable"))
+            .expect("left alone heading");
+        let lead_in = lines
+            .iter()
+            .position(|line| line.trim() == "per instance:")
+            .expect("per instance lead-in");
+        let first_entry = lines
+            .iter()
+            .position(|line| rank_of(line).is_some())
+            .expect("an entry");
+        assert!(heading < lead_in && lead_in < first_entry, "{text}");
     }
 
     /// nw-785. An instance that only the pidfile lock can decide is printed as
@@ -20135,7 +20745,7 @@ mod authority_gc_warning_tests {
         use std::os::unix::fs::PermissionsExt;
         let registry = tempfile::tempdir().unwrap();
         std::fs::set_permissions(registry.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let warning = authority_gc_warning(None, Some(registry.path()))
+        let warning = authority_gc_warning(None, false, Some(registry.path()))
             .expect("an unsafe registry must be reported");
         assert!(
             warning.contains("authority registry not swept"),
@@ -20144,7 +20754,10 @@ mod authority_gc_warning_tests {
         assert!(warning.contains("private owner directory"), "{warning}");
 
         std::fs::set_permissions(registry.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(authority_gc_warning(None, Some(registry.path())), None);
+        assert_eq!(
+            authority_gc_warning(None, false, Some(registry.path())),
+            None
+        );
     }
 }
 
@@ -20456,6 +21069,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     config,
                 },
         } => {
+            // nw-1074: the daemon runs the same checks, but a refusal that is
+            // knowable from the arguments alone is a usage error here, with no
+            // RPC (and no daemon) needed to learn it.
+            if let Err(problem) =
+                nestweaver_engine::extensions::validate_extension_write(&uid, &key, &value)
+            {
+                eprintln!("Error: {problem}");
+                return Ok((EXIT_USAGE, None));
+            }
             let db_path = resolve_db_with_config(db, config.as_deref())?;
             require_existing_db(&db_path)?;
             let rt = tokio::runtime::Runtime::new()?;
@@ -20562,7 +21184,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 println!("No extension annotations found.");
             } else {
                 for (node_uid, props) in &rows {
-                    println!("{node_uid}");
+                    // nw-996: a legacy oversized uid is shown as a short
+                    // handle `unset --uid-digest` accepts, never in full.
+                    if node_uid.len() > nestweaver_engine::extensions::MAX_EXTENSION_UID_BYTES {
+                        println!(
+                            "uid_digest={} bytes={} prefix={}",
+                            nestweaver_engine::extensions::uid_digest(node_uid),
+                            node_uid.len(),
+                            node_uid.chars().take(64).collect::<String>()
+                        );
+                    } else {
+                        println!("{node_uid}");
+                    }
                     let mut keys: Vec<&String> = props.keys().collect();
                     keys.sort();
                     for k in keys {
@@ -20588,10 +21221,40 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 ExtensionCommands::Unset {
                     uid,
                     key,
+                    uid_digest,
                     db,
                     config,
                 },
         } => {
+            // nw-996: `UID KEY`, or `--uid-digest HEX KEY` (KEY parses into
+            // the first positional slot there). Anything else is usage.
+            let (target, key) = match (uid, key, uid_digest) {
+                (Some(uid), Some(key), None) => {
+                    if uid.trim().is_empty() {
+                        eprintln!("Error: UID must not be empty or only whitespace");
+                        return Ok((EXIT_USAGE, None));
+                    }
+                    (nestweaver_engine::extensions::UnsetTarget::Uid(uid), key)
+                }
+                (Some(key), None, Some(digest)) => {
+                    if !nestweaver_engine::extensions::is_uid_digest(&digest) {
+                        eprintln!("Error: --uid-digest must be 64 lowercase hex characters");
+                        return Ok((EXIT_USAGE, None));
+                    }
+                    (
+                        nestweaver_engine::extensions::UnsetTarget::UidDigest(digest),
+                        key,
+                    )
+                }
+                (Some(_), Some(_), Some(_)) => {
+                    eprintln!("Error: provide either UID or --uid-digest, not both");
+                    return Ok((EXIT_USAGE, None));
+                }
+                _ => {
+                    eprintln!("Error: provide UID and KEY, or --uid-digest HEX and KEY");
+                    return Ok((EXIT_USAGE, None));
+                }
+            };
             let db_path = resolve_db_with_config(db, config.as_deref())?;
             // Same precedent as `extensions list`: a typo'd `--db` is not an
             // empty store, and this one would otherwise report a confident
@@ -20610,7 +21273,14 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 &db_path,
                 config.as_deref(),
             )) {
-                Ok(mut client) => rt.block_on(client.unset_extension(&uid, &key))?,
+                Ok(mut client) => match &target {
+                    nestweaver_engine::extensions::UnsetTarget::Uid(uid) => {
+                        rt.block_on(client.unset_extension(uid, &key))?
+                    }
+                    nestweaver_engine::extensions::UnsetTarget::UidDigest(digest) => {
+                        rt.block_on(client.unset_extension_by_uid_digest(digest, &key))?
+                    }
+                },
                 Err(error) => {
                     // No silent direct-write fallback: falling back here would
                     // reinstate exactly the ungated path this fix removes, and
@@ -20623,11 +21293,17 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     );
                 }
             };
+            let subject = match &target {
+                nestweaver_engine::extensions::UnsetTarget::Uid(uid) => uid.clone(),
+                nestweaver_engine::extensions::UnsetTarget::UidDigest(digest) => {
+                    format!("the legacy entry with uid digest {digest}")
+                }
+            };
             if removed {
-                println!("Removed extension property '{key}' from {uid}");
+                println!("Removed extension property '{key}' from {subject}");
                 Ok((EXIT_SUCCESS, None))
             } else {
-                println!("No extension property '{key}' on {uid}");
+                println!("No extension property '{key}' on {subject}");
                 Ok((EXIT_NOT_FOUND, None))
             }
         }
@@ -20641,7 +21317,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // nw-087: read-only command — fail `db_not_found` on a
             // missing --db before any daemon/store connect could create one.
             let db_path = resolve_db_with_config(db, config_opt.as_deref())?;
-            require_existing_db(&db_path)?;
+            // nw-1106: a verified read-only replica serves this read from an
+            // anchor with no file; `try_hybrid_json_rpc_checked` routes it.
+            if !(use_daemon && anchor_served_by_read_only_replica(&db_path)) {
+                require_existing_db(&db_path)?;
+            }
             // ── daemon guard ──────────────────────────────────────
             if use_daemon {
                 let mut args = serde_json::json!({});
@@ -20674,11 +21354,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             println!("No repositories found.");
                         } else {
                             for repo in &repos {
-                                println!("{}", repo.uid);
-                                println!("  URL:     {}", repo.url);
-                                println!("  SHA:     {}", repo.indexed_sha);
-                                println!("  Instance: {}", repo.instance_id);
-                                println!();
+                                println!("{}", repo_text_block(repo));
                             }
                         }
                     }
@@ -20704,11 +21380,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 println!("No repositories found.");
             } else {
                 for repo in &repos {
-                    println!("{}", repo.uid);
-                    println!("  URL:     {}", repo.url);
-                    println!("  SHA:     {}", repo.indexed_sha);
-                    println!("  Instance: {}", repo.instance_id);
-                    println!();
+                    println!("{}", repo_text_block(repo));
                 }
             }
             let stats = format!("{} repos in {}", repos.len(), format_elapsed(t0.elapsed()));
@@ -25833,13 +26505,45 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 lite,
                 !use_daemon_mcp,
             )?;
-            if let Err(error) = require_openable_db(&db_path) {
+            // nw-1085: an anchor with no database file can still name a live
+            // verified snapshot replica. Look for exactly that (attach only,
+            // never autostart) before the `database not found` gate; with no
+            // such endpoint the gate below refuses as before, so a typo'd
+            // `--db` still starts nothing and creates nothing (nw-087).
+            let mut replica_attach = None;
+            if use_daemon_mcp && matches!(selected_existing_database(&db_path), Ok(None)) {
+                let rt = tokio::runtime::Runtime::new()
+                    .context("create tokio runtime for replica attach")?;
+                let cwd = std::env::current_dir().unwrap_or_default();
+                match cli::daemon_rpc::attach_stdio_to_verified_replica(
+                    &rt,
+                    &db_path,
+                    config.as_deref().map(std::path::Path::new),
+                    &cwd,
+                ) {
+                    Ok(Some(hybrid)) => replica_attach = Some((hybrid, rt)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("Error: {error:#}");
+                        let _ = nestweaver_mcp::answer_stdio_boot_failure(format!("{error:#}"));
+                        return Ok((EXIT_ERROR, None));
+                    }
+                }
+            }
+            if replica_attach.is_none()
+                && let Err(error) = require_openable_db(&db_path)
+            {
                 eprintln!("Error: {error:#}");
                 let _ = nestweaver_mcp::answer_stdio_boot_failure(format!("{error:#}"));
                 return Ok((EXIT_ERROR, None));
             }
             if let Some(ref allowed) = tool_allowlist {
                 nestweaver_mcp::tools::set_allowed_tools(allowed.clone());
+            }
+            if let Some((hybrid, rt)) = replica_attach {
+                run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path)
+                    .context("mcp server (verified replica)")?;
+                return Ok((EXIT_SUCCESS, None));
             }
             if use_daemon_mcp {
                 let rt = tokio::runtime::Runtime::new()
@@ -26169,8 +26873,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         println!("No symbols found matching '{query}'.");
                     } else {
                         println!("Found {} symbol(s) matching '{query}':", candidates.len());
-                        for c in &candidates {
-                            println!("  {} ({}) {}:{}", c.name, c.kind, c.file_path, c.start_line);
+                        for row in search_text_rows(&candidates) {
+                            println!("{row}");
                         }
                         print_search_truncation_note(candidates.len(), limit);
                     }
@@ -26198,8 +26902,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 println!("No symbols found matching '{query}'.");
             } else {
                 println!("Found {} symbol(s) matching '{query}':", candidates.len());
-                for c in &candidates {
-                    println!("  {} ({}) {}:{}", c.name, c.kind, c.file_path, c.start_line);
+                for row in search_text_rows(&candidates) {
+                    println!("{row}");
                 }
                 print_search_truncation_note(candidates.len(), limit);
             }
@@ -28201,10 +28905,6 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             json,
             db,
         } => {
-            if targets.is_empty() {
-                eprintln!("Error: --targets must list at least one asset_id or uid");
-                return Ok((EXIT_ERROR, None));
-            }
             // R-B: dedupe repeated targets (order-preserving) so a doubled
             // asset_id isn't echoed twice in the UNRESOLVED list.
             let mut seen = std::collections::HashSet::new();
@@ -29377,6 +30077,16 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             config.as_deref(),
                         )?
                     };
+                    // nw-1112: the daemon writes its soft config warnings only to
+                    // its own log; show them to the person running the command.
+                    // A client autostart has no terminal to show them on.
+                    if !client_autostart {
+                        for warning in
+                            nestweaver_client::soft_config_warnings(&requested_start_config)
+                        {
+                            eprintln!("{warning}");
+                        }
+                    }
                     // Discard the record BEFORE spawning, not after attestation.
                     // The child `daemon run` resolves intent itself, so a record
                     // still on disk when it boots would make it come up
@@ -29437,6 +30147,16 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // writer is actively extending is not this guard's
                     // business.
                     let refuse_if_wal_unreadable = || -> anyhow::Result<()> {
+                        // nw-1109: never start a second daemon on a running
+                        // replica's private working copy.
+                        if let Some(refusal) =
+                            nestweaver_daemon::lifecycle::replica_working_copy_in_use(&db_path)
+                        {
+                            return Err(anyhow::Error::new(refusal).context(format!(
+                                "refusing to start a daemon against the database at {}",
+                                db_path.display()
+                            )));
+                        }
                         if let Some(error) =
                             nestweaver_daemon::lifecycle::db_wal_unreadable(&db_path)
                         {
@@ -29495,6 +30215,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             let index_cpu_percent = std::env::var("NESTWEAVER_INDEX_CPU_PERCENT")
                                 .ok()
                                 .filter(|v| v.trim().parse::<u32>().is_ok());
+                            // Same reason for the explicit index timeout
+                            // (nw-1024); the generator keeps only a positive
+                            // integer.
+                            let index_timeout_secs =
+                                std::env::var("NESTWEAVER_INDEX_TIMEOUT_SECS").ok();
                             let config_abs = config.as_deref().map(abs_for_daemon);
                             // The resolved config the agent will boot with —
                             // may come from the persisted record, not the CLI.
@@ -29751,12 +30476,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                     }
                                 }
                             }
-                            let plist = nestweaver_daemon::launchd::generate_plist_with_config(
+                            let plist = nestweaver_daemon::launchd::generate_plist_with_env(
                                 &instance_id,
                                 &binary_path,
                                 &db_path_abs,
                                 &log_file,
-                                index_cpu_percent.as_deref(),
+                                nestweaver_daemon::launchd::BakedEnv {
+                                    index_cpu_percent: index_cpu_percent.as_deref(),
+                                    index_timeout_secs: index_timeout_secs.as_deref(),
+                                },
                                 effective_config_abs.as_deref(),
                                 start_at_login,
                             );
@@ -31271,6 +31999,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     idle_timeout,
                     config,
                 } => {
+                    // nw-1112: the soft config warnings come from the start
+                    // half, a `daemon start` child that shares this stderr.
                     let runtime = tokio::runtime::Runtime::new()
                         .context("failed to create daemon restart runtime")?;
                     runtime.block_on(restart_live_daemon_preserving_config(
@@ -31425,22 +32155,32 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 Ok((EXIT_SUCCESS, None))
             }
             ServerAction::Backup { command } => run_backup(command).map(|c| (c, None)),
-            ServerAction::Status { url, token } => {
+            ServerAction::Status {
+                url,
+                token,
+                ca_cert,
+            } => {
                 let base = url.trim_end_matches('/').to_string();
                 let endpoint = format!("{base}/admin/api/status");
                 let rt = tokio::runtime::Runtime::new()?;
                 let result = rt.block_on(async {
-                    let client = reqwest::Client::new();
+                    let client = nestweaver_client::connect::build_http_client(ca_cert.as_deref())?;
                     let mut req = client.get(&endpoint);
                     if let Some(token) = token.as_deref() {
                         // bearer_auth sets the Authorization header; the token is
                         // never logged or echoed.
                         req = req.bearer_auth(token);
                     }
-                    let resp = req
-                        .send()
-                        .await
-                        .with_context(|| format!("could not reach server at {base}"))?;
+                    let resp = req.send().await.map_err(|e| {
+                        let mut err = anyhow::Error::new(e)
+                            .context(format!("could not reach server at {base}"));
+                        if ca_cert.is_none() && server_status_is_certificate_error(&err) {
+                            err = err.context(
+                                "the server certificate could not be verified; if it comes from a private CA (for example `server init-tls`), pass --ca-cert <ca.pem> or set NESTWEAVER_CA_CERT",
+                            );
+                        }
+                        err
+                    })?;
                     let http_status = resp.status();
                     if http_status == reqwest::StatusCode::UNAUTHORIZED
                         || http_status == reqwest::StatusCode::FORBIDDEN
@@ -31577,24 +32317,20 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
         }
 
         Commands::Hooks {
-            install,
+            install: _,
             uninstall,
             strict,
             db,
         } => {
             let cwd = std::env::current_dir().context("resolving current directory")?;
+            // The `hook_action` argument group requires `--install` or
+            // `--uninstall` (and forbids both), so anything else is `--install`.
             if uninstall {
                 Ok((uninstall_pre_push_hook(&cwd)?, None))
-            } else if install {
+            } else {
                 let db_path =
                     db.unwrap_or_else(|| hooks_default_db(&cwd, default_db_path_with_source()));
                 Ok((install_pre_push_hook(&cwd, strict, &db_path)?, None))
-            } else {
-                eprintln!(
-                    "Specify --install (optionally with --strict) or --uninstall.\n\
-                     Example: nestweaver hooks --install"
-                );
-                Ok((EXIT_ERROR, None))
             }
         }
     }
@@ -32386,6 +33122,8 @@ mod cli_help_contract_tests {
     fn classify_is_total(diagnostic: &CliDiagnostic) -> &'static str {
         match diagnostic {
             CliDiagnostic::DatabaseNotFound { .. } => "db_not_found",
+            CliDiagnostic::ReadOnlyReplicaAnchor { .. } => "read_only_replica_anchor",
+            CliDiagnostic::DatabaseAdmissionRefused { .. } => "db_unusable",
             CliDiagnostic::RepoPathNotFound { .. } => "repo_not_found",
             CliDiagnostic::RepoPathNotADirectory { .. } => "repo_not_a_directory",
             CliDiagnostic::EmptyDatabase => "empty_db",
@@ -32414,6 +33152,27 @@ mod cli_help_contract_tests {
                 Clears::Never,
                 WriteRemedy::Allowed,
                 Remedy::Invocation,
+            ),
+            // nw-1106: the anchor has no file by design; the help names reads
+            // that work there, and `index` is not prescribed.
+            (
+                CliDiagnostic::ReadOnlyReplicaAnchor { path: sample("d") },
+                Clears::Never,
+                WriteRemedy::Barred,
+                Remedy::Invocation,
+            ),
+            // nw-1012: the path is not a database and never will be one; the
+            // fix is a different `--db`, which the caller already writes.
+            (
+                CliDiagnostic::DatabaseAdmissionRefused {
+                    message: sample("m"),
+                },
+                Clears::Never,
+                WriteRemedy::Barred,
+                Remedy::Instruction(
+                    "the fix is to pass a different --db, which is a change to \
+                     the invocation the caller is already writing",
+                ),
             ),
             (
                 CliDiagnostic::RepoPathNotFound { path: sample("r") },
@@ -32663,7 +33422,7 @@ mod cli_help_contract_tests {
         // this equality is what then forces it into the inventory too.
         assert_eq!(
             inventory.len(),
-            16,
+            18,
             "a `CliDiagnostic` variant was added or removed without \
              classifying it here"
         );
@@ -32692,9 +33451,15 @@ mod cli_help_contract_tests {
     #[test]
     fn hidden_arg_suggestion_is_stripped_for_hidden_flags_only() {
         on_big_stack(|| {
-            let hidden = hidden_long_args(&Cli::command());
-            assert!(hidden.contains("no-daemon"), "{hidden:?}");
-            assert!(!hidden.contains("verbose"), "{hidden:?}");
+            let hidden = hidden_command_args(&Cli::command());
+            assert!(
+                hidden.contains(&(String::new(), "no-daemon".to_string())),
+                "{hidden:?}"
+            );
+            assert!(
+                !hidden.iter().any(|(_, long)| long == "verbose"),
+                "{hidden:?}"
+            );
 
             let mut error = Cli::try_parse_from(["nestweaver", "--no-daem"])
                 .err()
@@ -32712,6 +33477,128 @@ mod cli_help_contract_tests {
             assert_eq!(before, visible.to_string());
             assert!(before.contains("--verbose"), "{before}");
         });
+    }
+
+    fn rendered_unknown_argument(args: &[&str]) -> String {
+        let mut error = Cli::try_parse_from(args).err().expect("parse error");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        strip_hidden_arg_suggestion(&mut error);
+        error.to_string()
+    }
+
+    /// nw-1010: the sibling-subcommand tip (`'run --idle-timeout' exists`) and
+    /// the same-command tip must not name a flag hidden on the command they
+    /// point at, even when the same name is visible on another command.
+    #[test]
+    fn hidden_flag_is_not_advertised_by_a_sibling_tip_or_a_per_command_suggestion() {
+        on_big_stack(|| {
+            // Sibling tip: typo at the `daemon` level, `run` named later.
+            let sibling =
+                rendered_unknown_argument(&["nestweaver", "daemon", "--idle-timeou", "run"]);
+            assert!(!sibling.contains("idle-timeout"), "{sibling}");
+            // Sibling tip at the top level.
+            let top = rendered_unknown_argument(&["nestweaver", "--allow-writs", "setup"]);
+            assert!(!top.contains("allow-writes"), "{top}");
+            // Same-command suggestion: `--idle-timeout` is hidden on `daemon
+            // run` but visible on `daemon start`.
+            let same =
+                rendered_unknown_argument(&["nestweaver", "daemon", "run", "--idle-timeoux"]);
+            assert!(!same.contains("idle-timeout"), "{same}");
+        });
+    }
+
+    /// nw-1010 counterweights: a visible flag keeps its tip, on a sibling and on
+    /// the command itself.
+    #[test]
+    fn visible_flag_suggestions_survive_the_hidden_flag_filter() {
+        on_big_stack(|| {
+            let sibling = rendered_unknown_argument(&["nestweaver", "daemon", "--dry-ru", "gc"]);
+            assert!(sibling.contains("gc --dry-run"), "{sibling}");
+            let same =
+                rendered_unknown_argument(&["nestweaver", "daemon", "start", "--idle-timeoux"]);
+            assert!(same.contains("--idle-timeout"), "{same}");
+        });
+    }
+
+    /// nw-1010: the set of hidden flags is pinned, so a new hidden flag is a
+    /// conscious addition that gets a suggestion test, not a silent leak.
+    #[test]
+    fn hidden_flags_are_pinned() {
+        on_big_stack(|| {
+            let mut hidden: Vec<String> = hidden_command_args(&Cli::command())
+                .into_iter()
+                .map(|(path, long)| format!("{path}|{long}"))
+                .collect();
+            // Only built with the `release-fixture-hooks` feature.
+            hidden.retain(|entry| entry != "daemon run|release-fixture-control");
+            assert_eq!(
+                hidden,
+                [
+                    "|no-daemon",
+                    "daemon gc|authority-registry",
+                    "daemon run|idle-timeout",
+                    "daemon start|client-autostart",
+                    "daemon start|track-interactions",
+                    "mcp|allow-mcp-add-sources",
+                    "setup|allow-writes",
+                ]
+            );
+        });
+    }
+
+    /// nw-1072: render a diagnostic through a handler configuration, so wrapping
+    /// is checked without a pty. Colour is checked end to end in `cli_test`
+    /// (`FORCE_COLOR`), because miette's colour detection reads the process.
+    fn render_with(opts: miette::MietteHandlerOpts, diagnostic: &dyn miette::Diagnostic) -> String {
+        use miette::ReportHandler;
+        struct Render<'a>(miette::MietteHandler, &'a dyn miette::Diagnostic);
+        impl std::fmt::Debug for Render<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.debug(self.1, f)
+            }
+        }
+        format!("{:?}", Render(opts.build(), diagnostic))
+    }
+
+    #[test]
+    fn error_report_is_not_wrapped_off_a_terminal_unless_a_width_is_pinned() {
+        let path = format!("/{}/{}.lbug", "very-long-directory-name".repeat(4), "db");
+        let diagnostic = CliDiagnostic::DatabaseNotFound { path: path.clone() };
+        let piped = render_with(
+            diagnostic_handler_opts(false, false, false, None),
+            &diagnostic,
+        );
+        assert!(piped.contains(&path), "path split across lines:\n{piped}");
+        assert!(
+            piped.contains("`nestweaver index --repo <path>`"),
+            "remedy split across lines:\n{piped}"
+        );
+        // Counterweight: a pinned width still wraps.
+        let narrow = render_with(
+            diagnostic_handler_opts(false, false, false, Some(40)),
+            &diagnostic,
+        );
+        assert!(
+            !narrow.contains(&path),
+            "width 40 must still wrap:\n{narrow}"
+        );
+    }
+
+    /// nw-1012: an admission refusal carries its own code in the `--json`
+    /// envelope, not the generic `nestweaver::error`, and that code is the
+    /// shipped `nestweaver::db_unusable`.
+    #[test]
+    fn an_admission_refusal_has_its_own_envelope_code() {
+        let error = anyhow::Error::new(DbAdmissionRefused("x is not a database".to_string()));
+        let report = into_diagnostic(error);
+        let envelope = db_problem_json_envelope(true, &report).expect("a db problem envelope");
+        assert_eq!(envelope["code"], "nestweaver::db_unusable");
+        assert!(
+            envelope["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("x is not a database")),
+            "{envelope}"
+        );
     }
 
     /// Walk the whole clap tree, returning (help gaps, commands seen, args seen).
@@ -38147,8 +39034,7 @@ mod abs_for_daemon_tests {
             args,
             [
                 "daemon",
-                "--db",
-                "/tmp/brain.lbug",
+                "--db=/tmp/brain.lbug",
                 "start",
                 "--idle-timeout",
                 "123",
@@ -38166,8 +39052,7 @@ mod abs_for_daemon_tests {
             args,
             [
                 "daemon",
-                "--db",
-                "/tmp/brain.lbug",
+                "--db=/tmp/brain.lbug",
                 "start",
                 "--idle-timeout",
                 "123",
@@ -38176,13 +39061,29 @@ mod abs_for_daemon_tests {
         );
     }
 
+    /// nw-1076: a database name that starts with a dash must reach the
+    /// replacement daemon as one `--db=<path>` word.
+    #[test]
+    fn restart_passes_a_dash_leading_db_as_one_word() {
+        let args = daemon_restart_start_args(
+            std::path::Path::new("-dash.lbug"),
+            123,
+            &nestweaver_client::RestartConfig::CompiledDefaults,
+        );
+        assert!(args.iter().any(|arg| arg == "--db=-dash.lbug"), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg == "-dash.lbug" || arg == "--db"),
+            "{args:?}"
+        );
+    }
+
     #[test]
     fn restart_explicit_override_is_the_spawned_config_decision() {
         let args = restart_args(&nestweaver_client::RestartConfig::Configured(
             "/explicit/override.toml".into(),
         ));
-        assert_eq!(args[6], "--config");
-        assert_eq!(args[7], "/explicit/override.toml");
+        assert_eq!(args[5], "--config");
+        assert_eq!(args[6], "/explicit/override.toml");
     }
 
     #[test]
@@ -39040,11 +39941,63 @@ mod restore_guard_tests {
             shell_quote(&db.to_string_lossy())
         );
         assert!(err.to_string().contains(&status), "err was: {err}");
+        assert!(
+            err.to_string().ends_with(&format!("\n\n{status}")),
+            "the refusal must end with a standalone, unwrapped command: {err}"
+        );
+        assert!(
+            err.downcast_ref::<cli::backup::RestoreOwnershipUnconfirmed>()
+                .is_some(),
+            "the CLI prints this typed refusal verbatim, outside the renderer: {err}"
+        );
 
         // The live data dir must be untouched.
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
         assert!(sidecar.exists(), "sidecar untouched");
         assert!(!data_dir.path().with_extension("restoring").exists());
+    }
+
+    /// The `status` remedy must name the database exactly as startup resolves
+    /// it, so the printed command works from any working directory.
+    #[test]
+    fn restored_daemon_db_path_is_absolute_and_quotes_round_trip() {
+        let relative = Path::new("operator's data/graph.lbug");
+        let resolved = cli::backup::restored_daemon_db_path(relative).unwrap();
+        assert!(resolved.is_absolute(), "got {}", resolved.display());
+        assert_eq!(
+            resolved,
+            std::env::current_dir().unwrap().join(relative),
+            "resolution must match start_restored_daemon (absolute, no symlink resolution)"
+        );
+        let quoted = shell_quote(&resolved.to_string_lossy());
+        assert!(
+            quoted.starts_with('\''),
+            "apostrophe must force quoting: {quoted}"
+        );
+    }
+
+    /// A relative path with a space and an apostrophe yields commands naming the
+    /// cwd-joined absolute path, quoted so a shell reads it back as one word.
+    /// The cwd is never changed (process-global); absoluteness plus the join
+    /// proves the command does not depend on the working directory.
+    #[test]
+    fn restore_remedy_commands_name_the_absolute_path_and_round_trip() {
+        let relative = Path::new("operator's data/graph.lbug");
+        let absolute = std::env::current_dir().unwrap().join(relative);
+        let quoted = shell_quote(&absolute.to_string_lossy());
+        let unquote = |q: &str| q[1..q.len() - 1].replace(r"'\''", "'");
+        assert_eq!(unquote(&quoted), absolute.to_string_lossy());
+
+        let status = cli::backup::restored_status_command(relative);
+        let stop = cli::backup::restored_stop_command(relative);
+        assert_eq!(status, format!("nestweaver daemon --db {quoted} status"));
+        assert_eq!(stop, format!("nestweaver daemon --db {quoted} stop"));
+
+        let refusal = cli::backup::RestoreOwnershipUnconfirmed::for_test(status.clone());
+        assert!(
+            refusal.to_string().ends_with(&format!("\n\n{status}")),
+            "{refusal}"
+        );
     }
 
     /// Every file under `dir`, by relative path and exact bytes. Used to pin
@@ -41107,6 +42060,67 @@ credential_method = "ssh"
         assert!(search_truncation_note(0, 10).is_none());
     }
 
+    fn candidate(repo: Option<(&str, &str)>, name: &str) -> nestweaver_engine::SymbolCandidate {
+        nestweaver_engine::SymbolCandidate {
+            uid: format!("sym:{name}"),
+            canonical_id: None,
+            name: name.to_string(),
+            kind: "Function".to_string(),
+            file_path: "x.js".to_string(),
+            start_line: 1,
+            repo: repo.map(|(n, _)| n.to_string()),
+            repo_uid: repo.map(|(_, u)| u.to_string()),
+        }
+    }
+
+    /// nw-1057: two repositories that share a display name and a path must
+    /// not print identical rows; the UID tells them apart. A row that names
+    /// no repository keeps its old shape.
+    #[test]
+    fn search_text_rows_tell_same_named_repositories_apart() {
+        let rows = search_text_rows(&[
+            candidate(Some(("client", "repo:one")), "shared"),
+            candidate(Some(("client", "repo:two")), "shared"),
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0], rows[1], "{rows:?}");
+        assert!(
+            rows[0].contains("client") && rows[0].contains("repo:one"),
+            "{rows:?}"
+        );
+        assert!(rows[1].contains("repo:two"), "{rows:?}");
+
+        let distinct = search_text_rows(&[
+            candidate(Some(("alpha", "repo:one")), "shared"),
+            candidate(Some(("beta", "repo:two")), "shared"),
+        ]);
+        assert_eq!(distinct[0], "  shared (Function) [alpha] x.js:1");
+        assert!(!distinct[0].contains("repo:one"), "{distinct:?}");
+
+        let single = search_text_rows(&[candidate(None, "shared")]);
+        assert_eq!(single[0], "  shared (Function) x.js:1");
+    }
+
+    /// nw-1057: `list-repos` text carries the display name the `--repo`
+    /// selector wants, resolved as the JSON route resolves it.
+    #[test]
+    fn list_repos_text_block_prints_the_display_name() {
+        let repo = |name: Option<&str>| nestweaver_schema::Repo {
+            uid: "repo:abc".to_string(),
+            url: "https://example.test/org/api.git".to_string(),
+            indexed_sha: "deadbeef".to_string(),
+            staleness_commits_behind: 0,
+            instance_id: "default".to_string(),
+            name: name.map(str::to_string),
+            root_path: None,
+        };
+        let named = repo_text_block(&repo(Some("client")));
+        assert!(named.contains("Name:     client"), "{named}");
+        let derived = repo_text_block(&repo(None));
+        assert!(derived.contains("Name:     api"), "{derived}");
+        assert!(derived.starts_with("repo:abc\n"), "{derived}");
+    }
+
     /// Hooks dir inside the repo is fine; a custom core.hooksPath
     /// pointing elsewhere is flagged.
     #[test]
@@ -41442,6 +42456,16 @@ mod server_status_tests {
 
         assert!(out.contains("Indexing:      idle"));
         assert!(out.contains("Mode:          server (drained)"));
+    }
+
+    /// nw-1105: the certificate-trust hint for `server status` recognises a rustls verification failure.
+    #[test]
+    fn status_recognises_certificate_errors() {
+        let trust =
+            anyhow::anyhow!("client error (Connect): invalid peer certificate: UnknownIssuer");
+        assert!(server_status_is_certificate_error(&trust));
+        let refused = anyhow::anyhow!("client error (Connect): Connection refused");
+        assert!(!server_status_is_certificate_error(&refused));
     }
 
     /// Contract guard: serialize the *real* `nestweaver_web` `AdminStatus` (the

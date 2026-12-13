@@ -4156,6 +4156,7 @@ dependencies = [
  "tokio-stream",
  "toml",
  "tonic",
+ "tonic-prost",
  "tower",
  "tracing",
  "uuid",

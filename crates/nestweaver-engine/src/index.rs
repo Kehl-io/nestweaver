@@ -2970,6 +2970,51 @@ fn disclose_symlink(
     })
 }
 
+/// The row for a watched-path refresh that could not stat a changed note
+/// (nw-666), or `None` for any other reason. Only the vault watcher records
+/// these, so the remedy names `.brainignore`.
+///
+/// Unlike the full walk's unreadable-directory row, the rest of the batch
+/// landed, so the text says so rather than "nothing beneath it was indexed".
+/// A vault-relative path is only a valid shell argument from the vault root,
+/// so a `chmod` suggestion says where to run it, and none is offered for `.`
+/// (the vault root or a directory above it) or for a non-permission error,
+/// where `chmod` is not the remedy.
+fn disclose_unreadable_watched_path(
+    pruned: &crate::content_reader::SkippedDir,
+) -> Option<SkippedFile> {
+    let detail = pruned.detail.as_deref().unwrap_or("read error");
+    let text = match pruned.reason.as_str() {
+        crate::content_reader::UNSEARCHABLE_WATCHED_DIR_REASON if pruned.path == "." => format!(
+            "the vault root could not be reached while refreshing changed notes ({detail}), \
+             so the changed notes beneath it were kept as last indexed and stay owed; fix the \
+             permissions on the vault root and the directories above it, and they are \
+             refreshed on the next retry"
+        ),
+        crate::content_reader::UNSEARCHABLE_WATCHED_DIR_REASON => format!(
+            "directory `{path}` could not be searched while refreshing changed notes \
+             ({detail}), so the changed notes beneath it were kept as last indexed and stay \
+             owed; any other changed notes in the batch were refreshed. Fix its permissions \
+             (e.g. run `chmod -R u+rX {path}` from the vault root), or list it in \
+             `.brainignore` if it should never be indexed",
+            path = pruned.path,
+        ),
+        crate::content_reader::UNREADABLE_WATCHED_NOTE_REASON => format!(
+            "note `{path}` could not be read while refreshing changed notes ({detail}), so it \
+             was kept as last indexed and stays owed; any other changed notes in the batch \
+             were refreshed. Check the file and the filesystem it is on, or list it in \
+             `.brainignore` if it should never be indexed",
+            path = pruned.path,
+        ),
+        _ => return None,
+    };
+    Some(SkippedFile::new(
+        pruned.path.clone(),
+        SkipReasonCode::ReadError,
+        text,
+    ))
+}
+
 /// Turn one recorded prune into the `SkippedFile` row the coverage gate reads,
 /// or `None` when that prune is deliberately not disclosed.
 ///
@@ -3013,6 +3058,9 @@ pub(crate) fn disclose_pruned_dir(
     }
     if pruned.reason == crate::content_reader::SYMLINK_REASON {
         return disclose_symlink(&pruned, caller);
+    }
+    if let Some(row) = disclose_unreadable_watched_path(&pruned) {
+        return Some(row);
     }
     if pruned.reason == crate::content_reader::UNREADABLE_DIR_REASON {
         // nw-651: the one row here that is a FAILURE, not a policy — so it is

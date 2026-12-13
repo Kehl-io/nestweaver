@@ -71,7 +71,9 @@ fn brain_search_entity(value: &Value) -> Option<EntityKey> {
     let title = value.get("title").and_then(Value::as_str);
     let entity = entity_key_for_uid(uid, None, title)?;
     match entity.family {
-        "note" | "tag" => (kind == entity.family).then_some(entity),
+        // nw-999: presentation casing is not identity; a capitalised `Note`
+        // row is its `note` twin.
+        "note" | "tag" => kind.eq_ignore_ascii_case(entity.family).then_some(entity),
         "sym" => {
             kind.strip_prefix("Symbol/")
                 .filter(|symbol_kind| !symbol_kind.is_empty())?;
@@ -2146,6 +2148,27 @@ mod tests {
         assert_eq!(merged["truncated"], false, "{merged}");
     }
 
+    /// nw-999: a capitalised `Note` row is the same entity as its `note` twin.
+    #[test]
+    fn brain_search_capitalised_note_kind_dedups_against_its_twin() {
+        let note = |kind: &str, title: &str, rel: &str| {
+            let (_, uid) = vault_row_uids("local", "/shared/vault", rel);
+            json!({"uid": uid, "kind": kind, "title": title, "location": rel})
+        };
+        let local = search_response(vec![note("note", "Alpha", "a.md")]);
+        let server = search_response(vec![note("Note", "Alpha", "a.md")]);
+        let merged = merge_json_results(&local, &server);
+        assert_eq!(merged["results"].as_array().unwrap().len(), 1, "{merged}");
+        assert_eq!(merged["total_matches"], 1, "{merged}");
+        assert_eq!(merged["total_matches_relation"], "eq", "{merged}");
+
+        // Counterweight: distinct notes `Note x` and `note y` both survive.
+        let local = search_response(vec![note("note", "Beta", "y.md")]);
+        let server = search_response(vec![note("Note", "Alpha", "x.md")]);
+        let merged = merge_json_results(&local, &server);
+        assert_eq!(merged["results"].as_array().unwrap().len(), 2, "{merged}");
+    }
+
     /// nw-902: the same vault indexed at two different root paths reconciles:
     /// notes dedup and the exact total is the distinct count, not 2x.
     #[test]
@@ -3696,7 +3719,8 @@ mod tests {
     }
 }
 
-/// Apply the caller's cap after cross-tier ranking/deduplication, per public kind.
+/// Apply the caller's cap after cross-tier ranking/deduplication, per public kind:
+/// notes and tags together, symbols apart (nw-999).
 pub fn cap_brain_search_results(value: &mut Value, limit: usize) {
     let Some(rows) = value.get_mut("results").and_then(Value::as_array_mut) else {
         return;
@@ -3707,10 +3731,16 @@ pub fn cap_brain_search_results(value: &mut Value, limit: usize) {
         let kind = row.get("kind").and_then(Value::as_str).unwrap_or("unknown");
         // The cap key is a case-folded logical kind (nw-940); the row's own
         // `kind` label is never rewritten. `Symbol/*` folds first.
+        // nw-999: tags share the note bucket, as in the local search (notes
+        // and tags together, symbols apart), so a federated search stays
+        // within the documented 2x `limit`.
         let key = if kind.starts_with("Symbol/") {
             "symbol".to_string()
         } else {
-            kind.to_ascii_lowercase()
+            match kind.to_ascii_lowercase().as_str() {
+                "tag" => "note".to_string(),
+                folded => folded.to_string(),
+            }
         };
         let count = counts.entry(key).or_default();
         *count += 1;
@@ -3788,12 +3818,11 @@ mod hardening_cap_tests {
             kept(&value),
             vec![
                 ("a".to_string(), "Note".to_string()),
-                ("c".to_string(), "Tag".to_string()),
                 ("e".to_string(), "Symbol/Function".to_string()),
             ]
         );
         assert_eq!(value["truncated"], true);
-        assert_eq!(value["returned_matches"], 3);
+        assert_eq!(value["returned_matches"], 2);
         assert_eq!(value["limit_per_kind"], 1);
     }
 
@@ -3809,9 +3838,26 @@ mod hardening_cap_tests {
         let value = cap_rows(&[("a", "Note"), ("b", "note"), ("c", "note")], 2);
         assert_eq!(kept(&value).len(), 2);
         assert_eq!(value["truncated"], true);
+        // nw-999: notes and tags share one cap, as in the local search; symbols
+        // keep their own.
         let value = cap_rows(&[("a", "note"), ("b", "tag")], 1);
+        assert_eq!(kept(&value).len(), 1);
+        assert_eq!(value["truncated"], true);
+        let value = cap_rows(&[("a", "note"), ("c", "symbol")], 1);
         assert_eq!(kept(&value).len(), 2);
         assert_eq!(value["truncated"], false);
+    }
+
+    #[test]
+    fn a_note_a_tag_and_a_symbol_at_limit_one_keep_one_note_or_tag_and_the_symbol() {
+        let value = cap_rows(&[("a", "note"), ("b", "tag"), ("c", "Symbol/Function")], 1);
+        assert_eq!(
+            kept(&value),
+            vec![
+                ("a".to_string(), "note".to_string()),
+                ("c".to_string(), "Symbol/Function".to_string()),
+            ]
+        );
     }
 }
 

@@ -532,6 +532,24 @@ fn reconcile_project_context(payload: &mut Value, before: u64, removed: u64) {
         payload["budget_exceeded"] = json!(largest > budget);
     }
 }
+
+/// nw-1087: `brain_search` counts `returned_matches` before the byte cap runs.
+/// After the cap trimmed `/results`, report the rows actually left (the cut
+/// itself stays disclosed by `truncated` and `output_budget.cuts`). Gated on
+/// the payload's own key set so other tools' payloads are untouched.
+fn reconcile_brain_search(payload: &mut Value, omitted: &BTreeMap<String, Value>) {
+    if !omitted.contains_key("/results")
+        || !payload["returned_matches"].is_u64()
+        || payload.get("total_matches").is_none()
+    {
+        return;
+    }
+    let Some(delivered) = payload["results"].as_array().map(Vec::len) else {
+        return;
+    };
+    payload["returned_matches"] = json!(delivered);
+    payload["truncated"] = json!(true);
+}
 /// Finalize after all transport-specific metadata is attached. Limits apply to
 /// the tool result only; request IDs and batch policy are independent.
 pub fn finalize(mut result: Value) -> Value {
@@ -577,6 +595,7 @@ pub fn finalize(mut result: Value) -> Value {
                 return refusal(result);
             }
             disclose(&mut result["structuredContent"], &omitted, prior_complete);
+            reconcile_brain_search(&mut result["structuredContent"], &omitted);
             if let Some(before) = more_available_before {
                 let removed =
                     connected_items_omitted(&omitted).saturating_sub(connected_cut_before);
@@ -1166,6 +1185,32 @@ mod tests {
         assert!(payload.get("truncated_by").is_none());
         assert!(payload.get("tokens_used").is_none());
         assert_eq!(payload["more_available"], 7);
+    }
+
+    /// nw-1087: a `brain_search`-shaped payload cut by the byte cap reports the
+    /// rows delivered, with the cut still disclosed.
+    #[test]
+    fn byte_cap_reconciles_brain_search_returned_matches() {
+        let rows: Vec<_> = (0..500)
+            .map(|i| json!({"uid":format!("note:n{i}"),"kind":"note","title":format!("title number {i} {}", "y".repeat(120))}))
+            .collect();
+        let result = finalize(json!({"content":[],"isError":false,"structuredContent":{
+            "query":"q","results":rows,"total_matches":500,"total_matches_relation":"eq",
+            "returned_matches":500,"truncated":false}}));
+        let payload = &result["structuredContent"];
+        let delivered = payload["results"].as_array().unwrap().len();
+        assert!(delivered < 500);
+        assert_eq!(payload["returned_matches"], json!(delivered));
+        assert_eq!(payload["truncated"], json!(true));
+        assert_eq!(
+            payload["output_budget"]["cuts"]["/results"]["items_omitted"],
+            json!(500 - delivered)
+        );
+
+        // Counterweight: an uncut payload keeps its count.
+        let small = finalize(json!({"content":[],"isError":false,"structuredContent":{
+            "results":[{"uid":"a"},{"uid":"b"}],"total_matches":2,"returned_matches":2}}));
+        assert_eq!(small["structuredContent"]["returned_matches"], json!(2));
     }
 
     #[test]

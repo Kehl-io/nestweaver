@@ -1322,7 +1322,12 @@ async fn brain_notes_by_tag_lists_every_carrier_once_with_the_true_total() {
             .get("x-total-count")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<usize>().ok());
-        assert_eq!(total, Some(TAGGED), "the header is the tag's true total");
+        if cursor.is_none() {
+            assert_eq!(total, Some(TAGGED), "the first page carries the true total");
+        } else {
+            // nw-1139: a cursor page skips the count and sends no header.
+            assert_eq!(total, None, "a cursor page carries no X-Total-Count");
+        }
         let next = response
             .headers()
             .get(nestweaver_web::routes::brain::LIST_NOTES_NEXT_AFTER_HEADER)
@@ -1375,6 +1380,52 @@ async fn brain_notes_by_tag_lists_every_carrier_once_with_the_true_total() {
     let (status, json, _) =
         get_json_with_total(&app, "/api/v1/brain/notes?tag=tag:vlt:tagged:nope").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+}
+
+/// nw-1139: `X-Total-Count` on a tag listing is first-page-only. The first page
+/// carries the tag's true count; a cursor page (`after` set) skips the count and
+/// sends no such header, while still returning its notes.
+#[tokio::test]
+async fn brain_notes_by_tag_sends_the_total_on_the_first_page_only() {
+    let store = GraphStore::in_memory().unwrap();
+    insert_named_vault_notes(&store, "vlt:tagged", "tagged", 5);
+    let tag_uid = "tag:vlt:tagged:alpha";
+    store
+        .insert_tag(&nestweaver_schema::Tag {
+            uid: tag_uid.to_string(),
+            vault_uid: "vlt:tagged".to_string(),
+            name: "alpha".to_string(),
+        })
+        .unwrap();
+    let uids: Vec<String> = (0..5).map(|i| format!("note:vlt:tagged:{i:04}")).collect();
+    let direct: Vec<(&str, &str)> = uids.iter().map(|n| (n.as_str(), tag_uid)).collect();
+    store.batch_insert_note_tag_edges(&direct).unwrap();
+    let app = create_router(AppState::new(
+        store,
+        None,
+        std::path::PathBuf::from("/tmp/test.lbug"),
+    ));
+
+    let (status, json, total) =
+        get_json_with_total(&app, &format!("/api/v1/brain/notes?tag={tag_uid}&limit=2")).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(
+        total,
+        Some(5),
+        "the first page carries the tag's true count"
+    );
+
+    let (status, json, total) = get_json_with_total(
+        &app,
+        &format!(
+            "/api/v1/brain/notes?tag={tag_uid}&limit=2&after={}",
+            uids[1]
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json.as_array().map(Vec::len), Some(2), "{json}");
+    assert_eq!(total, None, "a cursor page carries no X-Total-Count");
 }
 
 /// nw-988: the `vault` filter combined with `tag`, the page-size clamp, and an

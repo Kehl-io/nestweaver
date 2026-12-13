@@ -263,6 +263,8 @@ The plist now sets `ExitTimeOut` to the drain ceiling + 60 — strictly later th
 `nestweaver daemon start` to regenerate an existing plist** — an
 already-installed agent keeps the old 20s behaviour until regenerated.
 
+The same applies to `NESTWEAVER_INDEX_TIMEOUT_SECS` (and `NESTWEAVER_INDEX_CPU_PERCENT`): launchd gives the daemon no shell environment, so each is baked into the plist only if it is set to a valid value (a positive whole number of seconds for the timeout) when `nestweaver daemon start` runs. Export it first, then run `daemon start` (or `daemon restart`) to regenerate the plist. The reinstall prints each changed value (for example `NESTWEAVER_INDEX_TIMEOUT_SECS: 1800 -> (none)`). Running `daemon start` again in a shell where the variable is not set removes it from the plist.
+
 > **Unverified.** `crates/nestweaver-daemon/src/lib.rs` declares the module as
 > `#[cfg(target_os = "macos")] pub mod launchd;`, so none of this compiles on
 > Linux: `cargo check --all-targets`, `cargo clippy` and
@@ -319,9 +321,17 @@ cannot be used. Identify the lock holder before signaling it:
 a direct indexing process can own the same write lock as a daemon.
 
 Linux supervision is `systemd-user` only when the live process belongs to a
-user-manager service cgroup, with its process generation unchanged across the
-probe. `ad-hoc` means the observed cgroup has no service owner. Unreadable process
-state, system services and unsupported platforms report `unknown/unverifiable`.
+service of the calling user's own systemd manager and that manager reports the
+daemon as the unit's main process, with the process generation unchanged across
+the probe. Sitting inside a user service's cgroup is not enough: a daemon
+started directly by the CLI from an unrelated user service inherits that
+cgroup, and is reported as `unknown/unverifiable`. The unit's `ExecStart` must run
+the native `nestweaver` binary directly (or through a shell `exec`): the npm
+launcher is a parent process, so a unit that starts the daemon through it is
+also reported as `unknown/unverifiable`. `ad-hoc` means the observed
+cgroup has no service owner. Unreadable process state, an unreachable user
+manager, a unit whose main process is another process, system services and
+unsupported platforms report `unknown/unverifiable`.
 Unit-file existence is not evidence. A systemd-owned process may restart until
 its owning unit is stopped; `daemon stop` addresses the selected database's
 verified daemon, while `systemctl --user stop UNIT` addresses that unit.

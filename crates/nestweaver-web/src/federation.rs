@@ -58,6 +58,9 @@ pub(crate) struct OverviewSource {
     pub indexed_repositories: Option<usize>,
 }
 
+/// Per-upstream status reported when the upstream answers `PermissionDenied`.
+const PERMISSION_DENIED_STATUS: &str = "permission-denied";
+
 pub struct WebFederation {
     affinity: Mutex<HashMap<String, String>>,
     upstreams: Vec<UpstreamHandle>,
@@ -132,7 +135,13 @@ impl WebFederation {
         if let Some(remote) = &self.remote_override {
             let mut params = params.clone();
             params["_test_peer"] = json!(upstream.name);
-            return remote(tool.into(), params).await.map_err(|_| "unavailable");
+            return remote(tool.into(), params).await.map_err(|error| {
+                if error == PERMISSION_DENIED_STATUS {
+                    PERMISSION_DENIED_STATUS
+                } else {
+                    "unavailable"
+                }
+            });
         }
         if !upstream.is_healthy() {
             let health = upstream.health_ref();
@@ -186,7 +195,13 @@ impl WebFederation {
                         "web query failed",
                     );
                 }
-                Err("unavailable-or-permission-rejected")
+                if nestweaver_federation::health::is_permission_denied(&error) {
+                    // A live upstream refused this identity (nw-1110): not an
+                    // outage and not a bad token.
+                    Err(PERMISSION_DENIED_STATUS)
+                } else {
+                    Err("unavailable-or-permission-rejected")
+                }
             }
             Err(_) => {
                 log_tool_timeout(upstream, tool, timeout, started.elapsed());
@@ -799,6 +814,28 @@ mod tests {
                 }
             }
         }
+    }
+    /// nw-1110: an upstream that refuses the configured token reports
+    /// `permission-denied`, distinct from `unavailable`, and the answer is partial.
+    #[tokio::test]
+    async fn permission_denied_upstream_reports_a_distinct_status() {
+        let mut fed = WebFederation::new(&[config()], local(), true).unwrap();
+        fed.remote_override = Some(Arc::new(|_, _| {
+            Box::pin(async { Err("permission-denied".to_string()) })
+        }));
+        let result = fed
+            .search(
+                "brain_search",
+                &json!({"query":"run"}),
+                json!({"results":[]}),
+                5,
+            )
+            .await;
+        assert_eq!(
+            result["_federation"]["upstreams"][0]["status"],
+            "permission-denied"
+        );
+        assert_eq!(result["_federation"]["partial"], true);
     }
     #[tokio::test]
     async fn merged_cap_preserves_returned_totals_and_peer_truncation() {

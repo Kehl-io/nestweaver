@@ -648,19 +648,15 @@ jobs:
       # profile and features as the test steps above, so the lbug/OpenSSL
       # build-script outputs are reused; dependencies are type-checked once in
       # check mode (cached on main). Placed after the Metal smoke so a lint
-      # finding never hides a smoke result. Advisory for lints until a
-      # follow-up switches it to -D warnings; a compile error fails now.
+      # finding never hides a smoke result. Blocking: -D warnings turns any
+      # rustc/Clippy warning in this code into a failure (cargo manifest
+      # lints, such as unused dependencies, are not promoted by it).
       - name: Clippy (macOS-gated code)
         shell: bash
         run: |
           set -euo pipefail
           cargo clippy --locked --release --workspace --features metal,ci-direct-tests \
-            --all-targets --message-format=short 2>&1 | tee "$RUNNER_TEMP/clippy-macos.txt"
-          findings="$(grep -cE '^[^ ]+:[0-9]+:[0-9]+: warning' "$RUNNER_TEMP/clippy-macos.txt" || true)"
-          echo "macOS Clippy findings: ${findings}" >> "$GITHUB_STEP_SUMMARY"
-          if [ "${findings}" -gt 0 ]; then
-            echo "::warning title=macOS Clippy::${findings} finding(s) in macOS-gated code; see this step's log"
-          fi
+            --all-targets --message-format=short -- -D warnings
       # nw-222 / nw-970: the ONE artifact that would identify the recurring
       # SIGSEGV.
       #
@@ -1405,6 +1401,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: crates/nestweaver-web/frontend
         run: npm ci
+      - name: Frontend unit tests
+        working-directory: crates/nestweaver-web/frontend
+        run: npm run test:unit
       - name: Compute native dependency cache key
         id: nativekey
         run: |
@@ -1437,10 +1436,13 @@ jobs:
         working-directory: crates/nestweaver-web/frontend
         run: |
           browser_executable=$(node -e 'process.stdout.write(require("@playwright/test").chromium.executablePath())')
+          # The main suite runs about 30 minutes on a hosted runner; 45 minutes
+          # leaves headroom without hiding a hang (the job limit is 120).
           python3 ../../../tests/support/release_ui.py \
             --binary ../../../target/debug/nestweaver \
             --node "$(command -v node)" \
-            --browser "$browser_executable"
+            --browser "$browser_executable" \
+            --browser-timeout 2700
           python3 ../../../tests/support/release_ui.py \
             --binary ../../../target/debug/nestweaver \
             --node "$(command -v node)" \
