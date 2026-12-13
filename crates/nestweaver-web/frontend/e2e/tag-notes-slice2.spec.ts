@@ -87,7 +87,10 @@ async function mock(page: Page, options: Options) {
     const all = Array.from({ length: options.total }, (_, i) => tagNote(i));
     const start = after === null ? 0 : all.findIndex((n) => n.uid > after);
     const rows = start < 0 ? [] : all.slice(start, start + options.pageSize);
-    const headers: Record<string, string> = { "x-total-count": String(options.total) };
+    // Like the server, only the first page (no `after`) carries the total;
+    // the client keeps that total across cursor pages.
+    const headers: Record<string, string> =
+      after === null ? { "x-total-count": String(options.total) } : {};
     const last = rows.at(-1);
     const more = last !== undefined && last.uid !== all.at(-1)?.uid;
     if (last && (more || options.cursorAtTotal)) {
