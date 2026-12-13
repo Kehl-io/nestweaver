@@ -2168,6 +2168,9 @@ fn withheld_watcher_status() -> nestweaver_proto::WatcherStatus {
     }
 }
 
+// The vault watcher records its root (nw-bj7i) through `note_watcher_failure`;
+// tests still record target-less exits through this.
+#[cfg(test)]
 fn note_watcher_exit(state: &DaemonState, kind: &str, error: Option<String>) {
     note_watcher_failure(state, kind, None, error, false);
 }
@@ -2242,18 +2245,34 @@ fn clear_watcher_batch_failure(state: &DaemonState, target: &Path) {
 fn watcher_failure_action(state: &DaemonState) -> String {
     let last = last_watcher_failure_json(state);
     if last["kind"] != "code" {
-        return "nestweaver brain watch".to_string();
+        // nw-bj7i: `brain watch` takes the vault PATH, and the database is
+        // the daemon's own, so the printed remedy runs as written.
+        return match last["target"].as_str() {
+            Some(vault) => format!(
+                "nestweaver brain watch {} --db={}",
+                shell_word(vault),
+                shell_word(&state.db_path.to_string_lossy())
+            ),
+            None => "nestweaver brain watch".to_string(),
+        };
     }
     match last["target"].as_str() {
-        Some(target)
-            if target
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) =>
-        {
-            format!("nestweaver watch {target}")
-        }
-        Some(target) => format!("nestweaver watch '{}'", target.replace('\'', "'\\''")),
+        Some(target) => format!("nestweaver watch {}", shell_word(target)),
         None => "nestweaver watch <repo>".to_string(),
+    }
+}
+
+/// One shell word for a printed remedy: bare when it holds only safe
+/// characters, otherwise single-quoted.
+fn shell_word(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
+    {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -9709,7 +9728,8 @@ impl NestWeaverDaemon for DaemonService {
                     Ok(Err(error)) => log_vault_watcher_error(error, watcher_id),
                     Err(_) => tracing::error!("watcher thread panicked"),
                 }
-                note_watcher_exit(&state, "vault", failure);
+                // nw-bj7i: name the vault, so the restart remedy can.
+                note_watcher_failure(&state, "vault", Some(vault_path.as_path()), failure, false);
 
                 clear_watcher_registration(&state, watcher_id);
             });
@@ -33534,6 +33554,32 @@ unskip = ["vendor"]
             super::watcher_failure_action(&state),
             "nestweaver brain watch"
         );
+    }
+
+    /// nw-bj7i: a vault watcher's exit printed `nestweaver brain watch`, which
+    /// cannot run as written (`brain watch` takes the vault PATH) and would
+    /// open the default database rather than the daemon's. The remedy names
+    /// the failed watcher's vault and `--db=`, each one shell word.
+    #[test]
+    fn a_vault_watcher_failure_names_its_vault_and_database() {
+        let state = test_state_with_writer();
+        super::note_watcher_failure(
+            &state,
+            "vault",
+            Some(std::path::Path::new("/notes/my vault")),
+            Some("watched note is not a file".to_string()),
+            false,
+        );
+        let action = super::watcher_failure_action(&state);
+        assert!(
+            action.starts_with("nestweaver brain watch '/notes/my vault' --db="),
+            "{action}"
+        );
+        assert!(
+            action.ends_with(&super::shell_word(&state.db_path.to_string_lossy())),
+            "{action}"
+        );
+        assert_eq!(super::last_watcher_failure_json(&state)["kind"], "vault");
     }
 
     /// V1: the dead-watcher warning is cleared when a replacement becomes

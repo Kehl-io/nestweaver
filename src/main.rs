@@ -7204,15 +7204,31 @@ fn format_daemon_status_response(
             } else {
                 lines.push("  State:            unknown (older daemon)".to_string());
             }
-            if let Some(skipped) = status.skipped_notes.as_ref()
-                && skipped.count > 0
-            {
-                lines.push(format!("Skipped notes: {}", skipped.count));
-                for path in &skipped.paths {
-                    lines.push(format!("  - {path}"));
-                }
-                if skipped.truncated {
-                    lines.push("  (list truncated)".to_string());
+            // nw-p8p1: an owed note is listed once, under "Watcher
+            // reconciliation pending" below. A current daemon already leaves
+            // it out of `paths` and `count`; an older one mirrored it there.
+            if let Some(skipped) = status.skipped_notes.as_ref() {
+                let owed: std::collections::HashSet<&str> = skipped
+                    .reconciliation_pending_notes
+                    .iter()
+                    .map(|note| note.path.as_str())
+                    .collect();
+                let paths: Vec<&String> = skipped
+                    .paths
+                    .iter()
+                    .filter(|path| !owed.contains(path.as_str()))
+                    .collect();
+                let count = skipped
+                    .count
+                    .saturating_sub((skipped.paths.len() - paths.len()) as u32);
+                if count > 0 {
+                    lines.push(format!("Skipped notes: {count}"));
+                    for path in paths {
+                        lines.push(format!("  - {path}"));
+                    }
+                    if skipped.truncated {
+                        lines.push("  (list truncated)".to_string());
+                    }
                 }
             }
             // nw-653: owed watcher reconciliation, uncapped and with reasons,
@@ -7666,6 +7682,39 @@ mod daemon_status_renderer_tests {
         );
         assert!(
             output.contains("/v/Broken.md: frontmatter could not be parsed"),
+            "{output}"
+        );
+    }
+
+    /// nw-p8p1: an owed note mirrored into `paths` (an older daemon) is
+    /// listed once, under "Watcher reconciliation pending", and is not counted
+    /// as a skipped note.
+    #[test]
+    fn typed_status_lists_an_owed_note_once() {
+        let owed = "/v/locked/Locked Note.md";
+        let status = nestweaver_proto::BrainStatusResponse {
+            skipped_notes: Some(nestweaver_proto::SkippedNotesStatus {
+                count: 2,
+                paths: vec![owed.to_string(), "locked".to_string()],
+                truncated: false,
+                reconciliation_pending: 1,
+                reconciliation_pending_notes: vec![nestweaver_proto::PendingReconciliationNote {
+                    path: owed.to_string(),
+                    reason: "not yet reconciled into the graph".to_string(),
+                }],
+                invalid_utf8: None,
+                invalid_utf8_notes: Vec::new(),
+                frontmatter_unparsed: 0,
+                frontmatter_unparsed_notes: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let output = format_daemon_status_response(Ok(&status));
+        assert!(output.contains("Skipped notes: 1"), "{output}");
+        assert!(output.contains("  - locked"), "{output}");
+        assert_eq!(output.matches("Locked Note.md").count(), 1, "{output}");
+        assert!(
+            output.contains("Watcher reconciliation pending: 1 file(s)"),
             "{output}"
         );
     }

@@ -1490,6 +1490,57 @@ pub(crate) fn disclose_watched_symlinks(db_path: &Path, root: &Path, links: &[Pa
     });
 }
 
+/// nw-0rmg: disclose that the brain watcher could not reach the vault root
+/// (a directory above it refuses search, or another error) and kept the
+/// batch's notes owed. The same `.` row [`refresh_watched_paths`] writes when
+/// the root refuses search, so the batch that lands once the root is
+/// reachable again drops it as a walk row (`is_walk_row`).
+pub(crate) fn disclose_unreachable_vault_root(
+    db_path: Option<&Path>,
+    vault_root: &Path,
+    detail: &str,
+) {
+    let Some(db_path) = db_path else {
+        return;
+    };
+    let Some(row) = crate::index::disclose_pruned_dir(
+        crate::content_reader::SkippedDir {
+            path: ".".to_string(),
+            reason: crate::content_reader::UNSEARCHABLE_WATCHED_DIR_REASON.to_string(),
+            matched_pattern: None,
+            detail: Some(detail.to_string()),
+        },
+        crate::index::SkipDirCaller::Vault,
+    ) else {
+        return;
+    };
+    let key = vault_sidecar_key(vault_root);
+    update_skipped_notes_sidecar(db_path, |mut sidecar| {
+        {
+            let entry = sidecar.skipped.entry(key).or_default();
+            if entry
+                .iter()
+                .any(|file| file.path == row.path && file.reason == row.reason)
+            {
+                return None;
+            }
+            entry.retain(|file| file.path != row.path);
+            entry.push(row);
+            entry.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        Some(build_skipped_notes_sidecar(
+            sidecar.skipped,
+            sidecar.notes_near_size_limit,
+            sidecar.unindexable_mtimes,
+            sidecar.reconciliation_pending,
+            sidecar.frontmatter_unparsed,
+            sidecar.skipped_truncated,
+            sidecar.near_limit_truncated,
+            None,
+        ))
+    });
+}
+
 /// nw-668: disclose vault notes whose TEXT committed but whose code links
 /// (cross-domain edges) did not, and which the watcher is retrying. Same
 /// `WATCH_RECONCILIATION_PENDING_REASON` prefix as a startup reconciliation —
@@ -2068,13 +2119,52 @@ pub fn load_skipped_notes_sidecar(db_path: &Path) -> SkippedNotesSidecar {
 }
 
 /// How many owed notes -- and, nw-585, notes indexed without their
-/// frontmatter -- `brain status` lists with their reason.
+/// frontmatter, and nw-p8p1, skipped rows -- `brain status` lists with their
+/// reason.
 pub const RECONCILIATION_PENDING_STATUS_NOTES: usize = 10;
+
+/// nw-p8p1: whether a `skipped` row of `vault` is the mirror of an owed note
+/// (listed under `reconciliation_pending` for the same vault and path), or a
+/// stale mirror of one, rather than a note that was skipped.
+fn is_owed_mirror_row(sidecar: &SkippedNotesSidecar, vault: &str, row: &SkippedFile) -> bool {
+    row.reason.starts_with(WATCH_RECONCILIATION_PENDING_REASON)
+        || sidecar
+            .reconciliation_pending
+            .get(vault)
+            .is_some_and(|owed| owed.iter().any(|owed| owed.path == row.path))
+}
 
 /// Shape consumed by `brain_status` / `brain_status_json`. Never walks the vault.
 pub fn skipped_notes_status_json(db_path: Option<&Path>) -> (serde_json::Value, serde_json::Value) {
     let sidecar = db_path.map(load_skipped_notes_sidecar).unwrap_or_default();
-    let skipped_rows = sidecar.merged_skipped();
+    // nw-p8p1: every write mirrors owed rows into `skipped` (so the cap never
+    // cuts them), but they are listed, with their reason, under
+    // `reconciliation_pending_notes`. Status lists each owed note once, there,
+    // and `count` counts only notes that were skipped.
+    let skipped_by_vault: Vec<(&String, &SkippedFile)> = sidecar
+        .skipped
+        .iter()
+        .flat_map(|(vault, rows)| rows.iter().map(move |row| (vault, row)))
+        .filter(|(vault, row)| !is_owed_mirror_row(&sidecar, vault, row))
+        .collect();
+    let skipped_rows: Vec<SkippedFile> = skipped_by_vault
+        .iter()
+        .map(|(_, row)| (*row).clone())
+        .collect();
+    let skipped_reasons: Vec<serde_json::Value> = skipped_by_vault
+        .iter()
+        .take(RECONCILIATION_PENDING_STATUS_NOTES)
+        .map(|(vault, row)| {
+            serde_json::json!({
+                // The v1 flat sidecar named no vault.
+                "vault_root": (vault.as_str() != LEGACY_UNATTRIBUTED_VAULT_KEY)
+                    .then_some(vault.as_str()),
+                "path": row.path,
+                "reason_code": row.reason_code,
+                "reason": row.reason,
+            })
+        })
+        .collect();
     let near_rows = sidecar.merged_near();
     // nw-653: `paths` carries no reasons, so an owed reconciliation would read
     // like a brainignored note. The uncapped count and the first few owed
@@ -2123,6 +2213,9 @@ pub fn skipped_notes_status_json(db_path: Option<&Path>) -> (serde_json::Value, 
     let skipped = serde_json::json!({
         "count": skipped_rows.len(),
         "paths": skipped_rows.iter().map(|file| file.path.clone()).collect::<Vec<_>>(),
+        // nw-p8p1: the first rows with their vault and reason (`paths` stays
+        // for existing consumers). Same cap as the owed-note list.
+        "rows": skipped_reasons,
         "truncated": any_truncation_bit(&sidecar.skipped_truncated),
         "reconciliation_pending": sidecar
             .reconciliation_pending
@@ -2759,6 +2852,15 @@ pub struct MarkdownSinceResult {
     /// Vault-relative paths decoded lossily among notes re-read in this run.
     pub invalid_utf8_notes: Vec<String>,
     pub utf8_quality_complete: bool,
+    /// nw-kqpx: distinct tags across the notes this pass rebuilt. `tags_count`
+    /// sums each note's own distinct tags, which is right for "tags on
+    /// changed notes" and wrong for a vault total; the full-refresh hand-off
+    /// reports this one.
+    pub distinct_tags_count: usize,
+    /// nw-bj7i: indexed notes (vault-relative) this pass kept as last indexed
+    /// because it could not read them. Each has a disclosed row; the watcher
+    /// keeps them owed.
+    pub retained_unreadable: Vec<String>,
 }
 
 /// Incrementally refresh only the files in `vault_root` whose filesystem
@@ -3019,11 +3121,17 @@ impl ContentReader for WatchedNoteReader {
 ///
 /// `Unreadable` is not absence: a directory the process cannot list was not
 /// observed gone, and callers must not delete the notes under it.
+///
+/// nw-0rmg: `RootMissing` is not absence either. When the vault root itself is
+/// gone (moved, renamed, unmounted) or is no longer a directory, every note
+/// would read `Absent`, and a watched batch would delete the whole vault.
+/// Callers refuse the batch instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExactPathState {
     Present,
     Absent,
     Unreadable,
+    RootMissing,
 }
 
 #[derive(Clone, Debug)]
@@ -3053,6 +3161,7 @@ impl ExactPathCache {
                 std::path::Component::Normal(name) => name,
                 _ => return ExactPathState::Absent,
             };
+            let at_root = !saw_component;
             saw_component = true;
             let listing =
                 self.dirs
@@ -3067,10 +3176,20 @@ impl ExactPathCache {
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                             DirectoryListing::Missing
                         }
+                        // nw-0rmg: a vault root replaced by a plain file is as
+                        // gone as a missing one. Below the root, a component
+                        // that is a file keeps its old (unreadable) meaning.
+                        Err(error)
+                            if dir.as_path() == root
+                                && error.kind() == std::io::ErrorKind::NotADirectory =>
+                        {
+                            DirectoryListing::Missing
+                        }
                         Err(_) => DirectoryListing::Unreadable,
                     });
             match listing {
                 DirectoryListing::Unreadable => return ExactPathState::Unreadable,
+                DirectoryListing::Missing if at_root => return ExactPathState::RootMissing,
                 DirectoryListing::Missing => return ExactPathState::Absent,
                 DirectoryListing::Names(names) if !names.contains(name) => {
                     return ExactPathState::Absent;
@@ -3082,7 +3201,7 @@ impl ExactPathCache {
         if saw_component || root.is_dir() {
             ExactPathState::Present
         } else {
-            ExactPathState::Absent
+            ExactPathState::RootMissing
         }
     }
 }
@@ -3130,7 +3249,15 @@ pub(crate) fn refresh_watched_paths(
     let mut symlinks = Vec::new();
     let mut not_symlinks = Vec::new();
     let mut exact_paths = ExactPathCache::new();
-    for path in paths {
+    // nw-bj7i: a directory at a `.md` path adds its notes to this queue, so
+    // it is walked as a list, not iterated as the caller's slice.
+    let mut queue: Vec<PathBuf> = paths.to_vec();
+    let mut queued: HashSet<PathBuf> = queue.iter().cloned().collect();
+    let mut next = 0;
+    while next < queue.len() {
+        let path = queue[next].clone();
+        next += 1;
+        let path = &path;
         let relative = path
             .strip_prefix(vault_root)
             .context("watched path outside vault")?
@@ -3145,11 +3272,22 @@ pub(crate) fn refresh_watched_paths(
         }
         // Case-insensitive volumes report the other spelling as present.
         // A rename is a deletion of the stored spelling, not an update of it.
-        if exact_paths.state(vault_root, &relative) == ExactPathState::Absent {
-            files.remove(&relative);
-            // The path is gone, so a symlink skip row recorded for it is too.
-            not_symlinks.push(relative.to_string_lossy().into_owned());
-            continue;
+        match exact_paths.state(vault_root, &relative) {
+            ExactPathState::Absent => {
+                files.remove(&relative);
+                // The path is gone, so a symlink skip row recorded for it is too.
+                not_symlinks.push(relative.to_string_lossy().into_owned());
+                continue;
+            }
+            // nw-0rmg: a missing vault root is not evidence that any note
+            // was deleted. Refuse before anything is planned or written.
+            ExactPathState::RootMissing => {
+                return Err(crate::watcher::VaultRootGone {
+                    root: vault_root.to_path_buf(),
+                }
+                .into());
+            }
+            ExactPathState::Present | ExactPathState::Unreadable => {}
         }
         not_symlinks.push(relative.to_string_lossy().into_owned());
         match std::fs::metadata(path) {
@@ -3163,7 +3301,29 @@ pub(crate) fn refresh_watched_paths(
                 files.insert(relative.clone());
                 changed.insert(relative);
             }
-            Ok(_) => anyhow::bail!("watched note is not a file: {}", path.display()),
+            // nw-bj7i: not a file. A directory named `*.md` (or a note
+            // replaced by one) is not a note, as a full walk would not index
+            // it, so any stored note of that name goes, and the notes inside
+            // it join this batch. Anything else (a socket, a FIFO, or a path
+            // that changed type since the event) is not a note either. None of
+            // these fails the batch.
+            Ok(metadata) => {
+                files.remove(&relative);
+                if metadata.is_dir() {
+                    let mut inside = Vec::new();
+                    crate::watcher::collect_markdown_files(
+                        path,
+                        vault_root,
+                        ignore_set,
+                        &mut inside,
+                    );
+                    for note in inside {
+                        if queued.insert(note.clone()) {
+                            queue.push(note);
+                        }
+                    }
+                }
+            }
             Err(error) if stat_error_means_absent(&error) => {
                 files.remove(&relative);
             }
@@ -3225,7 +3385,7 @@ pub(crate) fn refresh_watched_paths(
         unwatchable: unwatchable.to_vec(),
         captured: std::sync::Mutex::new(HashMap::new()),
     };
-    index_markdown_since_with_reader_mode(
+    let since = index_markdown_since_with_reader_mode(
         store,
         &reader,
         instance_id,
@@ -3235,6 +3395,14 @@ pub(crate) fn refresh_watched_paths(
         Some(lease),
         None,
     )?;
+    // nw-bj7i: indexed notes the refresh kept because it could not read them
+    // stay owed, exactly like a note that could not be stat-ed above.
+    for retained in &since.retained_unreadable {
+        let retained = vault_root.join(retained);
+        if !not_landed.contains(&retained) {
+            not_landed.push(retained);
+        }
+    }
     forget_symlink_rows(store.db_path(), vault_root, &not_symlinks);
     Ok(WatchedRefresh {
         captured: reader
@@ -3304,12 +3472,58 @@ fn first_unsearchable_ancestor(
     )
 }
 
+/// nw-bj7i: disclose an indexed note a refresh kept because it could not read
+/// it. When a directory on the way refuses search, the row names that
+/// directory (one `chmod` fixes every note beneath it), as
+/// [`refresh_watched_paths`] does for a failed stat; otherwise it names the
+/// note. A coverage-gap row, so the vault's derivation is not stamped current
+/// while it stands. Returns whether a row was added (one per path).
+fn push_unread_indexed_note_row(
+    skipped: &mut Vec<SkippedFile>,
+    vault_root: &Path,
+    relative: &Path,
+    error: &anyhow::Error,
+) -> bool {
+    let permission = matches!(
+        std::fs::metadata(vault_root.join(relative)),
+        Err(stat) if stat.kind() == std::io::ErrorKind::PermissionDenied
+    );
+    let pruned = if permission {
+        let (dir, note) = first_unsearchable_ancestor(vault_root, relative);
+        crate::content_reader::SkippedDir {
+            path: dir,
+            reason: crate::content_reader::UNSEARCHABLE_WATCHED_DIR_REASON.to_string(),
+            matched_pattern: None,
+            detail: Some(match note {
+                Some(note) => format!("{error:#}; {note}"),
+                None => format!("{error:#}"),
+            }),
+        }
+    } else {
+        crate::content_reader::SkippedDir {
+            path: relative.to_string_lossy().into_owned(),
+            reason: crate::content_reader::UNREADABLE_WATCHED_NOTE_REASON.to_string(),
+            matched_pattern: None,
+            detail: Some(format!("{error:#}")),
+        }
+    };
+    let Some(row) = crate::index::disclose_pruned_dir(pruned, crate::index::SkipDirCaller::Vault)
+    else {
+        return false;
+    };
+    if skipped.iter().any(|existing| existing.path == row.path) {
+        return false;
+    }
+    skipped.push(row);
+    true
+}
+
 /// What [`refresh_watched_paths`] produced.
 pub(crate) struct WatchedRefresh {
     /// The text of each changed note as committed, keyed by vault-relative path.
     pub(crate) captured: HashMap<PathBuf, String>,
     /// Watched paths retained without being refreshed because they could not
-    /// be stat-ed (nw-666). The caller owes them a replay.
+    /// be stat-ed (nw-666) or read (nw-bj7i). The caller owes them a replay.
     pub(crate) not_landed: Vec<PathBuf>,
 }
 
@@ -3503,6 +3717,10 @@ fn index_markdown_since_with_reader_mode(
     let unreadable = unreadable_dirs(reader);
     let mut notes_near_size_limit: Vec<NearLimitNote> = Vec::new();
     let mut touched_paths: Vec<String> = Vec::new();
+    // nw-bj7i: indexed notes this pass could not read, kept as last indexed
+    // like a note under an unreadable directory (`unread_note_uids` below).
+    let mut kept_unreadable_uids: HashSet<String> = HashSet::new();
+    let mut retained_unreadable: Vec<String> = Vec::new();
 
     for rel_path in all_files {
         if !is_eligible_vault_note(&rel_path, reader, ignore_set) {
@@ -3552,6 +3770,14 @@ fn index_markdown_since_with_reader_mode(
             Ok(None) => true, // bare repo: no mtime, process unconditionally
             Err(error) => {
                 if existing_note_uids.contains(&n_uid) {
+                    // nw-bj7i: only the watch route has a channel that keeps
+                    // the note owed; the other routes keep their refusal.
+                    if watch_lease.is_some() {
+                        push_unread_indexed_note_row(&mut skipped, vault_root, &rel_path, &error);
+                        kept_unreadable_uids.insert(n_uid);
+                        retained_unreadable.push(rel_path_str);
+                        continue;
+                    }
                     return Err(anyhow::anyhow!(
                         "cannot safely read metadata for indexed note {rel_path_str}: {error}"
                     ));
@@ -3569,6 +3795,16 @@ fn index_markdown_since_with_reader_mode(
             Ok(s) => s,
             Err(err) => {
                 if existing_note_uids.contains(&n_uid) {
+                    // nw-bj7i: on the watch route an unreadable indexed note
+                    // keeps its stored body, is disclosed and stays owed; the
+                    // rest of the batch lands. A parse error below keeps its
+                    // refusal: it is not a read failure.
+                    if watch_lease.is_some() {
+                        push_unread_indexed_note_row(&mut skipped, vault_root, &rel_path, &err);
+                        kept_unreadable_uids.insert(n_uid);
+                        retained_unreadable.push(rel_path_str);
+                        continue;
+                    }
                     return Err(anyhow::anyhow!(
                         "cannot safely rebuild wikilinks for indexed note {rel_path_str}: {err}"
                     ));
@@ -3630,7 +3866,7 @@ fn index_markdown_since_with_reader_mode(
     // OBSERVED gone, so it is kept (nw-287: a deletion must be observed, never
     // inferred from silence) — the disclosed row says why it was not
     // refreshed. nw-653's startup drift keeps it for the same reason.
-    let unread_note_uids: HashSet<String> = existing_notes
+    let mut unread_note_uids: HashSet<String> = existing_notes
         .iter()
         .filter(|note| !eligible_note_uids.contains(&note.uid))
         .filter(|note| {
@@ -3640,6 +3876,7 @@ fn index_markdown_since_with_reader_mode(
         })
         .map(|note| note.uid.clone())
         .collect();
+    unread_note_uids.extend(kept_unreadable_uids.iter().cloned());
     let removed_uids: std::collections::HashSet<String> = existing_notes
         .iter()
         .filter(|note| {
@@ -3715,6 +3952,8 @@ fn index_markdown_since_with_reader_mode(
             frontmatter_unparsed,
             invalid_utf8_notes: Vec::new(),
             utf8_quality_complete: true,
+            distinct_tags_count: 0,
+            retained_unreadable,
         });
     }
 
@@ -3838,6 +4077,7 @@ fn index_markdown_since_with_reader_mode(
     // coverage GAP and derivation is withheld (not Current) until it is
     // readable again. Aborting the whole refresh instead would stall every
     // other note in the vault behind one unreadable directory.
+    let mut affected_rows_added = false;
     for source_uid in affected_sources
         .iter()
         .filter(|uid| !changed_uids.contains(*uid) && !unread_note_uids.contains(*uid))
@@ -3857,8 +4097,22 @@ fn index_markdown_since_with_reader_mode(
                 delete_note_uids.push(source_uid.clone());
                 continue;
             }
+            // nw-bj7i: any other read failure (typically a directory that
+            // lost search permission after the last full walk, which a
+            // watcher batch does not re-walk) is the case the comment above
+            // describes: keep the stored body, disclose the row, and withhold
+            // "derivation current" through it. The watcher keeps it owed.
             Err(err) => {
-                return Err(err).with_context(|| format!("read affected indexed note {rel_path}"));
+                tracing::warn!(
+                    "affected indexed note {rel_path} could not be read; keeping it as last \
+                     indexed: {err:#}"
+                );
+                if push_unread_indexed_note_row(&mut skipped, vault_root, Path::new(rel_path), &err)
+                {
+                    affected_rows_added = true;
+                }
+                retained_unreadable.push(rel_path.clone());
+                continue;
             }
         };
         let parsed = parse_markdown(rel_path, &source)
@@ -3874,6 +4128,19 @@ fn index_markdown_since_with_reader_mode(
     }
     delete_note_uids.sort();
     delete_note_uids.dedup();
+    // nw-bj7i: the rows above came after the merge; write them too. Same
+    // arguments plus the new rows, so the merge's result is the one a single
+    // call would have written.
+    if affected_rows_added {
+        persist_skipped_notes_merge(
+            store.db_path(),
+            vault_root,
+            &touched_paths,
+            &skipped,
+            &notes_near_size_limit,
+            &frontmatter_unparsed,
+        );
+    }
 
     let existing_tag_uids: std::collections::HashSet<String> = store
         .list_tags(Some(&v_uid))
@@ -4033,6 +4300,17 @@ fn index_markdown_since_with_reader_mode(
     let total_headings = prepared.iter().map(|graph| graph.headings.len()).sum();
     let total_sections = prepared.iter().map(|graph| graph.sections.len()).sum();
     let total_tags = prepared.iter().map(|graph| graph.tags_count).sum();
+    let distinct_tags_count = prepared
+        .iter()
+        .flat_map(|graph| {
+            graph
+                .note_tag_edges
+                .iter()
+                .chain(graph.section_tag_edges.iter())
+                .map(|(_, tag)| tag.as_str())
+        })
+        .collect::<HashSet<_>>()
+        .len();
     for graph in prepared {
         notes.push(graph.note);
         headings.extend(graph.headings);
@@ -4176,6 +4454,8 @@ fn index_markdown_since_with_reader_mode(
         frontmatter_unparsed,
         invalid_utf8_notes,
         utf8_quality_complete: quality.iter().all(|(_, quality)| quality.is_some()),
+        distinct_tags_count,
+        retained_unreadable,
     })
 }
 
@@ -5191,7 +5471,7 @@ where
                 return Err(VaultIndexCancelled.into());
             }
         };
-        let since = index_markdown_since_with_reader_mode(
+        let mut since = index_markdown_since_with_reader_mode(
             store,
             reader,
             instance_id,
@@ -5201,6 +5481,20 @@ where
             None,
             Some(publication_lease),
         )?;
+        // nw-kqpx: the since route drops `.brainignore` matches without a
+        // row. A full index lists each one (the loop below), and the replace
+        // that follows would otherwise erase the row the last full index
+        // wrote. Same rule and wording as that loop.
+        for rel_path in &all_files {
+            if vault_note_eligibility(rel_path, reader, ignore_set) == VaultNoteEligibility::Ignored
+            {
+                since.skipped.push(SkippedFile::new(
+                    rel_path.to_string_lossy().into_owned(),
+                    SkipReasonCode::Ignored,
+                    BRAINIGNORE_SKIP_REASON,
+                ));
+            }
+        }
         // Full-index semantics for the sidecar: this run's skips replace the
         // vault's previous ones rather than merging with them.
         persist_skipped_notes_replace(
@@ -5217,7 +5511,9 @@ where
                 notes_count: since.notes_updated,
                 headings_count: since.headings_count,
                 sections_count: since.sections_count,
-                tags_count: since.tags_count,
+                // nw-kqpx: the vault's distinct tags, as the full route
+                // counts them, not the since route's per-note sum.
+                tags_count: since.distinct_tags_count,
                 resolved_link_edges: since.changed_note_link_edges,
                 unresolved_link_occurrences: since.unresolved_link_occurrences,
                 unresolved_link_section_targets: since.unresolved_link_section_targets,
@@ -9001,6 +9297,76 @@ mod tests {
         );
     }
 
+    /// nw-0rmg: with the vault root moved away every note read `Absent`, so a
+    /// watched batch inferred the deletion of the whole vault. A missing root
+    /// is its own state, and the watched refresh refuses on it, while a
+    /// missing component BELOW the root is still an absent note.
+    #[test]
+    fn exact_path_cache_reports_a_missing_vault_root_distinctly() {
+        let (dir, root) = make_vault(&[("a.md", "# A\n"), ("dir/b.md", "# B\n")]);
+        let root = root.canonicalize().unwrap();
+        let mut cache = ExactPathCache::new();
+        assert_eq!(
+            cache.state(&root, Path::new("a.md")),
+            ExactPathState::Present
+        );
+        assert_eq!(
+            cache.state(&root, Path::new("gone.md")),
+            ExactPathState::Absent
+        );
+        assert_eq!(
+            cache.state(&root, Path::new("missing/b.md")),
+            ExactPathState::Absent,
+            "a missing inner directory is an absent note, not a missing root"
+        );
+
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+
+        fs::rename(&root, dir.path().join("vault-moved")).unwrap();
+        let mut cache = ExactPathCache::new();
+        assert_eq!(
+            cache.state(&root, Path::new("a.md")),
+            ExactPathState::RootMissing
+        );
+        assert_eq!(
+            cache.state(&root, Path::new("dir/b.md")),
+            ExactPathState::RootMissing
+        );
+        assert_eq!(
+            cache.state(&root, Path::new("")),
+            ExactPathState::RootMissing
+        );
+        let error = run_refresh(&store, &root, &[root.join("a.md")], &[])
+            .err()
+            .expect("a watched refresh of a missing vault root must refuse");
+        assert!(
+            error
+                .downcast_ref::<crate::watcher::VaultRootGone>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            store.list_notes(Some(&v_uid)).unwrap().len(),
+            2,
+            "no note may be deleted for a missing root"
+        );
+
+        // A plain file where the root was is as gone as no root at all.
+        #[cfg(unix)]
+        {
+            fs::write(&root, "not a directory").unwrap();
+            let mut cache = ExactPathCache::new();
+            assert_eq!(
+                cache.state(&root, Path::new("a.md")),
+                ExactPathState::RootMissing
+            );
+        }
+    }
+
     /// T-N666s2 fix list, item 3: the stat-error classifier. Kinds that prove
     /// the path cannot exist infer a deletion; permission and transient kinds
     /// retain the note and owe it.
@@ -9169,6 +9535,59 @@ mod tests {
         assert_eq!(result.notes_deleted, 0, "nothing was observed deleted");
     }
 
+    /// nw-kqpx: a full refresh that hands off to the since route (an
+    /// unreadable directory in an indexed vault) reported the SUM of each
+    /// note's distinct tags as the vault's tag count, and lost the
+    /// `.brainignore` rows the full route lists.
+    #[cfg(unix)]
+    #[test]
+    fn full_refresh_with_an_unreadable_directory_reports_distinct_tags_and_keeps_ignore_rows() {
+        if running_as_root() {
+            eprintln!("skipped: running as root, so permission bits do not deny the walk");
+            return;
+        }
+        let (_dir, root) = make_vault(&[
+            ("a.md", "# A\n\n#shared\n"),
+            ("b.md", "# B\n\n#shared\n"),
+            ("c.md", "# C\n\n#shared #other\n"),
+            (".brainignore", "ignored/**\n"),
+            ("ignored/ig.md", "# Ig\n\n#shared\n"),
+            ("locked/l.md", "# L\n"),
+        ]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        let first = index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        assert_eq!(first.tags_count, 2, "precondition: the full route's count");
+
+        let _restore = lock_dir(&root.join("locked"));
+        let refreshed = index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        assert!(
+            refreshed
+                .skipped
+                .iter()
+                .any(|row| row.path == "locked" && row.reason_code == SkipReasonCode::ReadError),
+            "precondition: the run took the unreadable-directory hand-off: {:?}",
+            refreshed.skipped
+        );
+        assert_eq!(refreshed.tags_count, 2, "distinct tags, not a per-note sum");
+        let is_ignore_row =
+            |row: &SkippedFile| skip_excluded_by_request(row.reason_code, &row.reason);
+        let ignored: Vec<&SkippedFile> = refreshed
+            .skipped
+            .iter()
+            .filter(|row| is_ignore_row(*row))
+            .collect();
+        assert_eq!(ignored.len(), 1, "{:?}", refreshed.skipped);
+        assert_eq!(ignored[0].path, "ignored/ig.md");
+        assert!(
+            load_skipped_notes_sidecar(&db_path)
+                .merged_skipped()
+                .iter()
+                .any(|row| row.path == "ignored/ig.md" && is_ignore_row(row)),
+            "the sidecar keeps the ignore row"
+        );
+    }
+
     /// nw-666: one note the watcher cannot stat (its directory lost search
     /// permission) must not fail the whole batch. The readable note lands, the
     /// unreadable one stays indexed and is reported as not landed, and its
@@ -9231,6 +9650,204 @@ mod tests {
             rows.iter()
                 .any(|row| row.path == "locked" && row.reason_code == SkipReasonCode::ReadError),
             "the directory is disclosed: {rows:?}"
+        );
+    }
+
+    /// nw-bj7i (vault-02): an indexed note that is edited and then made
+    /// unreadable failed the whole watched batch ("cannot safely rebuild
+    /// wikilinks"), and the watcher with it. On the watch route it keeps its
+    /// stored body, is disclosed and stays owed; the readable note lands.
+    #[cfg(unix)]
+    #[test]
+    fn refresh_watched_paths_keeps_an_unreadable_indexed_note_owed_and_lands_the_rest() {
+        if running_as_root() {
+            eprintln!("skipped: running as root, so permission bits do not deny the read");
+            return;
+        }
+        let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("b.md", "# B\n\nOld b body\n")]);
+        let root = root.canonicalize().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+
+        fs::write(root.join("a.md"), "# A\n\nEdited a body\n").unwrap();
+        fs::write(root.join("b.md"), "# B\n\nEdited b body\n").unwrap();
+        let _restore = lock_dir(&root.join("b.md"));
+        let refresh = run_refresh(&store, &root, &[root.join("a.md"), root.join("b.md")], &[])
+            .expect("an unreadable indexed note must not fail the watched batch");
+
+        assert_eq!(refresh.not_landed, vec![root.join("b.md")]);
+        let sections = store.list_sections_by_vault(&v_uid).unwrap();
+        let text_of = |path: &str| {
+            let uid = note_uid(&v_uid, path);
+            sections
+                .iter()
+                .filter(|section| section.note_uid == uid)
+                .map(|section| section.text_content.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text_of("a.md").contains("Edited a body"), "{sections:?}");
+        assert!(
+            text_of("b.md").contains("Old b body") && !text_of("b.md").contains("Edited b body"),
+            "the unreadable note keeps its stored body: {sections:?}"
+        );
+        let rows = load_skipped_notes_sidecar(&db_path).merged_skipped();
+        let row = rows
+            .iter()
+            .find(|row| row.path == "b.md" && row.reason_code == SkipReasonCode::ReadError)
+            .unwrap_or_else(|| panic!("{rows:?}"));
+        assert!(
+            row.reason.starts_with("note `b.md` could not be read"),
+            "{}",
+            row.reason
+        );
+        assert!(crate::markdown_derivation::is_coverage_gap(row));
+    }
+
+    /// nw-bj7i counterweight: off the watch route (no not-landed channel)
+    /// an unreadable indexed changed note keeps today's refusal.
+    #[cfg(unix)]
+    #[test]
+    fn since_refresh_still_refuses_an_unreadable_indexed_changed_note() {
+        if running_as_root() {
+            eprintln!("skipped: running as root, so permission bits do not deny the read");
+            return;
+        }
+        let (_dir, root) = make_vault(&[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        fs::write(root.join("b.md"), "# B\n\nEdited\n").unwrap();
+        let _restore = lock_dir(&root.join("b.md"));
+        let error = index_markdown_directory_since(
+            &root,
+            &db_path,
+            "default",
+            "v",
+            std::time::SystemTime::UNIX_EPOCH,
+        )
+        .err()
+        .expect("the since route keeps its refusal");
+        assert!(
+            format!("{error:#}").contains("cannot safely rebuild wikilinks for indexed note b.md"),
+            "{error:#}"
+        );
+    }
+
+    /// nw-bj7i (vault-03): a directory named `*.md` went down the note path and
+    /// failed the batch ("watched note is not a file"). It is a directory: the
+    /// notes inside it are indexed, no note takes its name, and an indexed
+    /// note replaced by such a directory is removed.
+    #[test]
+    fn refresh_watched_paths_treats_a_directory_named_md_as_a_directory() {
+        let (_dir, root) = make_vault(&[("Home.md", "# Home\n"), ("x.md", "# X\n")]);
+        let root = root.canonicalize().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let indexed = |store: &GraphStore| -> Vec<String> {
+            let mut paths: Vec<String> = store
+                .list_notes(Some(&v_uid))
+                .unwrap()
+                .into_iter()
+                .map(|note| note.file_path)
+                .collect();
+            paths.sort();
+            paths
+        };
+
+        // Case 1: a new directory `Folder.md` beside an edited note.
+        fs::create_dir(root.join("Folder.md")).unwrap();
+        fs::write(root.join("Folder.md/inner.md"), "# Inner\n").unwrap();
+        fs::write(root.join("Home.md"), "# Home\n\nkeyword-sameb\n").unwrap();
+        run_refresh(
+            &store,
+            &root,
+            &[root.join("Folder.md"), root.join("Home.md")],
+            &[],
+        )
+        .expect("a directory named *.md must not fail the batch");
+        assert_eq!(
+            indexed(&store),
+            vec!["Folder.md/inner.md", "Home.md", "x.md"],
+            "the directory's note is indexed and no note is named Folder.md"
+        );
+        let home = note_uid(&v_uid, "Home.md");
+        assert!(
+            store
+                .list_sections_by_vault(&v_uid)
+                .unwrap()
+                .iter()
+                .any(|s| s.note_uid == home && s.text_content.contains("keyword-sameb")),
+            "the edit beside it lands"
+        );
+
+        // Case 2: an indexed note replaced by a directory of the same name.
+        fs::remove_file(root.join("x.md")).unwrap();
+        fs::create_dir(root.join("x.md")).unwrap();
+        run_refresh(&store, &root, &[root.join("x.md")], &[])
+            .expect("a note replaced by a directory must not fail the batch");
+        assert_eq!(indexed(&store), vec!["Folder.md/inner.md", "Home.md"]);
+    }
+
+    /// nw-bj7i (chaos-01): a note that links to an edited note is re-read as
+    /// an affected source. When its directory became unreadable after the
+    /// last full walk (a watcher batch does not walk), that read failed the
+    /// batch. It is now kept as last indexed, like a note the walk could not
+    /// read: the edit lands, the directory is disclosed as a coverage gap and
+    /// the note stays owed.
+    #[cfg(unix)]
+    #[test]
+    fn refresh_watched_paths_keeps_an_affected_source_under_a_newly_unreadable_directory() {
+        if running_as_root() {
+            eprintln!("skipped: running as root, so permission bits do not deny the read");
+            return;
+        }
+        let (_dir, root) = make_vault(&[
+            ("a/Alpha.md", "# Alpha\n\nsee [[Beta]]\n"),
+            ("b/Beta.md", "# Beta\n\nold beta\n"),
+        ]);
+        let root = root.canonicalize().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+
+        let _restore = lock_dir(&root.join("a"));
+        fs::write(root.join("b/Beta.md"), "# Beta Renamed\n\nQQBETA1\n").unwrap();
+        let refresh = run_refresh(&store, &root, &[root.join("b/Beta.md")], &[])
+            .expect("an unreadable affected source must not fail the batch");
+
+        let sections = store.list_sections_by_vault(&v_uid).unwrap();
+        let beta = note_uid(&v_uid, "b/Beta.md");
+        let alpha = note_uid(&v_uid, "a/Alpha.md");
+        assert!(
+            sections
+                .iter()
+                .any(|s| s.note_uid == beta && s.text_content.contains("QQBETA1")),
+            "the edit lands: {sections:?}"
+        );
+        assert!(
+            sections
+                .iter()
+                .any(|s| s.note_uid == alpha && s.text_content.contains("see [[Beta]]")),
+            "the affected source keeps its stored body: {sections:?}"
+        );
+        assert_eq!(refresh.not_landed, vec![root.join("a/Alpha.md")]);
+        let rows = load_skipped_notes_sidecar(&db_path).merged_skipped();
+        let row = rows
+            .iter()
+            .find(|row| row.path == "a" && row.reason_code == SkipReasonCode::ReadError)
+            .unwrap_or_else(|| panic!("the directory is disclosed: {rows:?}"));
+        assert!(
+            crate::markdown_derivation::is_coverage_gap(row),
+            "derivation must not read current: {row:?}"
         );
     }
 
@@ -14098,9 +14715,15 @@ mod watch_reconciliation_disclosure_tests {
             serde_json::json!(1),
             "{skipped}"
         );
-        assert_eq!(
-            skipped["paths"][0],
-            serde_json::json!(vault_root.join("z-owed.md").to_string_lossy()),
+        // nw-p8p1: the owed note is listed once, with its reason, under
+        // `reconciliation_pending_notes` -- not again as a skipped path.
+        assert!(
+            !skipped["paths"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(
+                    vault_root.join("z-owed.md").to_string_lossy()
+                )),
             "{skipped}"
         );
         let owed = &skipped["reconciliation_pending_notes"][0];
@@ -14141,6 +14764,65 @@ mod watch_reconciliation_disclosure_tests {
         assert_ne!(
             skipped["paths"][0],
             serde_json::json!(vault_root.join("z-owed.md").to_string_lossy()),
+            "{skipped}"
+        );
+    }
+
+    /// nw-p8p1: status listed skipped rows as bare paths (no vault, no
+    /// reason, so not the remedy the row carries), and an owed note twice:
+    /// once mirrored into the skipped list, once under pending.
+    #[test]
+    fn skipped_notes_status_json_lists_rows_with_reasons_and_omits_owed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("brain.lbug");
+        let vault_root = dir.path().join("vault");
+        let locked = crate::index::disclose_pruned_dir(
+            crate::content_reader::SkippedDir {
+                path: "locked".to_string(),
+                reason: crate::content_reader::UNSEARCHABLE_WATCHED_DIR_REASON.to_string(),
+                matched_pattern: None,
+                detail: Some("Permission denied (os error 13)".to_string()),
+            },
+            crate::index::SkipDirCaller::Vault,
+        )
+        .expect("a watched-refresh row is disclosed");
+        persist_skipped_notes_replace(Some(&db_path), &vault_root, &[locked], &[], &[]);
+        let owed = vault_root.join("locked/Locked Note.md");
+        record_vault_owed_paths(
+            Some(&db_path),
+            &vault_root,
+            std::slice::from_ref(&owed),
+            "a watched note could not be read",
+            false,
+            OWED_UNREADABLE_NOTE,
+        );
+        assert_eq!(
+            load_skipped_notes_sidecar(&db_path).merged_skipped().len(),
+            2,
+            "precondition: the owed note is mirrored into the skipped rows"
+        );
+
+        let (skipped, _) = skipped_notes_status_json(Some(&db_path));
+        assert_eq!(skipped["count"], serde_json::json!(1), "{skipped}");
+        assert_eq!(skipped["paths"], serde_json::json!(["locked"]), "{skipped}");
+        let rows = skipped["rows"].as_array().expect("rows with reasons");
+        assert_eq!(rows.len(), 1, "{skipped}");
+        assert_eq!(
+            rows[0]["vault_root"],
+            serde_json::json!(vault_root.to_string_lossy())
+        );
+        assert_eq!(rows[0]["path"], serde_json::json!("locked"));
+        assert_eq!(rows[0]["reason_code"], serde_json::json!("read_error"));
+        assert!(
+            rows[0]["reason"].as_str().is_some_and(
+                |reason| reason.starts_with("directory `locked` could not be searched")
+            ),
+            "{skipped}"
+        );
+        assert_eq!(skipped["reconciliation_pending"], serde_json::json!(1));
+        assert_eq!(
+            skipped["reconciliation_pending_notes"][0]["path"],
+            serde_json::json!(owed.to_string_lossy()),
             "{skipped}"
         );
     }

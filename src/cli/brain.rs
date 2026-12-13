@@ -707,10 +707,8 @@ pub(crate) fn run_brain(
                             skipped.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                         if skipped_count > 0 {
                             println!("  Skipped notes: {skipped_count}");
-                            if let Some(paths) = skipped.get("paths").and_then(|v| v.as_array()) {
-                                for path in paths.iter().filter_map(|p| p.as_str()) {
-                                    println!("    - {path}");
-                                }
+                            for line in skipped_note_lines(skipped, value.get("vaults")) {
+                                println!("    - {line}");
                             }
                             if skipped
                                 .get("truncated")
@@ -5337,6 +5335,117 @@ mod vault_source_inventory_tests {
             ),
             EXIT_SUCCESS
         );
+    }
+}
+
+/// nw-p8p1: the `brain status` lines under "Skipped notes": the first rows
+/// with their vault's name and reason (`<vault>: <path> - <reason>`, the
+/// `path - reason` form `brain add` and `brain refresh` print), then any
+/// further paths bare. A payload without `rows` (an older daemon) prints its
+/// paths, minus notes listed again under "Watcher reconciliation pending".
+fn skipped_note_lines(
+    skipped: &serde_json::Value,
+    vaults: Option<&serde_json::Value>,
+) -> Vec<String> {
+    let vault_name = |root: &str| -> String {
+        vaults
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .find(|vault| vault["root_path"].as_str() == Some(root))
+            .and_then(|vault| vault["name"].as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(root)
+            .to_string()
+    };
+    let paths: Vec<&str> = skipped
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str())
+        .collect();
+    let Some(rows) = skipped.get("rows").and_then(|v| v.as_array()) else {
+        let owed: std::collections::HashSet<&str> = skipped
+            .get("reconciliation_pending_notes")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|note| note.get("path").and_then(|v| v.as_str()))
+            .collect();
+        return paths
+            .into_iter()
+            .filter(|path| !owed.contains(path))
+            .map(str::to_string)
+            .collect();
+    };
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let field = |key: &str| row.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+            let path_and_reason = if field("reason").is_empty() {
+                field("path").to_string()
+            } else {
+                format!("{} - {}", field("path"), field("reason"))
+            };
+            match row.get("vault_root").and_then(|v| v.as_str()) {
+                Some(root) => format!("{}: {path_and_reason}", vault_name(root)),
+                None => path_and_reason,
+            }
+        })
+        .collect();
+    lines.extend(paths.into_iter().skip(rows.len()).map(str::to_string));
+    lines
+}
+
+#[cfg(test)]
+mod skipped_note_lines_tests {
+    use super::skipped_note_lines;
+
+    /// nw-p8p1: `brain status` printed a bare `locked` (no vault, no reason,
+    /// so not the remedy the row carries) and listed an owed note twice.
+    #[test]
+    fn skipped_rows_print_vault_and_reason_and_owed_notes_once() {
+        let skipped = serde_json::json!({
+            "count": 1,
+            "paths": ["locked"],
+            "rows": [{
+                "vault_root": "/notes/vault",
+                "path": "locked",
+                "reason_code": "read_error",
+                "reason": "directory `locked` could not be searched while refreshing changed notes",
+            }],
+            "reconciliation_pending": 1,
+            "reconciliation_pending_notes": [{
+                "path": "/notes/vault/locked/Locked Note.md",
+                "reason": "not yet reconciled into the graph",
+            }],
+        });
+        let vaults = serde_json::json!([{"name": "Mine", "root_path": "/notes/vault"}]);
+        let lines = skipped_note_lines(&skipped, Some(&vaults));
+        assert_eq!(
+            lines,
+            vec![
+                "Mine: locked - directory `locked` could not be searched while refreshing \
+                 changed notes"
+                    .to_string()
+            ]
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("Locked Note.md")),
+            "the owed note is listed once, under pending: {lines:?}"
+        );
+
+        // An older payload: bare paths, the owed note filtered out.
+        let older = serde_json::json!({
+            "count": 2,
+            "paths": ["/notes/vault/locked/Locked Note.md", "locked"],
+            "reconciliation_pending_notes": [{
+                "path": "/notes/vault/locked/Locked Note.md",
+                "reason": "not yet reconciled into the graph",
+            }],
+        });
+        assert_eq!(skipped_note_lines(&older, None), vec!["locked".to_string()]);
     }
 }
 

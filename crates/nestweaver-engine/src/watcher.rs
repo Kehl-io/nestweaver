@@ -68,6 +68,39 @@ pub struct WatchMutationRefused;
 #[error("vault ignore policy changed; watcher batch must be replanned")]
 struct WatchPolicyChanged;
 
+/// nw-0rmg: the watched vault root is gone (missing, not a directory, or a
+/// different directory now sits at its path, as after an unmount that leaves
+/// the mount point). The batch is refused before any graph write: a missing
+/// root is not evidence that its notes were deleted. Ends the watcher.
+#[derive(Debug, thiserror::Error)]
+#[error("vault root '{}' was deleted or unmounted", .root.display())]
+pub(crate) struct VaultRootGone {
+    pub(crate) root: PathBuf,
+}
+
+/// nw-0rmg: what the vault root looks like at the top of a batch or a tick.
+#[derive(Debug)]
+enum VaultRootState {
+    Present,
+    /// Missing, not a directory, or replaced (another device/inode).
+    Gone,
+    /// It may be there, but cannot be reached: a directory above it refuses
+    /// search, or an I/O error. The watcher keeps running and owes the batch.
+    Unreachable(std::io::Error),
+}
+
+/// nw-0rmg: a directory's `(device, inode)`, where the platform has them.
+#[cfg(unix)]
+fn dir_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 /// Manifest filenames whose changes should trigger a manifest cache refresh.
 const MANIFEST_FILES: &[&str] = &[
     "package.json",
@@ -339,6 +372,10 @@ pub struct BrainWatcher {
     /// not read. Kept here, and merged into `unwatchable_rows()`, so every
     /// batch re-emits them while the directory stays unreadable.
     startup_unreadable_rows: std::sync::Mutex<Vec<nestweaver_parser::SkippedFile>>,
+    /// nw-0rmg: the vault root's `(device, inode)` when the watcher was built
+    /// (`None` where the platform has none, or the root was not there). A
+    /// different directory at the same path is a gone root.
+    root_identity: Option<(u64, u64)>,
 }
 
 impl BrainWatcher {
@@ -358,7 +395,13 @@ impl BrainWatcher {
         let directory_events: Vec<&Path> = batch
             .iter()
             .map(PathBuf::as_path)
-            .filter(|path| path.starts_with(&self.vault_root) && !is_markdown(path))
+            .filter(|path| {
+                // nw-bj7i: a real directory named `*.md` is a directory event
+                // too, so the notes inside it are walked into the batch.
+                path.starts_with(&self.vault_root)
+                    && (!is_markdown(path)
+                        || std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+            })
             .collect();
         if directory_events.is_empty() {
             return Ok(Vec::new());
@@ -380,8 +423,19 @@ impl BrainWatcher {
         let mut extra = Vec::new();
         for note in &indexed {
             let rel = Path::new(&note.file_path);
-            if cache.state(&self.vault_root, rel) == crate::index_md::ExactPathState::Absent {
-                extra.push(self.vault_root.join(rel));
+            match cache.state(&self.vault_root, rel) {
+                crate::index_md::ExactPathState::Absent => extra.push(self.vault_root.join(rel)),
+                // nw-0rmg: with the root itself gone every note reads absent.
+                // That is not a deletion; refuse the batch (backstop for a
+                // root that vanished after the check in `process_batch`).
+                crate::index_md::ExactPathState::RootMissing => {
+                    return Err(VaultRootGone {
+                        root: self.vault_root.clone(),
+                    }
+                    .into());
+                }
+                crate::index_md::ExactPathState::Present
+                | crate::index_md::ExactPathState::Unreadable => {}
             }
         }
         for dir in directory_events {
@@ -534,6 +588,10 @@ impl BrainWatcher {
         // (indexer, watcher) pairs.
         let vault_root: PathBuf = vault_root.into();
         let vault_root = std::fs::canonicalize(&vault_root).unwrap_or(vault_root);
+        let root_identity = std::fs::metadata(&vault_root)
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .and_then(|meta| dir_identity(&meta));
         let (ignore_set, ignore_error) = load_ignore_or_error(&vault_root, &[]);
         let ignore_policy_digest =
             watcher_policy_digest(&vault_root, &[], crate::index_limits::NoteLimits::default())
@@ -567,7 +625,85 @@ impl BrainWatcher {
             emulate_inotify_watch: false,
             unwatchable_rows: std::sync::Mutex::new(Vec::new()),
             startup_unreadable_rows: std::sync::Mutex::new(Vec::new()),
+            root_identity,
         }
+    }
+
+    /// nw-0rmg: classify the vault root. Only [`VaultRootState::Gone`] ends
+    /// the watcher; an unreachable root keeps it running and owing batches.
+    /// `Path::exists` could not tell the two apart (it is `false` for any
+    /// error, including a parent that refuses search).
+    fn vault_root_state(&self) -> VaultRootState {
+        match std::fs::metadata(&self.vault_root) {
+            Ok(meta) if !meta.is_dir() => VaultRootState::Gone,
+            Ok(meta) => {
+                if self.root_identity.is_some() && dir_identity(&meta) != self.root_identity {
+                    VaultRootState::Gone
+                } else {
+                    VaultRootState::Present
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                VaultRootState::Gone
+            }
+            Err(error) => VaultRootState::Unreachable(error),
+        }
+    }
+
+    /// nw-0rmg: a batch that arrived while the vault root could not be
+    /// reached. Nothing is planned or written: the `.` row is disclosed and
+    /// the batch's paths are owed, so the retry replays them once the root
+    /// answers again. A batch that also named non-note paths (a directory
+    /// event cannot be told from a file while the root is unreachable) owes
+    /// the vault root itself, which replays as a directory event of the
+    /// whole vault.
+    fn owe_unreachable_root_batch(
+        &self,
+        store: &GraphStore,
+        batch: &[PathBuf],
+        error: &std::io::Error,
+    ) -> Option<SidecarDebt> {
+        let mut paths: Vec<PathBuf> = batch
+            .iter()
+            .filter(|path| self.event_targets_graph(path))
+            .cloned()
+            .collect();
+        if batch.iter().any(|path| {
+            path.starts_with(&self.vault_root) && !is_markdown(path) && !path_in_skip_dir(path)
+        }) {
+            paths.push(self.vault_root.clone());
+        }
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() {
+            return None;
+        }
+        let detail = if error.kind() == std::io::ErrorKind::PermissionDenied {
+            format!("{error}; the vault root, or a directory above it, refuses search")
+        } else {
+            format!("{:?}: {error}", error.kind())
+        };
+        tracing::warn!(
+            vault = %self.vault_root.display(),
+            %error,
+            notes = paths.len(),
+            "BrainWatcher cannot reach the vault root; the batch is kept owed and retried"
+        );
+        crate::index_md::disclose_unreachable_vault_root(
+            store.db_path(),
+            &self.vault_root,
+            &detail,
+        );
+        Some(SidecarDebt {
+            paths,
+            error: format!("the vault root could not be reached: {detail}"),
+            kind: DebtKind::UnreadableNote,
+        })
     }
 
     /// nw-651 on Linux: disclose the directories the subscription could not
@@ -1159,15 +1295,18 @@ impl BrainWatcher {
             ) {
                 WatchReceive::Batch(paths) => paths,
                 WatchReceive::NotifyError(err) => {
-                    if !self.vault_root.exists() {
+                    // nw-0rmg: only a gone root ends the watcher. One that
+                    // cannot be reached (a parent refuses search) keeps it
+                    // running; its batches are owed until it answers again.
+                    if matches!(self.vault_root_state(), VaultRootState::Gone) {
                         tracing::error!(
                             vault = %self.vault_root.display(),
                             "vault root no longer exists; watcher exiting"
                         );
-                        return Err(anyhow::anyhow!(
-                            "vault root '{}' was deleted or unmounted",
-                            self.vault_root.display()
-                        ));
+                        return Err(VaultRootGone {
+                            root: self.vault_root.clone(),
+                        }
+                        .into());
                     }
                     tree.absorb_errors(&[err]);
                     if tree.unwatchable() != subscribed_unwatchable.as_slice() {
@@ -1181,16 +1320,17 @@ impl BrainWatcher {
                     // disappearance even when `notify` is silent (e.g.
                     // when the directory's inode is replaced via a
                     // rename rather than removed). Cheap stat — runs
-                    // at most every 250 ms.
-                    if !self.vault_root.exists() {
+                    // at most every 250 ms. nw-0rmg: an unreachable root is
+                    // not a gone one; the watcher keeps running.
+                    if matches!(self.vault_root_state(), VaultRootState::Gone) {
                         tracing::error!(
                             vault = %self.vault_root.display(),
                             "vault root vanished during watch; exiting"
                         );
-                        return Err(anyhow::anyhow!(
-                            "vault root '{}' was deleted or unmounted",
-                            self.vault_root.display()
-                        ));
+                        return Err(VaultRootGone {
+                            root: self.vault_root.clone(),
+                        }
+                        .into());
                     }
                     continue;
                 }
@@ -1264,6 +1404,26 @@ impl BrainWatcher {
         batch: Vec<PathBuf>,
         on_change: &Option<Box<dyn Fn() + Send>>,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
+        // nw-0rmg: classify the root before any planning or write, and before
+        // the policy check (which reads `.brainignore` under the root and
+        // would fail the same way for an unreachable one).
+        match self.vault_root_state() {
+            VaultRootState::Present => {}
+            VaultRootState::Gone => {
+                tracing::error!(
+                    vault = %self.vault_root.display(),
+                    "vault root is gone or was replaced; refusing the batch without touching \
+                     the graph"
+                );
+                return Err(VaultRootGone {
+                    root: self.vault_root.clone(),
+                }
+                .into());
+            }
+            VaultRootState::Unreachable(error) => {
+                return Ok(self.owe_unreachable_root_batch(store, &batch, &error));
+            }
+        }
         self.ensure_policy_current()?;
         let mut unique_paths = batch;
         // A directory link is never traversed by the vault walk. Disclose
@@ -2511,7 +2671,7 @@ fn log_outcome(outcome: &UpdateOutcome) {
 /// is the shared one, so a `target/` notes folder with no build manifest beside
 /// it is watched exactly as the vault walk now indexes it. `path` is the
 /// absolute event path, so the manifest probe is a plain stat.
-fn collect_markdown_files(
+pub(crate) fn collect_markdown_files(
     dir: &Path,
     vault_root: &Path,
     ignore_set: &GlobSet,
@@ -3274,6 +3434,65 @@ mod tests {
             .any(|row| {
                 row.path == dir && row.reason_code == nestweaver_parser::SkipReasonCode::ReadError
             })
+    }
+
+    /// nw-0rmg (vault-05), through the live loop: with a directory above the
+    /// root refusing search, the liveness tick read `exists() == false` and
+    /// ended the watcher for good ("deleted or unmounted"). It now keeps
+    /// running, owes the edit, and lands it once the parent is searchable.
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn vault_root_behind_an_unsearchable_parent_keeps_the_watcher_running() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: running as root, so permission bits do not deny search");
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        fs::create_dir_all(outer.join("vault")).unwrap();
+        let root = fs::canonicalize(outer.join("vault")).unwrap();
+        let outer = fs::canonicalize(&outer).unwrap();
+        let home = root.join("Home.md");
+        fs::write(&home, "# Home\n\nold body\n").unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let _restore = Restore(outer.clone());
+
+        with_live_brain_watcher(&db_path, &root, &store, 50, || {
+            // Open first: once the parent refuses search the path cannot be
+            // opened, but a write through this handle still raises an event.
+            let mut note = fs::OpenOptions::new().append(true).open(&home).unwrap();
+            fs::set_permissions(&outer, fs::Permissions::from_mode(0o000)).unwrap();
+            note.write_all(b"\nkeyword-r3\n").unwrap();
+            drop(note);
+            poll_until("the edit to be owed", || {
+                crate::index_md::vault_owed_note_paths(&db_path, &root).contains(&home)
+            });
+            // Several liveness ticks with the root unreachable: the watcher
+            // used to exit on the first one.
+            thread::sleep(Duration::from_millis(1_500));
+            fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).unwrap();
+            poll_until("the owed edit to land", || {
+                store
+                    .list_sections_by_vault(&v_uid)
+                    .unwrap()
+                    .iter()
+                    .any(|section| section.text_content.contains("keyword-r3"))
+            });
+        });
     }
 
     /// notify 9 on Linux reports a directory it cannot watch to the handler
@@ -4159,6 +4378,94 @@ mod tests {
         assert_eq!(indexed_paths(&store), vec!["a.md".to_string()]);
     }
 
+    /// nw-bj7i: each per-note condition below used to fail the batch, and
+    /// the loop then ended the watcher, so every later edit went unindexed.
+    /// After each one, a batch with an unrelated edit still lands.
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_after_an_unreadable_note_or_an_md_directory_still_lands() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: running as root, so permission bits do not deny the read");
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let (_dir, root) = make_vault(&[
+            ("Home.md", "# Home\n"),
+            ("Other.md", "# Other\n"),
+            ("archive/Lonely.md", "# Lonely\n"),
+            ("a/Alpha.md", "# Alpha\n\nsee [[Beta]]\n"),
+            ("b/Beta.md", "# Beta\n"),
+        ]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let watcher = BrainWatcher::new(&db_path, &root, "default", "test");
+        let other = root.join("Other.md");
+        let lands = |word: &str| {
+            fs::write(&other, format!("# Other\n\n{word}\n")).unwrap();
+            watcher
+                .process_batch(&store, None, &v_uid, vec![other.clone()], &None)
+                .unwrap_or_else(|error| panic!("the next batch must run: {error:#}"));
+            assert!(
+                store
+                    .list_sections_by_vault(&v_uid)
+                    .unwrap()
+                    .iter()
+                    .any(|section| section.text_content.contains(word)),
+                "the edit after the condition lands: {word}"
+            );
+        };
+
+        // vault-02: an indexed note edited, then made unreadable.
+        let lonely = root.join("archive/Lonely.md");
+        fs::write(&lonely, "# Lonely\n\nedit keyword-new\n").unwrap();
+        {
+            let _restore = Restore(lonely.clone());
+            fs::set_permissions(&lonely, fs::Permissions::from_mode(0o000)).unwrap();
+            let debt = watcher
+                .process_batch(&store, None, &v_uid, vec![lonely.clone()], &None)
+                .expect("an unreadable note must not fail the batch")
+                .expect("the unreadable note is owed");
+            assert_eq!(debt.paths, vec![lonely.clone()]);
+            lands("keyword-one");
+        }
+
+        // vault-03: a directory named `*.md` beside an edited note.
+        fs::create_dir(root.join("Folder.md")).unwrap();
+        fs::write(root.join("Home.md"), "# Home\n\nkeyword-sameb\n").unwrap();
+        watcher
+            .process_batch(
+                &store,
+                None,
+                &v_uid,
+                vec![root.join("Folder.md"), root.join("Home.md")],
+                &None,
+            )
+            .expect("a directory named *.md must not fail the batch");
+        lands("keyword-two");
+
+        // chaos-01: a linking note under a directory that became unreadable.
+        {
+            let _restore = Restore(root.join("a"));
+            fs::set_permissions(root.join("a"), fs::Permissions::from_mode(0o000)).unwrap();
+            fs::write(root.join("b/Beta.md"), "# Beta\n\nQQBETA1\n").unwrap();
+            watcher
+                .process_batch(&store, None, &v_uid, vec![root.join("b/Beta.md")], &None)
+                .expect("an unreadable affected source must not fail the batch");
+            lands("keyword-three");
+        }
+    }
+
     #[test]
     fn watched_heading_rename_and_membership_preservation() {
         let (_dir, root) = make_vault(&[
@@ -4621,6 +4928,181 @@ mod tests {
             .process_batch(&store, None, &v_uid, paths, &None)
             .unwrap();
         assert!(store.list_notes(Some(&v_uid)).unwrap().is_empty());
+    }
+
+    /// nw-0rmg: an indexed vault and a watcher built on it, for the root
+    /// classification tests.
+    fn root_state_fixture(
+        files: &[(&str, &str)],
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        tempfile::TempDir,
+        PathBuf,
+        GraphStore,
+        String,
+        BrainWatcher,
+    ) {
+        let (dir, root) = make_vault(files);
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let watcher = BrainWatcher::new(&db_path, &root, "default", "test");
+        (dir, root, db_dir, db_path, store, v_uid, watcher)
+    }
+
+    /// nw-0rmg (vault-01): a moved vault root reached `process_batch` as a
+    /// directory event for the root; every note then read absent and was
+    /// deleted, one transaction at a time, before the loop noticed the root
+    /// was gone. The batch is refused with no graph write.
+    #[test]
+    fn process_batch_refuses_deletions_when_the_vault_root_was_renamed() {
+        let _guard = serial_watcher_test();
+        let (dir, root, _db_dir, _db_path, store, v_uid, watcher) =
+            root_state_fixture(&[("a.md", "# A\n"), ("b.md", "# B\n"), ("sub/c.md", "# C\n")]);
+        assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 3);
+        fs::rename(&root, dir.path().join("vault-moved")).unwrap();
+        let error = watcher
+            .process_batch(&store, None, &v_uid, vec![root.clone()], &None)
+            .err()
+            .expect("a gone vault root must refuse the batch");
+        assert!(error.downcast_ref::<VaultRootGone>().is_some(), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("was deleted or unmounted"),
+            "{error:#}"
+        );
+        assert_eq!(
+            store.list_notes(Some(&v_uid)).unwrap().len(),
+            3,
+            "no note may be deleted because the root went away"
+        );
+    }
+
+    /// nw-0rmg: an unmount that leaves the (empty) mount point behind, or a
+    /// folder replaced by a new one at the same path. The path exists, so
+    /// only the directory's identity shows the vault is not there.
+    #[cfg(unix)]
+    #[test]
+    fn process_batch_refuses_deletions_when_an_empty_directory_replaces_the_root() {
+        let _guard = serial_watcher_test();
+        let (dir, root, _db_dir, _db_path, store, v_uid, watcher) =
+            root_state_fixture(&[("a.md", "# A\n"), ("b.md", "# B\n"), ("sub/c.md", "# C\n")]);
+        fs::rename(&root, dir.path().join("vault-moved")).unwrap();
+        fs::create_dir(&root).unwrap();
+        let error = watcher
+            .process_batch(&store, None, &v_uid, vec![root.clone()], &None)
+            .err()
+            .expect("a replaced vault root must refuse the batch");
+        assert!(error.downcast_ref::<VaultRootGone>().is_some(), "{error:#}");
+        assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 3);
+    }
+
+    /// nw-0rmg counterweight: the watch route is exempt from nw-287's
+    /// empty-scan guard so that a vault whose last note really is deleted
+    /// goes to zero. The root check must not take that away.
+    #[test]
+    fn process_batch_still_deletes_the_last_note_of_a_present_vault() {
+        let _guard = serial_watcher_test();
+        let (_dir, root, _db_dir, _db_path, store, v_uid, watcher) =
+            root_state_fixture(&[("only.md", "# Only\n")]);
+        fs::remove_file(root.join("only.md")).unwrap();
+        watcher
+            .process_batch(&store, None, &v_uid, vec![root.join("only.md")], &None)
+            .expect("deleting the last note of a present vault is an ordinary batch");
+        assert!(store.list_notes(Some(&v_uid)).unwrap().is_empty());
+    }
+
+    /// nw-0rmg (vault-05): a directory ABOVE the root that refuses search is
+    /// not a gone root. The batch writes nothing, discloses the `.` row and is
+    /// owed; once the root answers again the replay lands and the row clears.
+    #[cfg(unix)]
+    #[test]
+    fn process_batch_owes_a_batch_while_the_vault_root_is_unreachable() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: running as root, so permission bits do not deny search");
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        fs::create_dir_all(outer.join("vault")).unwrap();
+        let root = fs::canonicalize(outer.join("vault")).unwrap();
+        let outer = fs::canonicalize(&outer).unwrap();
+        let home = root.join("Home.md");
+        fs::write(&home, "# Home\n\nold body\n").unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let watcher = BrainWatcher::new(&db_path, &root, "default", "test");
+        let has_text = |word: &str| {
+            store
+                .list_sections_by_vault(&v_uid)
+                .unwrap()
+                .iter()
+                .any(|section| section.text_content.contains(word))
+        };
+        let root_row = || {
+            crate::index_md::load_skipped_notes_sidecar(&db_path)
+                .merged_skipped()
+                .into_iter()
+                .find(|row| {
+                    row.path == "."
+                        && row.reason_code == nestweaver_parser::SkipReasonCode::ReadError
+                })
+        };
+
+        fs::write(&home, "# Home\n\nkeyword-r3\n").unwrap();
+        let _restore = Restore(outer.clone());
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            matches!(watcher.vault_root_state(), VaultRootState::Unreachable(_)),
+            "an unsearchable parent is not a gone root: {:?}",
+            watcher.vault_root_state()
+        );
+        let debt = watcher
+            .process_batch(&store, None, &v_uid, vec![home.clone()], &None)
+            .expect("an unreachable root must not fail the batch")
+            .expect("the batch is owed");
+        assert_eq!(debt.kind, DebtKind::UnreadableNote);
+        assert_eq!(debt.paths, vec![home.clone()]);
+        let row = root_row().expect("the vault-root row is disclosed");
+        assert!(
+            row.reason
+                .starts_with("the vault root could not be reached"),
+            "{}",
+            row.reason
+        );
+        assert!(!has_text("keyword-r3"), "nothing was written");
+        assert!(has_text("old body"), "the note is kept");
+
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).unwrap();
+        let pending = watcher.owe_sidecar_retry(&store, None, debt);
+        let next = watcher
+            .attempt_reconciliation(
+                &store,
+                None,
+                &v_uid,
+                &None,
+                pending.paths,
+                pending.also_replay,
+                pending.failures,
+            )
+            .unwrap();
+        assert!(next.is_none(), "the replay lands once the root answers");
+        assert!(has_text("keyword-r3"), "the owed edit landed");
+        assert!(root_row().is_none(), "the vault-root row clears");
     }
 
     /// nw-684: a watcher whose `.brainignore` cannot be read (or whose
