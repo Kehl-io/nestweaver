@@ -2044,6 +2044,65 @@ async fn server_status_cli_happy_path_and_401() {
     );
 }
 
+/// nw-1105: `server status` over an HTTPS admin API whose certificate comes
+/// from a private CA. Without the CA the error names `--ca-cert`; with
+/// `--ca-cert` or `NESTWEAVER_CA_CERT` the command succeeds.
+#[tokio::test]
+async fn server_status_cli_trusts_a_private_ca_via_flag_or_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.lbug");
+
+    let certs = generate_test_certs(dir.path());
+    let admin_token = "status-admin-token-0123456789abcdef0123";
+    let guard = helpers::server_guard::ServerGuard::start_with_tls_and_admin(
+        &db_path,
+        &certs.server_cert,
+        &certs.server_key,
+        "status-query-token-0123456789abcdef0123",
+        admin_token,
+    );
+    let url = format!("https://127.0.0.1:{}", guard.mcp_port());
+    let ca = certs.ca_cert.display().to_string();
+
+    let status = |extra: &[&str], env_ca: Option<&str>| {
+        let mut cmd = StdCommand::new(env!("CARGO_BIN_EXE_nestweaver"));
+        cmd.env_remove("NESTWEAVER_ADMIN_TOKEN")
+            .env_remove("NESTWEAVER_CA_CERT")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .args(["server", "status", "--url", &url, "--token", admin_token])
+            .args(extra);
+        if let Some(path) = env_ca {
+            cmd.env("NESTWEAVER_CA_CERT", path);
+        }
+        cmd.output().unwrap()
+    };
+
+    // Without the CA: fails, and the error names the remedy.
+    let output = status(&[], None);
+    assert!(!output.status.success(), "private CA must not be trusted");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--ca-cert"), "remedy not named: {stderr}");
+
+    // With --ca-cert.
+    let output = status(&["--ca-cert", &ca], None);
+    assert!(
+        output.status.success(),
+        "--ca-cert should trust the server; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Instance:"));
+
+    // With NESTWEAVER_CA_CERT.
+    let output = status(&[], Some(&ca));
+    assert!(
+        output.status.success(),
+        "NESTWEAVER_CA_CERT should trust the server; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Instance:"));
+}
+
 #[tokio::test]
 async fn export_graph_rejects_file_output() {
     let dir = tempfile::tempdir().unwrap();

@@ -124,6 +124,26 @@ impl ServerGuard {
         Self::spawn_inner(db_path, None, Some(cert), Some(key), None, None, None, None)
     }
 
+    /// Spawn the server with TLS enabled plus query and admin tokens.
+    pub fn start_with_tls_and_admin(
+        db_path: &Path,
+        cert: &Path,
+        key: &Path,
+        auth_token: &str,
+        admin_token: &str,
+    ) -> Self {
+        Self::spawn_inner(
+            db_path,
+            Some(auth_token),
+            Some(cert),
+            Some(key),
+            None,
+            Some(admin_token),
+            None,
+            None,
+        )
+    }
+
     /// Spawn the server with a webhook secret configured.
     pub fn start_with_webhook(db_path: &Path, secret: &str) -> Self {
         Self::spawn_inner(db_path, None, None, None, Some(secret), None, None, None)

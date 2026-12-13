@@ -10335,7 +10335,7 @@ enum ServerAction {
     },
     /// Query a running server's status over its admin HTTP API
     #[command(
-        after_help = "Examples:\n  nestweaver server status --url http://nestweaver.internal:9379\n  NESTWEAVER_ADMIN_TOKEN=secret nestweaver server status --url https://nestweaver.internal:9379"
+        after_help = "Examples:\n  nestweaver server status --url http://nestweaver.internal:9379\n  NESTWEAVER_ADMIN_TOKEN=secret nestweaver server status --url https://nestweaver.internal:9379\n  nestweaver server status --url https://nestweaver.internal:9379 --ca-cert ./tls/ca.pem   # server certificate from a private CA"
     )]
     Status {
         /// Admin/MCP HTTP base URL (the gRPC port + 1), e.g. http://host:9379
@@ -10344,6 +10344,10 @@ enum ServerAction {
         /// Admin bearer token (defaults to the NESTWEAVER_ADMIN_TOKEN env var)
         #[arg(long, env = "NESTWEAVER_ADMIN_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        /// Path to a CA certificate PEM to trust (for a server whose certificate
+        /// comes from `server init-tls` or another private CA)
+        #[arg(long, env = "NESTWEAVER_CA_CERT")]
+        ca_cert: Option<PathBuf>,
     },
 }
 
@@ -10371,6 +10375,15 @@ struct ServerStatusResponse {
 #[derive(serde::Deserialize, Default)]
 struct ServerSymbolStats {
     total: usize,
+}
+
+/// True when a failed `server status` request died on certificate trust, so the
+/// error can name `--ca-cert` as the remedy.
+fn server_status_is_certificate_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let text = cause.to_string().to_ascii_lowercase();
+        text.contains("certificate") || text.contains("unknownissuer")
+    })
 }
 
 /// Render a concise, human-readable summary of a server's status.
@@ -32142,22 +32155,32 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 Ok((EXIT_SUCCESS, None))
             }
             ServerAction::Backup { command } => run_backup(command).map(|c| (c, None)),
-            ServerAction::Status { url, token } => {
+            ServerAction::Status {
+                url,
+                token,
+                ca_cert,
+            } => {
                 let base = url.trim_end_matches('/').to_string();
                 let endpoint = format!("{base}/admin/api/status");
                 let rt = tokio::runtime::Runtime::new()?;
                 let result = rt.block_on(async {
-                    let client = reqwest::Client::new();
+                    let client = nestweaver_client::connect::build_http_client(ca_cert.as_deref())?;
                     let mut req = client.get(&endpoint);
                     if let Some(token) = token.as_deref() {
                         // bearer_auth sets the Authorization header; the token is
                         // never logged or echoed.
                         req = req.bearer_auth(token);
                     }
-                    let resp = req
-                        .send()
-                        .await
-                        .with_context(|| format!("could not reach server at {base}"))?;
+                    let resp = req.send().await.map_err(|e| {
+                        let mut err = anyhow::Error::new(e)
+                            .context(format!("could not reach server at {base}"));
+                        if ca_cert.is_none() && server_status_is_certificate_error(&err) {
+                            err = err.context(
+                                "the server certificate could not be verified; if it comes from a private CA (for example `server init-tls`), pass --ca-cert <ca.pem> or set NESTWEAVER_CA_CERT",
+                            );
+                        }
+                        err
+                    })?;
                     let http_status = resp.status();
                     if http_status == reqwest::StatusCode::UNAUTHORIZED
                         || http_status == reqwest::StatusCode::FORBIDDEN
@@ -42433,6 +42456,16 @@ mod server_status_tests {
 
         assert!(out.contains("Indexing:      idle"));
         assert!(out.contains("Mode:          server (drained)"));
+    }
+
+    /// nw-1105: the certificate-trust hint for `server status` recognises a rustls verification failure.
+    #[test]
+    fn status_recognises_certificate_errors() {
+        let trust =
+            anyhow::anyhow!("client error (Connect): invalid peer certificate: UnknownIssuer");
+        assert!(server_status_is_certificate_error(&trust));
+        let refused = anyhow::anyhow!("client error (Connect): Connection refused");
+        assert!(!server_status_is_certificate_error(&refused));
     }
 
     /// Contract guard: serialize the *real* `nestweaver_web` `AdminStatus` (the

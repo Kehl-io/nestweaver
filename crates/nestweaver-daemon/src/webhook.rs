@@ -46,6 +46,9 @@ pub struct WebhookState {
     /// with the configured transport/credentials. Refreshed with
     /// `allowed_repos` on `/admin/api/reload` and repo add/remove.
     pub repo_urls: Arc<RwLock<HashMap<String, String>>>,
+    /// Configured repos already warned about for `poll = "manual"` (nw-1099),
+    /// so a busy org-wide webhook logs the reason once per repo, not per push.
+    pub manual_warned: Mutex<HashSet<String>>,
 }
 
 /// POST /webhook — receives push events from GitHub/GitLab/Gitea.
@@ -140,6 +143,27 @@ pub async fn handle_webhook(
                 repo_id = configured_id;
             }
             None => {
+                // A configured repo that is absent from the allowed set is a
+                // `poll = "manual"` repo (nw-1099): name the reason to the
+                // sender and warn once per repo. Anything else is unconfigured.
+                if let Some(manual_id) = urls
+                    .as_deref()
+                    .and_then(|u| manual_repo_id(allowed, u, &url))
+                {
+                    let first = state
+                        .manual_warned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(manual_id.clone());
+                    if first {
+                        tracing::warn!(
+                            repo_id = %manual_id,
+                            "webhook ignored: repository is poll = \"manual\", which also disables webhooks; \
+                             use poll = \"never\" for a webhook-driven repository"
+                        );
+                    }
+                    return (StatusCode::OK, MANUAL_POLL_IGNORED);
+                }
                 tracing::info!(%url, "webhook ignored: repo not in allowed set");
                 return (StatusCode::OK, "ignored");
             }
@@ -169,6 +193,22 @@ pub async fn handle_webhook(
 
     tracing::info!(%repo_id, %url, "webhook enqueued job");
     (StatusCode::OK, "accepted")
+}
+
+/// Response body for a push to a configured `poll = "manual"` repository.
+const MANUAL_POLL_IGNORED: &str = "ignored: repository is poll = \"manual\", which disables webhooks; use poll = \"never\" to accept them";
+
+/// The configured repo id `url` names when that repo is configured but not in
+/// `allowed` (the `poll = "manual"` exclusion), else `None`. `urls` holds every
+/// configured repo, manual ones included.
+fn manual_repo_id(
+    allowed: &HashSet<String>,
+    urls: &HashMap<String, String>,
+    url: &str,
+) -> Option<String> {
+    let configured: HashSet<String> = urls.keys().cloned().collect();
+    let id = resolve_configured_repo(&configured, Some(urls), url)?;
+    (!allowed.contains(&id)).then_some(id)
 }
 
 /// Decide whether a verified webhook delivery should enqueue a reindex.
@@ -616,6 +656,7 @@ mod tests {
             allowed_repos: Arc::new(RwLock::new(None)),
             repo_branches: Arc::new(RwLock::new(HashMap::new())),
             repo_urls: Arc::new(RwLock::new(HashMap::new())),
+            manual_warned: Mutex::new(HashSet::new()),
         });
 
         // A validly-signed payload whose clone_url targets the cloud metadata IP
@@ -661,6 +702,7 @@ mod tests {
                     .map(|(u, _)| (id(u), u.to_string()))
                     .collect(),
             )),
+            manual_warned: Mutex::new(HashSet::new()),
         });
         (state, tmp)
     }
@@ -1334,6 +1376,83 @@ mod tests {
                 "{payload}"
             );
         }
+    }
+
+    /// Captures formatted tracing output so a test can assert on a log line.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// nw-1099: a signed push for a `poll = "manual"` repo is ignored with a
+    /// reason in the body and a warning (once per repo); a `never` repo (in the
+    /// allowed set) enqueues; an unconfigured repo keeps the bare `ignored`.
+    #[tokio::test]
+    async fn webhook_manual_poll_repo_is_ignored_with_a_reason_and_a_warning() {
+        let (state, _tmp) = state_with_configured(
+            "s",
+            &[
+                ("https://git.example/acme/api", None),
+                ("https://git.example/acme/web", None),
+            ],
+        );
+        // `api` is poll = "manual": configured (in repo_urls) but not allowed.
+        let api_id = nestweaver_engine::jobs::canonical_repo_id("https://git.example/acme/api");
+        state
+            .allowed_repos
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .remove(&api_id);
+
+        let logs = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let first = post_clone_url(&state, "s", "https://git.example/acme/api.git").await;
+        assert!(first.starts_with("ignored: "), "{first}");
+        assert!(first.contains("manual"), "{first}");
+        assert!(first.contains("never"), "{first}");
+        assert_eq!(pending_jobs(&state), 0);
+        let second = post_clone_url(&state, "s", "https://git.example/acme/api.git").await;
+        assert_eq!(first, second);
+
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let warns: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("manual"))
+            .collect();
+        assert_eq!(warns.len(), 1, "one warning per repo, got: {text}");
+
+        assert_eq!(
+            post_clone_url(&state, "s", "https://git.example/acme/web.git").await,
+            "accepted"
+        );
+        assert_eq!(pending_jobs(&state), 1);
+        assert_eq!(
+            post_clone_url(&state, "s", "https://git.example/acme/unknown.git").await,
+            "ignored"
+        );
     }
 
     /// nw-909 counterweight: identity matching must not widen the allowlist or

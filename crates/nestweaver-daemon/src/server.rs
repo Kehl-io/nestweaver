@@ -18686,6 +18686,10 @@ pub async fn run_server(
             mcp_state.client_rate_limiter.clone(),
             shutdown_tx.subscribe(),
         );
+        nestweaver_mcp::http::spawn_bucket_sweeper(
+            mcp_state.auth_failure_limiter.clone(),
+            shutdown_tx.subscribe(),
+        );
         // Captured before `mcp_state` is moved into `router()` — used for the
         // T5.1 bind-time auth assertion below and to decide whether the network
         // `/metrics` route is gated (S.5).
@@ -18803,6 +18807,7 @@ pub async fn run_server(
                 allowed_repos: shared_allowed,
                 repo_branches: shared_branches,
                 repo_urls: shared_urls,
+                manual_warned: std::sync::Mutex::new(std::collections::HashSet::new()),
             });
             mcp_router = mcp_router.route(
                 "/webhook",

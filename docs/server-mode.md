@@ -457,6 +457,14 @@ or changing source address, does not add request budget. **All clients sharing
 one query token share its 120 requests/minute**; a session is additionally
 capped on its own. Admin-token requests are not rate limited.
 
+Requests with a missing or wrong token are counted too (on `POST /mcp` and
+`DELETE /mcp` alike): each peer address gets
+a separate budget of 30 failed attempts per minute, after which further
+failures are answered `429` instead of `401`. Every rate-limit `429` from
+`/mcp` carries a `Retry-After` header with the whole seconds to wait. (The
+device-flow endpoints `/auth/device` and `/auth/token` have their own 60
+requests/minute limit, and their `429` answers carry no `Retry-After` header.)
+
 Tool calls are bounded to 30 seconds. A read-only tool past the deadline is
 cancelled and reports `exceeded 30s timeout`. A **mutating** tool cannot be
 aborted mid-write: past the deadline the response says it is still running and
@@ -898,9 +906,17 @@ url = "https://github.com/acme/monorepo"
 poll = "30s"        # fixed interval — bypasses the adaptive formula and both floors
 ```
 
-`poll` also accepts `"never"` and `"manual"`, which disable scheduled polling for
-that repo entirely (`PollOverride::Never | Manual`). Use them for a repo driven
-solely by webhooks or by `POST /admin/api/repos/{id}/reindex`.
+`poll` also accepts `"never"` and `"manual"`, which both disable scheduled
+polling for that repo entirely (`PollOverride::Never | Manual`). They differ
+only for webhooks:
+
+- `"never"` disables scheduled polling and still accepts webhooks. Use it for a
+  repo driven solely by webhooks.
+- `"manual"` disables scheduled polling **and** webhooks. Use it only for a repo
+  that is reindexed through `POST /admin/api/repos/{id}/reindex`, or that an
+  org-wide webhook must never trigger. A signed push for a `manual` repo is
+  answered `200` with `ignored: repository is poll = "manual", ...` and logged
+  once per repo as a warning.
 
 ### Three-layer reindexing
 
@@ -1652,7 +1668,11 @@ cannot pick its own rate-limit bucket. IPv6 peers share a rate-limit bucket per
 at most 16 pending device grants across listeners; creating another replaces
 that key's oldest grant. Behind a reverse proxy, all of the proxy's
 clients share the proxy's IP bucket (60 requests a minute for `/auth`, 120 for
-unauthenticated MCP). Authenticated MCP
+unauthenticated MCP). Failed-authentication attempts from clients behind the
+same proxy or NAT also share one budget of 30 per minute, so one noisy or
+stale-token client there can make another client's mistyped or rotated token
+receive `429` instead of `401` for up to a minute; a valid token is never
+blocked by these failures. Authenticated MCP
 requests are still limited per bearer token, not per IP.
 
 ```bash
@@ -1679,6 +1699,7 @@ nestweaver server status --url http://nestweaver.internal:9379 --token "$NESTWEA
 
 - `--url` is the admin/MCP HTTP base URL (the gRPC port + 1, e.g. `:9379`).
 - `--token` is the admin bearer token; it defaults to the `NESTWEAVER_ADMIN_TOKEN` environment variable, so you can omit the flag when that is set.
+- `--ca-cert` is the path to a CA PEM to trust, for an `https://` server whose certificate comes from `nestweaver server init-tls` or another private CA; it defaults to the `NESTWEAVER_CA_CERT` environment variable. Without it, a certificate failure names `--ca-cert` as the fix.
 
 The output reports the instance ID, version, mode (`server`/`daemon`, plus `(drained)` when paused), repos indexed, total symbols, queue depth, indexing state (`active`/`idle`), and active read/write counts.
 
