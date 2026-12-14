@@ -136,7 +136,7 @@ pub(crate) fn run_contracts(
             let db_path = db.clone().unwrap_or_else(default_db_path);
             // Read-only query: reject a typo'd path before daemon autostart can
             // create an empty database and false-green with an empty list.
-            require_openable_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             let listed = if use_daemon {
                 list_contracts_via_daemon(&db_path, repo.as_deref())
             } else {

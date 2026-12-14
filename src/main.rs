@@ -17244,6 +17244,11 @@ fn require_daemon_routable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
 /// refused with the same typed `DbAdmissionRefused` the read commands raise,
 /// before any daemon is spawned against it.
 fn require_creatable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
+    // A path under a regular file holds nothing to refuse; the create path
+    // reports why it cannot be made.
+    if db_path.parent().is_some_and(|parent| parent.is_file()) {
+        return Ok(());
+    }
     let Some(selected) = selected_existing_database(db_path)? else {
         return Ok(());
     };
@@ -35643,6 +35648,9 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
         let real = dir.path().join("real.lbug");
         std::fs::write(&real, b"LBUG\x00\x00\x00\x00").unwrap();
         require_creatable_db(&real).expect("a real header passes");
+
+        let under_file = text.join("child.lbug");
+        require_creatable_db(&under_file).expect("the create path reports it");
     }
 
     /// nw-0mfo. A daemon-served command still refuses a directory or a
