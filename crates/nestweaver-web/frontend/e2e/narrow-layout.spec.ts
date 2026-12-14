@@ -193,7 +193,8 @@ test.describe("Narrow layout (nw-566)", () => {
     await expect(listbox).toBeVisible();
     await expect(listbox.getByRole("option")).toHaveCount(2);
     await expect(listbox.getByRole("option").first()).toContainText("greet");
-    const listBox = (await listbox.boundingBox())!;
+    // The listbox sits inside the popup's border; the frame is what must fit.
+    const listBox = (await page.getByTestId("search-popup").boundingBox())!;
     expect(listBox.x).toBeGreaterThanOrEqual(0);
     expect(listBox.x).toBeLessThanOrEqual(8.5);
     expect(listBox.x + listBox.width).toBeGreaterThanOrEqual(381.5);

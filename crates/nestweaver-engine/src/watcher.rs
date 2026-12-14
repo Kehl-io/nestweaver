@@ -4612,8 +4612,11 @@ mod tests {
         );
     }
 
+    /// nw-bj7i: an unchanged note that links to the edited one cannot be
+    /// read. The edit still lands, and the unreadable source keeps its stored
+    /// body and its edge to the edited note instead of losing them.
     #[test]
-    fn watched_planning_failure_preserves_graph_and_does_not_acknowledge_publication() {
+    fn watched_unreadable_link_source_keeps_its_edges_while_the_edit_lands() {
         let (_dir, root) = make_vault(&[
             ("Alpha.md", "# Alpha\n\n[[Beta]]\n"),
             ("Beta.md", "# Beta\n\nold\n"),
@@ -4623,31 +4626,27 @@ mod tests {
         crate::index_md::index_markdown_directory(&root, &db_path, "default", "test").unwrap();
         let store = GraphStore::open_or_create(&db_path).unwrap();
         let v_uid = vault_uid("default", &root.to_string_lossy());
+        let alpha = note_uid(&v_uid, "Alpha.md");
         let beta = note_uid(&v_uid, "Beta.md");
-        let before = store.lookup_note(&beta).unwrap().content_hash;
-        let callbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = callbacks.clone();
-        let callback: Option<Box<dyn Fn() + Send>> = Some(Box::new(move || {
-            count.fetch_add(1, Ordering::SeqCst);
-        }));
+        let alpha_before = store.lookup_note(&alpha).unwrap().content_hash;
+        let beta_before = store.lookup_note(&beta).unwrap().content_hash;
         fs::write(root.join("Beta.md"), "# Beta\n\nnew\n").unwrap();
-        // The unchanged incoming-link source cannot be read safely. Planning
-        // must stop before deleting the edited target or any of its edges.
         fs::write(root.join("Alpha.md"), [0x00, 0xff, 0xfe]).unwrap();
         let watcher = BrainWatcher::new(&db_path, &root, "default", "test");
-        assert!(
-            watcher
-                .process_batch(&store, None, &v_uid, vec![root.join("Beta.md")], &callback)
-                .is_err()
+        watcher
+            .process_batch(&store, None, &v_uid, vec![root.join("Beta.md")], &None)
+            .expect("an unreadable link source must not fail the batch");
+        assert_ne!(store.lookup_note(&beta).unwrap().content_hash, beta_before);
+        assert_eq!(
+            store.lookup_note(&alpha).unwrap().content_hash,
+            alpha_before
         );
-        assert_eq!(store.lookup_note(&beta).unwrap().content_hash, before);
         assert_eq!(store.count_wikilink_edges().unwrap(), 1);
-        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
-        assert!(crate::sidecar_path(&db_path, ".index-dirty").exists());
-        // Restore the affected source so a later batch can succeed. Policy
-        // skips for oversized notes are covered by
-        // `watcher_discloses_note_grown_past_limit_without_failing_the_batch`.
-        fs::write(root.join("Alpha.md"), "# Alpha\n\n[[Beta]]\n").unwrap();
+        let rows = crate::index_md::load_skipped_notes_sidecar(&db_path).merged_skipped();
+        assert!(
+            rows.iter().any(|row| row.path == "Alpha.md"),
+            "the unreadable source is disclosed: {rows:?}"
+        );
     }
 
     /// nw-585 on the watcher's two routes: a live batch discloses a note

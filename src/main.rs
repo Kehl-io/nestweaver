@@ -17221,6 +17221,22 @@ fn require_openable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
     }
 }
 
+/// nw-0mfo. The admission check for a command the daemon serves: a missing
+/// path, a directory or a readable non-`LBUG` file is refused exactly as
+/// [`require_openable_db`] refuses it, but a file this process may not read is
+/// admitted. The daemon owns the store and may read what the caller cannot, so
+/// it decides; a direct fallback still meets the store's own error.
+fn require_daemon_routable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(selected) = selected_existing_database(db_path)?
+        && !selected.is_dir()
+        && let Err(error) = std::fs::File::open(&selected)
+        && error.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        return Ok(());
+    }
+    require_openable_db(db_path)
+}
+
 /// nw-0mfo. The admission check for a command that may CREATE its database
 /// (`index`, `daemon start`, `pull`): a path that does not exist, or a
 /// zero-byte regular file the store initialises, is admitted. Anything else
@@ -21174,7 +21190,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 return Ok((EXIT_USAGE, None));
             }
             let db_path = resolve_db_with_config(db, config.as_deref())?;
-            require_openable_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt
                 .block_on(nestweaver_client::DaemonClient::connect(
@@ -21354,7 +21370,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // Same precedent as `extensions list`: a typo'd `--db` is not an
             // empty store, and this one would otherwise report a confident
             // "no such property" about a database that does not exist.
-            require_openable_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             // nw-462: route the DELETE through the daemon, exactly as its
             // matching WRITE (`set_extension`) does. This used to call
             // `remove_extension_key_durable` directly, so the sidecar
@@ -21484,7 +21500,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
 
         Commands::RemoveRepo { target, db } => {
             let db_path = db.unwrap_or_else(default_db_path);
-            require_openable_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
 
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt
@@ -21558,7 +21574,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
 
         Commands::RemoveProject { target, db } => {
             let db_path = db.unwrap_or_else(default_db_path);
-            require_openable_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
 
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt
@@ -21628,7 +21644,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
 
         Commands::CompactEmbeddings { db, dry_run, json } => {
             let db_path = db.unwrap_or_else(default_db_path);
-            require_openable_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             // Through the daemon, like every other write. Compaction rewrites
             // the embedding base; doing that from a second process while the
             // daemon indexes or a watcher batch flushes would race a store that
@@ -21698,7 +21714,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
 
         Commands::PruneStale { db, json } => {
             let db_path = db.unwrap_or_else(default_db_path);
-            require_openable_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt
                 .block_on(nestweaver_client::DaemonClient::connect(&db_path, None))
@@ -25488,7 +25504,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     scope: scope.clone(),
                 }));
             }
-            require_openable_db(db_path)?;
+            require_daemon_routable_db(db_path)?;
 
             // Route through daemon when available.
             if use_daemon {
@@ -35627,6 +35643,34 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
         let real = dir.path().join("real.lbug");
         std::fs::write(&real, b"LBUG\x00\x00\x00\x00").unwrap();
         require_creatable_db(&real).expect("a real header passes");
+    }
+
+    /// nw-0mfo. A daemon-served command still refuses a directory or a
+    /// readable non-`LBUG` file, but leaves a file this process cannot read to
+    /// the daemon that owns it.
+    #[cfg(unix)]
+    #[test]
+    fn require_daemon_routable_db_defers_an_unreadable_file_to_the_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        let text = dir.path().join("fake.lbug");
+        std::fs::write(&text, b"hello not a db").unwrap();
+        let error = require_daemon_routable_db(&text).unwrap_err();
+        assert!(error.is::<DbAdmissionRefused>(), "{error:#}");
+
+        let directory = dir.path().join("adir.lbug");
+        std::fs::create_dir(&directory).unwrap();
+        let error = require_daemon_routable_db(&directory).unwrap_err();
+        assert!(error.is::<DbAdmissionRefused>(), "{error:#}");
+
+        let locked = dir.path().join("locked.lbug");
+        std::fs::write(&locked, b"LBUG\x00\x00\x00\x00").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&locked).is_err() {
+            require_daemon_routable_db(&locked).expect("the daemon decides");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     /// nw-385. A READ command WROTE, and what it wrote over was a file the
