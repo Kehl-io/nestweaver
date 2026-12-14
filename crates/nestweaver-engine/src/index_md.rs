@@ -3146,6 +3146,14 @@ pub(crate) struct ExactPathCache {
     dirs: HashMap<PathBuf, DirectoryListing>,
 }
 
+/// nw-0rmg: whether the vault root is still a directory right now. The
+/// cache lists each directory once, so a root that moves after its listing
+/// was cached would otherwise make every later path read `Absent`. Absence
+/// is only trusted while the root is still there.
+fn vault_root_is_dir(root: &Path) -> bool {
+    std::fs::metadata(root).is_ok_and(|meta| meta.is_dir())
+}
+
 impl ExactPathCache {
     pub(crate) fn new() -> Self {
         Self {
@@ -3191,9 +3199,23 @@ impl ExactPathCache {
             match listing {
                 DirectoryListing::Unreadable => return ExactPathState::Unreadable,
                 DirectoryListing::Missing if at_root => return ExactPathState::RootMissing,
-                DirectoryListing::Missing => return ExactPathState::Absent,
+                // nw-0rmg: re-stat the root before inferring absence. A root
+                // moved after its listing was cached reads `Absent` for an
+                // uncached directory (and for a name the cached listing
+                // lacks), which would delete notes the batch never saw gone.
+                DirectoryListing::Missing => {
+                    return if vault_root_is_dir(root) {
+                        ExactPathState::Absent
+                    } else {
+                        ExactPathState::RootMissing
+                    };
+                }
                 DirectoryListing::Names(names) if !names.contains(name) => {
-                    return ExactPathState::Absent;
+                    return if vault_root_is_dir(root) {
+                        ExactPathState::Absent
+                    } else {
+                        ExactPathState::RootMissing
+                    };
                 }
                 DirectoryListing::Names(_) => {}
             }
@@ -3256,6 +3278,16 @@ pub(crate) fn refresh_watched_paths(
     let mut queued: HashSet<PathBuf> = queue.iter().cloned().collect();
     let mut next = 0;
     while next < queue.len() {
+        // nw-0rmg test hook: runs once each earlier queue item is finished,
+        // with how many items have been visited.
+        #[cfg(test)]
+        if next > 0 {
+            AFTER_WATCHED_PATH.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook(next);
+                }
+            });
+        }
         let path = queue[next].clone();
         next += 1;
         let path = &path;
@@ -3326,6 +3358,14 @@ pub(crate) fn refresh_watched_paths(
                 }
             }
             Err(error) if stat_error_means_absent(&error) => {
+                // nw-0rmg: a root that moved since the exact-path check makes
+                // this note read absent too. Refuse instead of deleting it.
+                if !vault_root_is_dir(vault_root) {
+                    return Err(crate::watcher::VaultRootGone {
+                        root: vault_root.to_path_buf(),
+                    }
+                    .into());
+                }
                 files.remove(&relative);
             }
             Err(error) => {
@@ -4485,6 +4525,34 @@ thread_local! {
     /// report every later one as a write-transaction collision.
     pub(crate) static COLLIDE_AFTER_WATCHED_COMMITS: std::cell::Cell<Option<u32>> =
         const { std::cell::Cell::new(None) };
+    /// Test hook (nw-0rmg): called in `refresh_watched_paths` after each
+    /// queue item, with how many items have been visited, so a test can move
+    /// the vault root part-way through a batch.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static AFTER_WATCHED_PATH: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs [`AFTER_WATCHED_PATH`] on this thread and clears it on drop, so
+/// a failing test cannot leave the hook armed.
+#[cfg(test)]
+pub(crate) struct AfterWatchedPathHook;
+
+#[cfg(test)]
+impl AfterWatchedPathHook {
+    pub(crate) fn install(hook: impl FnMut(usize) + 'static) -> Self {
+        AFTER_WATCHED_PATH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for AfterWatchedPathHook {
+    fn drop(&mut self) {
+        AFTER_WATCHED_PATH.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
 }
 
 /// Fully prepared before the first destructive write. The ordinary refresh
@@ -9366,6 +9434,96 @@ mod tests {
                 ExactPathState::RootMissing
             );
         }
+    }
+
+    /// nw-0rmg (s2 S1): the cache lists each directory once. A root that
+    /// moved after its listing was cached made a path in an uncached
+    /// subdirectory (or a name the cached listing lacks) read `Absent`, so a
+    /// watched batch deleted it. Absence is only trusted while the root is
+    /// still a directory.
+    #[test]
+    fn exact_path_cache_reports_root_missing_after_the_root_moves() {
+        let (dir, root) = make_vault(&[("a.md", "# A\n"), ("sub/b.md", "# B\n")]);
+        let root = root.canonicalize().unwrap();
+        let mut cache = ExactPathCache::new();
+        assert_eq!(
+            cache.state(&root, Path::new("a.md")),
+            ExactPathState::Present
+        );
+        fs::rename(&root, dir.path().join("vault-moved")).unwrap();
+        assert_eq!(
+            cache.state(&root, Path::new("sub/b.md")),
+            ExactPathState::RootMissing,
+            "an uncached subdirectory of a moved root is not an absent note"
+        );
+        assert_eq!(
+            cache.state(&root, Path::new("gone.md")),
+            ExactPathState::RootMissing,
+            "a name missing from the stale cached root listing is not an absent note"
+        );
+    }
+
+    /// nw-0rmg (s2 S1): the root moves after the first path of a watched
+    /// batch. The later paths must refuse the batch, not plan the deletion
+    /// of notes the batch never saw gone.
+    #[test]
+    fn a_root_moved_mid_batch_refuses_instead_of_deleting_unvisited_notes() {
+        let (dir, root) = make_vault(&[
+            ("a.md", "# A\n"),
+            ("sub/b.md", "# B\n"),
+            ("sub/c.md", "# C\n"),
+        ]);
+        let root = root.canonicalize().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_path = db_dir.path().join("brain.lbug");
+        index_markdown_directory(&root, &db_path, "default", "v").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        let v_uid = vault_uid("default", &root.to_string_lossy());
+        let note_paths = || {
+            let mut paths: Vec<String> = store
+                .list_notes(Some(&v_uid))
+                .unwrap()
+                .into_iter()
+                .map(|note| note.file_path)
+                .collect();
+            paths.sort();
+            paths
+        };
+        let before = note_paths();
+        assert_eq!(before.len(), 3, "{before:?}");
+
+        let moved = dir.path().join("vault-moved");
+        let _hook = AfterWatchedPathHook::install({
+            let root = root.clone();
+            move |visited| {
+                if visited == 1 {
+                    fs::rename(&root, &moved).unwrap();
+                }
+            }
+        });
+        let error = run_refresh(
+            &store,
+            &root,
+            &[
+                root.join("a.md"),
+                root.join("sub/b.md"),
+                root.join("sub/c.md"),
+            ],
+            &[],
+        )
+        .err()
+        .expect("a root that moved mid-batch must refuse the batch");
+        assert!(
+            error
+                .downcast_ref::<crate::watcher::VaultRootGone>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            note_paths(),
+            before,
+            "no note may be deleted because the root moved mid-batch"
+        );
     }
 
     /// T-N666s2 fix list, item 3: the stat-error classifier. Kinds that prove

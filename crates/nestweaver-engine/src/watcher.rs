@@ -68,10 +68,16 @@ pub struct WatchMutationRefused;
 #[error("vault ignore policy changed; watcher batch must be replanned")]
 struct WatchPolicyChanged;
 
-/// nw-0rmg: the watched vault root is gone (missing, not a directory, or a
-/// different directory now sits at its path, as after an unmount that leaves
-/// the mount point). The batch is refused before any graph write: a missing
+/// nw-0rmg: the watched vault root is gone (missing, not a directory, or an
+/// empty directory with a different identity now sits at its path, as after
+/// an unmount that leaves the mount point). The batch is refused: a missing
 /// root is not evidence that its notes were deleted. Ends the watcher.
+///
+/// It is only ever raised before any graph write: at the top of
+/// `process_batch`, while collecting directory-event paths, and in the
+/// planning loop of `refresh_watched_paths`, which runs before the plan is
+/// committed. A batch that raises it after establishing its publication
+/// marker releases that marker unchanged.
 #[derive(Debug, thiserror::Error)]
 #[error("vault root '{}' was deleted or unmounted", .root.display())]
 pub(crate) struct VaultRootGone {
@@ -82,7 +88,8 @@ pub(crate) struct VaultRootGone {
 #[derive(Debug)]
 enum VaultRootState {
     Present,
-    /// Missing, not a directory, or replaced (another device/inode).
+    /// Missing, not a directory, or replaced by an empty directory (another
+    /// device/inode with no visible entries).
     Gone,
     /// It may be there, but cannot be reached: a directory above it refuses
     /// search, or an I/O error. The watcher keeps running and owes the batch.
@@ -373,9 +380,10 @@ pub struct BrainWatcher {
     /// batch re-emits them while the directory stays unreadable.
     startup_unreadable_rows: std::sync::Mutex<Vec<nestweaver_parser::SkippedFile>>,
     /// nw-0rmg: the vault root's `(device, inode)` when the watcher was built
-    /// (`None` where the platform has none, or the root was not there). A
-    /// different directory at the same path is a gone root.
-    root_identity: Option<(u64, u64)>,
+    /// (`None` where the platform has none, or the root was not there). An
+    /// empty directory with a different identity at the same path is a gone
+    /// root; a populated one re-baselines this value (see `vault_root_state`).
+    root_identity: std::sync::Mutex<Option<(u64, u64)>>,
 }
 
 impl BrainWatcher {
@@ -575,6 +583,43 @@ impl BrainWatcher {
         )
     }
 
+    /// nw-0rmg (s2 S5): finalize a publication whose batch wrote nothing to
+    /// the graph, so its `.index-dirty` marker does not outlive the refused
+    /// batch. The ordinary finalize is correct for an unchanged graph. This
+    /// takes the mutation lease directly: `try_acquire_batch_lease` re-checks
+    /// the ignore policy under the root, which may be gone by now. Failures
+    /// are logged, and the marker then stays dirty for the next start to
+    /// reconcile, as before.
+    fn release_unchanged_publication(
+        &self,
+        publication: nestweaver_store::IndexPublicationLease<'_>,
+    ) {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let _lease = match self.acquire_mutation_lease("watch_vault_batch") {
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::warn!(
+                    "could not take the write lease to release the publication marker of a \
+                     refused watcher batch: {error:#}"
+                );
+                return;
+            }
+        };
+        if self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = self.finalize_graph_publication_with_io(
+            publication,
+            &crate::index::FileSystemIndexEpilogueIo,
+        ) {
+            tracing::warn!(
+                "could not release the publication marker of a refused watcher batch: {error}"
+            );
+        }
+    }
+
     pub fn new(
         db_path: impl Into<PathBuf>,
         vault_root: impl Into<PathBuf>,
@@ -625,7 +670,7 @@ impl BrainWatcher {
             emulate_inotify_watch: false,
             unwatchable_rows: std::sync::Mutex::new(Vec::new()),
             startup_unreadable_rows: std::sync::Mutex::new(Vec::new()),
-            root_identity,
+            root_identity: std::sync::Mutex::new(root_identity),
         }
     }
 
@@ -633,14 +678,44 @@ impl BrainWatcher {
     /// the watcher; an unreachable root keeps it running and owing batches.
     /// `Path::exists` could not tell the two apart (it is `false` for any
     /// error, including a parent that refuses search).
+    ///
+    /// The configured path is the vault's identity, so a populated directory
+    /// at that path is treated as the vault even when its `(device, inode)`
+    /// changed (a remount gets a new device; FUSE and CIFS file systems may
+    /// not keep inode numbers stable). The baseline is then re-taken. Only an
+    /// empty directory with a different identity (an empty mount point, or a
+    /// fresh empty folder) reads `Gone`. Entries whose names start with `.`
+    /// do not make a directory populated.
     fn vault_root_state(&self) -> VaultRootState {
         match std::fs::metadata(&self.vault_root) {
             Ok(meta) if !meta.is_dir() => VaultRootState::Gone,
             Ok(meta) => {
-                if self.root_identity.is_some() && dir_identity(&meta) != self.root_identity {
-                    VaultRootState::Gone
-                } else {
-                    VaultRootState::Present
+                let current = dir_identity(&meta);
+                let mut baseline = self
+                    .root_identity
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if baseline.is_none() || current == *baseline {
+                    return VaultRootState::Present;
+                }
+                match std::fs::read_dir(&self.vault_root) {
+                    Ok(entries) => {
+                        let populated = entries
+                            .filter_map(Result::ok)
+                            .any(|entry| !entry.file_name().to_string_lossy().starts_with('.'));
+                        if populated {
+                            tracing::info!(
+                                vault = %self.vault_root.display(),
+                                "vault root identity changed but the vault is populated; \
+                                 re-baselined"
+                            );
+                            *baseline = current;
+                            VaultRootState::Present
+                        } else {
+                            VaultRootState::Gone
+                        }
+                    }
+                    Err(error) => VaultRootState::Unreachable(error),
                 }
             }
             Err(error)
@@ -1616,6 +1691,18 @@ impl BrainWatcher {
                     )?;
                     phase_timings.sidecars_ms = sidecars_started.elapsed().as_millis() as u64;
                     None
+                }
+                // nw-0rmg (s2 S5): the root went away during planning.
+                // `VaultRootGone` is only raised before the plan commits, so
+                // the graph is still the pre-batch graph. Release the
+                // publication marker unchanged; leaving it would fail ranked
+                // reads closed, and repair refuses while this daemon holds
+                // the lease.
+                Err(error) if error.downcast_ref::<VaultRootGone>().is_some() => {
+                    if let Some(publication) = publication {
+                        self.release_unchanged_publication(publication);
+                    }
+                    return Err(error);
                 }
                 Err(error) => return Err(error),
             };
@@ -4995,6 +5082,101 @@ mod tests {
             .expect_err("a replaced vault root must refuse the batch");
         assert!(error.downcast_ref::<VaultRootGone>().is_some(), "{error:#}");
         assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 3);
+    }
+
+    /// nw-0rmg (s2 S2): a remount gives the root a new device, and FUSE or
+    /// CIFS file systems may not keep inode numbers stable. A populated
+    /// directory at the configured path is the vault: the baseline is
+    /// re-taken and the root stays present, instead of ending the watcher.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_identity_over_a_populated_root_rebaselines_and_stays_present() {
+        let (_dir, root) = make_vault(&[("a.md", "# A\n")]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let watcher = BrainWatcher::new(db_dir.path().join("brain.lbug"), &root, "default", "test");
+        *watcher.root_identity.lock().unwrap() = Some((0, 0));
+        let state = watcher.vault_root_state();
+        assert!(matches!(state, VaultRootState::Present), "{state:?}");
+        let real = dir_identity(&fs::metadata(&root).unwrap());
+        assert!(real.is_some());
+        assert_eq!(
+            *watcher.root_identity.lock().unwrap(),
+            real,
+            "the baseline is re-taken from the populated root"
+        );
+    }
+
+    /// nw-0rmg (s2 S2) counterweight: an empty directory with another
+    /// identity (an empty mount point, or a fresh folder) is still a gone
+    /// root, and hidden entries do not make it populated.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_identity_over_an_empty_root_is_gone() {
+        let (_dir, root) = make_vault(&[]);
+        let db_dir = tempfile::tempdir().unwrap();
+        let watcher = BrainWatcher::new(db_dir.path().join("brain.lbug"), &root, "default", "test");
+        *watcher.root_identity.lock().unwrap() = Some((0, 0));
+        let state = watcher.vault_root_state();
+        assert!(matches!(state, VaultRootState::Gone), "{state:?}");
+        fs::write(root.join(".DS_Store"), "").unwrap();
+        let state = watcher.vault_root_state();
+        assert!(
+            matches!(state, VaultRootState::Gone),
+            "a hidden entry does not make the root populated: {state:?}"
+        );
+        assert_eq!(
+            *watcher.root_identity.lock().unwrap(),
+            Some((0, 0)),
+            "a gone root keeps the old baseline"
+        );
+    }
+
+    /// nw-0rmg (s2 S5): the root moves while `refresh_watched_paths` plans
+    /// the batch, after the publication marker was established. The batch
+    /// wrote nothing, so the marker is released unchanged instead of failing
+    /// ranked reads closed until a repair the live lease refuses.
+    #[test]
+    fn a_root_gone_mid_plan_leaves_no_dirty_marker() {
+        let _guard = serial_watcher_test();
+        let (dir, root, _db_dir, db_path, store, v_uid, watcher) = root_state_fixture(&[
+            ("a.md", "# A\n"),
+            ("sub/b.md", "# B\n"),
+            ("sub/c.md", "# C\n"),
+        ]);
+        assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 3);
+        let moved = dir.path().join("vault-moved");
+        let _hook = crate::index_md::AfterWatchedPathHook::install({
+            let root = root.clone();
+            move |visited| {
+                if visited == 1 {
+                    fs::rename(&root, &moved).unwrap();
+                }
+            }
+        });
+        let error = watcher
+            .process_batch(
+                &store,
+                None,
+                &v_uid,
+                vec![
+                    root.join("a.md"),
+                    root.join("sub/b.md"),
+                    root.join("sub/c.md"),
+                ],
+                &None,
+            )
+            .expect_err("a root that moved mid-plan must refuse the batch");
+        assert!(error.downcast_ref::<VaultRootGone>().is_some(), "{error:#}");
+        assert!(
+            !crate::sidecar_path(&db_path, ".index-dirty").exists(),
+            "a refused batch that wrote nothing must not leave the marker behind"
+        );
+        assert!(!store.is_index_publication_dirty());
+        assert_eq!(
+            store.list_notes(Some(&v_uid)).unwrap().len(),
+            3,
+            "no note may be deleted because the root moved mid-plan"
+        );
     }
 
     /// nw-0rmg counterweight: the watch route is exempt from nw-287's
