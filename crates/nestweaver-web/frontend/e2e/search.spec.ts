@@ -147,7 +147,7 @@ test.describe("Search Flow", () => {
     for (const folder of ["north", "south"]) {
       const row = dropdown.getByRole("option").filter({ hasText: `${folder}/decision.md` });
       await expect(row.getByRole("img", { name: "Note", exact: true })).toBeVisible();
-      await expect(row).toMatchAriaSnapshot(`- button /Shared decision.*1[.]25.*${folder}[/]decision[.]md/`);
+      await expect(row).toMatchAriaSnapshot(`- option /Shared decision.*1[.]25.*${folder}[/]decision[.]md/`);
     }
   });
 
@@ -192,7 +192,7 @@ test.describe("Search Flow", () => {
     const dropdown = page.locator('[role="listbox"]');
     const firstResult = dropdown.locator('[role="option"]').first();
     await firstResult.waitFor({ timeout: 10_000 });
-    await firstResult.click();
+    await firstResult.dblclick();
     await expect(
       page.locator('[data-testid="detail-panel"]')
     ).toBeVisible({ timeout: 10_000 });
@@ -323,7 +323,7 @@ test.describe("Search Flow", () => {
     await searchInput.fill("greet");
     const firstOption = dropdown.getByRole("option").first();
     await expect(firstOption).toBeVisible({ timeout: 10_000 });
-    await firstOption.click();
+    await firstOption.dblclick();
     await expect
       .poll(() => new URL(page.url()).searchParams.get("node"))
       .not.toBeNull();
@@ -413,7 +413,7 @@ test.describe("Search Flow", () => {
     await searchInput.fill("greet");
     const firstOption = dropdown.getByRole("option").first();
     await expect(firstOption).toBeVisible({ timeout: 10_000 });
-    await firstOption.click();
+    await firstOption.dblclick();
     await expect
       .poll(() => new URL(page.url()).searchParams.get("node"))
       .not.toBeNull();
@@ -465,6 +465,8 @@ test("Detail preserves scene identities, lens and representation while Explore a
   expect(after.representation).toBe("json");
   await expect(page.getByRole("complementary", { name: "Source and note evidence" })).toContainText("greet");
 
+  // The input kept focus through Detail, so refocus it afresh to reopen.
+  await page.getByTestId("search-input").blur();
   await page.getByTestId("search-input").focus();
   await expect(results).toBeVisible();
   await clickSearchAction(page, option, "Explore");
@@ -491,8 +493,8 @@ test("Enter, Shift+Enter and Alt+Enter act on the active option while focus stay
   const seeds = () => new URL(page.url()).searchParams.get("seeds")?.split(",") ?? [];
   await input.fill("releaseA");
   await expect(option).toBeVisible();
-  await page.mouse.move(0, 0);
-  await option.hover();
+  // A click selects the option (hover only highlights).
+  await option.click();
   await expect(option).toHaveAttribute("aria-selected", "true");
 
   await input.press("Shift+Enter");
@@ -505,8 +507,8 @@ test("Enter, Shift+Enter and Alt+Enter act on the active option while focus stay
   await input.blur();
   await input.focus();
   await expect(option).toBeVisible();
-  await page.mouse.move(0, 0);
-  await option.hover();
+  // A click selects the option (hover only highlights).
+  await option.click();
   await expect(option).toHaveAttribute("aria-selected", "true");
   const addedUid = (await option.getAttribute("data-uid"))!;
   expect(seeds()).not.toContain(addedUid);
@@ -520,8 +522,7 @@ test("Enter, Shift+Enter and Alt+Enter act on the active option while focus stay
   const nextOption = results.getByRole("option").filter({ hasText: "releaseB" }).first();
   await expect(nextOption).toBeVisible();
   const exploredUid = (await nextOption.getAttribute("data-uid"))!;
-  await page.mouse.move(0, 0);
-  await nextOption.hover();
+  await nextOption.click();
   await expect(nextOption).toHaveAttribute("aria-selected", "true");
   await input.press("Enter");
   await expect(results).toBeHidden();
@@ -558,6 +559,7 @@ test("committed refresh updates held evidence and search without reopening a dis
   await expect(dropdown).toBeHidden();
   await expect.poll(() => new URL(page.url()).searchParams.get("node")).toBe("sym:held:identity");
   await expect(page.getByRole("tab", { name: "JSON representation", exact: true })).toHaveAttribute("aria-selected", "true");
+  await page.getByTestId("search-input").blur();
   await page.getByTestId("search-input").focus();
   await expect(dropdown).toContainText("Held committed name");
   await expect(dropdown).not.toContainText("Held previous name");

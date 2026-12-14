@@ -189,7 +189,9 @@ async function fillSearch(page: Page, phrase: string): Promise<Locator> {
   const searchInput = page.getByTestId("search-input");
   await searchInput.fill("");
   await searchInput.fill(phrase);
-  const results = page.getByRole("listbox", { name: "Search results" });
+  // The popup holds phrase and status rows as well as the results listbox, and
+  // a phrase-only query has no listbox at all.
+  const results = page.getByTestId("search-popup");
   await expect(results).toBeVisible();
   return results;
 }

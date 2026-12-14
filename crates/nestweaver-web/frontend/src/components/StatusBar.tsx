@@ -60,7 +60,7 @@ export function StatusBar() {
       <span
         className={
           sseConnected
-            ? "text-green-500"
+            ? "text-[var(--color-status-ok)]"
             : "text-[var(--color-text-muted)]"
         }
       >

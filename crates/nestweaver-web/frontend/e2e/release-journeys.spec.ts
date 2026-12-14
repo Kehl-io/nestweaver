@@ -34,7 +34,7 @@ for (const representation of ["JSON", "Table", "Matrix", "Graph"]) {
       await page.goto("/");
       await page.getByTestId("search-input").fill("releaseA");
       await page.getByRole("listbox", { name: "Search results" })
-        .getByRole("option", { name: /releaseA/ }).first().click();
+        .getByRole("option", { name: /releaseA/ }).first().dblclick();
       await page.getByRole("tablist", { name: "Result representation" })
         .getByRole("tab", { name: `${representation} representation`, exact: true }).click();
       await page.getByRole("button", { name: "Compare", exact: true }).first().click();
@@ -99,7 +99,7 @@ for (const firstContext of ["loading", "ready"]) {
     try {
       await page.goto("/");
       await page.getByTestId("search-input").fill("releaseA");
-      await page.getByRole("listbox", { name: "Search results" }).getByRole("option", { name: /releaseA/ }).first().click();
+      await page.getByRole("listbox", { name: "Search results" }).getByRole("option", { name: /releaseA/ }).first().dblclick();
       await sceneCaptured;
       // Symbol metadata and scene context are independent requests.
       await expect(page.getByTestId("detail-panel").getByText("releaseA", { exact: true }).first()).toBeVisible();
@@ -145,7 +145,7 @@ test("release cancelling a pending comparison cannot restore its late result", a
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
   await page.getByTestId("search-input").fill("releaseA");
-  await page.getByRole("listbox", { name: "Search results" }).getByRole("option", { name: /releaseA/ }).first().click();
+  await page.getByRole("listbox", { name: "Search results" }).getByRole("option", { name: /releaseA/ }).first().dblclick();
   await page.getByRole("button", { name: "Compare", exact: true }).first().click();
   const dialog = page.getByRole("dialog", { name: "Compare context" });
   const input = dialog.getByRole("textbox", { name: "Second context seeds" });

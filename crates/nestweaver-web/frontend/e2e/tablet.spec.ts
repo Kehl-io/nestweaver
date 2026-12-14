@@ -251,3 +251,35 @@ test("long search identities and paths keep tablet actions operable without over
   await expect(page.getByRole("button", { name: "Inspector", exact: true })).toHaveAttribute("aria-expanded", "false");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
+
+// nw-irf1: a tap selects a result without exploring, so the toolbar's Detail is
+// reachable by touch.
+test.describe("Touch search (nw-irf1)", () => {
+  test.use({ hasTouch: true });
+
+  test("tapping an option then Detail shows that result", async ({ page }) => {
+    const hit = (uid: string, name: string) => ({ uid, name, kind: "Function", file_path: `src/${name}.ts`, start_line: 1 });
+    const hits = [hit("sym:touch:one", "TouchOne"), hit("sym:touch:two", "TouchTwo")];
+    await page.route("**/api/v1/search?**", (route) => route.fulfill({ json: hits }));
+    await page.route("**/api/v1/brain/search?**", (route) => route.fulfill({ json: [] }));
+    await page.route("**/api/v1/symbol/**", (route) => {
+      const uid = decodeURIComponent(new URL(route.request().url()).pathname.split("/").pop() ?? "");
+      const found = hits.find((h) => h.uid === uid) ?? hits[0];
+      return route.fulfill({ json: {
+        symbol: { ...found, repo_uid: "repo:touch", signature: null, summary: null, pagerank_score: 0 },
+        callers: [], callees: [],
+      } });
+    });
+    await open(page, 768, "/");
+    await page.getByTestId("search-input").fill("Touch");
+    const results = page.getByRole("listbox", { name: "Search results" });
+    const second = results.getByRole("option").filter({ hasText: "TouchTwo" });
+    await expect(second).toBeVisible();
+    await second.tap();
+    await expect(second).toHaveAttribute("aria-selected", "true");
+    await expect(results).toBeVisible();
+    await searchActionsToolbar(page).getByRole("button", { name: "Detail", exact: true }).tap();
+    await page.getByRole("button", { name: "Inspector", exact: true }).click();
+    await expect(page.getByTestId("detail-panel")).toContainText("TouchTwo");
+  });
+});

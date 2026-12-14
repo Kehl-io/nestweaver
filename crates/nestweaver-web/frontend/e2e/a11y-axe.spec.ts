@@ -81,21 +81,23 @@ for (const theme of ["dark", "light"] as const) {
   }
 }
 
-test("the open search popup has no listbox or nested-interactive violations (nw-irf1)", async ({ page }) => {
-  await persistUi(page, "dark", "files");
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/");
-  await expect(page.getByTestId("top-bar")).toBeVisible({ timeout: 15_000 });
-  await page.getByTestId("search-input").fill("greet");
-  await expect(page.getByRole("listbox", { name: "Search results" }).getByRole("option").first()).toBeVisible({ timeout: 10_000 });
-  expect(
-    await seriousViolations(page, [
-      "nested-interactive",
-      "aria-required-children",
-      "aria-required-parent",
-      "aria-allowed-role",
-      "aria-valid-attr-value",
-      "color-contrast",
-    ]),
-  ).toEqual([]);
-});
+for (const theme of ["dark", "light"] as const) {
+  test(`the open search popup has no listbox or nested-interactive violations in the ${theme} theme (nw-irf1)`, async ({ page }) => {
+    await persistUi(page, theme, "files");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/");
+    await expect(page.getByTestId("top-bar")).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId("search-input").fill("greet");
+    await expect(page.getByRole("listbox", { name: "Search results" }).getByRole("option").first()).toBeVisible({ timeout: 10_000 });
+    expect(
+      await seriousViolations(page, [
+        "nested-interactive",
+        "aria-required-children",
+        "aria-required-parent",
+        "aria-allowed-role",
+        "aria-valid-attr-value",
+        "color-contrast",
+      ]),
+    ).toEqual([]);
+  });
+}

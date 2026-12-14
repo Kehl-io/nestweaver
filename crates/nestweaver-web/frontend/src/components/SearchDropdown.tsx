@@ -18,11 +18,11 @@ export const SEARCH_LISTBOX_ID = "search-results-listbox";
 export const SEARCH_HINT_ID = "search-keyboard-hint";
 
 interface SearchDropdownProps {
-  /** Explore: the default action of a click or Enter. */
+  /** Explore: Enter, double-click or the toolbar. */
   onSelect: (uid: string, kind: string) => void;
   onDetail: (uid: string, kind: string) => void;
   onAdd: (uid: string, kind: string) => void;
-  /** Pointer hover or press makes an option the active one. */
+  /** A click, a tap or the arrow keys make an option active. */
   onActivate: (optionId: string) => void;
   activeDescendant?: string;
 }
@@ -186,6 +186,10 @@ export function SearchDropdown({
   // content). Status, phrase and shortcut rows sit above it and the Detail,
   // Explore and Add actions sit in a toolbar below it that acts on the active
   // option, so focus stays on the combobox input (APG combobox pattern).
+  // A click or tap selects an option, a double-click explores it, and hover
+  // only highlights. Tab limit: the "Show gaps", "Ask" and phrase-preview
+  // buttons are commands outside the listbox and stay tabbable; when only
+  // results are shown, Tab leaves the widget in one step.
   return (
     <GlassPanel
       data-testid="search-popup"
@@ -259,7 +263,14 @@ export function SearchDropdown({
         )}
 
         {hasResults && (
-          <div id={SEARCH_LISTBOX_ID} role="listbox" aria-label="Search results">
+          // Keep focus on the input when an option is pressed, so Shift+Enter
+          // and Alt+Enter work right after a click.
+          <div
+            id={SEARCH_LISTBOX_ID}
+            role="listbox"
+            aria-label="Search results"
+            onMouseDown={(event) => event.preventDefault()}
+          >
             {symbols.length > 0 && (
               <div role="group" aria-labelledby="search-group-symbols">
                 <div id="search-group-symbols" role="presentation" className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--color-text-muted)]">
@@ -273,9 +284,9 @@ export function SearchDropdown({
                     role="option"
                     tabIndex={-1}
                     aria-selected={activeDescendant === `search-option-sym-${index}`}
-                    onMouseEnter={() => onActivate(`search-option-sym-${index}`)}
-                    onClick={() => onSelect(s.uid, s.kind)}
-                    className="grid min-w-0 w-full cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-2 px-3 py-1.5 text-left text-sm hover:bg-[var(--color-surface-alt)] aria-selected:bg-[var(--color-surface-alt)] aria-selected:ring-2 aria-selected:ring-inset aria-selected:ring-[var(--color-graph-selection)]"
+                    onClick={() => onActivate(`search-option-sym-${index}`)}
+                    onDoubleClick={() => onSelect(s.uid, s.kind)}
+                    className="touch-manipulation grid min-w-0 w-full cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-2 px-3 py-1.5 text-left text-sm hover:bg-[var(--color-surface-alt)] aria-selected:bg-[var(--color-surface-alt)] aria-selected:ring-2 aria-selected:ring-inset aria-selected:ring-[var(--color-graph-selection)]"
                   >
                     <KindBadge kind={s.kind} />
                     <span className="min-w-0 break-all font-medium" title={s.name}>
@@ -307,9 +318,9 @@ export function SearchDropdown({
                       role="option"
                       tabIndex={-1}
                       aria-selected={activeDescendant === `search-option-note-${index}`}
-                      onMouseEnter={() => onActivate(`search-option-note-${index}`)}
-                      onClick={() => onSelect(target.uid, target.kind)}
-                      className="grid min-w-0 w-full cursor-pointer grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 px-3 py-1.5 text-left text-sm hover:bg-[var(--color-surface-alt)] aria-selected:bg-[var(--color-surface-alt)] aria-selected:ring-2 aria-selected:ring-inset aria-selected:ring-[var(--color-graph-selection)]"
+                      onClick={() => onActivate(`search-option-note-${index}`)}
+                      onDoubleClick={() => onSelect(target.uid, target.kind)}
+                      className="touch-manipulation grid min-w-0 w-full cursor-pointer grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 px-3 py-1.5 text-left text-sm hover:bg-[var(--color-surface-alt)] aria-selected:bg-[var(--color-surface-alt)] aria-selected:ring-2 aria-selected:ring-inset aria-selected:ring-[var(--color-graph-selection)]"
                     >
                       <KindBadge kind={n.kind} />
                       <span className="min-w-0 break-all font-medium" title={n.title}>
@@ -348,11 +359,11 @@ export function SearchDropdown({
         >
           {(
             [
-              ["Detail", "Shift+Enter", onDetail],
-              ["Explore", "Enter", onSelect],
-              ["Add", "Alt+Enter", onAdd],
+              ["Detail", "Shift+Enter", "⇧↵", onDetail],
+              ["Explore", "Enter", "↵", onSelect],
+              ["Add", "Alt+Enter", "⌥↵", onAdd],
             ] as const
-          ).map(([label, shortcut, act]) => (
+          ).map(([label, shortcut, glyph, act]) => (
             <button
               key={label}
               type="button"
@@ -363,10 +374,13 @@ export function SearchDropdown({
               className={ACTION_BUTTON_CLASS}
             >
               {label}
+              <span aria-hidden="true" className="ml-1 text-[10px] opacity-70">
+                {glyph}
+              </span>
             </button>
           ))}
           <span className="ml-auto text-[10px] text-[var(--color-text-muted)]">
-            Arrow keys choose a result
+            {activeHit ? "Arrow keys choose a result" : "Select a result, or use the arrow keys"}
           </span>
         </div>
       )}

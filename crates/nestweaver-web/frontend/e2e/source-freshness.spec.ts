@@ -40,7 +40,7 @@ async function selectSource(page: Page) {
   await page.goto("/");
   await page.getByTestId("search-input").fill("releaseA");
   await page.getByRole("listbox", { name: "Search results" })
-    .getByRole("option", { name: /releaseA/ }).first().click();
+    .getByRole("option", { name: /releaseA/ }).first().dblclick();
 }
 
 function previews(page: Page) {

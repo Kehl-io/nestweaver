@@ -389,7 +389,7 @@ export function TopBar() {
           onKeyDown={handleInputKeyDown}
           role="combobox"
           aria-autocomplete="list"
-          aria-expanded={searchOpen}
+          aria-expanded={searchOpen && hasOptions}
           aria-controls={searchOpen && hasOptions ? SEARCH_LISTBOX_ID : undefined}
           aria-describedby={searchOpen && hasOptions ? SEARCH_HINT_ID : undefined}
           aria-activedescendant={searchOpen && activeOption ? activeOption : undefined}

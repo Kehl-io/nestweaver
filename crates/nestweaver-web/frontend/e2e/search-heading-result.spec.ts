@@ -94,7 +94,7 @@ for (const kind of ["heading", "section"] as const) {
     await page.goto("/");
     await expect(page.getByTestId("top-bar")).toBeVisible({ timeout: 15_000 });
     await page.getByTestId("search-input").fill("Weird");
-    await page.getByRole("listbox", { name: "Search results" }).getByRole("option").first().click();
+    await page.getByRole("listbox", { name: "Search results" }).getByRole("option").first().dblclick();
     await expectNoteOpened(page, symbolRequests);
   });
 }

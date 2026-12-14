@@ -51,9 +51,14 @@
   --color-badge-section: #3b5084;
   --color-badge-tag: #3b6b51;
   --color-badge-text-muted: #4b5563;
+  /* Healthy-status text: at least 4.5:1 on the light surfaces. The dark theme
+     keeps the vivid green below. Used by StatusBar, WorkspaceStatusChip and
+     ToastViewport, which name it at runtime in a class string. */
+  --color-status-ok: #15803d;
 }
 
 :root.dark {
+  --color-status-ok: #00c950;
   --color-fn: #5ed0fe;
   --color-method: #5b8def;
   --color-ifc: #17c7c0;

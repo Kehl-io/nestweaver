@@ -48,7 +48,7 @@ async fn run_query(
     body: LlmQueryRequest,
     budget: Duration,
 ) -> Result<Response, ApiError> {
-    let (seeds, dropped) = extract_query_seeds(&body.query);
+    let (seeds, mut dropped) = extract_query_seeds(&body.query);
     if seeds.is_empty() {
         return Err(ApiError::bad_request(no_seed_message(&dropped)));
     }
@@ -57,6 +57,9 @@ async fn run_query(
     let read_seeds = seeds.clone();
     let (mut context, unresolved) = crate::rank_events::with_rank_event(&state, move || {
         let state = read_state;
+        // Admission can write; complete any derivation publication before the
+        // cancellable read, as the context routes do (nw-39mx).
+        state.admit_vault_derivation()?;
         context_read_boundary(
             &state.store,
             Instant::now() + budget,
@@ -107,7 +110,11 @@ async fn run_query(
     }
 
     let context = serde_json::to_value(&context)?;
-    Ok(Json(json!({
+    // Bound the echo, as the seeds are bounded. The explanation above states
+    // the full distinct count.
+    let dropped_truncated = dropped.len() > MAX_CONTEXT_SEEDS;
+    dropped.truncate(MAX_CONTEXT_SEEDS);
+    let mut payload = json!({
         "seeds": seeds,
         "dropped_tokens": dropped,
         "explanation": explanation,
@@ -116,8 +123,11 @@ async fn run_query(
         "truncated": truncated,
         "truncated_by": if truncated { Some("token_budget") } else { None::<&str> },
         "context": context,
-    }))
-    .into_response())
+    });
+    if dropped_truncated {
+        payload["dropped_tokens_truncated"] = json!(true);
+    }
+    Ok(Json(payload).into_response())
 }
 
 /// Function words that are not identifier seeds. Short names such as `id`
@@ -140,6 +150,8 @@ fn extract_query_seeds(query: &str) -> (Vec<String>, Vec<DroppedToken>) {
     let mut seeds = Vec::new();
     let mut dropped = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    // A repeated dropped token is reported once per reason.
+    let mut seen_dropped = std::collections::HashSet::new();
     for word in query.split_whitespace() {
         // Strip surrounding punctuation so natural-language questions seed
         // resolvable names ("what is main?" -> "main", not "main?", which
@@ -152,18 +164,22 @@ fn extract_query_seeds(query: &str) -> (Vec<String>, Vec<DroppedToken>) {
             continue;
         }
         if token.chars().count() < 2 {
-            dropped.push(DroppedToken {
-                token,
-                reason: "single_character",
-            });
+            if seen_dropped.insert((token.clone(), "single_character")) {
+                dropped.push(DroppedToken {
+                    token,
+                    reason: "single_character",
+                });
+            }
             continue;
         }
         let lower = token.to_ascii_lowercase();
         if QUERY_STOPWORDS.contains(&lower.as_str()) {
-            dropped.push(DroppedToken {
-                token,
-                reason: "stopword",
-            });
+            if seen_dropped.insert((token.clone(), "stopword")) {
+                dropped.push(DroppedToken {
+                    token,
+                    reason: "stopword",
+                });
+            }
             continue;
         }
         if !seen.insert(token.clone()) {
@@ -206,9 +222,15 @@ fn append_dropped(explanation: &mut String, dropped: &[DroppedToken]) {
         .map(|token| token.token.as_str())
         .collect();
     if !others.is_empty() {
-        explanation
-            .push_str("; dropped single-character tokens because they are not used as seeds: ");
-        explanation.push_str(&others.join(", "));
+        explanation.push_str(&format!(
+            "; {} dropped tokens that are not used as seeds (single characters and stopwords): ",
+            others.len()
+        ));
+        let shown = others.len().min(MAX_CONTEXT_SEEDS);
+        explanation.push_str(&others[..shown].join(", "));
+        if others.len() > shown {
+            explanation.push_str(&format!(", and {} more", others.len() - shown));
+        }
     }
     if over_limit > 0 {
         explanation.push_str(&format!(
@@ -493,6 +515,99 @@ mod tests {
         assert_eq!(payload["dropped_tokens"][0]["reason"], "over_seed_limit");
     }
 
+    /// nw-39mx: a repeated dropped token is reported once.
+    #[test]
+    fn repeated_single_character_tokens_are_reported_once() {
+        let (seeds, dropped) = extract_query_seeds("a a a b b the the greet");
+        assert_eq!(seeds, ["greet"]);
+        let echoed: Vec<(&str, &str)> = dropped
+            .iter()
+            .map(|token| (token.token.as_str(), token.reason))
+            .collect();
+        assert_eq!(
+            echoed,
+            [
+                ("a", "single_character"),
+                ("b", "single_character"),
+                ("the", "stopword")
+            ]
+        );
+    }
+
+    /// nw-39mx: a huge query of distinct dropped tokens cannot inflate the echo.
+    #[tokio::test]
+    async fn a_huge_query_caps_the_dropped_token_echo() {
+        // About 64 KiB of distinct tokens: the first MAX_CONTEXT_SEEDS become
+        // seeds and every other one is dropped as `over_seed_limit`.
+        let mut words: Vec<String> = Vec::new();
+        let mut index = 0u32;
+        while words.iter().map(|word| word.len() + 1).sum::<usize>() < 64 * 1024 {
+            words.push(format!("tok{index}"));
+            index += 1;
+        }
+        let distinct_over_limit = words.len() - MAX_CONTEXT_SEEDS;
+        assert!(distinct_over_limit > MAX_CONTEXT_SEEDS);
+        let response = query(
+            State(fixture_state()),
+            Json(LlmQueryRequest {
+                query: words.join(" "),
+                token_budget: 4000,
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let (status, payload) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            payload["dropped_tokens"].as_array().unwrap().len() <= MAX_CONTEXT_SEEDS,
+            "the echo must stay bounded"
+        );
+        assert_eq!(payload["dropped_tokens_truncated"], true);
+        assert!(
+            payload["explanation"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{distinct_over_limit} distinct tokens beyond")),
+            "the explanation keeps the full count"
+        );
+    }
+
+    /// nw-39mx: the llm route admits vault derivation before reading, as the
+    /// context routes do.
+    #[tokio::test]
+    async fn llm_query_admits_vault_derivation_before_reading() {
+        let state = fixture_state();
+        state
+            .store
+            .insert_vault(&nestweaver_schema::Vault {
+                uid: "vlt:pending".into(),
+                name: "pending".into(),
+                root_path: std::env::temp_dir()
+                    .join("llm-query-pending-vault")
+                    .to_string_lossy()
+                    .into_owned(),
+                instance_id: "test".into(),
+            })
+            .unwrap();
+        let _ = state.vault_derivation.set(crate::state::VaultDerivationHttp {
+            data_instance_id: "test-instance".to_string(),
+            read_only: false,
+            max_note_bytes: 1 << 20,
+            snapshot_derivation: None,
+        });
+        // A registered vault with no publication identity cannot be admitted.
+        let error = query(
+            State(state),
+            Json(LlmQueryRequest {
+                query: "greet api".into(),
+                token_budget: 4000,
+            }),
+        )
+        .await
+        .expect_err("an unadmitted vault derivation must refuse the read");
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     /// nw-39mx: the engine call runs under the read deadline (504 on expiry).
     #[tokio::test]
     async fn llm_query_read_deadline_returns_a_retryable_504() {
@@ -542,7 +657,7 @@ mod tests {
             wide["explanation"]
                 .as_str()
                 .unwrap()
-                .contains("single-character"),
+                .contains("single characters and stopwords"),
             "{wide}"
         );
         assert_web_surface(&wide);

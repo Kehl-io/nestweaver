@@ -25,7 +25,7 @@ function stateTone(metadata: SceneMetadata | null | undefined): string {
   if (trust.freshness === "stale" || trust.result === "truncated") {
     return "border-amber-400/60 text-amber-500";
   }
-  return "border-emerald-400/60 text-emerald-500";
+  return "border-emerald-400/60 text-[var(--color-status-ok)]";
 }
 
 function resultLabel(result: string | undefined): string | null {
