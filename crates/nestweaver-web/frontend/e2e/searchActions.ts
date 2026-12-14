@@ -14,20 +14,19 @@ export async function clickSearchAction(
   option: Locator,
   name: "Detail" | "Explore" | "Add",
 ): Promise<void> {
-  const uid = await option.getAttribute("data-uid");
+  const uid = name === "Detail" ? await option.getAttribute("data-uid") : null;
   // Selecting is a click; it must not explore or close the popup.
   await option.click();
   await expect(option).toHaveAttribute("aria-selected", "true");
   const button = searchActionsToolbar(page).getByRole("button", { name, exact: true });
-  await expect(button).toBeEnabled();
   // Travel to the toolbar as a real pointer does, so the path crosses the
   // options below the selected one. Crossing must not retarget the action.
-  const from = await option.boundingBox();
+  // The click above left the pointer at the option's centre, so the sweep
+  // starts there. Each step waits for a rendered frame, and the e2e graph
+  // animates continuously, so keep the round trips around it to the minimum.
   const to = await button.boundingBox();
-  if (from && to) {
-    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
-    await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 10 });
-  }
+  if (!to) throw new Error(`the ${name} toolbar button has no box`);
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 10 });
   // The clicked option is still the active one.
   await expect(option).toHaveAttribute("aria-selected", "true");
   await button.click();

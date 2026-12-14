@@ -121,12 +121,11 @@ class IsolatedDaemon:
         self.env["NESTWEAVER_DIAGNOSTIC_WIDTH"] = "1000"
         # The authority registry is resolved from the account, not from HOME,
         # so a private HOME alone would let the fixture daemon record itself
-        # in the developer's live registry. Debug builds honour an override
-        # only for databases under the temp dir, so point both at the root.
+        # in the developer's live registry. Debug builds honour this override
+        # for databases under the temp dir, which the default scratch root is.
         authority = self.root / "authority"
         authority.mkdir(mode=0o700)
         self.env["NESTWEAVER_AUTHORITY_DIR"] = str(authority)
-        self.env["TMPDIR"] = str(self.root)
         # Git must not inherit repository/index/config routing from hooks or
         # shell wrappers. Its system/global configuration is disabled too.
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=os.devnull,

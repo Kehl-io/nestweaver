@@ -19168,7 +19168,10 @@ function hello(name) { return "Hello " + name; }
             .map(|(_, path)| path)
             .collect();
         paths.sort();
-        assert_eq!(paths, vec!["keep_a.rs".to_string(), "keep_b.rs".to_string()]);
+        assert_eq!(
+            paths,
+            vec!["keep_a.rs".to_string(), "keep_b.rs".to_string()]
+        );
     }
 
     #[test]

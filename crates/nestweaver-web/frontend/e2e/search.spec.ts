@@ -238,6 +238,10 @@ test.describe("Search Flow", () => {
   });
 
   test("rapid Detail follows the newly selected symbol", async ({ page }) => {
+  // nw-irf1: selecting an option and sweeping the pointer to the toolbar costs
+  // about a dozen frame-gated round trips; the animated e2e graph renders at a
+  // few frames per second in headless software GL on a loaded host.
+  test.setTimeout(60_000);
     const first = {
       uid: "sym:a.ts:First",
       name: "First",

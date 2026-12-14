@@ -44069,21 +44069,27 @@ mod daemon_supervision_tests {
     #[cfg(unix)]
     #[test]
     fn a_timed_out_launcher_carries_its_stderr() {
+        // `exec` so the child's pid is the `sleep` itself, which the test
+        // kills below: production never kills the launcher, so the test
+        // cleans up its own child rather than leaving it for 30 s.
         let child = std::process::Command::new("sh")
-            .args(["-c", "echo boom >&2; sleep 30"])
+            .args(["-c", "echo boom >&2; exec sleep 30"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let error = super::wait_for_inline_start(
+        let pid = child.id().to_string();
+        let result = super::wait_for_inline_start(
             child,
             || None::<()>,
             std::time::Duration::from_millis(300),
             "test socket",
-        )
-        .unwrap_err()
-        .to_string();
+        );
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid])
+            .status();
+        let error = result.unwrap_err().to_string();
         assert!(error.contains("boom"), "{error}");
         assert!(error.contains("timed out"), "{error}");
     }

@@ -17138,8 +17138,9 @@ fn backup_restore_accepts_a_bare_data_dir_name() {
         "{}",
         String::from_utf8_lossy(&restored.stderr)
     );
+    // A restore keeps the backed-up database's file name.
     assert!(
-        dir.path().join("restored").join("brain.lbug").exists(),
+        dir.path().join("restored").join("source.lbug").exists(),
         "the database must land under the working directory's `restored`"
     );
 }

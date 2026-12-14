@@ -572,6 +572,10 @@ test("committed event bursts refresh held catalogs and overview once, heartbeat 
 });
 
 test("context refresh failure retains the scene and announces the retryable API message", async ({ page, request }) => {
+  // nw-irf1: selecting an option and sweeping the pointer to the toolbar costs
+  // about a dozen frame-gated round trips; the animated e2e graph renders at a
+  // few frames per second in headless software GL on a loaded host.
+  test.setTimeout(60_000);
   const symbol = await fetchFirstSymbol(request);
   const events = await deliveryEvents(page);
   let fail = false;
@@ -769,6 +773,10 @@ test("same overview resumes an interrupted worker but leaves a settled worker qu
 
 
 test("rank generation handshake refreshes pinned context after a missed recompute", async ({ page, request }) => {
+  // nw-irf1: selecting an option and sweeping the pointer to the toolbar costs
+  // about a dozen frame-gated round trips; the animated e2e graph renders at a
+  // few frames per second in headless software GL on a loaded host.
+  test.setTimeout(60_000);
   const symbol = await fetchFirstSymbol(request);
   let ranks = "0";
   let connections = 0;

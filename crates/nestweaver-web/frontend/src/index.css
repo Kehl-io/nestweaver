@@ -54,7 +54,7 @@
   /* Healthy-status text: at least 4.5:1 on the light surfaces. The dark theme
      keeps the vivid green below. Used by StatusBar, WorkspaceStatusChip and
      ToastViewport, which name it at runtime in a class string. */
-  --color-status-ok: #15803d;
+  --color-status-ok: #166534;
 }
 
 :root.dark {

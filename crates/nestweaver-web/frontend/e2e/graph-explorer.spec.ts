@@ -212,7 +212,7 @@ test.describe("Graph Explorer", () => {
         name: new RegExp(escapeRegExp(firstSymbol.name)),
       })
       .first()
-      .click();
+      .dblclick();
 
     await expect(
       page.getByLabel("Graph mode").getByRole("button", { name: /Context/ }),

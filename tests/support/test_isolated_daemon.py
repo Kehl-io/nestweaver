@@ -125,9 +125,9 @@ class FixtureSafetyTests(unittest.TestCase):
         self.assertEqual(authority.parent, fixture.root)
         self.assertTrue(authority.is_dir())
         self.assertEqual(authority.stat().st_mode & 0o777, 0o700)
-        # The database sits under the child's temp dir, so debug builds
-        # honour the override instead of using the account registry.
-        self.assertTrue(fixture.db.is_relative_to(Path(fixture.env["TMPDIR"])))
+        # Browsers and other children keep the caller's temp dir; a private
+        # root there can exceed the Unix socket path limit.
+        self.assertEqual(fixture.env.get("TMPDIR"), os.environ.get("TMPDIR"))
 
     def test_native_executable_still_accepted(self):
         fixture = self.make_fixture()

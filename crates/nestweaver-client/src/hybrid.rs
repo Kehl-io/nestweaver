@@ -2974,11 +2974,10 @@ mod tests {
             .await
             .expect("query");
         assert_eq!(calls(&server_calls), 1, "upstream was asked");
-        assert_eq!(result["_meta"]["sources"], json!(["server"]), "{result}");
-        assert_eq!(
-            result["_meta"]["upstream_attempts"][0]["outcome"], "success",
-            "{result}"
-        );
+        // The bare body is returned as the answer. It is not an object, so it
+        // carries no `_meta`; read the recorded outcome from the handle.
+        assert_eq!(result, json!("not json"), "{result}");
+        assert_eq!(client.upstreams[0].query_outcome(), "success");
         for task in tasks {
             task.abort();
         }

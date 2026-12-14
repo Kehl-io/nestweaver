@@ -184,6 +184,11 @@ async function openSearchFixture(page: Page) {
       });
     }
     if (url.pathname === "/api/v1/search") {
+      // A query for a missing symbol returns nothing, so the popup can show
+      // its No results state.
+      if ((url.searchParams.get("q") ?? "").includes("nonexistent")) {
+        return route.fulfill({ json: [] });
+      }
       return route.fulfill({ json: [hit("greetOne"), hit("greetTwo"), hit("greet three")] });
     }
     return route.fulfill({ json: [] });

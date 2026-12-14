@@ -258,6 +258,9 @@ test.describe("Touch search (nw-irf1)", () => {
   test.use({ hasTouch: true });
 
   test("tapping an option then Detail shows that result", async ({ page }) => {
+  // nw-irf1: each tap waits for rendered frames, and the animated e2e graph
+  // renders at a few frames per second in headless software GL on a loaded host.
+  test.setTimeout(60_000);
     const hit = (uid: string, name: string) => ({ uid, name, kind: "Function", file_path: `src/${name}.ts`, start_line: 1 });
     const hits = [hit("sym:touch:one", "TouchOne"), hit("sym:touch:two", "TouchTwo")];
     await page.route("**/api/v1/search?**", (route) => route.fulfill({ json: hits }));

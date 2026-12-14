@@ -589,12 +589,14 @@ mod tests {
                 instance_id: "test".into(),
             })
             .unwrap();
-        let _ = state.vault_derivation.set(crate::state::VaultDerivationHttp {
-            data_instance_id: "test-instance".to_string(),
-            read_only: false,
-            max_note_bytes: 1 << 20,
-            snapshot_derivation: None,
-        });
+        let _ = state
+            .vault_derivation
+            .set(crate::state::VaultDerivationHttp {
+                data_instance_id: "test-instance".to_string(),
+                read_only: false,
+                max_note_bytes: 1 << 20,
+                snapshot_derivation: None,
+            });
         // A registered vault with no publication identity cannot be admitted.
         let error = query(
             State(state),
