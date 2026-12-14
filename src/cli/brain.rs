@@ -563,14 +563,32 @@ pub(crate) fn run_brain(
             )? {
                 let mut value = value;
                 let start_dir = std::env::current_dir()?;
-                let effective = nestweaver_client::RestartConfig::for_automatic_cold_start(
+                // nw-7b1h: the daemon has already answered. A persisted config
+                // that no longer validates only matters for a future cold
+                // start, so it must not fail this read. An explicit --config
+                // is still the caller's intent and stays strict. The warning
+                // joins the daemon's own `warnings` array in both modes, so
+                // every daemon warning is kept.
+                let effective = match nestweaver_client::RestartConfig::for_automatic_cold_start(
                     db_path,
                     config.as_deref(),
-                )?;
-                let upstream_configs = nestweaver_client::discovery::discover_upstreams_with_config(
-                    &start_dir,
-                    effective.as_path(),
-                );
+                ) {
+                    Ok(effective) => Some(effective),
+                    Err(error) if config.is_none() => {
+                        push_status_warning(&mut value, persisted_config_unusable_warning(&error));
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+                let upstream_configs = match &effective {
+                    Some(effective) => {
+                        nestweaver_client::discovery::discover_upstreams_with_config(
+                            &start_dir,
+                            effective.as_path(),
+                        )
+                    }
+                    None => Vec::new(),
+                };
                 let vault_sources = if upstream_configs.is_empty() {
                     None
                 } else {
@@ -707,10 +725,8 @@ pub(crate) fn run_brain(
                             skipped.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                         if skipped_count > 0 {
                             println!("  Skipped notes: {skipped_count}");
-                            if let Some(paths) = skipped.get("paths").and_then(|v| v.as_array()) {
-                                for path in paths.iter().filter_map(|p| p.as_str()) {
-                                    println!("    - {path}");
-                                }
+                            for line in skipped_note_lines(skipped, value.get("vaults")) {
+                                println!("    - {line}");
                             }
                             if skipped
                                 .get("truncated")
@@ -5213,6 +5229,87 @@ mod direct_vault_derivation_tests {
     }
 }
 
+/// Append one structured warning to a `brain status` document's `warnings`
+/// array, creating the array when it is absent. The daemon's own warnings
+/// (`{kind, warning, ...}` objects) are kept in order (nw-7b1h).
+fn push_status_warning(value: &mut serde_json::Value, warning: serde_json::Value) {
+    match value.get_mut("warnings") {
+        Some(serde_json::Value::Array(warnings)) => warnings.push(warning),
+        _ => value["warnings"] = serde_json::json!([warning]),
+    }
+}
+
+/// The `brain status` warning for a persisted daemon config that no longer
+/// validates (nw-7b1h). The first line of the error names the file and the
+/// cause; its last non-empty line is the reset command.
+fn persisted_config_unusable_warning(error: &anyhow::Error) -> serde_json::Value {
+    let detail = format!("{error:#}");
+    let first_line = detail.lines().next().unwrap_or("no detail").trim();
+    let action = detail
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .filter(|line| line.starts_with("nestweaver "))
+        .unwrap_or("fix the config file named above");
+    serde_json::json!({
+        "kind": "persisted_config_unusable",
+        "warning": format!("{first_line}; upstreams are not listed"),
+        "action": action,
+    })
+}
+
+#[cfg(test)]
+mod status_warning_tests {
+    use super::*;
+
+    #[test]
+    fn push_status_warning_appends_to_existing_daemon_warnings() {
+        let mut value = serde_json::json!({
+            "warnings": [{"kind": "manifest_recovery", "warning": "x"}]
+        });
+        push_status_warning(
+            &mut value,
+            serde_json::json!({"kind": "persisted_config_unusable", "warning": "y"}),
+        );
+        let warnings = value["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(serde_json::Value::is_object));
+        assert_eq!(warnings[0]["kind"], "manifest_recovery");
+        assert_eq!(warnings[1]["kind"], "persisted_config_unusable");
+    }
+
+    #[test]
+    fn push_status_warning_creates_the_array_when_absent() {
+        let mut value = serde_json::json!({"notes": 1});
+        push_status_warning(&mut value, serde_json::json!({"kind": "k", "warning": "w"}));
+        assert_eq!(
+            value["warnings"],
+            serde_json::json!([{"kind": "k", "warning": "w"}])
+        );
+    }
+
+    #[test]
+    fn persisted_config_warning_keeps_the_file_and_the_reset_command() {
+        let error = anyhow::anyhow!(
+            "persisted daemon config /x/cfg.toml for /x/db is no longer usable: bad toml\n\
+             Fixing that file is the normal remedy. To deliberately reset, run:\n\n\
+             nestweaver daemon --db /x/db start --reset"
+        );
+        let warning = persisted_config_unusable_warning(&error);
+        assert_eq!(warning["kind"], "persisted_config_unusable");
+        let text = warning["warning"].as_str().unwrap();
+        assert!(text.contains("cfg.toml"), "{text}");
+        assert!(text.ends_with("; upstreams are not listed"), "{text}");
+        assert_eq!(
+            warning["action"],
+            "nestweaver daemon --db /x/db start --reset"
+        );
+        let rendered = crate::format_brain_status_warnings(&[warning]);
+        assert!(rendered.contains("cfg.toml"), "{rendered}");
+        assert!(rendered.contains("start --reset"), "{rendered}");
+    }
+}
+
 /// Collect without opening a native graph or using LocalFirst fallback.
 fn collect_vault_sources(
     db: &std::path::Path,
@@ -5337,6 +5434,117 @@ mod vault_source_inventory_tests {
             ),
             EXIT_SUCCESS
         );
+    }
+}
+
+/// nw-p8p1: the `brain status` lines under "Skipped notes": the first rows
+/// with their vault's name and reason (`<vault>: <path> - <reason>`, the
+/// `path - reason` form `brain add` and `brain refresh` print), then any
+/// further paths bare. A payload without `rows` (an older daemon) prints its
+/// paths, minus notes listed again under "Watcher reconciliation pending".
+fn skipped_note_lines(
+    skipped: &serde_json::Value,
+    vaults: Option<&serde_json::Value>,
+) -> Vec<String> {
+    let vault_name = |root: &str| -> String {
+        vaults
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .find(|vault| vault["root_path"].as_str() == Some(root))
+            .and_then(|vault| vault["name"].as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(root)
+            .to_string()
+    };
+    let paths: Vec<&str> = skipped
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str())
+        .collect();
+    let Some(rows) = skipped.get("rows").and_then(|v| v.as_array()) else {
+        let owed: std::collections::HashSet<&str> = skipped
+            .get("reconciliation_pending_notes")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|note| note.get("path").and_then(|v| v.as_str()))
+            .collect();
+        return paths
+            .into_iter()
+            .filter(|path| !owed.contains(path))
+            .map(str::to_string)
+            .collect();
+    };
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let field = |key: &str| row.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+            let path_and_reason = if field("reason").is_empty() {
+                field("path").to_string()
+            } else {
+                format!("{} - {}", field("path"), field("reason"))
+            };
+            match row.get("vault_root").and_then(|v| v.as_str()) {
+                Some(root) => format!("{}: {path_and_reason}", vault_name(root)),
+                None => path_and_reason,
+            }
+        })
+        .collect();
+    lines.extend(paths.into_iter().skip(rows.len()).map(str::to_string));
+    lines
+}
+
+#[cfg(test)]
+mod skipped_note_lines_tests {
+    use super::skipped_note_lines;
+
+    /// nw-p8p1: `brain status` printed a bare `locked` (no vault, no reason,
+    /// so not the remedy the row carries) and listed an owed note twice.
+    #[test]
+    fn skipped_rows_print_vault_and_reason_and_owed_notes_once() {
+        let skipped = serde_json::json!({
+            "count": 1,
+            "paths": ["locked"],
+            "rows": [{
+                "vault_root": "/notes/vault",
+                "path": "locked",
+                "reason_code": "read_error",
+                "reason": "directory `locked` could not be searched while refreshing changed notes",
+            }],
+            "reconciliation_pending": 1,
+            "reconciliation_pending_notes": [{
+                "path": "/notes/vault/locked/Locked Note.md",
+                "reason": "not yet reconciled into the graph",
+            }],
+        });
+        let vaults = serde_json::json!([{"name": "Mine", "root_path": "/notes/vault"}]);
+        let lines = skipped_note_lines(&skipped, Some(&vaults));
+        assert_eq!(
+            lines,
+            vec![
+                "Mine: locked - directory `locked` could not be searched while refreshing \
+                 changed notes"
+                    .to_string()
+            ]
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("Locked Note.md")),
+            "the owed note is listed once, under pending: {lines:?}"
+        );
+
+        // An older payload: bare paths, the owed note filtered out.
+        let older = serde_json::json!({
+            "count": 2,
+            "paths": ["/notes/vault/locked/Locked Note.md", "locked"],
+            "reconciliation_pending_notes": [{
+                "path": "/notes/vault/locked/Locked Note.md",
+                "reason": "not yet reconciled into the graph",
+            }],
+        });
+        assert_eq!(skipped_note_lines(&older, None), vec!["locked".to_string()]);
     }
 }
 

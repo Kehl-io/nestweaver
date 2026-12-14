@@ -40,7 +40,7 @@ async function open(page: Page, representation?: string) {
   await page.setViewportSize({ width: 1600, height: 1000 });
   await page.goto("/");
   await page.getByTestId("search-input").fill("longFn");
-  await page.getByRole("listbox", { name: "Search results" }).getByRole("option", { name: /longFn/ }).first().click();
+  await page.getByRole("listbox", { name: "Search results" }).getByRole("option", { name: /longFn/ }).first().dblclick();
   if (representation) await page.getByRole("tab", { name: `${representation} representation`, exact: true }).click();
 }
 

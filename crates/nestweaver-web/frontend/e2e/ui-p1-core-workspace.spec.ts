@@ -1,3 +1,4 @@
+import { clickSearchAction } from "./searchActions";
 import { decodedReplyCount, eventCount, installDeliveryReceipts, renderedFrame, waitForDecodedReply } from "./deliveryBarriers";
 import {
   expect,
@@ -188,7 +189,9 @@ async function fillSearch(page: Page, phrase: string): Promise<Locator> {
   const searchInput = page.getByTestId("search-input");
   await searchInput.fill("");
   await searchInput.fill(phrase);
-  const results = page.getByRole("listbox", { name: "Search results" });
+  // The popup holds phrase and status rows as well as the results listbox, and
+  // a phrase-only query has no listbox at all.
+  const results = page.getByTestId("search-popup");
   await expect(results).toBeVisible();
   return results;
 }
@@ -328,7 +331,7 @@ test.describe("P1 core workspace release gates", () => {
     const option = results
       .getByRole("option", { name: new RegExp(escapeRegExp(symbol.name)) })
       .first();
-    await option.getByRole("button", { name: "Detail" }).click();
+    await clickSearchAction(page, option, "Detail");
 
     const detailPanel = page.getByTestId("detail-panel");
     await expect(detailPanel).toBeVisible();
@@ -569,6 +572,10 @@ test("committed event bursts refresh held catalogs and overview once, heartbeat 
 });
 
 test("context refresh failure retains the scene and announces the retryable API message", async ({ page, request }) => {
+  // nw-irf1: selecting an option and sweeping the pointer to the toolbar costs
+  // about a dozen frame-gated round trips; the animated e2e graph renders at a
+  // few frames per second in headless software GL on a loaded host.
+  test.setTimeout(60_000);
   const symbol = await fetchFirstSymbol(request);
   const events = await deliveryEvents(page);
   let fail = false;
@@ -577,7 +584,7 @@ test("context refresh failure retains the scene and announces the retryable API 
     : route.continue());
   await openP1Workspace(page);
   const results = await fillSearch(page, symbol.name);
-  await results.getByRole("option").first().getByRole("button", { name: "Explore" }).click();
+  await clickSearchAction(page, results.getByRole("option").first(), "Explore");
   await selectRepresentation(page, "JSON");
   await waitForJsonPayload(page, (p) => p.active_lens.lens === "context" && p.graph.nodes.some((n) => n.uid === symbol.uid), "context loaded");
   const before = await jsonPayload(page);
@@ -766,6 +773,10 @@ test("same overview resumes an interrupted worker but leaves a settled worker qu
 
 
 test("rank generation handshake refreshes pinned context after a missed recompute", async ({ page, request }) => {
+  // nw-irf1: selecting an option and sweeping the pointer to the toolbar costs
+  // about a dozen frame-gated round trips; the animated e2e graph renders at a
+  // few frames per second in headless software GL on a loaded host.
+  test.setTimeout(60_000);
   const symbol = await fetchFirstSymbol(request);
   let ranks = "0";
   let connections = 0;
@@ -793,7 +804,7 @@ test("rank generation handshake refreshes pinned context after a missed recomput
   await expect.poll(() => connections).toBeGreaterThan(3);
   expect(catalogs).toBe(1);
   const results = await fillSearch(page, symbol.name);
-  await results.getByRole("option").first().getByRole("button", { name: "Explore" }).click();
+  await clickSearchAction(page, results.getByRole("option").first(), "Explore");
   await selectRepresentation(page, "JSON");
   await waitForJsonPayload(page, (payload) => payload.active_lens.lens === "context" &&
     payload.graph.nodes.some((node) => node.uid === symbol.uid), "pinned rank context loaded");

@@ -67,9 +67,6 @@ def main():
                 if any(word in key.upper() for word in ("TOKEN", "SECRET", "API_KEY", "PASSWORD", "CREDENTIAL", "BYPASS")):
                     self.env.pop(key)
             self.env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
-            authority = self.root / "authority"
-            authority.mkdir(mode=0o700)
-            self.env["NESTWEAVER_AUTHORITY_DIR"] = str(authority)
             self.config = self.root / "instance.toml"
             quote = lambda value: json.dumps(str(value))
             self.config.write_text(

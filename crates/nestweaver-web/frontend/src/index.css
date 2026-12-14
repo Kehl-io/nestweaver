@@ -35,7 +35,30 @@
   --color-graph-selection: #0862a7;
 }
 
+/* nw-u9f4: text on accent and kind-badge backgrounds. Badge backgrounds are
+   separate tokens so the graph palette above can stay vivid while every badge
+   keeps at least 4.5:1 with --color-on-accent in both themes. They live outside
+   @theme because KindBadge names them at runtime (`var(--color-badge-${...})`),
+   and Tailwind drops @theme variables no utility class uses. */
+:root {
+  --color-on-accent: #ffffff;
+  --color-badge-fn: #0a6493;
+  --color-badge-cls: #117a40;
+  --color-badge-ifc: #0a6b66;
+  --color-badge-method: #23479c;
+  --color-badge-module: #9d4710;
+  --color-badge-note: #5c4790;
+  --color-badge-section: #3b5084;
+  --color-badge-tag: #3b6b51;
+  --color-badge-text-muted: #4b5563;
+  /* Healthy-status text: at least 4.5:1 on the light surfaces. The dark theme
+     keeps the vivid green below. Used by StatusBar, WorkspaceStatusChip and
+     ToastViewport, which name it at runtime in a class string. */
+  --color-status-ok: #166534;
+}
+
 :root.dark {
+  --color-status-ok: #00c950;
   --color-fn: #5ed0fe;
   --color-method: #5b8def;
   --color-ifc: #17c7c0;
@@ -64,6 +87,16 @@
   --color-graph-edge: rgba(93, 102, 117, 0.5);
   --color-graph-dim: oklch(24% 0.012 240);
   --color-graph-selection: #5ed0fe;
+  --color-on-accent: #06080b;
+  --color-badge-fn: #5ed0fe;
+  --color-badge-cls: #35d67a;
+  --color-badge-ifc: #17c7c0;
+  --color-badge-method: #5b8def;
+  --color-badge-module: #ff8a3c;
+  --color-badge-note: #b9a6e8;
+  --color-badge-section: #8fa6d8;
+  --color-badge-tag: #93c2a8;
+  --color-badge-text-muted: #9aa0ad;
 }
 
 html, body, #root {

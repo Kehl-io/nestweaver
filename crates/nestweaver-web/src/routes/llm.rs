@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
@@ -11,6 +12,7 @@ use nestweaver_engine::{
 };
 
 use crate::error::ApiError;
+use crate::routes::context::{CONTEXT_READ_BUDGET, MAX_CONTEXT_SEEDS, context_read_boundary};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -35,33 +37,61 @@ pub async fn query(
     State(state): State<Arc<AppState>>,
     Json(body): Json<LlmQueryRequest>,
 ) -> Result<Response, ApiError> {
-    let (seeds, dropped) = extract_query_seeds(&body.query);
+    run_query(state, body, CONTEXT_READ_BUDGET).await
+}
+
+/// [`query`] with the read budget supplied, so a test can inject a short one
+/// (nw-39mx). The engine call runs off the async runtime and inside the same
+/// read-deadline boundary as `/api/v1/brain/context`.
+async fn run_query(
+    state: Arc<AppState>,
+    body: LlmQueryRequest,
+    budget: Duration,
+) -> Result<Response, ApiError> {
+    let (seeds, mut dropped) = extract_query_seeds(&body.query);
     if seeds.is_empty() {
         return Err(ApiError::bad_request(no_seed_message(&dropped)));
     }
 
-    let config = HybridSearchConfig::default();
-    let (mut context, unresolved) = match build_brain_context_hybrid(
-        &state.store,
-        &seeds,
-        state.tantivy.as_deref(),
-        &config,
-        None,
-        None,
-    ) {
-        Ok(context) => (context, false),
-        // A name that resolved nothing is an empty context, as a vault
-        // workspace is on `/api/v1/brain/context`. Embedding-identity,
-        // PageRank publication, and cancellation failures stay errors.
-        Err(err) if unresolved_seed_error(&err) => (
-            BrainContextResult {
-                unresolved_seeds: seeds.clone(),
-                ..Default::default()
+    let read_state = state.clone();
+    let read_seeds = seeds.clone();
+    let (mut context, unresolved) = crate::rank_events::with_rank_event(&state, move || {
+        let state = read_state;
+        // Admission can write; complete any derivation publication before the
+        // cancellable read, as the context routes do (nw-39mx).
+        state.admit_vault_derivation()?;
+        context_read_boundary(
+            &state.store,
+            Instant::now() + budget,
+            read_seeds.len(),
+            || {
+                let config = HybridSearchConfig::default();
+                match build_brain_context_hybrid(
+                    &state.store,
+                    &read_seeds,
+                    state.tantivy.as_deref(),
+                    &config,
+                    None,
+                    None,
+                ) {
+                    Ok(context) => Ok((context, false)),
+                    // A name that resolved nothing is an empty context, as a
+                    // vault workspace is on `/api/v1/brain/context`.
+                    // Embedding-identity, PageRank publication, and
+                    // cancellation failures stay errors.
+                    Err(err) if unresolved_seed_error(&err) => Ok((
+                        BrainContextResult {
+                            unresolved_seeds: read_seeds.clone(),
+                            ..Default::default()
+                        },
+                        true,
+                    )),
+                    Err(err) => Err(map_context_engine_error(err)),
+                }
             },
-            true,
-        ),
-        Err(err) => return Err(map_context_engine_error(err)),
-    };
+        )
+    })
+    .await?;
     // This route supplies no embedder. Say so for a completed result and for
     // an unresolved seed. Do not rewrite an engine error into
     // `web_surface_unsupported`, and do not tell the caller to rebuild
@@ -80,7 +110,11 @@ pub async fn query(
     }
 
     let context = serde_json::to_value(&context)?;
-    Ok(Json(json!({
+    // Bound the echo, as the seeds are bounded. The explanation above states
+    // the full distinct count.
+    let dropped_truncated = dropped.len() > MAX_CONTEXT_SEEDS;
+    dropped.truncate(MAX_CONTEXT_SEEDS);
+    let mut payload = json!({
         "seeds": seeds,
         "dropped_tokens": dropped,
         "explanation": explanation,
@@ -89,8 +123,11 @@ pub async fn query(
         "truncated": truncated,
         "truncated_by": if truncated { Some("token_budget") } else { None::<&str> },
         "context": context,
-    }))
-    .into_response())
+    });
+    if dropped_truncated {
+        payload["dropped_tokens_truncated"] = json!(true);
+    }
+    Ok(Json(payload).into_response())
 }
 
 /// Function words that are not identifier seeds. Short names such as `id`
@@ -103,9 +140,18 @@ const QUERY_STOPWORDS: &[&str] = &[
 
 /// Keep every token that can be an identifier, including short ones (`id`,
 /// `api`). Single-character tokens and function words are not seeds.
+///
+/// Seeds are deduplicated (case-sensitive, first occurrence wins) and capped
+/// at [`MAX_CONTEXT_SEEDS`], as the context routes bound theirs. A natural
+/// language query degrades instead of being refused: distinct tokens past the
+/// cap are reported in `dropped` with reason `over_seed_limit`. A repeat of a
+/// token already used is not reported (nw-39mx).
 fn extract_query_seeds(query: &str) -> (Vec<String>, Vec<DroppedToken>) {
     let mut seeds = Vec::new();
     let mut dropped = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // A repeated dropped token is reported once per reason.
+    let mut seen_dropped = std::collections::HashSet::new();
     for word in query.split_whitespace() {
         // Strip surrounding punctuation so natural-language questions seed
         // resolvable names ("what is main?" -> "main", not "main?", which
@@ -118,17 +164,31 @@ fn extract_query_seeds(query: &str) -> (Vec<String>, Vec<DroppedToken>) {
             continue;
         }
         if token.chars().count() < 2 {
-            dropped.push(DroppedToken {
-                token,
-                reason: "single_character",
-            });
+            if seen_dropped.insert((token.clone(), "single_character")) {
+                dropped.push(DroppedToken {
+                    token,
+                    reason: "single_character",
+                });
+            }
             continue;
         }
         let lower = token.to_ascii_lowercase();
         if QUERY_STOPWORDS.contains(&lower.as_str()) {
+            if seen_dropped.insert((token.clone(), "stopword")) {
+                dropped.push(DroppedToken {
+                    token,
+                    reason: "stopword",
+                });
+            }
+            continue;
+        }
+        if !seen.insert(token.clone()) {
+            continue;
+        }
+        if seeds.len() >= MAX_CONTEXT_SEEDS {
             dropped.push(DroppedToken {
                 token,
-                reason: "stopword",
+                reason: "over_seed_limit",
             });
             continue;
         }
@@ -152,17 +212,31 @@ fn no_seed_message(dropped: &[DroppedToken]) -> String {
 }
 
 fn append_dropped(explanation: &mut String, dropped: &[DroppedToken]) {
-    if dropped.is_empty() {
-        return;
+    let over_limit = dropped
+        .iter()
+        .filter(|token| token.reason == "over_seed_limit")
+        .count();
+    let others: Vec<&str> = dropped
+        .iter()
+        .filter(|token| token.reason != "over_seed_limit")
+        .map(|token| token.token.as_str())
+        .collect();
+    if !others.is_empty() {
+        explanation.push_str(&format!(
+            "; {} dropped tokens that are not used as seeds (single characters and stopwords): ",
+            others.len()
+        ));
+        let shown = others.len().min(MAX_CONTEXT_SEEDS);
+        explanation.push_str(&others[..shown].join(", "));
+        if others.len() > shown {
+            explanation.push_str(&format!(", and {} more", others.len() - shown));
+        }
     }
-    explanation.push_str("; dropped single-character tokens because they are not used as seeds: ");
-    explanation.push_str(
-        &dropped
-            .iter()
-            .map(|token| token.token.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+    if over_limit > 0 {
+        explanation.push_str(&format!(
+            "; {over_limit} distinct tokens beyond the {MAX_CONTEXT_SEEDS}-seed limit were not used as seeds"
+        ));
+    }
 }
 
 fn unresolved_seed_error(err: &anyhow::Error) -> bool {
@@ -312,7 +386,6 @@ fn take_connected_within_budget(
 mod tests {
     use super::*;
     use axum::http::StatusCode;
-    use futures::FutureExt;
     use nestweaver_schema::{Repo, Symbol, SymbolKind, Visibility};
     use nestweaver_store::{GraphScope, GraphStore};
 
@@ -405,6 +478,157 @@ mod tests {
         );
     }
 
+    /// nw-39mx: seeds are capped after dedup, and the cap degrades instead of
+    /// refusing.
+    #[tokio::test]
+    async fn llm_query_caps_seeds_after_dedup() {
+        let distinct: Vec<String> = (0..101).map(|i| format!("tok{i}")).collect();
+        let (seeds, dropped) = extract_query_seeds(&distinct.join(" "));
+        assert_eq!(seeds.len(), MAX_CONTEXT_SEEDS);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].token, "tok100");
+        assert_eq!(dropped[0].reason, "over_seed_limit");
+
+        let repeated = vec!["greet"; 200].join(" ");
+        let (seeds, dropped) = extract_query_seeds(&repeated);
+        assert_eq!(seeds, ["greet"]);
+        assert!(dropped.is_empty(), "{dropped:?}");
+        // Case-sensitive: a different case is a different seed.
+        let (seeds, _) = extract_query_seeds("greet Greet greet");
+        assert_eq!(seeds, ["greet", "Greet"]);
+
+        let response = query(
+            State(fixture_state()),
+            Json(LlmQueryRequest {
+                query: distinct.join(" "),
+                token_budget: 4000,
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let (status, payload) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(
+            payload["seeds"].as_array().unwrap().len(),
+            MAX_CONTEXT_SEEDS
+        );
+        assert_eq!(payload["dropped_tokens"][0]["reason"], "over_seed_limit");
+    }
+
+    /// nw-39mx: a repeated dropped token is reported once.
+    #[test]
+    fn repeated_single_character_tokens_are_reported_once() {
+        let (seeds, dropped) = extract_query_seeds("a a a b b the the greet");
+        assert_eq!(seeds, ["greet"]);
+        let echoed: Vec<(&str, &str)> = dropped
+            .iter()
+            .map(|token| (token.token.as_str(), token.reason))
+            .collect();
+        assert_eq!(
+            echoed,
+            [
+                ("a", "single_character"),
+                ("b", "single_character"),
+                ("the", "stopword")
+            ]
+        );
+    }
+
+    /// nw-39mx: a huge query of distinct dropped tokens cannot inflate the echo.
+    #[tokio::test]
+    async fn a_huge_query_caps_the_dropped_token_echo() {
+        // About 64 KiB of distinct tokens: the first MAX_CONTEXT_SEEDS become
+        // seeds and every other one is dropped as `over_seed_limit`.
+        let mut words: Vec<String> = Vec::new();
+        let mut index = 0u32;
+        while words.iter().map(|word| word.len() + 1).sum::<usize>() < 64 * 1024 {
+            words.push(format!("tok{index}"));
+            index += 1;
+        }
+        let distinct_over_limit = words.len() - MAX_CONTEXT_SEEDS;
+        assert!(distinct_over_limit > MAX_CONTEXT_SEEDS);
+        let response = query(
+            State(fixture_state()),
+            Json(LlmQueryRequest {
+                query: words.join(" "),
+                token_budget: 4000,
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let (status, payload) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            payload["dropped_tokens"].as_array().unwrap().len() <= MAX_CONTEXT_SEEDS,
+            "the echo must stay bounded"
+        );
+        assert_eq!(payload["dropped_tokens_truncated"], true);
+        assert!(
+            payload["explanation"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{distinct_over_limit} distinct tokens beyond")),
+            "the explanation keeps the full count"
+        );
+    }
+
+    /// nw-39mx: the llm route admits vault derivation before reading, as the
+    /// context routes do.
+    #[tokio::test]
+    async fn llm_query_admits_vault_derivation_before_reading() {
+        let state = fixture_state();
+        state
+            .store
+            .insert_vault(&nestweaver_schema::Vault {
+                uid: "vlt:pending".into(),
+                name: "pending".into(),
+                root_path: std::env::temp_dir()
+                    .join("llm-query-pending-vault")
+                    .to_string_lossy()
+                    .into_owned(),
+                instance_id: "test".into(),
+            })
+            .unwrap();
+        let _ = state
+            .vault_derivation
+            .set(crate::state::VaultDerivationHttp {
+                data_instance_id: "test-instance".to_string(),
+                read_only: false,
+                max_note_bytes: 1 << 20,
+                snapshot_derivation: None,
+            });
+        // A registered vault with no publication identity cannot be admitted.
+        let error = query(
+            State(state),
+            Json(LlmQueryRequest {
+                query: "greet api".into(),
+                token_budget: 4000,
+            }),
+        )
+        .await
+        .expect_err("an unadmitted vault derivation must refuse the read");
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// nw-39mx: the engine call runs under the read deadline (504 on expiry).
+    #[tokio::test]
+    async fn llm_query_read_deadline_returns_a_retryable_504() {
+        let error = run_query(
+            fixture_state(),
+            LlmQueryRequest {
+                query: "greet api".into(),
+                token_budget: 4000,
+            },
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("an expired read budget must fail the request");
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    }
+
     #[tokio::test]
     async fn llm_query_discloses_web_surface_and_honours_token_budget() {
         let state = fixture_state();
@@ -435,7 +659,7 @@ mod tests {
             wide["explanation"]
                 .as_str()
                 .unwrap()
-                .contains("single-character"),
+                .contains("single characters and stopwords"),
             "{wide}"
         );
         assert_web_surface(&wide);
@@ -541,20 +765,17 @@ mod tests {
             "{unresolved}"
         );
 
-        let expired_state = fixture_state();
-        let expired = expired_state
-            .store
-            .with_read_deadline(std::time::Instant::now(), || {
-                query(
-                    State(expired_state.clone()),
-                    Json(LlmQueryRequest {
-                        query: "greet".into(),
-                        token_budget: 4000,
-                    }),
-                )
-                .now_or_never()
-                .expect("engine errors are classified before the handler awaits")
-            });
+        // nw-39mx: the handler now applies its own read deadline inside
+        // `context_read_boundary`, so an expired budget is injected here.
+        let expired = run_query(
+            fixture_state(),
+            LlmQueryRequest {
+                query: "greet".into(),
+                token_budget: 4000,
+            },
+            Duration::ZERO,
+        )
+        .await;
         let expired = expired.expect_err("a cancellation error stays an error");
         let (status, expired) = response_json(expired.into_response()).await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{expired}");

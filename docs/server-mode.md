@@ -62,6 +62,12 @@ snapshot on its origin with `nestweaver snapshot build` before serving it.
 Re-index stale repositories on the origin before building a replacement
 snapshot for edge-dependent tools.
 
+A replica refuses a snapshot whose resolver generation is newer than its
+own binary understands, and names both generations in the error. When you
+upgrade, upgrade every replica before its origin, or together with it: once an
+upgraded origin force-indexes a repository, the snapshots it builds can carry
+a newer generation, and an older replica stops at its next restart.
+
 Snapshots can include verified Markdown derivation proof and its captured
 graph generation when all vaults have complete current filesystem coverage.
 Such replicas can serve `brain orphans`, `brain topic-clusters`,
@@ -457,11 +463,17 @@ or changing source address, does not add request budget. **All clients sharing
 one query token share its 120 requests/minute**; a session is additionally
 capped on its own. Admin-token requests are not rate limited.
 
-Requests with a missing or wrong token are counted too (on `POST /mcp` and
-`DELETE /mcp` alike): each peer address gets
-a separate budget of 30 failed attempts per minute, after which further
-failures are answered `429` instead of `401`. Every rate-limit `429` from
-`/mcp` carries a `Retry-After` header with the whole seconds to wait. (The
+Requests with a missing or wrong token are counted too, on every server
+listener: `POST /mcp` and `DELETE /mcp`, `/admin/api/*`, `/metrics` and the
+gRPC port. All four draw on one budget of 30 failed attempts per minute per
+peer, where an IPv6 peer is its /64 and an IPv4-mapped IPv6 address is its
+IPv4 address. Past that budget further failures are answered `429` (gRPC:
+`RESOURCE_EXHAUSTED` with a `retry-after` metadata entry) instead of `401`.
+The limiter tracks at most 4096 peers; while it is full, a failure from a new
+peer is answered `429` as well. A valid token is never refused by these
+failures. Every rate-limit `429` from `/mcp`, and every failed-authentication
+`429` from `/admin/api` and `/metrics`, carries a `Retry-After` header with the
+whole seconds to wait. (The
 device-flow endpoints `/auth/device` and `/auth/token` have their own 60
 requests/minute limit, and their `429` answers carry no `Retry-After` header.)
 
@@ -529,7 +541,7 @@ truncated; seed lists are deduplicated first.
 | changed-file lists (`changed_files` / `files`) and `read_symbols` targets | 1000 |
 | `count_patterns` `patterns` | 64 |
 | `brain_add_source` `name` | 255 characters, no control characters |
-| `set_extension` | `uid` 1 KiB, not blank, without control characters or invisible Unicode format/bidi characters (ZWJ/ZWNJ are allowed); `key` 256 bytes, not blank, without control characters or invisible Unicode format/bidi characters (ZWJ/ZWNJ are allowed; `unset_extension` and `query_extensions` can still name an existing odd key); `value` at most 64 KiB of compact JSON and 64 levels deep; at most 256 properties per node, 100,000 annotated nodes and a 32 MiB sidecar (written as compact JSON; an older pretty-printed sidecar still loads). `last_indexed_at` is a reserved key |
+| `set_extension` | `uid` 1 KiB, not blank, without control characters or invisible, separator or bidi characters (Unicode format characters, Hangul fillers, the Braille blank, Khmer inherent vowels and U+2028/U+2029; ZWJ/ZWNJ are allowed); `key` 256 bytes, not blank, without control characters or those invisible, separator or bidi characters, and not starting with a combining mark (ZWJ/ZWNJ are allowed; `unset_extension` and `query_extensions` can still name an existing odd key); `value` at most 64 KiB of compact JSON and 64 levels deep; at most 256 properties per node, 100,000 annotated nodes and a 32 MiB sidecar (written as compact JSON; an older pretty-printed sidecar still loads). `last_indexed_at` is a reserved key |
 | One MCP stdio frame | 64 MiB |
 
 `count_patterns` also has a whole-call `max_millis` budget (default 10,000 ms,
@@ -907,8 +919,11 @@ poll = "30s"        # fixed interval — bypasses the adaptive formula and both 
 ```
 
 `poll` also accepts `"never"` and `"manual"`, which both disable scheduled
-polling for that repo entirely (`PollOverride::Never | Manual`). They differ
-only for webhooks:
+polling for that repo entirely (`PollOverride::Never | Manual`). Any other value
+(for example `"Manual"` or `"nevr"`) is rejected by `nestweaver config validate`,
+which names the repo and the value. The daemon warns about it at start and on
+reload and falls back to adaptive polling, so a misspelled value never behaves
+like `"manual"`. The two keywords differ only for webhooks:
 
 - `"never"` disables scheduled polling and still accepts webhooks. Use it for a
   repo driven solely by webhooks.
@@ -944,16 +959,9 @@ one: `POST /admin/api/repos/{id}/reindex`, or `nestweaver index --repo <path>
 **Recommended — device flow (one command, no token to copy):**
 
 ```bash
-# gh-style browser onboarding
+# device-code onboarding (an administrator approves the code)
 nestweaver connect grpcs://nestweaver.internal:9378 --device
 ```
-
-The verification URI is built from the request `Host` (or the HTTP/2
-`:authority`) and `X-Forwarded-Proto`. Only `http`/`https` schemes and a valid
-`host[:port]` are honored; anything else falls back to the address the server
-itself serves on. The client opens the URL in your browser only when it is
-`http(s)` and its host is the server you connected to; otherwise it just prints
-it.
 
 This runs the OAuth 2.0 Device Authorization Grant (RFC 8628): the client prints a short user code and waits while an administrator approves it using `POST /auth/device/approve` with the admin token and JSON body `{"user_code":"<code>"}`. The MCP/admin listener, including the Docker deployment, does not host a browser approval page. On approval the issued token is written to your client config automatically — no token needs to be shared out-of-band. `--device` is implied when you omit `--token`, so `nestweaver connect <url>` alone triggers the same flow.
 
@@ -1236,6 +1244,12 @@ the first request; subsequent calls use the warm query deadline. With no query
 latency samples yet, the mode ceiling is used directly. Query provenance includes
 `_meta.upstream_attempts` with the outcome and ejection state; upstream status
 includes `last_query_outcome`, `ejected` and effective `fallback_timeout_ms`.
+The outcome is `unusable` when the upstream answered but its body was not that
+tool's answer (for example a search reply with no `results` array), so the
+client discarded it and used the local result. An `unusable` upstream is not
+ejected and is not named in `_meta.sources`. A resolver-stale `affected_tests`
+refusal (`refused: true` with a `recommendation`) is an answer, not an
+`unusable` body.
 
 A timeout does not by itself eject the upstream. A timed-out call raises that tool's latency estimate (so the next deadline widens instead of staying near the 50ms floor), and the upstream is passively ejected only after **two consecutive timeouts at the full mode ceiling**; any successful call resets the count. Connection failures and `Unavailable`/`DeadlineExceeded` statuses returned by the server still eject immediately; the client's own deadline always fires first (the transport backstop is above both the query and cold-connect ceilings), so a plain slow response is a timeout, not a `DeadlineExceeded` status. An upstream that rejects a query with some other status (for example a `note_get` for a note the server does not hold) is healthy and is not ejected; its real gRPC status is logged.
 
@@ -1377,9 +1391,11 @@ with the repository's current HEAD.
 
 When no healthy upstream is configured, the response degrades to
 `tier: "local_only"` (the local result plus a `tier` marker, with no
-`org_wide_impact`). When an upstream is configured but the org-wide query fails
-or times out, `tier` stays `"two_tier"` and `org_wide_impact` becomes
-`{ "source_server": ..., "status": "unavailable", "note": ... }`.
+`org_wide_impact`). When an upstream is configured but the org-wide query fails,
+times out or answers with an unusable body, `tier` stays `"two_tier"` and
+`org_wide_impact` becomes
+`{ "source_server": ..., "status": "unavailable", "note": ... }`. An unusable
+body records the `unusable` outcome in `_meta.upstream_attempts`.
 
 ---
 

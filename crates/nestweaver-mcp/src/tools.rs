@@ -2199,6 +2199,10 @@ pub fn tool_list_page(lite: bool, read_only: bool, cursor: Option<&str>) -> Resu
                             "Required with page_token when offset > 0"
                         }
                         ("dead_code", "page_token") => "From the previous page",
+                        ("clusters", "expected_generation") => {
+                            "Required with page_token past page 1"
+                        }
+                        ("clusters", "page_token") => "From the previous page",
                         ("query_extensions", "key") => "Property name filter",
                         ("query_extensions", "value") => "Exact/member JSON match",
                         ("cross_repo_contracts", "symbol") => "name alias",
@@ -4282,6 +4286,8 @@ mod tool_schema_validation_tests {
                 matched_headings: Vec::new(),
                 inline_body: None,
                 vault_uid: None,
+                repo: None,
+                repo_uid: None,
             }],
             expansion_terms: vec!["expanded".to_string()],
             returned_matches: 0,
@@ -4308,6 +4314,34 @@ mod tool_schema_validation_tests {
         let concise = daemon_brain_search_response_to_json(&response, true);
         assert_eq!(concise["results"][0]["uid"], "sym:needle");
         assert_eq!(concise["results"][0]["canonical_id"], "canonical-needle");
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn daemon_brain_search_json_keeps_repo_and_repo_uid() {
+        // nw-gsd4 / mcp-01: two same-named repositories must stay
+        // distinguishable on the daemon route.
+        let row = |uid: &str, repo_uid: &str| nestweaver_proto::SearchResultItem {
+            uid: uid.to_string(),
+            kind: "Symbol/Function".to_string(),
+            title: "common_name".to_string(),
+            repo: Some("shared".to_string()),
+            repo_uid: Some(repo_uid.to_string()),
+            ..Default::default()
+        };
+        let response = nestweaver_proto::BrainSearchResponse {
+            results: vec![
+                row("sym:a", "repo:default:a"),
+                row("sym:b", "repo:default:b"),
+            ],
+            ..Default::default()
+        };
+        for concise in [false, true] {
+            let value = daemon_brain_search_response_to_json(&response, concise);
+            assert_eq!(value["results"][0]["repo"], "shared");
+            assert_eq!(value["results"][0]["repo_uid"], "repo:default:a");
+            assert_eq!(value["results"][1]["repo_uid"], "repo:default:b");
+        }
     }
 
     #[cfg(feature = "daemon")]
@@ -4373,6 +4407,8 @@ mod tool_schema_validation_tests {
                     matched_headings: Vec::new(),
                     inline_body: None,
                     vault_uid: None,
+                    repo: None,
+                    repo_uid: None,
                 },
                 nestweaver_proto::SearchResultItem {
                     uid: "note:needle".to_string(),
@@ -4384,6 +4420,8 @@ mod tool_schema_validation_tests {
                     matched_headings: vec!["Needle Heading".to_string()],
                     inline_body: None,
                     vault_uid: Some("vlt:default:needle".to_string()),
+                    repo: None,
+                    repo_uid: None,
                 },
             ],
             expansion_terms: Vec::new(),
@@ -5136,9 +5174,17 @@ pub fn index_compatibility_json(
         .map(|generation| generation.stale_repos(repos.iter().map(|r| r.uid.as_str())))
         .unwrap_or_default();
     let mut incomplete = Vec::new();
+    // A repository-restricted caller gets the scrubbed URL, never userinfo or
+    // a local location (nw-dpj7).
+    let scrub_urls = redacts_host_paths(visible);
     for repo in &repos {
         if store.repo_index_incomplete(repo)? {
-            incomplete.push(json!({"repo_uid": repo.uid, "url": repo.url,
+            let url = if scrub_urls {
+                nestweaver_engine::authz::restricted_repo_url(&repo.url)
+            } else {
+                repo.url.clone()
+            };
+            incomplete.push(json!({"repo_uid": repo.uid, "url": url,
                 "remedy": "Re-index this repository to finish its interrupted publication"}));
         }
     }
@@ -7938,7 +7984,7 @@ mod output_budget_tests {
     /// to a tool's wire text or schema changes it; update this number in the
     /// same commit so the cost and the remaining headroom are visible in
     /// review. `CATALOGUE_BYTES` stays the hard ceiling.
-    const CATALOGUE_WIRE_BYTES: usize = 39_470;
+    const CATALOGUE_WIRE_BYTES: usize = 39_487;
 
     #[test]
     fn catalogue_wire_size_is_recorded_exactly() {
@@ -14459,6 +14505,28 @@ async fn connect_daemon_channel(
     )
 }
 
+/// The argv (after the executable) that starts the daemon for `db_path`. The
+/// path is ONE `--db=<path>` word so a dash-leading path such as `-dash.lbug`
+/// is never parsed as a flag cluster (nw-taxz, as nw-1076 did elsewhere).
+#[cfg(feature = "daemon")]
+fn inline_daemon_start_args(db_path: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut db_arg = std::ffi::OsString::from("--db=");
+    db_arg.push(db_path.as_os_str());
+    vec!["daemon".into(), db_arg, "start".into()]
+}
+
+/// The error for a spawned `daemon start` that exited unsuccessfully, carrying
+/// the child's own stderr so the cause is visible.
+#[cfg(feature = "daemon")]
+fn inline_daemon_start_failure(status: &str, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        format!("daemon start exited with {status} and printed nothing")
+    } else {
+        format!("daemon start exited with {status}: {stderr}")
+    }
+}
+
 /// Ensure the daemon is running (spawning it if needed) and return the
 /// socket path. Mirrors `nestweaver_client::autostart::ensure_daemon`.
 ///
@@ -14496,38 +14564,126 @@ fn inline_ensure_daemon(db_path: &std::path::Path) -> anyhow::Result<std::path::
     }
     let exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("failed to determine current exe: {e}"))?;
-    std::process::Command::new(&exe)
-        .args(["daemon", "--db"])
-        .arg(db_path)
-        .arg("start")
+    let child = std::process::Command::new(&exe)
+        .args(inline_daemon_start_args(db_path))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to spawn daemon: {e}"))?;
 
-    let start = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(5);
-    let mut delay = std::time::Duration::from_millis(50);
-    while start.elapsed() < timeout {
-        for sock in &candidates {
-            if mcp_socket_candidate_is_trusted(sock)
-                && std::os::unix::net::UnixStream::connect(sock).is_ok()
-            {
-                return Ok(sock.clone());
-            }
-        }
-        std::thread::sleep(delay);
-        delay = (delay * 2).min(std::time::Duration::from_millis(500));
-    }
-    Err(anyhow::anyhow!(
-        "daemon socket did not accept connections within 5s at {}",
+    let waiting_for = format!(
+        "daemon socket to accept connections at {}",
         candidates
             .iter()
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join(" or ")
-    ))
+    );
+    wait_for_inline_start(
+        child,
+        || {
+            candidates
+                .iter()
+                .find(|sock| {
+                    mcp_socket_candidate_is_trusted(sock)
+                        && std::os::unix::net::UnixStream::connect(sock).is_ok()
+                })
+                .cloned()
+        },
+        std::time::Duration::from_secs(5),
+        &waiting_for,
+    )
+}
+
+/// How much of the launcher's stderr is kept for the error. The same cap as
+/// `nestweaver_client::autostart`.
+#[cfg(feature = "daemon")]
+const INLINE_LAUNCHER_STDERR_CAP: usize = 8 * 1024;
+
+/// Wait until `ready` yields a value, the spawned launcher fails, or `timeout`
+/// passes (nw-taxz).
+///
+/// The launcher's stderr is drained on a detached thread from the start, as
+/// `nestweaver_client::autostart::spawn_daemon` does. Reading the pipe at
+/// failure time would block while a daemonized grandchild still holds its
+/// write end, and an undrained pipe stalls a chatty launcher once the OS
+/// buffer fills. The first `INLINE_LAUNCHER_STDERR_CAP` bytes are kept and the
+/// rest is read and discarded.
+///
+/// On timeout the launcher is not killed (autostart does not kill it either);
+/// a detached thread reaps it.
+#[cfg(feature = "daemon")]
+fn wait_for_inline_start<T>(
+    mut child: std::process::Child,
+    mut ready: impl FnMut() -> Option<T>,
+    timeout: std::time::Duration,
+    waiting_for: &str,
+) -> anyhow::Result<T> {
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut pipe) = child.stderr.take() {
+        let sink = std::sync::Arc::clone(&captured);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 1024];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let Ok(mut held) = sink.lock() else { break };
+                        if held.len() < INLINE_LAUNCHER_STDERR_CAP {
+                            held.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            while held.len() > INLINE_LAUNCHER_STDERR_CAP {
+                                held.pop();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let captured_text = || captured.lock().map(|held| held.clone()).unwrap_or_default();
+
+    let start = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(50);
+    while start.elapsed() < timeout {
+        if let Some(value) = ready() {
+            return Ok(value);
+        }
+        // nw-taxz: a child that has already failed will never bring the socket
+        // up. Report why instead of waiting out the timeout.
+        if let Ok(Some(status)) = child.try_wait()
+            && !status.success()
+        {
+            // Give the drainer a moment to read what the child wrote last.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            return Err(anyhow::anyhow!(
+                "{}",
+                inline_daemon_start_failure(&status.to_string(), &captured_text())
+            ));
+        }
+        std::thread::sleep(delay.min(timeout.saturating_sub(start.elapsed())));
+        delay = (delay * 2).min(std::time::Duration::from_millis(500));
+    }
+    if let Some(value) = ready() {
+        return Ok(value);
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    let stderr = captured_text();
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        Err(anyhow::anyhow!(
+            "timed out after {}ms waiting for {waiting_for}; daemon start printed nothing",
+            timeout.as_millis()
+        ))
+    } else {
+        Err(anyhow::anyhow!(
+            "timed out after {}ms waiting for {waiting_for}; daemon start printed: {stderr}",
+            timeout.as_millis()
+        ))
+    }
 }
 
 // ── 7. cross_repo_contracts ─────────────────────────────────────────────────
@@ -16300,7 +16456,7 @@ fn tool_affected_tests(
             visible,
             args.get("repo").and_then(|value| value.as_str()),
         )?;
-        let files = diff_affected_tests_base_ref(&selected, base_ref)?;
+        let files = diff_affected_tests_base_ref(&selected, base_ref, redacts_host_paths(visible))?;
         changed_files = files
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -16326,7 +16482,7 @@ fn tool_affected_tests(
             .find(|repo| repo.uid == uid)
             .context("resolved repo uid is missing from the visible repo list")?;
         selected_repo = Some(AffectedTestsBaseRefRepository {
-            name: nestweaver_engine::repo_display_name(&repo),
+            name: affected_tests_base_ref_name(&repo, redacts_host_paths(visible)),
             path: repo.local_root().unwrap_or_default().to_owned(),
             uid: repo.uid,
         });
@@ -16518,6 +16674,17 @@ struct AffectedTestsBaseRefRepository {
     path: String,
 }
 
+/// The name a `base_ref` error or result gives a repository. A
+/// repository-restricted caller gets the credential-free display name
+/// (nw-dpj7).
+fn affected_tests_base_ref_name(repo: &nestweaver_schema::Repo, redact_host_paths: bool) -> String {
+    if redact_host_paths {
+        nestweaver_engine::authz::restricted_repo_display_name(repo)
+    } else {
+        nestweaver_engine::repo_display_name(repo)
+    }
+}
+
 fn list_affected_tests_base_ref_repositories(
     store: &GraphStore,
     visible: Option<&nestweaver_engine::authz::VisibleRepos>,
@@ -16537,8 +16704,9 @@ fn list_affected_tests_base_ref_repositories(
 
 fn affected_tests_base_ref_repository(
     repo: nestweaver_schema::Repo,
+    redact_host_paths: bool,
 ) -> Result<AffectedTestsBaseRefRepository, anyhow::Error> {
-    let name = nestweaver_engine::repo_display_name(&repo);
+    let name = affected_tests_base_ref_name(&repo, redact_host_paths);
     let path = repo
         .local_root()
         .filter(|path| !path.is_empty())
@@ -16580,14 +16748,14 @@ fn resolve_affected_tests_base_ref_repository(
             .into_iter()
             .find(|repo| repo.uid == uid)
             .context("resolved repo uid is missing from the visible repo list")?;
-        return affected_tests_base_ref_repository(repo);
+        return affected_tests_base_ref_repository(repo, redacts_host_paths(visible));
     }
 
     let locals: Vec<AffectedTestsBaseRefRepository> =
         list_affected_tests_base_ref_repositories(store, visible)?
             .into_iter()
             .filter(|repo| repo.local_root().is_some_and(|path| !path.is_empty()))
-            .map(affected_tests_base_ref_repository)
+            .map(|repo| affected_tests_base_ref_repository(repo, redacts_host_paths(visible)))
             .collect::<Result<_, _>>()?;
     match <[AffectedTestsBaseRefRepository; 1]>::try_from(locals) {
         Ok([only]) => Ok(only),
@@ -16628,13 +16796,17 @@ fn resolve_affected_tests_base_ref_repository(
 /// uses `--git-dir` of the directory that check resolved, so a symlink
 /// `.git`, a foreign gitfile, or a common dir that names another repository
 /// cannot contribute files.
+///
+/// With `redact_host_paths` (a repository-restricted caller) the errors name
+/// the repository by name and uid only, never its checkout path (nw-dpj7).
 fn diff_affected_tests_base_ref(
     repository: &AffectedTestsBaseRefRepository,
     base_ref: &str,
+    redact_host_paths: bool,
 ) -> Result<Vec<std::path::PathBuf>, anyhow::Error> {
     let path = Path::new(&repository.path);
     let Some(git_dir) = indexed_work_tree_git_dir(path) else {
-        let error = affected_tests_not_a_git_repository(repository);
+        let error = affected_tests_not_a_git_repository(repository, redact_host_paths);
         // Gitfile targets and Git's stderr can name paths outside the selected
         // repository. Keep refused metadata private; identify only this repo.
         if std::fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_file()) {
@@ -16656,22 +16828,36 @@ fn diff_affected_tests_base_ref(
     // Inner errors are fixed strings: Git's stderr can name foreign paths.
     diff_indexed_work_tree(path, &git_dir, base_ref).map_err(|error| {
         anyhow!(
-            "affected_tests base_ref failed for repository '{}' ({}) at {}: {error:#}",
+            "affected_tests base_ref failed for repository '{}' ({}){}: {error:#}",
             repository.name,
             repository.uid,
-            repository.path
+            affected_tests_base_ref_location(repository, redact_host_paths)
         )
     })
 }
 
+/// The ` at <path>` clause of a `base_ref` error, empty for a
+/// repository-restricted caller (nw-dpj7).
+fn affected_tests_base_ref_location(
+    repository: &AffectedTestsBaseRefRepository,
+    redact_host_paths: bool,
+) -> String {
+    if redact_host_paths {
+        String::new()
+    } else {
+        format!(" at {}", repository.path)
+    }
+}
+
 fn affected_tests_not_a_git_repository(
     repository: &AffectedTestsBaseRefRepository,
+    redact_host_paths: bool,
 ) -> anyhow::Error {
     anyhow!(
-        "affected_tests base_ref cannot diff repository '{}' ({}) at {}: it is not a git repository",
+        "affected_tests base_ref cannot diff repository '{}' ({}){}: it is not a git repository",
         repository.name,
         repository.uid,
-        repository.path
+        affected_tests_base_ref_location(repository, redact_host_paths)
     )
 }
 
@@ -17776,6 +17962,54 @@ mod affected_tests_base_ref_tests {
         );
     }
 
+    /// nw-dpj7: the restricted counterpart of the test above. A
+    /// repository-restricted caller's `base_ref` error names the repository
+    /// by name and uid, but never its host checkout path.
+    #[test]
+    fn affected_tests_base_ref_error_withholds_the_checkout_path_from_a_restricted_caller() {
+        let git_dir = tempfile::tempdir().unwrap();
+        git(git_dir.path(), &["init", "-q"]);
+        git(
+            git_dir.path(),
+            &["config", "user.email", "test@example.com"],
+        );
+        git(git_dir.path(), &["config", "user.name", "Test"]);
+        git(git_dir.path(), &["config", "commit.gpgsign", "false"]);
+        let nested = git_dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("inner.rs"), "fn inner() {}\n").unwrap();
+        git(git_dir.path(), &["add", "nested/inner.rs"]);
+        git(git_dir.path(), &["commit", "-q", "-m", "init"]);
+
+        let nested_uid = "repo:test:nested";
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_repo(&indexed_repo(nested_uid, "nested-repo", &nested))
+            .unwrap();
+        let visible = nestweaver_engine::authz::VisibleRepos::Only(
+            [nested_uid.to_string()].into_iter().collect(),
+        );
+
+        let error = tool_affected_tests(
+            &store,
+            json!({ "base_ref": "HEAD", "repo": "nested-repo" }),
+            Some(&visible),
+        )
+        .expect_err("a directory nested in a work tree must not diff as the repository")
+        .to_string();
+        assert!(
+            error.contains("affected_tests base_ref cannot diff repository 'nested-repo'")
+                && error.contains(nested_uid)
+                && error.contains("it is not a git repository"),
+            "the restricted error must still name the repository: {error}"
+        );
+        assert!(
+            !error.contains(&nested.display().to_string())
+                && !error.contains(&git_dir.path().display().to_string()),
+            "the restricted error must not name the checkout path: {error}"
+        );
+    }
+
     /// `git init --separate-git-dir` writes a gitfile with no worktree
     /// `gitdir` back-pointer. That layout is still this repository.
     #[test]
@@ -18644,7 +18878,7 @@ mod affected_tests_base_ref_tests {
                 name: "private".into(),
                 path: fake.path().display().to_string(),
             };
-            let error = diff_affected_tests_base_ref(&selected, "HEAD")
+            let error = diff_affected_tests_base_ref(&selected, "HEAD", false)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -18718,7 +18952,7 @@ mod affected_tests_base_ref_tests {
             name: "index".into(),
             path: work.path().display().to_string(),
         };
-        let error = diff_affected_tests_base_ref(&selected, "HEAD")
+        let error = diff_affected_tests_base_ref(&selected, "HEAD", false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -19239,7 +19473,7 @@ mod affected_tests_base_ref_tests {
             name: "promisor".into(),
             path: work.path().display().to_string(),
         };
-        let error = diff_affected_tests_base_ref(&selected, "HEAD").unwrap_err();
+        let error = diff_affected_tests_base_ref(&selected, "HEAD", false).unwrap_err();
         assert!(error.to_string().contains("not a git repository"));
         assert!(!marker.exists(), "tool started a lazy fetch transport");
     }
@@ -19554,10 +19788,17 @@ fn bind_cluster_page(
     payload["resolution"].to_string().hash(&mut hash);
     payload["scope"].to_string().hash(&mut hash);
     let token = format!("nw-clusters-v1:{:016x}", hash.finish());
-    if continuation && args.get("page_token").and_then(Value::as_str) != Some(token.as_str()) {
-        anyhow::bail!(
-            "cluster continuation scope/resolution token changed or missing; restart the listing"
-        );
+    if continuation {
+        match args.get("page_token").and_then(Value::as_str) {
+            Some(given) if given == token.as_str() => {}
+            // A missing token cannot be cured by restarting: name the argument.
+            None => anyhow::bail!(
+                "cluster continuation requires page_token; pass page_token from the first page"
+            ),
+            Some(_) => anyhow::bail!(
+                "the resolution or scope changed since the first page; restart the listing"
+            ),
+        }
     }
     payload["page_token"] = json!(token);
     Ok(())
@@ -19599,7 +19840,16 @@ fn tool_clusters(
     // nw-090: `cluster_id` pages the FULL membership of a single cluster. Without
     // it, every cluster returns a 20-member preview (`size` still reports the true
     // count), which made large clusters' membership unretrievable from the tool.
-    let requested_id = args.get("cluster_id").and_then(|v| v.as_i64());
+    // nw-itcj: a present `cluster_id` that is not an i64 is an argument error,
+    // never an absent filter (which would answer with the full listing).
+    let requested_id = match args.get("cluster_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cluster_id must be an integer between -9223372036854775808 and 9223372036854775807"
+            )
+        })?),
+    };
     let cluster_offset = read_limit(&args, "cluster_offset", 0, 0, 1_000_000_000)?;
     if (offset > 0 || cluster_offset > 0)
         && args
@@ -19608,7 +19858,8 @@ fn tool_clusters(
             .is_none()
     {
         anyhow::bail!(
-            "cluster continuation requires expected_generation; restart from the first page"
+            "cluster continuation requires expected_generation; pass expected_generation \
+             (the first page's graph_generation) with page_token to continue"
         );
     }
     if cluster_offset > 0 && requested_id.is_some() {
@@ -19846,6 +20097,10 @@ fn tool_stale_check(
         .into_iter()
         .filter(|repo| repo_is_visible(&repo.uid, visible))
         .collect();
+    // nw-dpj7: a repository-restricted caller gets the same repository
+    // identity `ListReposJson` gives it: no host checkout path, and a URL and
+    // display name without userinfo, query or local location.
+    let restricted = redacts_host_paths(visible);
 
     // nw-370: the FOURTH rung of the ladder. `missing` / `incomplete` /
     // behind-HEAD all ask "is the input newer than the index?"; this one asks
@@ -19974,7 +20229,7 @@ fn tool_stale_check(
             any_needs_reindex = true;
         }
 
-        results.push(json!({
+        let mut row = json!({
             // nw-634: `uid`/`root_path`/`name` were absent from every row,
             // so a caller who wanted to KNOW which repo a `[stale]` line
             // named had to round-trip through `list-repos` and join on
@@ -20001,7 +20256,19 @@ fn tool_stale_check(
             "needs_reindex": needs_reindex,
             "staleness_commits_behind": commits_behind,
             "status": status,
-        }));
+        });
+        if restricted && let Some(fields) = row.as_object_mut() {
+            fields.remove("root_path");
+            fields.insert(
+                "url".to_string(),
+                Value::from(nestweaver_engine::authz::restricted_repo_url(&repo.url)),
+            );
+            fields.insert(
+                "display_name".to_string(),
+                Value::from(nestweaver_engine::authz::restricted_repo_display_name(repo)),
+            );
+        }
+        results.push(row);
     }
 
     // nw-315: the two PRE-SUMMARISED lists, authored here rather than in the
@@ -20021,7 +20288,14 @@ fn tool_stale_check(
         results
             .iter()
             .filter(|repo| repo[field].as_bool().unwrap_or(false))
-            .filter_map(|repo| repo["url"].as_str().map(Value::from))
+            .filter_map(|repo| match repo["url"].as_str() {
+                // nw-dpj7: a restricted caller's scrubbed URL is empty for a
+                // local or file URL. Name that row by its uid so each list
+                // keeps one entry per flagged row and `any_*` stays
+                // consistent with its list (nw-370).
+                Some("") if restricted => repo["uid"].as_str().map(Value::from),
+                url => url.map(Value::from),
+            })
             .collect()
     };
     let stale_repos = urls_where("is_stale");
@@ -20390,6 +20664,17 @@ fn tool_brain_diff(
         .context("resolved repo uid is missing from the visible repo list")?;
 
     let Some(repo_path) = repo.local_root() else {
+        // nw-dpj7: the raw URL can carry userinfo (a server clone of a
+        // credentialed remote). A restricted caller gets the scrubbed display
+        // name and uid instead.
+        if redacts_host_paths(visible) {
+            anyhow::bail!(
+                "brain_diff only works with locally-indexed repositories \
+                 (repos with a local working tree); '{}' ({}) is not a local repo",
+                nestweaver_engine::authz::restricted_repo_display_name(repo),
+                repo.uid
+            );
+        }
         anyhow::bail!(
             "brain_diff only works with locally-indexed repositories \
              (repos with a local working tree); '{}' is not a local repo",
@@ -23923,6 +24208,13 @@ fn daemon_brain_search_response_to_json(
             if let Some(vault_uid) = &result.vault_uid {
                 item["vault_uid"] = json!(vault_uid);
             }
+            // Parity with the local path: symbol rows name their repository.
+            if let Some(repo) = &result.repo {
+                item["repo"] = json!(repo);
+            }
+            if let Some(repo_uid) = &result.repo_uid {
+                item["repo_uid"] = json!(repo_uid);
+            }
             item
         })
         .collect();
@@ -25695,7 +25987,16 @@ fn resolver_generation_refusal_in(
         };
         incompatibility.retain_degrading(&mut repos);
     }
-    Ok(nestweaver_engine::resolver_generation::DeadCodeRefusal::for_repos(&db_path, &repos))
+    let refusal =
+        nestweaver_engine::resolver_generation::DeadCodeRefusal::for_repos(&db_path, &repos);
+    // nw-sqng: a read-only snapshot replica cannot index, and its repository
+    // rows carry the origin's checkout paths. Name no command and no path;
+    // the note says to re-index on the origin and build a new snapshot.
+    Ok(if store.is_snapshot_replica() {
+        refusal.map(nestweaver_engine::resolver_generation::DeadCodeRefusal::for_replica)
+    } else {
+        refusal
+    })
 }
 
 /// Why `affected_tests` refuses a generation-stale graph instead of answering
@@ -32947,7 +33248,7 @@ mod arg_alias_tests {
                 .unwrap()
                 .contains("page_token")
         );
-        assert!(tool_clusters(&store, json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"]}), None).unwrap_err().to_string().contains("token changed or missing"));
+        assert!(tool_clusters(&store, json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"]}), None).unwrap_err().to_string().contains("requires page_token"));
         let next = tool_clusters(
             &store,
             json!({"repos":["repo-a"],"cluster_id":largest["id"],"members":20,"member_offset":20,"expected_generation":first["graph_generation"],"page_token":first["page_token"]}),
@@ -33070,6 +33371,100 @@ mod arg_alias_tests {
             1,
             0
         ));
+    }
+
+    /// nw-8oue: each continuation refusal names its own remedy, and none of
+    /// the unfixable ones tells the agent to restart.
+    #[test]
+    fn tool_clusters_continuation_refusals_each_name_their_remedy() {
+        let store = cluster_scope_store();
+        let first =
+            tool_clusters(&store, json!({ "resolution": 1.0 }), None).expect("first clusters page");
+
+        let err = tool_clusters(
+            &store,
+            json!({
+                "resolution": 1.0,
+                "cluster_offset": 2,
+                "page_token": first["page_token"],
+            }),
+            None,
+        )
+        .expect_err("a continuation without expected_generation must refuse");
+        let text = format!("{err:#}");
+        assert!(text.contains("expected_generation"), "{text}");
+        assert!(text.contains("graph_generation"), "{text}");
+        assert!(!text.contains("restart"), "{text}");
+
+        let err = tool_clusters(
+            &store,
+            json!({
+                "resolution": 1.0,
+                "cluster_offset": 2,
+                "expected_generation": first["graph_generation"],
+            }),
+            None,
+        )
+        .expect_err("a continuation without page_token must refuse");
+        let text = format!("{err:#}");
+        assert!(text.contains("page_token"), "{text}");
+        assert!(!text.contains("changed"), "{text}");
+
+        let err = tool_clusters(
+            &store,
+            json!({
+                "resolution": 1.0,
+                "cluster_offset": 2,
+                "expected_generation": first["graph_generation"],
+                "page_token": "nw-clusters-v1:0000000000000000",
+            }),
+            None,
+        )
+        .expect_err("a wrong page_token must refuse");
+        assert!(format!("{err:#}").contains("changed"), "{err:#}");
+    }
+
+    /// nw-8oue: the compact `clusters` catalogue says the continuation
+    /// arguments are required.
+    #[test]
+    fn clusters_wire_schema_says_continuation_arguments_are_required() {
+        let page = tool_list_page(false, false, None).unwrap();
+        let tool = page["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "clusters")
+            .unwrap();
+        let text = tool["inputSchema"]["properties"]["expected_generation"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("Required"), "{text}");
+        let token = tool["inputSchema"]["properties"]["page_token"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(token.contains("previous page"), "{token}");
+    }
+
+    /// nw-itcj: a `cluster_id` outside the i64 range is an argument error,
+    /// not an absent filter that answers with the full listing.
+    #[test]
+    fn tool_clusters_refuses_a_cluster_id_outside_i64() {
+        let store = cluster_scope_store();
+        let err = tool_clusters(
+            &store,
+            json!({ "resolution": 1.0, "cluster_id": 9_223_372_036_854_775_808u64 }),
+            None,
+        )
+        .expect_err("2^63 is not a valid cluster_id");
+        assert!(
+            format!("{err:#}").contains("cluster_id must be an integer"),
+            "{err:#}"
+        );
+
+        // Counterweights: an absent id still lists.
+        let listing = tool_clusters(&store, json!({ "resolution": 1.0 }), None)
+            .expect("absent cluster_id lists");
+        assert!(listing.get("cluster_count").is_some(), "{listing}");
     }
 
     /// QA #11: detect_changes names its symbol population the way
@@ -34401,6 +34796,42 @@ mod blast_radius_visibility_tests {
         );
     }
 
+    /// nw-dpj7: a server clone of a credentialed remote has no local root, so
+    /// `brain_diff` refuses it. A repository-restricted caller's refusal names
+    /// the repository but never the URL userinfo; an unscoped caller still
+    /// gets the raw URL (counterweight).
+    #[test]
+    fn tool_brain_diff_not_local_error_withholds_url_credentials_from_a_restricted_caller() {
+        let store = GraphStore::in_memory().unwrap();
+        let raw_url = "https://deploy:secret@git.example.test/acme/alpha.git";
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:alpha".to_string(),
+                url: raw_url.to_string(),
+                indexed_sha: "abc".to_string(),
+                staleness_commits_behind: 0,
+                instance_id: "test".to_string(),
+                name: Some("alpha".to_string()),
+                root_path: None,
+            })
+            .unwrap();
+        let visible = VisibleRepos::Only(["repo:alpha".to_string()].into_iter().collect());
+
+        let restricted = tool_brain_diff(&store, json!({ "repo": "alpha" }), Some(&visible))
+            .expect_err("a repo with no local root must refuse")
+            .to_string();
+        assert!(
+            restricted.contains("alpha") && restricted.contains("is not a local repo"),
+            "{restricted}"
+        );
+        assert!(!restricted.contains("secret"), "{restricted}");
+
+        let unscoped = tool_brain_diff(&store, json!({ "repo": "alpha" }), None)
+            .expect_err("a repo with no local root must refuse")
+            .to_string();
+        assert!(unscoped.contains(raw_url), "{unscoped}");
+    }
+
     #[test]
     fn restricted_symbol_topology_tools_never_cross_a_two_repo_boundary() {
         let store = cross_repo_store();
@@ -34530,6 +34961,41 @@ mod blast_radius_visibility_tests {
         assert!(impact.contains("repo:visible"), "{impact}");
         assert!(!impact.contains("repo:hidden"), "{impact}");
         assert!(impact.contains("--force"), "{impact}");
+    }
+
+    /// nw-ubqp counterweight: the MCP `dead_code` refusal for a
+    /// repository-restricted caller names a repair command, but never the
+    /// database path; only the CLI adds `--db`, from its own argument.
+    #[test]
+    fn restricted_dead_code_refusal_carries_no_database_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restricted-dead-code.lbug");
+        let store = GraphStore::open_or_create(&db).unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        store
+            .insert_repo(&Repo {
+                uid: "repo:visible".to_string(),
+                url: "https://example.test/visible".to_string(),
+                indexed_sha: String::new(),
+                staleness_commits_behind: 0,
+                instance_id: "inst".to_string(),
+                name: None,
+                root_path: Some(checkout.display().to_string()),
+            })
+            .unwrap();
+
+        // No resolver-generation sidecar: the repository is stale.
+        let visible = VisibleRepos::Only(["repo:visible".to_string()].into_iter().collect());
+        let payload = tool_dead_code(&store, json!({}), None, Some(&visible)).unwrap();
+        assert_eq!(payload["refused"], true, "{payload}");
+        let db_text = db.display().to_string();
+        let remedies = serde_json::to_string(&payload["remedies"]).unwrap();
+        let note = payload["note"].as_str().unwrap_or_default();
+        assert!(!remedies.contains("--db"), "{remedies}");
+        assert!(!remedies.contains(&db_text), "{remedies}");
+        assert!(!note.contains("--db"), "{note}");
+        assert!(!note.contains(&db_text), "{note}");
     }
 
     /// The shared `resolver-generation-incompatible` descriptor is what a CI
@@ -35605,6 +36071,138 @@ mod stale_check_tool_tests {
                 name: None,
                 root_path: Some(unnamed_path.clone()),
             }),
+            "{result}"
+        );
+    }
+
+    /// A stale repo for the nw-dpj7 tests: an existing, non-git working tree
+    /// (HEAD unreadable) with a nonzero stored distance reads `is_stale`, and a
+    /// File node makes its index complete so the row's status is `stale`.
+    fn insert_stale_repo(store: &GraphStore, uid: &str, url: &str, root: &str) {
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: uid.to_string(),
+                url: url.to_string(),
+                indexed_sha: "abc".to_string(),
+                staleness_commits_behind: 3,
+                instance_id: "test".to_string(),
+                name: None,
+                root_path: Some(root.to_string()),
+            })
+            .expect("insert repo");
+        store
+            .insert_file(&nestweaver_schema::File {
+                uid: format!("file:{uid}"),
+                path: "src/a.rs".to_string(),
+                repo_uid: uid.to_string(),
+                content_hash: "h".to_string(),
+            })
+            .expect("insert file");
+    }
+
+    /// nw-dpj7: a repository-restricted caller gets the repository identity
+    /// `ListReposJson` gives it. No `root_path`, and a `url`, `display_name`
+    /// and summary lists without the URL userinfo.
+    ///
+    /// Counterweight: the same store read with no scope (admin, local socket,
+    /// policy disabled) still returns the raw URL and the host path.
+    #[test]
+    fn stale_check_withholds_url_credentials_and_root_path_from_a_restricted_caller() {
+        let store = GraphStore::in_memory().expect("in_memory store");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let raw_url = "https://deploy:secret@git.example.test/acme/alpha.git";
+        insert_stale_repo(&store, "repo:alpha", raw_url, &root);
+
+        let visible = nestweaver_engine::authz::VisibleRepos::Only(
+            ["repo:alpha".to_string()].into_iter().collect(),
+        );
+        let result = tool_stale_check(&store, Some(&visible)).expect("stale check");
+        let text = result.to_string();
+        assert!(!text.contains("secret"), "{result}");
+        assert!(!text.contains(&root), "{result}");
+        let row = &result["repos"][0];
+        assert!(row.get("root_path").is_none(), "{result}");
+        assert_eq!(
+            row["url"], "https://git.example.test/acme/alpha.git",
+            "{result}"
+        );
+        assert!(
+            !row["display_name"]
+                .as_str()
+                .unwrap_or("secret")
+                .contains("secret"),
+            "{result}"
+        );
+        assert_eq!(row["is_stale"], true, "{result}");
+        assert_eq!(
+            result["stale_repos"],
+            json!(["https://git.example.test/acme/alpha.git"]),
+            "{result}"
+        );
+        assert_eq!(
+            result["needs_reindex_repos"],
+            json!(["https://git.example.test/acme/alpha.git"]),
+            "{result}"
+        );
+
+        let unscoped = tool_stale_check(&store, None).expect("stale check");
+        let row = &unscoped["repos"][0];
+        assert_eq!(row["root_path"], root, "{unscoped}");
+        assert_eq!(row["url"], raw_url, "{unscoped}");
+        assert_eq!(
+            row["display_name"],
+            nestweaver_engine::repo_display_name(&nestweaver_schema::Repo {
+                uid: "repo:alpha".to_string(),
+                url: raw_url.to_string(),
+                indexed_sha: "abc".to_string(),
+                staleness_commits_behind: 3,
+                instance_id: "test".to_string(),
+                name: None,
+                root_path: Some(root.clone()),
+            }),
+            "{unscoped}"
+        );
+        assert_eq!(unscoped["stale_repos"], json!([raw_url]), "{unscoped}");
+        assert_eq!(
+            unscoped["needs_reindex_repos"],
+            json!([raw_url]),
+            "{unscoped}"
+        );
+    }
+
+    /// nw-dpj7 with the nw-370 invariant: a local URL scrubs to `""` for a
+    /// restricted caller, so the summary lists name that row by uid. Each list
+    /// keeps one entry per flagged row, and never the empty string or a path.
+    #[test]
+    fn stale_check_lists_a_restricted_local_repo_by_uid() {
+        let store = GraphStore::in_memory().expect("in_memory store");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        insert_stale_repo(&store, "repo:local", &format!("file://{root}"), &root);
+
+        let visible = nestweaver_engine::authz::VisibleRepos::Only(
+            ["repo:local".to_string()].into_iter().collect(),
+        );
+        let result = tool_stale_check(&store, Some(&visible)).expect("stale check");
+        assert!(!result.to_string().contains(&root), "{result}");
+        assert_eq!(result["repos"][0]["url"], "", "{result}");
+        assert_eq!(result["any_stale"], true, "{result}");
+        assert_eq!(result["stale_repos"], json!(["repo:local"]), "{result}");
+        assert_eq!(
+            result["needs_reindex_repos"],
+            json!(["repo:local"]),
+            "{result}"
+        );
+        let flagged = result["repos"]
+            .as_array()
+            .expect("repos array")
+            .iter()
+            .filter(|row| row["is_stale"] == true)
+            .count();
+        assert_eq!(
+            result["stale_repos"].as_array().map(Vec::len),
+            Some(flagged),
             "{result}"
         );
     }
@@ -39090,7 +39688,7 @@ mod vault_visibility_coverage_tests {
         ("09:note_get", "b2aa23bc70813777"),
         ("10:backlinks", "48b42712d80be24b"),
         ("11:backlinks", "48b42712d80be24b"),
-        ("12:brain_status", "ac0deeed53e567f7"),
+        ("12:brain_status", "45e6ffa2a5ce9f7a"),
         ("13:brain_add_source", "b953b8fd076ee8ae"),
         ("14:brain_remove_source", "b3cadc2c0b4a660a"),
         ("15:prune_stale", "b953b8fd076ee8ae"),
@@ -43395,6 +43993,107 @@ mod lookup_not_found_contract_tests {
 mod daemon_supervision_tests {
     use super::is_daemon_transport_failure;
 
+    /// nw-taxz: the restart argv carries the database as ONE `--db=` word, so
+    /// a dash-leading path is never read as a flag cluster.
+    #[test]
+    fn restart_argv_passes_a_dash_leading_db_as_one_word() {
+        let argv = super::inline_daemon_start_args(std::path::Path::new("-dash.lbug"));
+        let argv: Vec<String> = argv
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv, ["daemon", "--db=-dash.lbug", "start"]);
+        assert!(!argv.iter().any(|word| word == "-dash.lbug"));
+    }
+
+    /// nw-taxz: a child that exits non-zero has its stderr in the error.
+    #[test]
+    fn restart_failure_carries_the_childs_stderr() {
+        let message = super::inline_daemon_start_failure(
+            "exit status: 64",
+            "error: unexpected argument '-d'\n",
+        );
+        assert!(message.contains("exit status: 64"), "{message}");
+        assert!(message.contains("unexpected argument '-d'"), "{message}");
+        let silent = super::inline_daemon_start_failure("exit status: 1", "  \n");
+        assert!(silent.contains("printed nothing"), "{silent}");
+    }
+
+    /// nw-taxz: a launcher that floods stderr past the pipe buffer and then
+    /// fails is reported promptly, with a bounded capture. Reading the pipe
+    /// only after `try_wait` let the child block on a full pipe and never exit.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_that_floods_stderr_and_fails_reports_promptly() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "head -c 200000 /dev/zero | tr '\\0' x >&2; exit 3"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = super::wait_for_inline_start(
+            child,
+            || None::<()>,
+            std::time::Duration::from_secs(30),
+            "test socket",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("exit status: 3"),
+            "{}",
+            error.chars().take(200).collect::<String>()
+        );
+        // The message ends with the captured stderr after the last ": ".
+        let captured = error.rsplit(": ").next().unwrap_or_default();
+        assert!(
+            !captured.is_empty() && captured.chars().all(|c| c == 'x'),
+            "the capture must hold the child's stderr"
+        );
+        assert!(
+            captured.len() <= super::INLINE_LAUNCHER_STDERR_CAP,
+            "captured {} bytes",
+            captured.len()
+        );
+    }
+
+    /// nw-taxz: the timeout error carries what the launcher printed, rather
+    /// than a bare "did not accept connections".
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_launcher_carries_its_stderr() {
+        // `exec` so the child's pid is the `sleep` itself, which the test
+        // kills below: production never kills the launcher, so the test
+        // cleans up its own child rather than leaving it for 30 s.
+        let child = std::process::Command::new("sh")
+            .args(["-c", "echo boom >&2; exec sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().to_string();
+        let result = super::wait_for_inline_start(
+            child,
+            || None::<()>,
+            std::time::Duration::from_millis(300),
+            "test socket",
+        );
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid])
+            .status();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("boom"), "{error}");
+        assert!(error.contains("timed out"), "{error}");
+    }
+
     #[test]
     fn transport_failure_matches_a_dead_daemon_and_not_an_application_error() {
         assert!(is_daemon_transport_failure(
@@ -43508,6 +44207,34 @@ mod compatibility_regressions {
             refusal["_meta"]["index_compatibility"]["incomplete_repos"]
         );
         assert_eq!(refusal["incomplete_repos"][0]["repo_uid"], "repo:visible");
+    }
+
+    /// nw-dpj7: `_meta.index_compatibility` is stamped on every MCP response.
+    /// Its `incomplete_repos[].url` carries the scrubbed URL to a
+    /// repository-restricted caller, and the raw URL to an unscoped one.
+    #[test]
+    fn compatibility_incomplete_repo_url_is_scrubbed_for_a_restricted_caller() {
+        let store = GraphStore::in_memory().unwrap();
+        let mut credentialed = repo("repo:visible");
+        credentialed.url = "https://deploy:secret@git.example.test/acme/visible.git".into();
+        store.insert_repo(&credentialed).unwrap();
+        store
+            .set_repo_publication_incomplete("repo:visible", "interrupted source publication")
+            .unwrap();
+        let visible = nestweaver_engine::authz::VisibleRepos::Only(
+            ["repo:visible".to_string()].into_iter().collect(),
+        );
+
+        let scoped = index_compatibility_json(&store, Some(&visible)).unwrap();
+        assert_eq!(scoped["incomplete_repos"][0]["repo_uid"], "repo:visible");
+        assert_eq!(
+            scoped["incomplete_repos"][0]["url"],
+            "https://git.example.test/acme/visible.git"
+        );
+        assert!(!scoped.to_string().contains("secret"), "{scoped}");
+
+        let unscoped = index_compatibility_json(&store, None).unwrap();
+        assert_eq!(unscoped["incomplete_repos"][0]["url"], credentialed.url);
     }
 
     #[test]

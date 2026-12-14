@@ -130,8 +130,17 @@ pub fn build_http_client(ca_cert: Option<&std::path::Path>) -> Result<reqwest::C
     if let Some(ca_path) = ca_cert {
         let pem = std::fs::read(ca_path)
             .with_context(|| format!("failed to read CA cert: {}", ca_path.display()))?;
-        let cert = reqwest::Certificate::from_pem(&pem).context("invalid CA certificate PEM")?;
-        builder = builder.add_root_certificate(cert);
+        // `from_pem` only stores the bytes; an empty or key-only file would
+        // fail later as an opaque `UnknownIssuer`. Parse the bundle up front
+        // (nw-knuq).
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("invalid CA certificate PEM in {}", ca_path.display()))?;
+        if certs.is_empty() {
+            anyhow::bail!("CA file {} contains no PEM certificate", ca_path.display());
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     builder.build().context("failed to build HTTP client")
 }
@@ -251,6 +260,43 @@ pub async fn connect_upstream(
     mode: RoutingMode,
     ca_cert: Option<&std::path::Path>,
 ) -> Result<UpstreamConfig> {
+    let validated = validate_upstream(url, token, ca_cert).await?;
+
+    let config = UpstreamConfig {
+        name: Some(name.unwrap_or("upstream").to_string()),
+        url: validated.grpc_url,
+        token: token.map(|t| t.to_string()),
+        repos: vec![],
+        mode,
+        timeout: "1s".to_string(),
+        ca_cert: ca_cert.map(|p| p.display().to_string()),
+        fallback_timeout: None,
+        vault_mappings: Default::default(),
+    };
+
+    let saved_path = save_upstream(&config)?;
+
+    eprintln!("Connected to {} (v{})", url, validated.version);
+    eprintln!("  {} repos indexed", validated.repo_count);
+    eprintln!("  Config saved to {}", saved_path.display());
+
+    Ok(config)
+}
+
+/// What `connect` learned from an upstream before saving it.
+struct ValidatedUpstream {
+    grpc_url: String,
+    version: String,
+    repo_count: usize,
+}
+
+/// Dial the upstream, then validate it with `HealthCheck` and `RepoStates`.
+/// Nothing is saved, so a test can drive it against an in-process server.
+async fn validate_upstream(
+    url: &str,
+    token: Option<&str>,
+    ca_cert: Option<&std::path::Path>,
+) -> Result<ValidatedUpstream> {
     // Normalize URL — tonic needs an http(s) scheme.
     let grpc_url = if url.starts_with("http://") || url.starts_with("https://") {
         url.to_string()
@@ -313,25 +359,11 @@ pub async fn connect_upstream(
         .context("upstream is reachable but repository inventory is unavailable; connection was not saved; check authorization and retry")?
         .into_inner().repos.len();
 
-    let config = UpstreamConfig {
-        name: Some(name.unwrap_or("upstream").to_string()),
-        url: grpc_url,
-        token: token.map(|t| t.to_string()),
-        repos: vec![],
-        mode,
-        timeout: "1s".to_string(),
-        ca_cert: ca_cert.map(|p| p.display().to_string()),
-        fallback_timeout: None,
-        vault_mappings: Default::default(),
-    };
-
-    let saved_path = save_upstream(&config)?;
-
-    eprintln!("Connected to {} (v{})", url, resp.version);
-    eprintln!("  {} repos indexed", repo_count);
-    eprintln!("  Config saved to {}", saved_path.display());
-
-    Ok(config)
+    Ok(ValidatedUpstream {
+        grpc_url,
+        version: resp.version,
+        repo_count,
+    })
 }
 
 /// Whether the device-flow verification URI may be handed to the OS opener:
@@ -362,6 +394,156 @@ mod tests {
     }
 
     use super::*;
+
+    /// nw-knuq: a CA file with no certificate is refused when the client is
+    /// built, not later as an opaque `UnknownIssuer`.
+    #[test]
+    fn a_ca_file_without_a_certificate_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, b"").unwrap();
+        let key_only = dir.path().join("key.pem");
+        std::fs::write(
+            &key_only,
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        for path in [&empty, &key_only] {
+            let error = build_http_client(Some(path)).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("contains no PEM certificate"),
+                "{error:#}"
+            );
+        }
+        assert!(build_http_client(None).is_ok());
+    }
+
+    /// A fake upstream for `connect`: `HealthCheck` answers as the server
+    /// answers a restricted token (empty `db_path`, `db_path_fingerprint` and
+    /// `instance_id`), and both RPCs refuse a request without the bearer token.
+    #[derive(Clone)]
+    struct RestrictedUpstream;
+
+    impl tonic::server::NamedService for RestrictedUpstream {
+        const NAME: &'static str = "nestweaver.daemon.v1.NestWeaverDaemon";
+    }
+
+    fn bearer_ok<T>(request: &tonic::Request<T>) -> bool {
+        request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            == Some("Bearer restricted-token")
+    }
+
+    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for RestrictedUpstream {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+        >;
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn call(
+            &mut self,
+            request: tonic::codegen::http::Request<tonic::body::Body>,
+        ) -> Self::Future {
+            Box::pin(async move {
+                #[derive(Clone)]
+                struct Health;
+                impl tonic::server::UnaryService<nestweaver_proto::HealthCheckRequest> for Health {
+                    type Response = nestweaver_proto::HealthCheckResponse;
+                    type Future =
+                        std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+                    fn call(
+                        &mut self,
+                        request: tonic::Request<nestweaver_proto::HealthCheckRequest>,
+                    ) -> Self::Future {
+                        if !bearer_ok(&request) {
+                            return std::future::ready(Err(tonic::Status::unauthenticated(
+                                "missing bearer token",
+                            )));
+                        }
+                        std::future::ready(Ok(tonic::Response::new(
+                            nestweaver_proto::HealthCheckResponse {
+                                version: "9.9.9".to_string(),
+                                db_path: String::new(),
+                                db_path_fingerprint: String::new(),
+                                instance_id: String::new(),
+                                ..Default::default()
+                            },
+                        )))
+                    }
+                }
+                #[derive(Clone)]
+                struct RepoStates;
+                impl tonic::server::UnaryService<nestweaver_proto::RepoStatesRequest> for RepoStates {
+                    type Response = nestweaver_proto::RepoStatesResponse;
+                    type Future =
+                        std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+                    fn call(
+                        &mut self,
+                        request: tonic::Request<nestweaver_proto::RepoStatesRequest>,
+                    ) -> Self::Future {
+                        if !bearer_ok(&request) {
+                            return std::future::ready(Err(tonic::Status::unauthenticated(
+                                "missing bearer token",
+                            )));
+                        }
+                        std::future::ready(Ok(tonic::Response::new(
+                            nestweaver_proto::RepoStatesResponse {
+                                repos: vec![nestweaver_proto::RepoState::default()],
+                            },
+                        )))
+                    }
+                }
+                let path = request.uri().path().to_owned();
+                Ok(if path.ends_with("/HealthCheck") {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(Health, request)
+                        .await
+                } else if path.ends_with("/RepoStates") {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(RepoStates, request)
+                        .await
+                } else {
+                    tonic::Status::unimplemented(format!("fake upstream: {path}")).into_http()
+                })
+            })
+        }
+    }
+
+    /// nw-h6k5 acceptance 3: `connect` with a restricted bearer token still
+    /// succeeds when `HealthCheck` withholds the database path, its
+    /// fingerprint and the instance id. The validation half is driven, so the
+    /// test saves no upstream into the user's config directory.
+    #[tokio::test]
+    async fn connect_succeeds_against_a_restricted_health_check() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(RestrictedUpstream)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let url = format!("http://{addr}");
+        let validated = validate_upstream(&url, Some("restricted-token"), None)
+            .await
+            .expect("connect must accept a restricted health check");
+        assert_eq!(validated.grpc_url, url);
+        assert_eq!(validated.version, "9.9.9");
+        assert_eq!(validated.repo_count, 1);
+
+        // Counterweight: the fake really checks the token.
+        assert!(validate_upstream(&url, None, None).await.is_err());
+        task.abort();
+    }
 
     #[test]
     fn auto_open_requires_http_and_the_connected_host() {

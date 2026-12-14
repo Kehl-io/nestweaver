@@ -530,6 +530,84 @@ pub fn vault_policy_notice<'a>(
     lines
 }
 
+/// Strip local locations and URL credentials from a repository URL returned to
+/// a repository-restricted caller. Only `http`, `https`, `ssh` and `git` URLs
+/// with a host survive, without userinfo, query or fragment; every other form
+/// (file URLs, bare paths, scp-style remotes) is withheld as `""` (nw-dpj7).
+pub fn restricted_repo_url(raw: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return String::new();
+    };
+    if !matches!(url.scheme(), "http" | "https" | "ssh" | "git") || url.host_str().is_none() {
+        return String::new();
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+/// The URL `RepoStates` gives a repository-restricted caller. It is
+/// [`restricted_repo_url`], except that an scp-style remote
+/// (`[user@]host:path`) is rewritten to its credential-free `ssh://host/path`
+/// form rather than withheld, so the hybrid client's `normalized_repo_key`
+/// still pairs it with a local checkout of the same remote. File URLs, bare
+/// paths and scp remotes with an absolute or home path stay withheld as `""`,
+/// because they name host layout (nw-dpj7).
+pub fn restricted_repo_match_url(raw: &str) -> String {
+    let scrubbed = restricted_repo_url(raw);
+    if !scrubbed.is_empty() {
+        return scrubbed;
+    }
+    scp_remote_as_ssh_url(raw).unwrap_or_default()
+}
+
+/// `[user@]host:path` as `ssh://host/path`, without the user and without any
+/// query or fragment. `None` for anything that is not a relative scp remote.
+fn scp_remote_as_ssh_url(raw: &str) -> Option<String> {
+    if raw.contains("://") {
+        return None;
+    }
+    let (authority, path) = raw.split_once(':')?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host.is_empty() || host.contains('/') || host.contains('\\') {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if path.is_empty() || path.starts_with('/') || path.starts_with('~') || path.starts_with('\\') {
+        return None;
+    }
+    Some(format!("ssh://{host}/{path}"))
+}
+
+/// Derive a display name for a repository-restricted caller without carrying
+/// URL credentials or query and fragment text. Explicit configured names
+/// remain user-facing labels (nw-dpj7).
+pub fn restricted_repo_display_name(repo: &Repo) -> String {
+    if let Some(name) = repo.name.as_ref() {
+        return name.clone();
+    }
+    let raw = repo.url.split(['?', '#']).next().unwrap_or(&repo.url);
+    let safe_source = if let Ok(url) = url::Url::parse(raw) {
+        let path = url.path().trim_end_matches('/');
+        if path.is_empty() {
+            url.host_str().unwrap_or("repo").to_string()
+        } else {
+            path.to_string()
+        }
+    } else if let Some((_, host_or_path)) = raw.rsplit_once('@') {
+        host_or_path.to_string()
+    } else {
+        raw.to_string()
+    };
+    let mut safe_repo = repo.clone();
+    safe_repo.url = safe_source;
+    crate::repo_display_name(&safe_repo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +634,69 @@ mod tests {
 
     fn only(uids: &[&str]) -> VisibleRepos {
         VisibleRepos::Only(uids.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn restricted_repo_url_drops_userinfo_query_and_fragment() {
+        assert_eq!(
+            restricted_repo_url("https://u:p@h/o/r.git?x=1#f"),
+            "https://h/o/r.git"
+        );
+        assert_eq!(
+            restricted_repo_url("ssh://git@h/o/r.git"),
+            "ssh://h/o/r.git"
+        );
+    }
+
+    #[test]
+    fn restricted_repo_url_withholds_local_and_scp_forms() {
+        assert_eq!(restricted_repo_url("file:///srv/checkouts/r"), "");
+        assert_eq!(restricted_repo_url("/srv/checkouts/r"), "");
+        assert_eq!(restricted_repo_url("git@h:o/r.git"), "");
+    }
+
+    #[test]
+    fn restricted_repo_match_url_keeps_scp_remotes_matchable() {
+        assert_eq!(
+            restricted_repo_match_url("git@h:o/r.git"),
+            "ssh://h/o/r.git"
+        );
+        assert_eq!(
+            restricted_repo_match_url("deploy@h:o/r.git?x=1#f"),
+            "ssh://h/o/r.git"
+        );
+        for raw in ["git@h:o/r.git", "deploy@h:o/r.git?x=1#f"] {
+            assert_eq!(
+                nestweaver_schema::normalized_repo_key(&restricted_repo_match_url(raw)),
+                nestweaver_schema::normalized_repo_key(raw),
+                "{raw}"
+            );
+        }
+        assert_eq!(restricted_repo_match_url("git@h:/srv/r.git"), "");
+        assert_eq!(restricted_repo_match_url("git@h:~/r.git"), "");
+        assert_eq!(restricted_repo_match_url("file:///srv/r"), "");
+        assert_eq!(restricted_repo_match_url("/srv/r"), "");
+        assert_eq!(
+            restricted_repo_match_url("https://u:p@h/o/r.git?x"),
+            "https://h/o/r.git"
+        );
+        // The ListReposJson form is unchanged: it still withholds scp remotes.
+        assert_eq!(restricted_repo_url("git@h:o/r.git"), "");
+    }
+
+    #[test]
+    fn restricted_repo_display_name_carries_no_credentials_or_query() {
+        let unnamed = repo("r1", "https://deploy:secret@h/o/r.git?token=q#f");
+        let name = restricted_repo_display_name(&unnamed);
+        assert!(!name.is_empty());
+        assert!(!name.contains('@'), "{name}");
+        assert!(!name.contains("secret"), "{name}");
+        assert!(!name.contains("token"), "{name}");
+        assert!(!name.contains('?'), "{name}");
+
+        let mut named = repo("r2", "https://deploy:secret@h/o/r.git");
+        named.name = Some("configured".to_string());
+        assert_eq!(restricted_repo_display_name(&named), "configured");
     }
 
     // --- VisibleRepos::allows ------------------------------------------------

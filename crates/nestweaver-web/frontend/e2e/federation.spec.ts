@@ -11,8 +11,7 @@ test("a federated search result opens read-only detail without requesting a loca
   await expect(page.getByTestId("control-dock")).toBeVisible({ timeout: 15_000 });
   await page.getByTestId("search-input").fill(hit.name);
   const remoteOption = page.getByRole("listbox").getByRole("option").filter({ hasText: hit.name }).first();
-  await remoteOption.hover();
-  await remoteOption.click();
+  await remoteOption.dblclick();
   const detail = page.getByTestId("detail-panel");
   await expect(detail.getByText(/Upstream result.*freshness unknown.*read only/)).toBeVisible();
   await expect(detail.getByText(/Remote source files are unsupported/)).toBeVisible();
@@ -35,7 +34,7 @@ test("search preserves partial upstream outage notices with local and empty resu
   await expect(notice).toContainText("B: unavailable");
   await expect(page.getByRole("listbox")).toContainText("Source: local");
   await page.getByTestId("search-input").fill("EmptyOutageWitness");
-  await expect(page.getByRole("listbox")).toContainText("No results");
+  await expect(page.getByTestId("search-popup")).toContainText("No results");
   await expect(notice).toContainText("Partial search");
   await expect(notice).toContainText("freshness unknown");
 });
@@ -48,7 +47,7 @@ test("an upstream detail outage is an unavailable error instead of a missing ent
   await page.goto("/");
   await expect(page.getByTestId("control-dock")).toBeVisible({ timeout: 15_000 });
   await page.getByTestId("search-input").fill(hit.name);
-  await page.getByRole("listbox").getByRole("option").filter({ hasText: hit.name }).first().click();
+  await page.getByRole("listbox").getByRole("option").filter({ hasText: hit.name }).first().dblclick();
   const detail = page.getByTestId("detail-panel");
   await expect(detail.getByRole("alert")).toContainText("Upstream lookup unavailable");
   await expect(detail).not.toContainText("not in the index");

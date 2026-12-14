@@ -1749,6 +1749,15 @@ fn restoring_dir_for(data_dir: &Path) -> PathBuf {
     data_dir.with_extension("restoring")
 }
 
+/// The directory that holds `path`. A bare file name has an EMPTY parent
+/// (`Path::parent` returns `Some("")`, not `None`), which `fsync_dir` cannot
+/// open, so an empty or missing parent maps to `.` (nw-egdo).
+fn parent_or_dot(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// The journal lives BESIDE `<data>.restoring`, in the parent of the data
 /// directory — never inside it. Everything inside the data directory is
 /// renamed aside, copied over, or deleted by the very operation the journal
@@ -1784,7 +1793,7 @@ fn publish_restore_phase(journal: &RestoreJournal) -> anyhow::Result<()> {
         maybe_fail_live_restore_io("journal-publish")?;
     }
     let path = restore_journal_path(&journal.data_dir);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = parent_or_dot(&path);
     std::fs::create_dir_all(parent)
         .with_context(|| format!("create restore journal directory {}", parent.display()))?;
 
@@ -1868,7 +1877,7 @@ fn retire_live_restore_journal(data_dir: &Path) -> anyhow::Result<()> {
     maybe_fail_live_restore_io("journal-retire")?;
     std::fs::remove_file(&path)?;
     maybe_fail_live_restore_io("journal-retire-fsync")?;
-    fsync_dir(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    fsync_dir(parent_or_dot(&path))?;
     Ok(())
 }
 
@@ -5064,6 +5073,19 @@ fn is_leap(y: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// nw-egdo: a bare file name has an empty parent, which must map to `.`.
+    #[test]
+    fn parent_or_dot_maps_an_empty_parent_to_the_current_directory() {
+        use std::path::Path;
+        assert_eq!(
+            super::parent_or_dot(Path::new("restored.restoring.journal")),
+            Path::new(".")
+        );
+        assert_eq!(super::parent_or_dot(Path::new("a/b")), Path::new("a"));
+        assert_eq!(super::parent_or_dot(Path::new("/x")), Path::new("/"));
+        assert_eq!(super::parent_or_dot(Path::new("/")), Path::new("."));
+    }
+
     #[cfg(unix)]
     #[test]
     fn backup_package_creates_private_archive() {

@@ -31,7 +31,7 @@ export function AdminLayout() {
                 className={({ isActive }) =>
                   `rounded-md px-3 py-1.5 text-sm transition-colors ${
                     isActive
-                      ? "bg-[var(--color-graph-selection)] text-white"
+                      ? "bg-[var(--color-graph-selection)] text-[var(--color-on-accent)]"
                       : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-alt)] hover:text-[var(--color-text)]"
                   }`
                 }

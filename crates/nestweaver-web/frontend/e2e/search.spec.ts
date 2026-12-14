@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { clickSearchAction } from "./searchActions";
 import { decodedReplyCount, installDeliveryReceipts, waitForDecodedReply } from "./deliveryBarriers";
 
 function symbolPayload(hit: {
@@ -73,7 +74,7 @@ test.describe("Search Flow", () => {
       const row = dropdown.getByRole("option").filter({ hasText: file });
       await expect(row.getByRole("img", { name: "Note", exact: true })).toBeVisible();
       await expect(row).toContainText(rows[0].score.toFixed(2));
-      await row.getByRole("button", { name: "Detail", exact: true }).press("Space");
+      await clickSearchAction(page, row, "Detail");
       await expect(page.getByRole("complementary", { name: "Source and note evidence" })).toContainText(body);
       await expect(input).toHaveValue("title:*");
       await expect(dropdown).toBeHidden();
@@ -146,7 +147,7 @@ test.describe("Search Flow", () => {
     for (const folder of ["north", "south"]) {
       const row = dropdown.getByRole("option").filter({ hasText: `${folder}/decision.md` });
       await expect(row.getByRole("img", { name: "Note", exact: true })).toBeVisible();
-      await expect(row).toMatchAriaSnapshot(`- button /Shared decision.*1[.]25.*${folder}[/]decision[.]md/`);
+      await expect(row).toMatchAriaSnapshot(`- option /Shared decision.*1[.]25.*${folder}[/]decision[.]md/`);
     }
   });
 
@@ -191,7 +192,7 @@ test.describe("Search Flow", () => {
     const dropdown = page.locator('[role="listbox"]');
     const firstResult = dropdown.locator('[role="option"]').first();
     await firstResult.waitFor({ timeout: 10_000 });
-    await firstResult.click();
+    await firstResult.dblclick();
     await expect(
       page.locator('[data-testid="detail-panel"]')
     ).toBeVisible({ timeout: 10_000 });
@@ -237,6 +238,10 @@ test.describe("Search Flow", () => {
   });
 
   test("rapid Detail follows the newly selected symbol", async ({ page }) => {
+  // nw-irf1: selecting an option and sweeping the pointer to the toolbar costs
+  // about a dozen frame-gated round trips; the animated e2e graph renders at a
+  // few frames per second in headless software GL on a loaded host.
+  test.setTimeout(60_000);
     const first = {
       uid: "sym:a.ts:First",
       name: "First",
@@ -276,12 +281,12 @@ test.describe("Search Flow", () => {
     await searchInput.fill("First");
     const firstOption = page.getByRole("listbox").getByRole("option").filter({ hasText: "First" });
     await expect(firstOption).toBeVisible({ timeout: 10_000 });
-    await firstOption.getByRole("button", { name: "Detail" }).click();
+    await clickSearchAction(page, firstOption, "Detail");
 
     await searchInput.fill("Second");
     const secondOption = page.getByRole("listbox").getByRole("option").filter({ hasText: "Second" });
     await expect(secondOption).toBeVisible({ timeout: 10_000 });
-    await secondOption.getByRole("button", { name: "Detail" }).click();
+    await clickSearchAction(page, secondOption, "Detail");
 
     await expect
       .poll(() => new URL(page.url()).searchParams.get("node"))
@@ -300,7 +305,7 @@ test.describe("Search Flow", () => {
     const dropdown = page.getByRole("listbox");
     const firstOption = dropdown.getByRole("option").first();
     await expect(firstOption).toBeVisible({ timeout: 10_000 });
-    await firstOption.getByRole("button", { name: "Detail" }).click();
+    await clickSearchAction(page, firstOption, "Detail");
 
     // Detail should dismiss the dropdown immediately, not leave it open
     // intercepting clicks on the Graph/Table/Matrix/JSON views underneath.
@@ -322,7 +327,7 @@ test.describe("Search Flow", () => {
     await searchInput.fill("greet");
     const firstOption = dropdown.getByRole("option").first();
     await expect(firstOption).toBeVisible({ timeout: 10_000 });
-    await firstOption.click();
+    await firstOption.dblclick();
     await expect
       .poll(() => new URL(page.url()).searchParams.get("node"))
       .not.toBeNull();
@@ -364,7 +369,7 @@ test.describe("Search Flow", () => {
     await searchInput.fill("greet");
     const firstOption = dropdown.getByRole("option").first();
     await expect(firstOption).toBeVisible({ timeout: 10_000 });
-    await firstOption.getByRole("button", { name: "Add" }).click();
+    await clickSearchAction(page, firstOption, "Add");
 
     await expect
       .poll(() => new URL(page.url()).searchParams.get("node"))
@@ -412,7 +417,7 @@ test.describe("Search Flow", () => {
     await searchInput.fill("greet");
     const firstOption = dropdown.getByRole("option").first();
     await expect(firstOption).toBeVisible({ timeout: 10_000 });
-    await firstOption.click();
+    await firstOption.dblclick();
     await expect
       .poll(() => new URL(page.url()).searchParams.get("node"))
       .not.toBeNull();
@@ -452,7 +457,7 @@ test("Detail preserves scene identities, lens and representation while Explore a
   const results = page.getByRole("listbox", { name: "Search results" });
   const option = results.getByRole("option").first();
   await expect(option).toBeVisible();
-  await option.getByRole("button", { name: "Detail" }).click();
+  await clickSearchAction(page, option, "Detail");
   await expect(results).toBeHidden();
   await expect.poll(async () => (await read()).selected_node.uid).not.toBeNull();
   const after = await read();
@@ -464,21 +469,23 @@ test("Detail preserves scene identities, lens and representation while Explore a
   expect(after.representation).toBe("json");
   await expect(page.getByRole("complementary", { name: "Source and note evidence" })).toContainText("greet");
 
+  // The input kept focus through Detail, so refocus it afresh to reopen.
+  await page.getByTestId("search-input").blur();
   await page.getByTestId("search-input").focus();
   await expect(results).toBeVisible();
-  await option.getByRole("button", { name: "Explore" }).click();
+  await clickSearchAction(page, option, "Explore");
   await expect(results).toBeHidden();
   await expect.poll(() => new URL(page.url()).searchParams.get("mode")).toBe("context");
   await expect.poll(async () => (await read()).active_lens.lens).toBe("context");
   await page.getByTestId("search-input").fill("releaseA");
   await expect(option).toContainText("releaseA");
-  await option.getByRole("button", { name: "Add" }).click();
+  await clickSearchAction(page, option, "Add");
   await expect(results).toBeVisible();
   await expect.poll(async () => (await read()).active_lens.lens).toBe("search");
   await expect.poll(async () => (await read()).graph.nodes.some((n: { label: string }) => n.label === "releaseA")).toBe(true);
 });
 
-test("focused search buttons own keyboard activation and a focused row still explores", async ({ page }) => {
+test("Enter, Shift+Enter and Alt+Enter act on the active option while focus stays in the input (nw-irf1)", async ({ page }) => {
   await page.goto("/?representation=json");
   const json = page.getByRole("region", { name: "JSON result", exact: true }).locator("code");
   const read = async () => JSON.parse((await json.textContent()) ?? "{}");
@@ -489,28 +496,39 @@ test("focused search buttons own keyboard activation and a focused row still exp
   const option = results.getByRole("option").filter({ hasText: "releaseA" }).first();
   const seeds = () => new URL(page.url()).searchParams.get("seeds")?.split(",") ?? [];
   await input.fill("releaseA");
+  await expect(option).toBeVisible();
+  // A click selects the option (hover only highlights).
+  await option.click();
+  await expect(option).toHaveAttribute("aria-selected", "true");
 
-  await option.getByRole("button", { name: "Detail", exact: true }).press("Enter");
+  await input.press("Shift+Enter");
   await expect(results).toBeHidden();
   await expect(input).toHaveValue("releaseA");
+  await expect(input).toBeFocused();
   await expect(page.getByRole("complementary", { name: "Source and note evidence" })).toContainText("releaseA");
   expect((await read()).active_lens).toEqual(before.active_lens);
 
+  await input.blur();
   await input.focus();
+  await expect(option).toBeVisible();
+  // A click selects the option (hover only highlights).
+  await option.click();
+  await expect(option).toHaveAttribute("aria-selected", "true");
   const addedUid = (await option.getAttribute("data-uid"))!;
   expect(seeds()).not.toContain(addedUid);
-  await option.getByRole("button", { name: "Add", exact: true }).press("Space");
+  await input.press("Alt+Enter");
   await expect(results).toBeVisible();
   await expect(input).toHaveValue("releaseA");
+  await expect(input).toBeFocused();
   await expect.poll(seeds).toContain(addedUid);
 
   await input.fill("releaseB");
   const nextOption = results.getByRole("option").filter({ hasText: "releaseB" }).first();
+  await expect(nextOption).toBeVisible();
   const exploredUid = (await nextOption.getAttribute("data-uid"))!;
-  await nextOption.press("Shift+Enter");
-  await expect(results).toBeVisible();
-  await expect(input).toHaveValue("releaseB");
-  await nextOption.press("Enter");
+  await nextOption.click();
+  await expect(nextOption).toHaveAttribute("aria-selected", "true");
+  await input.press("Enter");
   await expect(results).toBeHidden();
   await expect(input).toHaveValue("");
   await expect.poll(seeds).toEqual([exploredUid]);
@@ -536,7 +554,7 @@ test("committed refresh updates held evidence and search without reopening a dis
   await page.getByTestId("search-input").fill("Held");
   const dropdown = page.getByRole("listbox", { name: "Search results" });
   await expect(dropdown).toContainText("Held previous name");
-  await dropdown.getByRole("button", { name: "Detail", exact: true }).click();
+  await clickSearchAction(page, dropdown.getByRole("option").first(), "Detail");
   const evidence = page.getByRole("complementary", { name: "Source and note evidence" });
   await expect(evidence).toContainText("Held previous name");
   committed = true;
@@ -545,6 +563,7 @@ test("committed refresh updates held evidence and search without reopening a dis
   await expect(dropdown).toBeHidden();
   await expect.poll(() => new URL(page.url()).searchParams.get("node")).toBe("sym:held:identity");
   await expect(page.getByRole("tab", { name: "JSON representation", exact: true })).toHaveAttribute("aria-selected", "true");
+  await page.getByTestId("search-input").blur();
   await page.getByTestId("search-input").focus();
   await expect(dropdown).toContainText("Held committed name");
   await expect(dropdown).not.toContainText("Held previous name");
@@ -609,7 +628,7 @@ for (const mode of ["local", "impact"] as const) {
     const results = page.getByRole("listbox", { name: "Search results" });
     const option = results.getByRole("option").filter({ hasText: inspected.name }).first();
     await expect(option).toBeVisible();
-    await option.getByRole("button", { name: "Detail", exact: true }).click();
+    await clickSearchAction(page, option, "Detail");
     await expect(results).toBeHidden();
     await expect(page.getByRole("complementary", { name: "Source and note evidence" })).toContainText(inspected.name);
     await expect.poll(async () => (await read()).selected_node.uid).toBe(inspected.uid);
@@ -653,12 +672,12 @@ for (const mode of ["local", "impact"] as const) {
     // Counterweights: navigation actions still replace or extend the context seeds.
     await page.getByTestId("search-input").focus();
     await expect(option).toBeVisible();
-    await option.getByRole("button", { name: "Explore", exact: true }).click();
+    await clickSearchAction(page, option, "Explore");
     await expect(results).toBeHidden();
     await expect.poll(() => new URL(page.url()).searchParams.get("mode")).toBe("context");
     await expect.poll(async () => (await read()).active_lens.targetUid).toBe(inspected.uid);
     await page.getByTestId("search-input").fill(added.name);
-    await results.getByRole("option").filter({ hasText: added.name }).first().getByRole("button", { name: "Add", exact: true }).click();
+    await clickSearchAction(page, results.getByRole("option").filter({ hasText: added.name }).first(), "Add");
     await expect.poll(() => new URL(page.url()).searchParams.get("seeds")?.split(",")).toEqual([inspected.uid, added.uid]);
     await expect.poll(async () => (await read()).graph.nodes.some((n: { uid: string }) => n.uid === added.uid)).toBe(true);
 

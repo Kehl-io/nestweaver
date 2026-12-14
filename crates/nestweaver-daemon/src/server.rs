@@ -2168,6 +2168,9 @@ fn withheld_watcher_status() -> nestweaver_proto::WatcherStatus {
     }
 }
 
+// The vault watcher records its root (nw-bj7i) through `note_watcher_failure`;
+// tests still record target-less exits through this.
+#[cfg(test)]
 fn note_watcher_exit(state: &DaemonState, kind: &str, error: Option<String>) {
     note_watcher_failure(state, kind, None, error, false);
 }
@@ -2242,7 +2245,16 @@ fn clear_watcher_batch_failure(state: &DaemonState, target: &Path) {
 fn watcher_failure_action(state: &DaemonState) -> String {
     let last = last_watcher_failure_json(state);
     if last["kind"] != "code" {
-        return "nestweaver brain watch".to_string();
+        // nw-bj7i: `brain watch` takes the vault PATH, and the database is
+        // the daemon's own, so the printed remedy runs as written.
+        return match last["target"].as_str() {
+            Some(vault) => format!(
+                "nestweaver brain watch {} {}",
+                nestweaver_engine::shell_quote(vault),
+                nestweaver_engine::shell_flag("db", &state.db_path.to_string_lossy())
+            ),
+            None => "nestweaver brain watch".to_string(),
+        };
     }
     match last["target"].as_str() {
         Some(target)
@@ -4037,6 +4049,27 @@ struct IndexRunNotes {
     /// The repository's edges were not written by this binary's resolver
     /// generation. An incremental run cannot repair that.
     resolver_stale: bool,
+    /// Files that were in the graph and are gone from the working tree (or
+    /// newly excluded) after this run. Only an incremental run reports it
+    /// (nw-7sj7).
+    files_removed: usize,
+    /// The repository's symbol total from the committed graph, when the run
+    /// had a prior graph. The run's own `symbols_count` misses unchanged files
+    /// that have no parsed-cache entry (nw-7sj7).
+    repo_symbols_total: Option<usize>,
+}
+
+impl IndexRunNotes {
+    /// The symbol figure for the Done line and `symbols_found`: the
+    /// repository's total for an incremental run, the run's own count
+    /// otherwise.
+    fn symbols_for_report(&self, run_symbols: usize) -> usize {
+        if self.incremental {
+            self.repo_symbols_total.unwrap_or(run_symbols)
+        } else {
+            run_symbols
+        }
+    }
 }
 
 /// Build the terminal `Phase::Done` message for `IndexRepo`. When
@@ -4048,21 +4081,36 @@ struct IndexRunNotes {
 /// nw-1057: an incremental run labels its counts as the run's own (they are
 /// not the repository's totals), and a repository whose edges predate the
 /// running resolver is told that only `--force` rewrites them.
+#[allow(clippy::too_many_arguments)]
 fn index_done_message(
     files_count: usize,
     symbols_count: usize,
     edges_count: usize,
     repo_path: &std::path::Path,
+    db_path: &std::path::Path,
     cancelled: bool,
     skipped_count: usize,
     notes: IndexRunNotes,
 ) -> String {
+    // nw-ubqp: every printed repair names the database this daemon serves, so
+    // following it from any directory repairs the database that was diagnosed.
+    let repair = nestweaver_engine::resolver_generation::index_force_command(
+        &repo_path.display().to_string(),
+        Some(db_path),
+    );
     // An incremental run's file and edge counts are its own; the symbol count
-    // is the repository's total (cached files' symbols are included).
+    // is the repository's total, read from the graph (nw-7sj7). Files that
+    // left the working tree are reported beside the files changed.
     let counts = if notes.incremental {
+        let removed = if notes.files_removed > 0 {
+            format!(", {} removed", notes.files_removed)
+        } else {
+            String::new()
+        };
+        let symbols_total = notes.symbols_for_report(symbols_count);
         format!(
-            "incremental: {files_count} files changed, {edges_count} edges re-resolved \
-             ({symbols_count} symbols in the repository)"
+            "incremental: {files_count} files changed{removed}, {edges_count} edges \
+             re-resolved ({symbols_total} symbols in the repository)"
         )
     } else {
         format!("{files_count} files, {symbols_count} symbols, {edges_count} edges")
@@ -4072,8 +4120,7 @@ fn index_done_message(
             "Done — {counts}. Cancellation was requested \
              but the index had already passed its last cancellation point and \
              COMMITTED anyway. To discard this run and re-index from scratch, \
-             run: nestweaver index --repo {} --force",
-            repo_path.display()
+             run: {repair}"
         )
     } else if skipped_count > 0 {
         format!("Done — DEGRADED — {counts}; {skipped_count} eligible file(s) skipped")
@@ -4084,8 +4131,7 @@ fn index_done_message(
     if notes.resolver_stale && !cancelled {
         message.push_str(&format!(
             ". This graph was written by a different resolver generation and an \
-             incremental index does not rewrite it; run: nestweaver index --repo {} --force",
-            nestweaver_engine::shell_quote(&repo_path.display().to_string())
+             incremental index does not rewrite it; run: {repair}"
         ));
     }
     message
@@ -4112,6 +4158,8 @@ fn index_run_notes(
         resolver_stale: nestweaver_engine::resolver_generation::load(db_path)
             .generation_for(&result.repo_uid)
             != nestweaver_engine::resolver_generation::RESOLVER_GENERATION,
+        files_removed: result.files_removed,
+        repo_symbols_total: result.repo_symbols_total,
     }
 }
 
@@ -4201,13 +4249,14 @@ mod index_done_message_tests {
             340,
             1500,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             true,
             0,
             IndexRunNotes::default(),
         );
         assert!(message.contains("COMMITTED"), "{message}");
         assert!(
-            message.contains("nestweaver index --repo /tmp/repo --force"),
+            message.contains("nestweaver index --repo=/tmp/repo --db=/tmp/g.lbug --force"),
             "{message}"
         );
         assert!(message.contains("12 files"), "{message}");
@@ -4242,6 +4291,7 @@ mod index_done_message_tests {
             340,
             1500,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             0,
             IndexRunNotes::default(),
@@ -4256,12 +4306,14 @@ mod index_done_message_tests {
         let notes = IndexRunNotes {
             incremental: true,
             resolver_stale: false,
+            ..Default::default()
         };
         let message = index_done_message(
             0,
             36,
             17,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             0,
             notes,
@@ -4281,12 +4333,14 @@ mod index_done_message_tests {
         let notes = IndexRunNotes {
             incremental: index_run_is_incremental(false, true),
             resolver_stale: false,
+            ..Default::default()
         };
         let message = index_done_message(
             4,
             120,
             9,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             0,
             notes,
@@ -4310,12 +4364,14 @@ mod index_done_message_tests {
         let notes = IndexRunNotes {
             incremental: true,
             resolver_stale: true,
+            ..Default::default()
         };
         let cancelled = index_done_message(
             1,
             2,
             3,
             std::path::Path::new("/tmp/my repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             true,
             0,
             notes,
@@ -4327,12 +4383,13 @@ mod index_done_message_tests {
             2,
             3,
             std::path::Path::new("/tmp/my repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             0,
             notes,
         );
         assert!(
-            plain.contains("nestweaver index --repo '/tmp/my repo' --force"),
+            plain.contains("nestweaver index --repo='/tmp/my repo' --db=/tmp/g.lbug --force"),
             "{plain}"
         );
     }
@@ -4344,18 +4401,114 @@ mod index_done_message_tests {
         let notes = IndexRunNotes {
             incremental: true,
             resolver_stale: true,
+            ..Default::default()
         };
-        let message =
-            index_done_message(0, 0, 0, std::path::Path::new("/tmp/repo"), false, 0, notes);
+        let message = index_done_message(
+            0,
+            0,
+            0,
+            std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
+            false,
+            0,
+            notes,
+        );
         assert!(
             message.starts_with("Done — incremental: 0 files changed"),
             "{message}"
         );
         assert!(message.contains("resolver"), "{message}");
         assert!(
-            message.contains("nestweaver index --repo /tmp/repo --force"),
+            message.contains("nestweaver index --repo=/tmp/repo --db=/tmp/g.lbug --force"),
             "{message}"
         );
+    }
+
+    /// nw-ubqp: the printed repairs carry the daemon's own database, quoted as
+    /// one `--db=` word, for the resolver-stale hint and the cancelled variant.
+    #[test]
+    fn the_force_repairs_name_the_database_and_quote_every_value() {
+        let notes = IndexRunNotes {
+            incremental: true,
+            resolver_stale: true,
+            ..Default::default()
+        };
+        for cancelled in [false, true] {
+            let message = index_done_message(
+                0,
+                0,
+                0,
+                std::path::Path::new("-r"),
+                std::path::Path::new("/tmp/a b/g.lbug"),
+                cancelled,
+                0,
+                notes,
+            );
+            assert!(message.contains("--db='/tmp/a b/g.lbug'"), "{message}");
+            assert!(message.contains("--repo=-r"), "{message}");
+            assert!(message.contains("--force"), "{message}");
+        }
+        let cancelled_spaced = index_done_message(
+            1,
+            2,
+            3,
+            std::path::Path::new("/tmp/my repo"),
+            std::path::Path::new("/tmp/g.lbug"),
+            true,
+            0,
+            IndexRunNotes::default(),
+        );
+        assert!(
+            cancelled_spaced.contains("--repo='/tmp/my repo'"),
+            "{cancelled_spaced}"
+        );
+    }
+
+    /// nw-7sj7: the symbol figure is the repository's total from the graph, and
+    /// removed files are named beside the files changed.
+    #[test]
+    fn an_incremental_line_reports_the_graph_total_and_removed_files() {
+        let notes = IndexRunNotes {
+            incremental: true,
+            files_removed: 2,
+            repo_symbols_total: Some(229),
+            ..Default::default()
+        };
+        let message = index_done_message(
+            0,
+            0,
+            538,
+            std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
+            false,
+            0,
+            notes,
+        );
+        assert_eq!(
+            message,
+            "Done — incremental: 0 files changed, 2 removed, 538 edges re-resolved \
+             (229 symbols in the repository)"
+        );
+        assert_eq!(notes.symbols_for_report(0), 229);
+        // A forced or first run keeps its own figures and never says "removed".
+        let forced = IndexRunNotes {
+            incremental: false,
+            files_removed: 5,
+            repo_symbols_total: Some(229),
+            ..Default::default()
+        };
+        assert_eq!(forced.symbols_for_report(7), 7);
+        let message = index_done_message(
+            9,
+            7,
+            3,
+            std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
+            false,
+            0,
+            forced,
+        );
+        assert_eq!(message, "Done — 9 files, 7 symbols, 3 edges");
     }
 
     #[test]
@@ -4365,6 +4518,7 @@ mod index_done_message_tests {
             340,
             1500,
             std::path::Path::new("/tmp/repo"),
+            std::path::Path::new("/tmp/g.lbug"),
             false,
             2,
             IndexRunNotes::default(),
@@ -7141,6 +7295,13 @@ fn degrade_blast_radius_if_resolver_stale(
     else {
         return Ok(());
     };
+    // nw-sqng: a replica cannot index and its repository rows carry the
+    // origin's paths, so the note says to re-index on the origin instead.
+    let refusal = if store.is_snapshot_replica() {
+        refusal.for_replica()
+    } else {
+        refusal
+    };
     result.status = result
         .status
         .max(nestweaver_engine::blast_radius::AnalysisStatus::Degraded);
@@ -9304,46 +9465,6 @@ fn backup_error_status(error: anyhow::Error) -> Status {
     }
 }
 
-/// Strip local locations and URL credentials from repo inventory returned to
-/// repository-scoped query callers. Unknown/local URL forms are withheld.
-fn safe_query_repo_url(raw: &str) -> String {
-    let Ok(mut url) = url::Url::parse(raw) else {
-        return String::new();
-    };
-    if !matches!(url.scheme(), "http" | "https" | "ssh" | "git") || url.host_str().is_none() {
-        return String::new();
-    }
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
-}
-
-/// Derive a safe display name without carrying URL credentials or query and
-/// fragment text. Explicit configured names remain user-facing labels.
-fn safe_query_repo_display_name(repo: &nestweaver_schema::Repo) -> String {
-    if let Some(name) = repo.name.as_ref() {
-        return name.clone();
-    }
-    let raw = repo.url.split(['?', '#']).next().unwrap_or(&repo.url);
-    let safe_source = if let Ok(url) = url::Url::parse(raw) {
-        let path = url.path().trim_end_matches('/');
-        if path.is_empty() {
-            url.host_str().unwrap_or("repo").to_string()
-        } else {
-            path.to_string()
-        }
-    } else if let Some((_, host_or_path)) = raw.rsplit_once('@') {
-        host_or_path.to_string()
-    } else {
-        raw.to_string()
-    };
-    let mut safe_repo = repo.clone();
-    safe_repo.url = safe_source;
-    nestweaver_engine::repo_display_name(&safe_repo)
-}
-
 /// Repository grants cover code indexes. A server-indexed vault also has a
 /// Repo row, whose URL is the vault's stored name. Check both that identity
 /// (including rows older than index policy metadata) and the persisted policy.
@@ -9384,10 +9505,13 @@ impl NestWeaverDaemon for DaemonService {
         &self,
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
-        // The watcher's kind, target, start time and age, the database path
-        // and the path-bearing backing-file error are host detail. Under an
-        // enabled policy only the administrator receives them; everyone else
-        // gets a constant marker or an empty field.
+        // The watcher's kind, target, start time and age, the database path,
+        // the path-bearing backing-file error, and the path-derived
+        // fingerprint and instance id are host detail. Under an enabled policy
+        // only the administrator receives them; everyone else gets a constant
+        // marker or an empty field. The fingerprint and instance id are plain
+        // hashes of the canonical path, so they would confirm a guessed path
+        // offline (nw-h6k5).
         let restricted = self.state.permission_source.is_enabled()
             && !matches!(
                 request
@@ -9408,9 +9532,15 @@ impl NestWeaverDaemon for DaemonService {
         Ok(Response::new(HealthCheckResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
             resolver_generation: Some(nestweaver_engine::resolver_generation::RESOLVER_GENERATION),
-            instance_id: self.state.instance_id.clone(),
-            // A restricted caller matches its endpoint on the fingerprint and
-            // never receives the host path (nw-1098).
+            // Set for admin and local callers, which verify the endpoint
+            // binding; empty for a non-admin caller under an enabled policy,
+            // which never does (nw-h6k5).
+            instance_id: if restricted {
+                String::new()
+            } else {
+                self.state.instance_id.clone()
+            },
+            // A restricted caller never receives the host path (nw-1098).
             db_path: if restricted {
                 String::new()
             } else {
@@ -9445,7 +9575,12 @@ impl NestWeaverDaemon for DaemonService {
             // nw-1013: lets a stdio MCP proxy hide the mutating tools this
             // daemon would refuse anyway.
             read_only: Some(self.state.read_only),
-            db_path_fingerprint: lifecycle::database_path_fingerprint(&self.state.selected_db_path),
+            // Empty for a restricted caller, like `instance_id` (nw-h6k5).
+            db_path_fingerprint: if restricted {
+                String::new()
+            } else {
+                lifecycle::database_path_fingerprint(&self.state.selected_db_path)
+            },
         }))
     }
 
@@ -9735,7 +9870,8 @@ impl NestWeaverDaemon for DaemonService {
                     Ok(Err(error)) => log_vault_watcher_error(error, watcher_id),
                     Err(_) => tracing::error!("watcher thread panicked"),
                 }
-                note_watcher_exit(&state, "vault", failure);
+                // nw-bj7i: name the vault, so the restart remedy can.
+                note_watcher_failure(&state, "vault", Some(vault_path.as_path()), failure, false);
 
                 clear_watcher_registration(&state, watcher_id);
             });
@@ -10744,7 +10880,7 @@ impl NestWeaverDaemon for DaemonService {
                         ),
                         files_processed: result.files_count as u64,
                         files_total: result.files_count as u64,
-                        symbols_found: result.symbols_count as u64,
+                        symbols_found: run_notes.symbols_for_report(result.symbols_count) as u64,
                         skipped_count: skipped_count as u64,
                         skipped_files: skipped_files.clone(),
                         coverage_status,
@@ -10780,13 +10916,15 @@ impl NestWeaverDaemon for DaemonService {
                                 result.symbols_count,
                                 result.edges_count,
                                 &repo_path,
+                                &state.db_path,
                                 true,
                                 skipped_count,
                                 run_notes,
                             ),
                             files_processed: result.files_count as u64,
                             files_total: result.files_count as u64,
-                            symbols_found: result.symbols_count as u64,
+                            symbols_found: run_notes.symbols_for_report(result.symbols_count)
+                                as u64,
                             skipped_count: skipped_count as u64,
                             skipped_files: skipped_files.clone(),
                             coverage_status,
@@ -10930,13 +11068,14 @@ impl NestWeaverDaemon for DaemonService {
                             result.symbols_count,
                             result.edges_count,
                             &repo_path,
+                            &state.db_path,
                             cancel_for_index.load(std::sync::atomic::Ordering::Acquire),
                             skipped_count,
                             run_notes,
                         ),
                         files_processed: result.files_count as u64,
                         files_total: result.files_count as u64,
-                        symbols_found: result.symbols_count as u64,
+                        symbols_found: run_notes.symbols_for_report(result.symbols_count) as u64,
                         skipped_count: skipped_count as u64,
                         skipped_files,
                         coverage_status,
@@ -11878,6 +12017,16 @@ impl NestWeaverDaemon for DaemonService {
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
                             .map(String::from),
+                        repo: item
+                            .get("repo")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                        repo_uid: item
+                            .get("repo_uid")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
                     })
                     .collect()
             })
@@ -12425,11 +12574,47 @@ impl NestWeaverDaemon for DaemonService {
             .is_some_and(|value| value.as_bytes() == b"1");
         let _guard = ConnectionGuard::read(&self.state);
         let rows = shared_repo_states(Arc::clone(&self.state), light).await?;
-        let repos = rows
+        let mut repos: Vec<RepoState> = rows
             .iter()
             .filter(|repo| visible.allows(&repo.repo_uid))
             .cloned()
             .collect();
+        // nw-dpj7: a repository-restricted caller gets no host checkout path,
+        // and a URL and name without userinfo, query or local location. Unlike
+        // `ListReposJson`, an scp remote is rewritten to its credential-free
+        // `ssh://host/path` form rather than withheld, so the hybrid client's
+        // `normalized_repo_key` still pairs it with a local checkout. File URLs
+        // and bare paths stay withheld.
+        if matches!(visible, nestweaver_engine::authz::VisibleRepos::Only(_)) {
+            let stored: std::collections::HashMap<String, nestweaver_schema::Repo> = self
+                .state
+                .store
+                .list_repos(None)
+                .map_err(|e| Status::internal(format!("list_repos failed: {e:#}")))?
+                .into_iter()
+                .map(|repo| (repo.uid.clone(), repo))
+                .collect();
+            for row in &mut repos {
+                row.repo_name = match stored.get(&row.repo_uid) {
+                    Some(repo) => nestweaver_engine::authz::restricted_repo_display_name(repo),
+                    // Removed since the shared rows were computed: derive the
+                    // name from the URL alone rather than echo the raw row.
+                    None => nestweaver_engine::authz::restricted_repo_display_name(
+                        &nestweaver_schema::Repo {
+                            uid: row.repo_uid.clone(),
+                            url: row.repo_url.clone(),
+                            indexed_sha: String::new(),
+                            staleness_commits_behind: 0,
+                            instance_id: String::new(),
+                            name: None,
+                            root_path: None,
+                        },
+                    ),
+                };
+                row.repo_url = nestweaver_engine::authz::restricted_repo_match_url(&row.repo_url);
+                row.local_checkout_path = String::new();
+            }
+        }
         Ok(Response::new(RepoStatesResponse { repos }))
     }
 
@@ -12967,12 +13152,13 @@ impl NestWeaverDaemon for DaemonService {
                     .into_iter()
                     .filter(|repo| instance.is_none_or(|instance| repo.instance_id == instance))
                     .map(|mut repo| {
-                        let display_name = safe_query_repo_display_name(&repo);
+                        let display_name =
+                            nestweaver_engine::authz::restricted_repo_display_name(&repo);
                         // A repository grant permits graph data, not the
                         // daemon's local filesystem layout or embedded URL
                         // credentials. Keep the Repo wire shape stable.
                         repo.root_path = None;
-                        repo.url = safe_query_repo_url(&repo.url);
+                        repo.url = nestweaver_engine::authz::restricted_repo_url(&repo.url);
                         (repo, display_name)
                     })
                     .collect();
@@ -13246,7 +13432,8 @@ impl NestWeaverDaemon for DaemonService {
                                 && repo.name.is_none()
                                 && member.name == nestweaver_engine::repo_display_name(&repo)
                             {
-                                member.name = safe_query_repo_display_name(&repo);
+                                member.name =
+                                    nestweaver_engine::authz::restricted_repo_display_name(&repo);
                             }
                         }
                     }
@@ -18686,10 +18873,11 @@ pub async fn run_server(
             mcp_state.client_rate_limiter.clone(),
             shutdown_tx.subscribe(),
         );
-        nestweaver_mcp::http::spawn_bucket_sweeper(
-            mcp_state.auth_failure_limiter.clone(),
-            shutdown_tx.subscribe(),
-        );
+        // nw-oy9s: the one failed-authentication limiter for every server
+        // listener. `/mcp` owns it; `/admin/api`, `/metrics` and the gRPC
+        // interceptor share this instance, so a peer has one budget across
+        // all four. It bounds its own key count, so it needs no sweeper.
+        let auth_failure_limiter = mcp_state.auth_failure_limiter.clone();
         // Captured before `mcp_state` is moved into `router()` — used for the
         // T5.1 bind-time auth assertion below and to decide whether the network
         // `/metrics` route is gated (S.5).
@@ -18876,6 +19064,7 @@ pub async fn run_server(
                     .and_then(|a| mcp_addr_for(*a).ok())
                     .filter(|a| a.port() != 0)
                     .map(|a| a.to_string()),
+                auth_failure_limiter: Some(auth_failure_limiter.clone()),
             });
             // Store the admin state so serve_ui can mount the admin API on
             // the web UI server as well (shared Arc = same state).
@@ -18910,6 +19099,7 @@ pub async fn run_server(
         let metrics_auth = nestweaver_web::routes::metrics::MetricsAuthState {
             auth_token: mcp_auth_token.clone(),
             admin_token: opts.admin_token.clone(),
+            auth_failure_limiter: Some(auth_failure_limiter.clone()),
         };
         let metrics_route = axum::Router::new()
             .route(
@@ -19246,10 +19436,11 @@ pub async fn run_server(
 
             // When an auth token is configured, wrap the TCP service with a
             // bearer-token interceptor + rate limiting. UDS stays unauthenticated.
-            let interceptor = crate::auth::bearer_auth_interceptor(
+            let interceptor = crate::auth::bearer_auth_interceptor_with_auth_failures(
                 opts.auth_token.clone(),
                 opts.admin_token.clone(),
                 rate_limiters.clone(),
+                Some(auth_failure_limiter.clone()),
             );
             let tcp_svc =
                 tonic::service::interceptor::InterceptedService::new(svc.clone(), interceptor);
@@ -19593,12 +19784,12 @@ pub async fn run_server(
                     let repo_name = repo_cfg.name.clone().unwrap_or_else(|| {
                         nestweaver_engine::pull::repo_name_from_url(&repo_cfg.url)
                     });
-                    let poll_override = repo_cfg.poll.as_deref().and_then(|p| match p {
-                        "never" => Some(nestweaver_engine::scheduler::PollOverride::Never),
-                        "manual" => Some(nestweaver_engine::scheduler::PollOverride::Manual),
-                        other => nestweaver_engine::config::parse_duration(other)
-                            .map(nestweaver_engine::scheduler::PollOverride::Fixed),
-                    });
+                    // An unparseable value is warned about at config load
+                    // (`SemanticRule::PollValue`) and stays adaptive.
+                    let poll_override = repo_cfg
+                        .poll
+                        .as_deref()
+                        .and_then(|p| nestweaver_engine::config::parse_poll_override(p).ok());
                     scheduler.add_repo(
                         repo_name,
                         repo_cfg.url.clone(),
@@ -22833,16 +23024,69 @@ credential_method = "gh"
         assert!(stale.contains("incremental"), "{stale}");
         assert!(stale.contains("resolver"), "{stale}");
         assert!(
-            stale.contains(&format!(
-                "nestweaver index --repo {} --force",
-                alpha.display()
-            )),
+            stale.contains(
+                &nestweaver_engine::resolver_generation::index_force_command(
+                    &alpha.display().to_string(),
+                    Some(&state.db_path),
+                )
+            ),
             "{stale}"
         );
 
         let forced = index_repo_done_message(&state, &alpha, true).await;
         assert!(!forced.contains("--force"), "{forced}");
         assert!(!forced.contains("incremental"), "{forced}");
+    }
+
+    /// nw-7sj7: an incremental Done line reports the repository's symbol total
+    /// from the graph even when the parsed cache has no entry for the unchanged
+    /// files, and names the files a run removed instead of saying `0 files
+    /// changed` alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn index_repo_done_line_reports_the_graph_total_and_removed_files() {
+        let state = test_state_with_writer();
+        let repos = tempfile::tempdir().unwrap();
+        let repo = repos.path().join("gamma");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(
+                repo.join(format!("src/{name}.js")),
+                format!("export function {name}Fn() {{ return 1; }}\n"),
+            )
+            .unwrap();
+        }
+        let repo = repo.canonicalize().unwrap();
+        let first = index_repo_done_message(&state, &repo, false).await;
+        assert!(!first.contains("incremental"), "{first}");
+        let total = state
+            .store
+            .count_symbols_in_repos(&[state.store.list_repos(None).unwrap().remove(0).uid])
+            .unwrap();
+        assert!(total >= 3, "the fixture holds three functions: {total}");
+
+        // The parsed cache has no entry for the unchanged files.
+        let _ = std::fs::remove_file(nestweaver_engine::sidecar_path(
+            &state.db_path,
+            ".parsed_cache.bin",
+        ));
+        let missed = index_repo_done_message(&state, &repo, false).await;
+        assert!(
+            missed.contains(&format!("({total} symbols in the repository)")),
+            "{missed}"
+        );
+
+        std::fs::remove_file(repo.join("src/b.js")).unwrap();
+        std::fs::remove_file(repo.join("src/c.js")).unwrap();
+        let removed = index_repo_done_message(&state, &repo, false).await;
+        assert!(removed.contains("2 removed"), "{removed}");
+        let after = state
+            .store
+            .count_symbols_in_repos(&[state.store.list_repos(None).unwrap().remove(0).uid])
+            .unwrap();
+        assert!(
+            removed.contains(&format!("({after} symbols in the repository)")),
+            "{removed}"
+        );
     }
 
     /// Two repositories that call into each other.
@@ -31291,6 +31535,7 @@ repos = ["alpha"]
             job_queue: None,
             resolver: nestweaver_web::state::system_resolver(),
             advertised_authority: None,
+            auth_failure_limiter: None,
         });
         axum::Router::new().nest("/auth", nestweaver_web::create_device_flow_router(state))
     }
@@ -32327,6 +32572,53 @@ repos = ["alpha"]
                     created.iter().any(|name| name.contains("summar")),
                     "{handle:?}: the summary sidecar is written: {created:?}"
                 );
+            }
+        }
+    }
+
+    /// nw-sqng: `dead_code` on a stale snapshot replica names no command and
+    /// no origin path, and says to re-index on the origin. A writable daemon's
+    /// refusal is unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replica_dead_code_refusal_names_the_origin_not_a_command() {
+        for handle in [TestHandle::Replica, TestHandle::ReadWrite] {
+            let replica = matches!(handle, TestHandle::Replica);
+            let (_dir, state) = indexed_state_with(handle);
+            let mut generations = nestweaver_engine::resolver_generation::load(&state.db_path);
+            for repo in state.store.list_repos(None).unwrap() {
+                generations.repos.insert(
+                    repo.uid,
+                    nestweaver_engine::resolver_generation::RESOLVER_GENERATION - 1,
+                );
+            }
+            std::fs::write(
+                nestweaver_engine::sidecar_path(
+                    &state.db_path,
+                    nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
+                ),
+                serde_json::to_string(&generations).unwrap(),
+            )
+            .unwrap();
+            let service = DaemonService::new(state);
+            let payload = service
+                .dispatch_tool_json(
+                    "dead_code",
+                    serde_json::json!({}),
+                    &tonic::Extensions::new(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("dead_code ({handle:?}): {error}"));
+            assert_eq!(payload["refused"], serde_json::json!(true), "{payload}");
+            let note = payload["note"].as_str().unwrap_or_default();
+            if replica {
+                assert!(payload["remedies"][0]["uid"].is_string(), "{payload}");
+                assert!(payload["remedies"][0]["command"].is_null(), "{payload}");
+                assert!(payload["remedies"][0]["path"].is_null(), "{payload}");
+                assert!(note.contains("on the origin"), "{note}");
+                assert!(note.contains("snapshot"), "{note}");
+                assert!(!note.contains("index --repo"), "{note}");
+            } else {
+                assert!(!note.contains("on the origin"), "{note}");
             }
         }
     }
@@ -33519,6 +33811,35 @@ unskip = ["vendor"]
             super::watcher_failure_action(&state),
             "nestweaver brain watch"
         );
+    }
+
+    /// nw-bj7i: a vault watcher's exit printed `nestweaver brain watch`, which
+    /// cannot run as written (`brain watch` takes the vault PATH) and would
+    /// open the default database rather than the daemon's. The remedy names
+    /// the failed watcher's vault and `--db=`, each one shell word.
+    #[test]
+    fn a_vault_watcher_failure_names_its_vault_and_database() {
+        let state = test_state_with_writer();
+        super::note_watcher_failure(
+            &state,
+            "vault",
+            Some(std::path::Path::new("/notes/my vault")),
+            Some("watched note is not a file".to_string()),
+            false,
+        );
+        let action = super::watcher_failure_action(&state);
+        assert!(
+            action.starts_with("nestweaver brain watch '/notes/my vault' --db="),
+            "{action}"
+        );
+        assert!(
+            action.ends_with(&nestweaver_engine::shell_flag(
+                "db",
+                &state.db_path.to_string_lossy()
+            )),
+            "{action}"
+        );
+        assert_eq!(super::last_watcher_failure_json(&state)["kind"], "vault");
     }
 
     /// V1: the dead-watcher warning is cleared when a replacement becomes
@@ -37583,6 +37904,84 @@ external_model = "unavailable-test-model"
         assert!(
             response.results.iter().all(|row| row.uid != "sym:hidden"),
             "typed Search must not leak hidden symbol rows"
+        );
+    }
+
+    /// nw-gsd4: two repositories that share the display name `api` stay
+    /// distinguishable over the typed `Search` RPC: every symbol row carries
+    /// `repo` and `repo_uid`, and the two `repo_uid`s differ.
+    #[tokio::test]
+    async fn search_rpc_returns_distinct_repo_uid_for_same_named_repos() {
+        use nestweaver_engine::authz::Identity;
+        use nestweaver_schema::{Symbol, SymbolKind, Visibility};
+
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        for repo in [
+            test_repo(
+                "repo:api-one",
+                "file:///work/one/api",
+                Some("/work/one/api"),
+            ),
+            test_repo(
+                "repo:api-two",
+                "file:///work/two/api",
+                Some("/work/two/api"),
+            ),
+        ] {
+            store.insert_repo(&repo).unwrap();
+        }
+        for (uid, repo_uid, name) in [
+            ("sym:api-one", "repo:api-one", "gsd4needle_one"),
+            ("sym:api-two", "repo:api-two", "gsd4needle_two"),
+        ] {
+            store
+                .insert_symbol(&Symbol {
+                    uid: uid.to_string(),
+                    name: name.to_string(),
+                    kind: SymbolKind::Function,
+                    repo_uid: repo_uid.to_string(),
+                    file_path: format!("src/{name}.rs"),
+                    start_line: 1,
+                    end_line: 2,
+                    signature: format!("fn {name}()"),
+                    summary: None,
+                    content_hash: format!("hash:{uid}"),
+                    embedding: None,
+                    pagerank_score: None,
+                    is_entry_point: false,
+                    entry_point_kind: None,
+                    visibility: Visibility::Public,
+                    type_info: None,
+                    framework_hint: None,
+                    canonical_id: Some(format!("canonical:{uid}")),
+                })
+                .unwrap();
+        }
+        let service = DaemonService::new(test_state_with_authz(
+            store,
+            build_daemon_permission_source(None),
+        ));
+        let mut request = Request::new(BrainSearchRequest {
+            query: "gsd4needle".to_string(),
+            limit: 10,
+            response_format: None,
+            include_bodies: false,
+            prf: false,
+            rerank: false,
+            root: None,
+        });
+        request.extensions_mut().insert(Identity::Admin);
+        let response = service.search(request).await.unwrap().into_inner();
+
+        assert_eq!(response.results.len(), 2, "{:?}", response.results);
+        for row in &response.results {
+            assert_eq!(row.repo.as_deref(), Some("api"), "{row:?}");
+            assert!(row.repo_uid.is_some(), "{row:?}");
+        }
+        assert_ne!(
+            response.results[0].repo_uid, response.results[1].repo_uid,
+            "{:?}",
+            response.results
         );
     }
 
@@ -42309,6 +42708,163 @@ external_model = "unavailable-test-model"
         assert_eq!(empty.result_json, "[]");
     }
 
+    /// nw-dpj7: `RepoStates`, gRPC `StaleCheck` and MCP `stale_check` over the
+    /// HTTP router give a repository-restricted token the identity
+    /// `ListReposJson` gives it: no URL userinfo and no host checkout path.
+    /// Counterweight: Admin still gets the raw URL and path.
+    #[tokio::test]
+    async fn repo_states_and_stale_check_withhold_url_credentials_and_paths_from_a_restricted_token()
+     {
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
+        const RAW_URL: &str = "https://deploy:secret@example.test/team/dpj7.git?token=secret";
+        const ROOT: &str = "/private/worktree/dpj7";
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        // A root that does not exist: stale-check reports `missing` without
+        // running git or probing the remote.
+        store
+            .insert_repo(&test_repo("repo:dpj7-granted", RAW_URL, Some(ROOT)))
+            .unwrap();
+        // An scp remote stays matchable: it comes back in its credential-free
+        // `ssh://` form, not withheld.
+        const SCP_URL: &str = "git@git.example.test:acme/scp.git";
+        store
+            .insert_repo(&test_repo(
+                "repo:dpj7-scp",
+                SCP_URL,
+                Some("/private/worktree/scp"),
+            ))
+            .unwrap();
+        let source = Arc::new(StaticConfigPermissionSource::new(
+            [(
+                NW415_TOKEN.to_string(),
+                vec!["repo:dpj7-granted".to_string(), "repo:dpj7-scp".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        let state = test_state_with_authz(store.clone(), source.clone());
+        let service = DaemonService::new(state.clone());
+
+        let restricted = service
+            .repo_states(nw415_request(
+                RepoStatesRequest {},
+                Identity::Token(NW415_TOKEN.into()),
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(restricted.repos.len(), 2);
+        let row = restricted
+            .repos
+            .iter()
+            .find(|row| row.repo_uid == "repo:dpj7-granted")
+            .expect("granted row");
+        assert_eq!(row.repo_url, "https://example.test/team/dpj7.git");
+        assert!(row.local_checkout_path.is_empty(), "{row:?}");
+        assert!(!row.repo_name.is_empty(), "{row:?}");
+        for field in [&row.repo_url, &row.repo_name, &row.local_checkout_path] {
+            assert!(!field.contains("secret"), "{row:?}");
+            assert!(!field.contains("deploy"), "{row:?}");
+            assert!(!field.contains("/private/worktree"), "{row:?}");
+        }
+        let scp_row = restricted
+            .repos
+            .iter()
+            .find(|row| row.repo_uid == "repo:dpj7-scp")
+            .expect("scp row");
+        assert_eq!(scp_row.repo_url, "ssh://git.example.test/acme/scp.git");
+        assert_eq!(
+            nestweaver_schema::normalized_repo_key(&scp_row.repo_url),
+            nestweaver_schema::normalized_repo_key(SCP_URL)
+        );
+        assert!(scp_row.local_checkout_path.is_empty(), "{scp_row:?}");
+        let admin = service
+            .repo_states(nw415_request(RepoStatesRequest {}, Identity::Admin))
+            .await
+            .unwrap()
+            .into_inner();
+        let admin_row = admin
+            .repos
+            .iter()
+            .find(|row| row.repo_uid == "repo:dpj7-granted")
+            .expect("admin granted row");
+        assert_eq!(admin_row.repo_url, RAW_URL);
+        assert_eq!(admin_row.local_checkout_path, ROOT);
+
+        let json_request = |identity| {
+            nw415_request(
+                JsonRequest {
+                    args_json: "{}".into(),
+                },
+                identity,
+            )
+        };
+        let grpc = service
+            .stale_check(json_request(Identity::Token(NW415_TOKEN.into())))
+            .await
+            .unwrap()
+            .into_inner()
+            .result_json;
+        assert!(grpc.contains("repo:dpj7-granted"), "{grpc}");
+        assert!(!grpc.contains("secret"), "{grpc}");
+        assert!(!grpc.contains("root_path"), "{grpc}");
+        assert!(!grpc.contains("/private/worktree"), "{grpc}");
+        let grpc_admin = service
+            .stale_check(json_request(Identity::Admin))
+            .await
+            .unwrap()
+            .into_inner()
+            .result_json;
+        assert!(grpc_admin.contains("secret"), "{grpc_admin}");
+        assert!(grpc_admin.contains(ROOT), "{grpc_admin}");
+
+        let mut http = nestweaver_mcp::http::McpHttpState::with_auth(
+            false,
+            state.store.clone(),
+            state.tantivy(),
+            state.db_path.clone(),
+            state.instance_cfg.clone(),
+            true,
+            NW415_TOKEN.into(),
+            Some("admin-token".into()),
+        );
+        http.permission_source = source;
+        let http = nestweaver_mcp::http::router(Arc::new(http));
+        let http_stale_check = |token: &'static str| {
+            let http = http.clone();
+            async move {
+                use tower::ServiceExt;
+                let request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                            "params":{"name":"stale_check","arguments":{}}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                let response = http.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        let mcp = http_stale_check(NW415_TOKEN).await;
+        assert!(mcp.contains("repo:dpj7-granted"), "{mcp}");
+        assert!(!mcp.contains("secret"), "{mcp}");
+        assert!(!mcp.contains("root_path"), "{mcp}");
+        assert!(!mcp.contains("/private/worktree"), "{mcp}");
+        let mcp_admin = http_stale_check("admin-token").await;
+        assert!(mcp_admin.contains("secret"), "{mcp_admin}");
+        assert!(mcp_admin.contains(ROOT), "{mcp_admin}");
+    }
+
     /// `HealthCheck` keeps answering a restricted identity but returns no
     /// watcher detail (kind, target, start time, age, owner): one constant
     /// `withheld` marker instead. The administrator, an install without
@@ -42396,8 +42952,12 @@ external_model = "unavailable-test-model"
     }
 
     /// nw-1098: `HealthCheck` withholds the host database path (and the
-    /// path-bearing backing-file error) from a restricted identity but always
-    /// carries the path fingerprint, so a client can still match its endpoint.
+    /// path-bearing backing-file error) from a restricted identity.
+    ///
+    /// nw-h6k5: the path fingerprint and the instance id are plain hashes of
+    /// the canonical path, so they are withheld too. No remote client reads
+    /// them; the admin, local-socket and policy-disabled callers that verify
+    /// the endpoint binding still get all three.
     #[tokio::test]
     async fn health_check_withholds_the_db_path_for_a_restricted_identity() {
         use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
@@ -42432,14 +42992,14 @@ external_model = "unavailable-test-model"
         let restricted = DaemonService::new(state.clone());
         let token = || Some(Identity::Token(NW415_TOKEN.to_string()));
 
-        // Healthy: restricted callers (token and unauthenticated) get no path
-        // but keep the fingerprint, instance id, backing verdict and the
-        // nw-1013 read_only probe.
+        // Healthy: restricted callers (token and unauthenticated) get no
+        // path, fingerprint or instance id, but keep the backing verdict and
+        // the nw-1013 read_only probe.
         for identity in [token(), None] {
             let health = health_for(&restricted, identity).await;
             assert_eq!(health.db_path, "");
-            assert_eq!(health.db_path_fingerprint, expected);
-            assert!(!health.instance_id.is_empty());
+            assert_eq!(health.db_path_fingerprint, "");
+            assert_eq!(health.instance_id, "");
             assert_eq!(health.read_only, Some(false));
             assert_eq!(health.backing_file_valid, Some(true));
         }
@@ -42465,6 +43025,7 @@ external_model = "unavailable-test-model"
         let health = health_for(&restricted, Some(Identity::Admin)).await;
         assert_eq!(health.db_path, selected.display().to_string());
         assert_eq!(health.db_path_fingerprint, expected);
+        assert!(!health.instance_id.is_empty());
         assert!(health.backing_file_error.contains(&path_text));
 
         // An install without a policy is unrestricted for every caller.
@@ -42480,6 +43041,7 @@ external_model = "unavailable-test-model"
                 health.db_path_fingerprint,
                 lifecycle::database_path_fingerprint(&open_selected)
             );
+            assert!(!health.instance_id.is_empty());
             assert!(
                 health
                     .backing_file_error

@@ -223,6 +223,8 @@ export interface SearchHit {
   title: string;
   file_path?: string;
   vault_uid: string;
+  /** Owning note of a heading or section hit; a note hit carries its own uid. */
+  note_uid?: string;
   score: number;
 }
 

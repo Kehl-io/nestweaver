@@ -184,6 +184,11 @@ async function openSearchFixture(page: Page) {
       });
     }
     if (url.pathname === "/api/v1/search") {
+      // A query for a missing symbol returns nothing, so the popup can show
+      // its No results state.
+      if ((url.searchParams.get("q") ?? "").includes("nonexistent")) {
+        return route.fulfill({ json: [] });
+      }
       return route.fulfill({ json: [hit("greetOne"), hit("greetTwo"), hit("greet three")] });
     }
     return route.fulfill({ json: [] });
@@ -245,7 +250,7 @@ test.describe("Search combobox (nw-755)", () => {
     await expect(input).toHaveAttribute("aria-activedescendant", first!);
   });
 
-  test("Enter selects the active option like a click", async ({ page }) => {
+  test("Enter explores the active option like a double-click", async ({ page }) => {
     const { input, listbox, options } = await openSearchFixture(page);
     await input.press("ArrowDown");
     await input.press("ArrowDown");
@@ -258,17 +263,91 @@ test.describe("Search combobox (nw-755)", () => {
       .toEqual([uid]);
   });
 
-  test("Tab from the input still reaches the first option and Enter activates it", async ({ page }) => {
-    const { input, listbox, options } = await openSearchFixture(page);
-    const uid = (await options.nth(0).getAttribute("data-uid"))!;
+  test("Tab leaves the search widget in one step when only results are shown (nw-irf1)", async ({ page }) => {
+    const { input, options } = await openSearchFixture(page);
     await input.focus();
     await page.keyboard.press("Tab");
-    await expect(options.nth(0)).toBeFocused();
-    await page.keyboard.press("Enter");
+    // Options and the action toolbar are not tab stops; focus is out of the popup.
+    await expect(input).not.toBeFocused();
+    const insidePopup = await page.evaluate(() =>
+      Boolean(document.activeElement?.closest('[data-testid="search-popup"]')),
+    );
+    expect(insidePopup).toBe(false);
+    for (let i = 0; i < 3; i += 1) {
+      await expect(options.nth(i)).toHaveAttribute("tabindex", "-1");
+      await expect(options.nth(i).getByRole("button")).toHaveCount(0);
+    }
+  });
+
+  test("Tab reaches the Show gaps command before leaving the widget (nw-irf1)", async ({ page }) => {
+    const { input } = await openSearchFixture(page);
+    await input.fill("show gaps");
+    const showGaps = page.getByTestId("search-popup").getByRole("button", { name: /Show gaps/ });
+    await expect(showGaps).toBeVisible();
+    await input.focus();
+    // Commands outside the listbox stay tabbable; only options are not tab stops.
+    await page.keyboard.press("Tab");
+    await expect(showGaps).toBeFocused();
+    await page.keyboard.press("Tab");
+    const insidePopup = await page.evaluate(() =>
+      Boolean(document.activeElement?.closest('[data-testid="search-popup"]')),
+    );
+    expect(insidePopup).toBe(false);
+  });
+
+  test("clicking an option selects it and keeps focus in the input (nw-irf1)", async ({ page }) => {
+    const { input, listbox, options } = await openSearchFixture(page);
+    await input.focus();
+    await options.nth(1).click();
+    await expect(listbox).toBeVisible();
+    await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
+    await expect(input).toHaveAttribute("aria-activedescendant", (await options.nth(1).getAttribute("id"))!);
+    const focusedTestId = await page.evaluate(() =>
+      document.activeElement?.getAttribute("data-testid"),
+    );
+    expect(focusedTestId).toBe("search-input");
+    const uid = (await options.nth(1).getAttribute("data-uid"))!;
+    await input.press("Shift+Enter");
+    await expect.poll(() => new URL(page.url()).searchParams.get("node")).toBe(uid);
+  });
+
+  test("crossing other options on the way to the toolbar does not retarget the action (nw-irf1)", async ({ page }) => {
+    const { input, options } = await openSearchFixture(page);
+    await input.focus();
+    await options.nth(0).click();
+    const firstId = await options.nth(0).getAttribute("id");
+    const firstUid = (await options.nth(0).getAttribute("data-uid"))!;
+    await expect(options.nth(0)).toHaveAttribute("aria-selected", "true");
+    const detail = page
+      .getByRole("toolbar", { name: "Search result actions" })
+      .getByRole("button", { name: "Detail", exact: true });
+    const from = (await options.nth(0).boundingBox())!;
+    const to = (await detail.boundingBox())!;
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 20 });
+    await expect(input).toHaveAttribute("aria-activedescendant", firstId!);
+    await detail.click();
+    await expect.poll(() => new URL(page.url()).searchParams.get("node")).toBe(firstUid);
+  });
+
+  test("double-click explores (nw-irf1)", async ({ page }) => {
+    const { listbox, options } = await openSearchFixture(page);
+    const uid = (await options.nth(1).getAttribute("data-uid"))!;
+    await options.nth(1).dblclick();
     await expect(listbox).toBeHidden();
     await expect
       .poll(() => new URL(page.url()).searchParams.get("seeds")?.split(",") ?? [])
       .toEqual([uid]);
+  });
+
+  test("aria-expanded is false while the popup shows only No results (nw-irf1)", async ({ page }) => {
+    const { input } = await openSearchFixture(page);
+    await expect(input).toHaveAttribute("aria-expanded", "true");
+    await input.fill("zzz_nonexistent_symbol_zzz");
+    await expect(page.getByTestId("search-popup")).toContainText("No results");
+    await expect(page.getByRole("listbox", { name: "Search results" })).toHaveCount(0);
+    await expect(input).toHaveAttribute("aria-expanded", "false");
+    await expect(input).not.toHaveAttribute("aria-controls");
   });
 
   test("the active option is visibly distinct from an inactive one", async ({ page }) => {
@@ -315,10 +394,9 @@ test.describe("Search combobox (nw-755)", () => {
     expect(new URL(page.url()).searchParams.get("seeds")).toBeNull();
   });
 
-  test("modified Enter does not select the active option", async ({ page }) => {
+  test("Control+Enter does not select the active option", async ({ page }) => {
     const { input, listbox } = await openSearchFixture(page);
     await input.press("ArrowDown");
-    await input.press("Shift+Enter");
     await input.press("Control+Enter");
     await expect(listbox).toBeVisible();
     expect(new URL(page.url()).searchParams.get("seeds")).toBeNull();

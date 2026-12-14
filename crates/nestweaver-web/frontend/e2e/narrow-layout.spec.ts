@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { searchActionsToolbar } from "./searchActions";
 
 // nw-566: at 390px the header gave the search input ~18px and the footer was a
 // single clipped h-6 row whose chips overlapped. These checks pin the phone
@@ -192,15 +193,17 @@ test.describe("Narrow layout (nw-566)", () => {
     await expect(listbox).toBeVisible();
     await expect(listbox.getByRole("option")).toHaveCount(2);
     await expect(listbox.getByRole("option").first()).toContainText("greet");
-    const listBox = (await listbox.boundingBox())!;
+    // The listbox sits inside the popup's border; the frame is what must fit.
+    const listBox = (await page.getByTestId("search-popup").boundingBox())!;
     expect(listBox.x).toBeGreaterThanOrEqual(0);
     expect(listBox.x).toBeLessThanOrEqual(8.5);
     expect(listBox.x + listBox.width).toBeGreaterThanOrEqual(381.5);
     expect(listBox.x + listBox.width).toBeLessThanOrEqual(390);
     expect(listBox.y).toBeGreaterThanOrEqual(headerBox.y + headerBox.height - 0.5);
     const longOption = listbox.getByRole("option").nth(1);
+    await longOption.hover();
     for (const action of ["Detail", "Explore", "Add"]) {
-      const button = longOption.getByRole("button", { name: action, exact: true });
+      const button = searchActionsToolbar(page).getByRole("button", { name: action, exact: true });
       await expect(button).toBeVisible();
       const box = (await button.boundingBox())!;
       expect(box.x).toBeGreaterThanOrEqual(listBox.x);

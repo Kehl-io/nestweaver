@@ -857,6 +857,12 @@ pub(crate) fn brain_search_result_item_json(
     if let Some(ref vault_uid) = item.vault_uid {
         value["vault_uid"] = serde_json::json!(vault_uid);
     }
+    if let Some(ref repo) = item.repo {
+        value["repo"] = serde_json::json!(repo);
+    }
+    if let Some(ref repo_uid) = item.repo_uid {
+        value["repo_uid"] = serde_json::json!(repo_uid);
+    }
     if let Some(ref body) = item.inline_body {
         value["inline_body"] = serde_json::json!(body);
     }
@@ -1548,6 +1554,33 @@ pub(crate) fn doc_stats_text_lines(stats: &nestweaver_engine::DocStats) -> Vec<S
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod search_row_json_tests {
+    use super::brain_search_result_item_json;
+
+    /// nw-gsd4: a search row carries both the repository's name and its UID,
+    /// so two same-named repositories stay distinguishable by `repo_uid`.
+    #[test]
+    fn search_row_json_renders_repo_and_repo_uid() {
+        let item = nestweaver_proto::SearchResultItem {
+            uid: "sym:needle".to_string(),
+            canonical_id: None,
+            kind: "Symbol/Function".to_string(),
+            title: "needle".to_string(),
+            score: 1.0,
+            location: Some("src/lib.rs:1".to_string()),
+            matched_headings: Vec::new(),
+            inline_body: None,
+            vault_uid: None,
+            repo: Some("api".to_string()),
+            repo_uid: Some("repo:api-2".to_string()),
+        };
+        let row = brain_search_result_item_json(&item);
+        assert_eq!(row["repo"], "api", "{row}");
+        assert_eq!(row["repo_uid"], "repo:api-2", "{row}");
+    }
 }
 
 #[cfg(test)]

@@ -3149,6 +3149,31 @@ async fn context_routes_reject_blank_seeds_and_oversized_requests() {
     assert_eq!(status, StatusCode::OK, "{json}");
 }
 
+/// nw-39mx: the llm route is bounded like the context routes: a body past
+/// the limit is 413, a long query keeps 100 seeds, and an ordinary query is
+/// unchanged.
+#[tokio::test]
+async fn llm_query_is_bounded_like_the_context_routes() {
+    let app = make_app();
+    let huge = "x ".repeat(nestweaver_web::routes::context::CONTEXT_BODY_LIMIT_BYTES);
+    let (status, _) = post_json(&app, "/api/v1/llm/query", json!({ "query": huge })).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let many: Vec<String> = (0..101).map(|i| format!("tok{i}")).collect();
+    let (status, json) = post_json(
+        &app,
+        "/api/v1/llm/query",
+        json!({ "query": many.join(" ") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["seeds"].as_array().unwrap().len(), 100, "{json}");
+    assert_eq!(json["dropped_tokens"][0]["reason"], "over_seed_limit");
+
+    let (status, json) = post_json(&app, "/api/v1/llm/query", json!({ "query": "greet" })).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+}
+
 /// GET returning status, content type and raw body.
 async fn get_raw(app: &axum::Router, uri: &str) -> (StatusCode, String, String) {
     let response = app

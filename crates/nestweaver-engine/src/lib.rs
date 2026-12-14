@@ -35,6 +35,14 @@ pub fn shell_quote(arg: &str) -> String {
     }
 }
 
+/// Render one `--flag=value` argv word for a printed command. The value is
+/// quoted exactly as [`shell_quote`] quotes it, so a path that begins with `-`
+/// or contains a space stays one word and is never read as another flag
+/// (nw-ubqp).
+pub fn shell_flag(flag: &str, value: &str) -> String {
+    format!("--{flag}={}", shell_quote(value))
+}
+
 /// Failure while validating a user-supplied `since` filter value.
 #[derive(Debug, thiserror::Error)]
 #[error(

@@ -192,7 +192,7 @@ test.describe("Scene breadcrumbs (nw-658)", () => {
     await searchInput.fill("greet");
     const firstResult = page.getByRole("listbox").getByRole("option").first();
     await firstResult.waitFor({ timeout: 10_000 });
-    await firstResult.click();
+    await firstResult.dblclick();
 
     // Selecting a result navigates the scene (exploreNode → graphMode
     // "context"), so the lens crumb moves off "Overview" — that's the

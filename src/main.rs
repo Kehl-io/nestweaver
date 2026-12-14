@@ -7204,15 +7204,31 @@ fn format_daemon_status_response(
             } else {
                 lines.push("  State:            unknown (older daemon)".to_string());
             }
-            if let Some(skipped) = status.skipped_notes.as_ref()
-                && skipped.count > 0
-            {
-                lines.push(format!("Skipped notes: {}", skipped.count));
-                for path in &skipped.paths {
-                    lines.push(format!("  - {path}"));
-                }
-                if skipped.truncated {
-                    lines.push("  (list truncated)".to_string());
+            // nw-p8p1: an owed note is listed once, under "Watcher
+            // reconciliation pending" below. A current daemon already leaves
+            // it out of `paths` and `count`; an older one mirrored it there.
+            if let Some(skipped) = status.skipped_notes.as_ref() {
+                let owed: std::collections::HashSet<&str> = skipped
+                    .reconciliation_pending_notes
+                    .iter()
+                    .map(|note| note.path.as_str())
+                    .collect();
+                let paths: Vec<&String> = skipped
+                    .paths
+                    .iter()
+                    .filter(|path| !owed.contains(path.as_str()))
+                    .collect();
+                let count = skipped
+                    .count
+                    .saturating_sub((skipped.paths.len() - paths.len()) as u32);
+                if count > 0 {
+                    lines.push(format!("Skipped notes: {count}"));
+                    for path in paths {
+                        lines.push(format!("  - {path}"));
+                    }
+                    if skipped.truncated {
+                        lines.push("  (list truncated)".to_string());
+                    }
                 }
             }
             // nw-653: owed watcher reconciliation, uncapped and with reasons,
@@ -7666,6 +7682,39 @@ mod daemon_status_renderer_tests {
         );
         assert!(
             output.contains("/v/Broken.md: frontmatter could not be parsed"),
+            "{output}"
+        );
+    }
+
+    /// nw-p8p1: an owed note mirrored into `paths` (an older daemon) is
+    /// listed once, under "Watcher reconciliation pending", and is not counted
+    /// as a skipped note.
+    #[test]
+    fn typed_status_lists_an_owed_note_once() {
+        let owed = "/v/locked/Locked Note.md";
+        let status = nestweaver_proto::BrainStatusResponse {
+            skipped_notes: Some(nestweaver_proto::SkippedNotesStatus {
+                count: 2,
+                paths: vec![owed.to_string(), "locked".to_string()],
+                truncated: false,
+                reconciliation_pending: 1,
+                reconciliation_pending_notes: vec![nestweaver_proto::PendingReconciliationNote {
+                    path: owed.to_string(),
+                    reason: "not yet reconciled into the graph".to_string(),
+                }],
+                invalid_utf8: None,
+                invalid_utf8_notes: Vec::new(),
+                frontmatter_unparsed: 0,
+                frontmatter_unparsed_notes: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let output = format_daemon_status_response(Ok(&status));
+        assert!(output.contains("Skipped notes: 1"), "{output}");
+        assert!(output.contains("  - locked"), "{output}");
+        assert_eq!(output.matches("Locked Note.md").count(), 1, "{output}");
+        assert!(
+            output.contains("Watcher reconciliation pending: 1 file(s)"),
             "{output}"
         );
     }
@@ -8276,7 +8325,7 @@ enum Commands {
         /// found (exit 2), with path::name suggestions, like `symbol`; it is
         /// never dropped to the bare name. A file with no top-level calls has
         /// no owner, so its path::<module> is not found.
-        #[arg(required = true)]
+        #[arg(required = true, value_parser = parse_non_blank_value)]
         targets: Vec<String>,
         #[arg(
             long,
@@ -8420,6 +8469,7 @@ enum Commands {
         /// not found, with path::name suggestions. path::<module> names a
         /// file's top-level code. Callers that are top-level code are labelled
         /// path::<module>.
+        #[arg(value_parser = parse_non_blank_value)]
         name_or_uid: String,
         #[arg(
             long,
@@ -8686,6 +8736,7 @@ enum Commands {
     )]
     Backlinks {
         /// Target note UID (`note:...`), vault-relative path, or title
+        #[arg(value_parser = parse_non_blank_value)]
         target: String,
         #[arg(
             long,
@@ -9633,6 +9684,7 @@ enum Commands {
             long,
             required = true,
             value_delimiter = ',',
+            value_parser = parse_non_blank_value,
             help = "Comma-separated asset_ids (from the map) or node uids to expand"
         )]
         targets: Vec<String>,
@@ -9932,6 +9984,7 @@ enum Commands {
     )]
     FlowTrace {
         #[arg(
+            value_parser = parse_non_blank_value,
             help = "Symbol name, path::name spec (path::<module> for a file's top-level code), or full UID to trace from"
         )]
         symbol: String,
@@ -10379,6 +10432,17 @@ struct ServerSymbolStats {
 
 /// True when a failed `server status` request died on certificate trust, so the
 /// error can name `--ca-cert` as the remedy.
+/// The remedy hint for a certificate failure of `server status`. With a CA
+/// given the likely slip is the wrong PEM (nw-knuq); without one it is the
+/// missing `--ca-cert`.
+fn server_status_certificate_hint(ca_cert_given: bool) -> &'static str {
+    if ca_cert_given {
+        "the server certificate is not signed by the CA in --ca-cert; pass the CA certificate from `server init-tls` (ca.pem), not the server certificate or key"
+    } else {
+        "the server certificate could not be verified; if it comes from a private CA (for example `server init-tls`), pass --ca-cert <ca.pem> or set NESTWEAVER_CA_CERT"
+    }
+}
+
 fn server_status_is_certificate_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let text = cause.to_string().to_ascii_lowercase();
@@ -10822,6 +10886,7 @@ enum NoteCommands {
     )]
     Get {
         /// Target note UID (`note:...`), vault-relative path, or title
+        #[arg(value_parser = parse_non_blank_value)]
         target: String,
         #[arg(long, help = "Output as JSON")]
         json: bool,
@@ -10900,6 +10965,10 @@ enum ExtensionCommands {
     // (including a blank UID: the first slot may hold a KEY, so it only
     // refuses the empty string here, like KEY).
     #[command(
+        // nw-l2ja: both positionals are optional, so the generated usage line
+        // reads `<UID> [KEY]` even when `--uid-digest` makes the single
+        // positional the KEY. State both accepted forms instead.
+        override_usage = "nestweaver extensions unset [OPTIONS] <UID> <KEY>\n       nestweaver extensions unset [OPTIONS] --uid-digest <HEX> <KEY>",
         after_help = "Examples:\n  nestweaver extensions unset sym:repo:...:abc:42 team\n  nestweaver extensions unset --uid-digest 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef team\n\nWith --uid-digest the single positional is the KEY."
     )]
     Unset {
@@ -11192,7 +11261,7 @@ enum BrainCommands {
     Context {
         /// Seed NAMES to anchor the PPR walk (note title, tag, symbol name or
         /// UID). For a question, use `nestweaver investigate` instead.
-        #[arg(required = true)]
+        #[arg(required = true, value_parser = parse_non_blank_value)]
         seeds: Vec<String>,
         /// Approximate token cap for the output (characters / 4). When set,
         /// truncates the connected list to fit. This is the primary knob
@@ -17152,6 +17221,44 @@ fn require_openable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
     }
 }
 
+/// nw-0mfo. The admission check for a command the daemon serves: a missing
+/// path, a directory or a readable non-`LBUG` file is refused exactly as
+/// [`require_openable_db`] refuses it, but a file this process may not read is
+/// admitted. The daemon owns the store and may read what the caller cannot, so
+/// it decides; a direct fallback still meets the store's own error.
+fn require_daemon_routable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(selected) = selected_existing_database(db_path)?
+        && !selected.is_dir()
+        && let Err(error) = std::fs::File::open(&selected)
+        && error.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        return Ok(());
+    }
+    require_openable_db(db_path)
+}
+
+/// nw-0mfo. The admission check for a command that may CREATE its database
+/// (`index`, `daemon start`, `pull`): a path that does not exist, or a
+/// zero-byte regular file the store initialises, is admitted. Anything else
+/// that exists must be a real database, so a directory or a text file is
+/// refused with the same typed `DbAdmissionRefused` the read commands raise,
+/// before any daemon is spawned against it.
+fn require_creatable_db(db_path: &std::path::Path) -> anyhow::Result<()> {
+    // A path under a regular file holds nothing to refuse; the create path
+    // reports why it cannot be made.
+    if db_path.parent().is_some_and(|parent| parent.is_file()) {
+        return Ok(());
+    }
+    let Some(selected) = selected_existing_database(db_path)? else {
+        return Ok(());
+    };
+    let zero_byte_file = std::fs::metadata(&selected).is_ok_and(|m| m.is_file() && m.len() == 0);
+    if zero_byte_file {
+        return Ok(());
+    }
+    require_openable_db(db_path)
+}
+
 /// The refusal for a `--db` that opens but yields no bytes at all (nw-385).
 ///
 /// Two different shapes reach it and they have earned two different sentences.
@@ -18959,13 +19066,22 @@ impl<W: std::io::Write> std::io::Write for BrokenPipeStderr<W> {
     }
 }
 
+/// The CLI's default stderr filter: WARN, with the platform verifier's own
+/// log line silenced so a TLS failure is reported once, by the error chain
+/// (nw-knuq).
+fn cli_stderr_env_filter() -> tracing_subscriber::EnvFilter {
+    let filter = tracing_subscriber::EnvFilter::from_default_env()
+        .add_directive(tracing::Level::WARN.into());
+    match "rustls_platform_verifier=off".parse() {
+        Ok(directive) => filter.add_directive(directive),
+        Err(_) => filter,
+    }
+}
+
 macro_rules! cli_stderr_tracing {
     () => {
         tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::from_default_env()
-                    .add_directive(tracing::Level::WARN.into()),
-            )
+            .with_env_filter(cli_stderr_env_filter())
             .with_writer(BrokenPipeStderr::process)
             .with_ansi(stderr_tracing_ansi())
             .log_internal_errors(false)
@@ -21079,7 +21195,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 return Ok((EXIT_USAGE, None));
             }
             let db_path = resolve_db_with_config(db, config.as_deref())?;
-            require_existing_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt
                 .block_on(nestweaver_client::DaemonClient::connect(
@@ -21259,7 +21375,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // Same precedent as `extensions list`: a typo'd `--db` is not an
             // empty store, and this one would otherwise report a confident
             // "no such property" about a database that does not exist.
-            require_existing_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             // nw-462: route the DELETE through the daemon, exactly as its
             // matching WRITE (`set_extension`) does. This used to call
             // `remove_extension_key_durable` directly, so the sidecar
@@ -21389,7 +21505,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
 
         Commands::RemoveRepo { target, db } => {
             let db_path = db.unwrap_or_else(default_db_path);
-            require_existing_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
 
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt
@@ -21463,7 +21579,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
 
         Commands::RemoveProject { target, db } => {
             let db_path = db.unwrap_or_else(default_db_path);
-            require_existing_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
 
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt
@@ -21533,7 +21649,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
 
         Commands::CompactEmbeddings { db, dry_run, json } => {
             let db_path = db.unwrap_or_else(default_db_path);
-            require_existing_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             // Through the daemon, like every other write. Compaction rewrites
             // the embedding base; doing that from a second process while the
             // daemon indexes or a watcher batch flushes would race a store that
@@ -21603,7 +21719,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
 
         Commands::PruneStale { db, json } => {
             let db_path = db.unwrap_or_else(default_db_path);
-            require_existing_db(&db_path)?;
+            require_daemon_routable_db(&db_path)?;
             let rt = tokio::runtime::Runtime::new()?;
             let mut client = rt
                 .block_on(nestweaver_client::DaemonClient::connect(&db_path, None))
@@ -22411,6 +22527,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 db,
                 selected_config.as_ref().map(|(path, _)| path.as_path()),
             )?;
+            // nw-0mfo: refuse a non-database before a daemon is spawned on it.
+            require_creatable_db(&db_path)?;
 
             // An ephemeral pull must never reuse — and especially never
             // DELETE — a pre-existing persistent checkout. Give it a unique
@@ -24792,6 +24910,11 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
         Commands::Rerank { command } => match command {
             RerankCommands::ExportTraining { out, db } => {
                 let db_path = db.unwrap_or_else(default_db_path);
+                // nw-0mfo: refuse a non-database before writing the sidecar
+                // beside it.
+                if db_path.exists() {
+                    require_openable_db(&db_path)?;
+                }
                 let out_path = out.unwrap_or_else(|| {
                     nestweaver_engine::sidecar_path(&db_path, ".rerank-training.jsonl")
                 });
@@ -25199,7 +25322,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // here, before either branch, gives both CLI routes the same
             // `page_token_malformed` exit 2 without ever routing a malformed
             // token through that schema.
-            let payload = if let Some(token) = &page_token
+            let mut payload = if let Some(token) = &page_token
                 && !is_well_formed_page_token(token)
             {
                 dead_code_page_malformed_token_refusal(token)
@@ -25250,10 +25373,15 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     let mut value = refusal.payload();
                     value["review_only"] = serde_json::json!(true);
                     value["high_confidence_available"] = serde_json::json!(false);
+                    // nw-ubqp: name this database in every printed repair, in
+                    // the paragraph and in `remedies[].command`.
+                    nestweaver_engine::resolver_generation::point_payload_remedies_at_database(
+                        &mut value, &db_path,
+                    );
                     if json {
                         print_json_payload_for_store(&store, &value)?;
                     }
-                    eprintln!("Error: {}", refusal.message());
+                    eprintln!("Error: {}", dead_code_refusal_note(&value));
                     return Ok((EXIT_NEEDS_REINDEX, None));
                 }
                 let scope = if repos.is_empty() {
@@ -25309,6 +25437,14 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 json_payload_with_store_compatibility(&store, value)?
             };
             if payload.get("refused").and_then(|v| v.as_bool()) == Some(true) {
+                // nw-ubqp: the daemon route's remedies are database-free (the
+                // MCP tool must not hand out host paths); name this CLI's own
+                // `--db` in them. nw-5thz: name the CLI's page flags.
+                nestweaver_engine::resolver_generation::point_payload_remedies_at_database(
+                    &mut payload,
+                    &db_path,
+                );
+                nestweaver_engine::dead_code::name_cli_flags_in_page_refusal(&mut payload);
                 if json {
                     print_json_payload(&payload)?;
                 }
@@ -25373,7 +25509,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     scope: scope.clone(),
                 }));
             }
-            require_existing_db(db_path)?;
+            require_daemon_routable_db(db_path)?;
 
             // Route through daemon when available.
             if use_daemon {
@@ -29387,6 +29523,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             // Create-operation: a --db in a not-yet-existing directory must
             // not fail with a bare OS error on either the daemon or the
             // direct path — create the parent directories up front.
+            // nw-0mfo: a directory or a non-`LBUG` file is refused before any
+            // daemon is spawned on it; a zero-byte file still initialises.
+            require_creatable_db(&db_path)?;
             ensure_db_parent_dir(&db_path)?;
 
             // nw-052 (P2a): validate the `--instance` flag value BEFORE the
@@ -30020,6 +30159,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     track_interactions,
                     client_autostart,
                 } => {
+                    // nw-0mfo: refuse a non-database before any spawn lock,
+                    // daemon process or sidecar is created beside it.
+                    require_creatable_db(&db_path)?;
                     // Only the launchd branch below has an agent to protect.
                     #[cfg(not(target_os = "macos"))]
                     let _ = client_autostart;
@@ -30077,16 +30219,6 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             config.as_deref(),
                         )?
                     };
-                    // nw-1112: the daemon writes its soft config warnings only to
-                    // its own log; show them to the person running the command.
-                    // A client autostart has no terminal to show them on.
-                    if !client_autostart {
-                        for warning in
-                            nestweaver_client::soft_config_warnings(&requested_start_config)
-                        {
-                            eprintln!("{warning}");
-                        }
-                    }
                     // Discard the record BEFORE spawning, not after attestation.
                     // The child `daemon run` resolves intent itself, so a record
                     // still on disk when it boots would make it come up
@@ -30146,7 +30278,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // have the database open, and probing a WAL a live
                     // writer is actively extending is not this guard's
                     // business.
-                    let refuse_if_wal_unreadable = || -> anyhow::Result<()> {
+                    let before_spawn = || -> anyhow::Result<()> {
                         // nw-1109: never start a second daemon on a running
                         // replica's private working copy.
                         if let Some(refusal) =
@@ -30183,6 +30315,20 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 "refusing to start a daemon against the database at {}",
                                 db_path.display()
                             )));
+                        }
+                        // nw-1112 / nw-hud6: the daemon writes its soft config
+                        // warnings only to its own log; show them to the person
+                        // running the command. Printed here, the last moment
+                        // before a process is created, so a start that is a
+                        // no-op against a running daemon, or that is refused,
+                        // never implies this config is now in force. A client
+                        // autostart has no terminal to show them on.
+                        if !client_autostart {
+                            for warning in
+                                nestweaver_client::soft_config_warnings(&requested_start_config)
+                            {
+                                eprintln!("{warning}");
+                            }
                         }
                         Ok(())
                     };
@@ -30652,7 +30798,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             // start about to install a fresh plist against
                             // `db_path`, and the last moment before that
                             // process exists.
-                            refuse_if_wal_unreadable()?;
+                            before_spawn()?;
 
                             if let Ok(pid_str) = std::fs::read_to_string(&pidfile)
                                 && let Ok(pid) = pid_str.trim().parse::<i32>()
@@ -30782,7 +30928,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // `daemon start --db <corrupt-wal>` used to print
                         // `Child PID: ...` and spawn against it before the
                         // health wait failed. Refuse before the child exists.
-                        refuse_if_wal_unreadable()?;
+                        before_spawn()?;
                         let mut child_command = macos_temp_daemon_command(
                             &executable,
                             &db_path_abs,
@@ -31008,7 +31154,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // no daemon holds this pidfile, so this is a cold
                         // start and the double-fork below is the last step
                         // before a process exists.
-                        if let Err(refusal) = refuse_if_wal_unreadable() {
+                        if let Err(refusal) = before_spawn() {
                             // Still holding the flock, so no daemon owns the
                             // file: remove it only if this start created it.
                             if !pidfile_preexisted {
@@ -32174,10 +32320,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     let resp = req.send().await.map_err(|e| {
                         let mut err = anyhow::Error::new(e)
                             .context(format!("could not reach server at {base}"));
-                        if ca_cert.is_none() && server_status_is_certificate_error(&err) {
-                            err = err.context(
-                                "the server certificate could not be verified; if it comes from a private CA (for example `server init-tls`), pass --ca-cert <ca.pem> or set NESTWEAVER_CA_CERT",
-                            );
+                        if server_status_is_certificate_error(&err) {
+                            err = err.context(server_status_certificate_hint(ca_cert.is_some()));
                         }
                         err
                     })?;
@@ -35477,6 +35621,66 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
         require_openable_db(&real).expect("a real LadybugDB header must pass");
     }
 
+    /// nw-0mfo. A command that may create its database refuses a directory or
+    /// a non-`LBUG` file with the typed admission refusal, and still admits an
+    /// absent path, a zero-byte file and a real database.
+    #[test]
+    fn require_creatable_db_refuses_non_databases_but_admits_create_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let text = dir.path().join("fake.lbug");
+        std::fs::write(&text, b"hello not a db").unwrap();
+        let error = require_creatable_db(&text).unwrap_err();
+        assert!(error.is::<DbAdmissionRefused>(), "{error:#}");
+
+        let directory = dir.path().join("adir.lbug");
+        std::fs::create_dir(&directory).unwrap();
+        let error = require_creatable_db(&directory).unwrap_err();
+        assert!(error.is::<DbAdmissionRefused>(), "{error:#}");
+
+        let missing = dir.path().join("new.lbug");
+        require_creatable_db(&missing).expect("an absent path is created");
+
+        let empty = dir.path().join("empty.lbug");
+        std::fs::write(&empty, b"").unwrap();
+        require_creatable_db(&empty).expect("a zero-byte file is initialised");
+
+        let real = dir.path().join("real.lbug");
+        std::fs::write(&real, b"LBUG\x00\x00\x00\x00").unwrap();
+        require_creatable_db(&real).expect("a real header passes");
+
+        let under_file = text.join("child.lbug");
+        require_creatable_db(&under_file).expect("the create path reports it");
+    }
+
+    /// nw-0mfo. A daemon-served command still refuses a directory or a
+    /// readable non-`LBUG` file, but leaves a file this process cannot read to
+    /// the daemon that owns it.
+    #[cfg(unix)]
+    #[test]
+    fn require_daemon_routable_db_defers_an_unreadable_file_to_the_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        let text = dir.path().join("fake.lbug");
+        std::fs::write(&text, b"hello not a db").unwrap();
+        let error = require_daemon_routable_db(&text).unwrap_err();
+        assert!(error.is::<DbAdmissionRefused>(), "{error:#}");
+
+        let directory = dir.path().join("adir.lbug");
+        std::fs::create_dir(&directory).unwrap();
+        let error = require_daemon_routable_db(&directory).unwrap_err();
+        assert!(error.is::<DbAdmissionRefused>(), "{error:#}");
+
+        let locked = dir.path().join("locked.lbug");
+        std::fs::write(&locked, b"LBUG\x00\x00\x00\x00").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&locked).is_err() {
+            require_daemon_routable_db(&locked).expect("the daemon decides");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     /// nw-385. A READ command WROTE, and what it wrote over was a file the
     /// user had made themselves.
     ///
@@ -36608,7 +36812,9 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
                 for text in [&long, &short] {
                     for line in text.lines() {
                         let line = line.trim();
-                        if line.starts_with("nestweaver ") {
+                        // A continuation line of a multi-form usage synopsis
+                        // (`override_usage`, nw-l2ja) is not an example.
+                        if line.starts_with("nestweaver ") && !line.contains("[OPTIONS]") {
                             examples.push((path.clone(), line.to_string()));
                         }
                     }
@@ -36678,6 +36884,8 @@ mod brain_search_renderer_tests {
                 matched_headings: Vec::new(),
                 inline_body: None,
                 vault_uid: None,
+                repo: None,
+                repo_uid: None,
             }],
             expansion_terms: Vec::new(),
             returned_matches: 0,
@@ -39925,6 +40133,7 @@ mod restore_guard_tests {
     /// Restore is destructive, so a present-but-unreadable pidfile must fail
     /// CLOSED: we cannot confirm the daemon is stopped, so refuse rather than
     /// delete a possibly-live daemon's data.
+    #[cfg(unix)]
     #[test]
     fn restore_refuses_on_unreadable_pidfile() {
         let rt = tempfile::tempdir().unwrap();
@@ -39932,8 +40141,10 @@ mod restore_guard_tests {
 
         let (data_dir, db, sidecar, pidfile) = fixture();
 
-        // Garbage, non-numeric pidfile → cannot parse a pid → fail closed.
+        // Garbage, non-numeric pidfile whose lock is HELD → a daemon owns it
+        // → fail closed (nw-101b: an unlocked garbage pidfile now permits).
         std::fs::write(&pidfile, b"not-a-pid\n").unwrap();
+        let _lock = lock_restore_pidfile(&pidfile);
         let err = ensure_no_live_daemon_for_restore(data_dir.path())
             .expect_err("restore must refuse when the pidfile cannot be parsed");
         let status = format!(
@@ -39955,6 +40166,21 @@ mod restore_guard_tests {
         assert!(data_dir.path().join("graph.lbug").exists(), "db untouched");
         assert!(sidecar.exists(), "sidecar untouched");
         assert!(!data_dir.path().with_extension("restoring").exists());
+    }
+
+    /// nw-101b. A garbage pidfile that no process holds claims no daemon, so
+    /// restore proceeds to the write lease instead of refusing with a remedy
+    /// that cannot clear it.
+    #[cfg(unix)]
+    #[test]
+    fn restore_permits_an_unlocked_garbage_pidfile() {
+        let rt = tempfile::tempdir().unwrap();
+        let _env = RuntimeDirGuard::set(rt.path());
+        let (data_dir, _db, _sidecar, pidfile) = fixture();
+
+        std::fs::write(&pidfile, b"not-a-pid\n").unwrap();
+        ensure_no_live_daemon_for_restore(data_dir.path())
+            .expect("an unlocked garbage pidfile has no live claimant");
     }
 
     /// The `status` remedy must name the database exactly as startup resolves
@@ -40544,9 +40770,23 @@ mod snapshot_build_guard_tests {
         let (_data_dir, db, pidfile) = fixture();
 
         std::fs::write(&pidfile, b"not-a-pid\n").unwrap();
-        let err = ensure_no_live_daemon_for_snapshot_build(&db)
-            .expect_err("build must refuse when the pidfile cannot be parsed");
-        assert!(err.to_string().contains("pidfile"), "err was: {err}");
+        // nw-101b: unlocked garbage claims no daemon and permits the build; a
+        // held lock is the evidence that keeps it failing closed.
+        ensure_no_live_daemon_for_snapshot_build(&db)
+            .expect("an unlocked garbage pidfile has no live claimant");
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let held = std::fs::File::open(&pidfile).unwrap();
+            // SAFETY: the descriptor is valid for the lifetime of `held`.
+            assert_eq!(
+                unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            let err = ensure_no_live_daemon_for_snapshot_build(&db)
+                .expect_err("build must refuse when a held pidfile cannot be parsed");
+            assert!(err.to_string().contains("pidfile"), "err was: {err}");
+        }
     }
 
     /// An EMPTY pidfile claims no PID, exactly as an absent one does, and must
@@ -40572,9 +40812,21 @@ mod snapshot_build_guard_tests {
         ensure_no_live_daemon_for_snapshot_build(&db)
             .expect("a whitespace-only pidfile claims nothing either");
 
-        // Garbage still fails closed: empty is not the same as unparseable.
-        std::fs::write(&pidfile, b"not-a-pid\n").unwrap();
-        ensure_no_live_daemon_for_snapshot_build(&db).expect_err("garbage must still fail closed");
+        // Garbage with a held pidfile lock still fails closed: empty is not
+        // the same as unparseable.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            std::fs::write(&pidfile, b"not-a-pid\n").unwrap();
+            let held = std::fs::File::open(&pidfile).unwrap();
+            // SAFETY: the descriptor is valid for the lifetime of `held`.
+            assert_eq!(
+                unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            ensure_no_live_daemon_for_snapshot_build(&db)
+                .expect_err("garbage must still fail closed");
+        }
     }
 
     #[test]
@@ -41877,6 +42129,60 @@ credential_method = "ssh"
         assert!(pattern_count_from_tool_json(&serde_json::json!({"pattern": 1})).is_none());
     }
 
+    /// nw-l2ja. The usage line of `extensions unset` names both accepted forms
+    /// and never `<UID> [KEY]`, which misreads under `--uid-digest`.
+    #[test]
+    fn extensions_unset_usage_names_the_uid_digest_form() {
+        let message = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                Cli::try_parse_from(["nestweaver", "extensions", "unset", "--bogus-flag"])
+                    .err()
+                    .expect("an unknown flag is a usage error")
+                    .to_string()
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+        assert!(!message.contains("<UID> [KEY]"), "{message}");
+        assert!(message.contains("--uid-digest <HEX> <KEY>"), "{message}");
+    }
+
+    /// nw-29pd. A blank positional is refused by clap as a usage error before
+    /// any RPC, with the shared "must not be empty" wording.
+    #[test]
+    fn blank_symbol_and_note_positionals_are_usage_errors() {
+        let messages = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let cases: [&[&str]; 7] = [
+                    &["nestweaver", "impact", ""],
+                    &["nestweaver", "flow-trace", ""],
+                    &["nestweaver", "read-symbols", ""],
+                    &["nestweaver", "note", "get", ""],
+                    &["nestweaver", "backlinks", ""],
+                    &["nestweaver", "brain", "context", ""],
+                    &["nestweaver", "investigate-expand", "x", "--targets", ""],
+                ];
+                cases
+                    .iter()
+                    .map(|args| {
+                        Cli::try_parse_from(args.iter().copied())
+                            .err()
+                            .map(|error| error.to_string())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+        for message in messages {
+            let message = message.expect("a blank positional must fail to parse");
+            assert!(message.contains("must not be empty"), "{message}");
+            assert!(!message.contains("RPC failed"), "{message}");
+        }
+    }
+
     /// `count-patterns --max-millis` exists, reaches the daemon tool and the
     /// client's RPC wait, and a result the budget cut is flagged rather than
     /// passed off as a plain success (it was exit 0 with no warning, and the
@@ -42466,6 +42772,25 @@ mod server_status_tests {
         assert!(server_status_is_certificate_error(&trust));
         let refused = anyhow::anyhow!("client error (Connect): Connection refused");
         assert!(!server_status_is_certificate_error(&refused));
+    }
+
+    /// nw-knuq: a CA was given, so the hint names the CA file, not the
+    /// missing flag; and the default stderr filter silences the verifier.
+    #[test]
+    fn status_hint_with_a_ca_names_the_wrong_file_and_the_verifier_log_is_off() {
+        let with_ca = server_status_certificate_hint(true);
+        assert!(
+            with_ca.contains("not signed by the CA in --ca-cert"),
+            "{with_ca}"
+        );
+        assert!(with_ca.contains("ca.pem"), "{with_ca}");
+        let without = server_status_certificate_hint(false);
+        assert!(without.contains("pass --ca-cert"), "{without}");
+        assert!(
+            cli_stderr_env_filter()
+                .to_string()
+                .contains("rustls_platform_verifier=off")
+        );
     }
 
     /// Contract guard: serialize the *real* `nestweaver_web` `AdminStatus` (the

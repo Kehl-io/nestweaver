@@ -61,7 +61,7 @@ export function DiffSeedInput() {
         <button
           onClick={handleSubmit}
           disabled={!snapshotA || pending || !seedsB.trim()}
-          className="h-8 px-3 text-xs bg-[var(--color-graph-selection)] text-white rounded opacity-90 hover:opacity-100"
+          className="h-8 px-3 text-xs bg-[var(--color-graph-selection)] text-[var(--color-on-accent)] rounded opacity-90 hover:opacity-100"
         >
           Compare
         </button>

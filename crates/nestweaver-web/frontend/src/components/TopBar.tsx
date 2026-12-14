@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
 import { useDebouncedCallback } from "use-debounce";
 import { api } from "../api/client";
+import { searchHitTarget } from "../api/kinds";
 import type { ScopedSearchHit, ScopedSymbolSearchHit } from "../api/p1Types";
 import type { SearchHit, SymbolCandidate } from "../api/types";
 import { brainSearchInWorkspace } from "../api/workspaces";
 import { useStore } from "../stores";
 import { PerspectiveSelector } from "./PerspectiveSelector";
-import { SearchDropdown, SEARCH_LISTBOX_ID } from "./SearchDropdown";
+import { SearchDropdown, SEARCH_HINT_ID, SEARCH_LISTBOX_ID } from "./SearchDropdown";
 import { ScopeSelect } from "./shared/ScopeSelect";
 import { ThemeMenu } from "./shared/ThemeMenu";
 import { WorkspaceSwitcher } from "./workspace/WorkspaceSwitcher";
@@ -41,6 +42,7 @@ function splitScopedSearchResults(results: ScopedSearchHit[]): {
           title: hit.title,
           file_path: hit.file_path,
           vault_uid: hit.vault_uid,
+          note_uid: hit.note_uid,
           score: hit.score,
         });
       }
@@ -74,6 +76,10 @@ export function TopBar() {
   const exploreNode = useStore((s) => s.exploreNode);
   const setActiveLens = useStore((s) => s.setActiveLens);
   const setScopeFilter = useStore((s) => s.setScopeFilter);
+  const selectNode = useStore((s) => s.selectNode);
+  const inspectNode = useStore((s) => s.inspectNode);
+  const setDetailFocus = useStore((s) => s.setDetailFocus);
+  const addSeed = useStore((s) => s.addSeed);
 
   function isCurrentSearch(
     generation: number,
@@ -225,22 +231,26 @@ export function TopBar() {
       document.getElementById(ids[next])?.scrollIntoView?.({ block: "nearest" });
       return;
     }
-    if (
-      e.key === "Enter" &&
-      searchOpen &&
-      activeOption &&
-      !e.shiftKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey
-    ) {
+    if (e.key === "Enter" && searchOpen && activeOption && !e.ctrlKey && !e.metaKey) {
+      // Enter explores (the click action), Shift+Enter opens the detail and
+      // Alt+Enter adds to the scene (nw-irf1): the actions that used to be
+      // buttons inside each option.
+      if (e.shiftKey && e.altKey) return;
       const uid = document.getElementById(activeOption)?.dataset.uid;
       if (!uid) return;
       const { searchResults: symbols, brainSearchResults: notes } = useStore.getState();
-      const hit = symbols.find((s) => s.uid === uid) ?? notes.find((n) => n.uid === uid);
-      if (!hit) return;
+      const symbol = symbols.find((s) => s.uid === uid);
+      const note = notes.find((n) => n.uid === uid);
+      const target = symbol
+        ? { uid: symbol.uid, kind: symbol.kind }
+        : note
+          ? searchHitTarget(note)
+          : null;
+      if (!target) return;
       e.preventDefault();
-      handleSelect(hit.uid, hit.kind);
+      if (e.shiftKey) openDetail(target.uid, target.kind);
+      else if (e.altKey) addResultToScene(target.uid, target.kind);
+      else handleSelect(target.uid, target.kind);
     }
   }
 
@@ -249,6 +259,28 @@ export function TopBar() {
     setSearchQuery(q);
     setActiveOption(null);
     beginSearch(q, activeWorkspaceId);
+  }
+
+  function openDetail(uid: string, kind: string) {
+    inspectNode(uid, kind);
+    setDetailFocus("summary");
+    // Detail is a terminal action on this dropdown (nw-532): leaving it open
+    // afterward left it floating over the Graph/Table/Matrix/JSON views,
+    // intercepting their clicks (nw-564) until a separate Escape closed it.
+    // Close the dropdown, but keep the typed query so refocusing the search
+    // box reopens the same results.
+    setSearchOpen(false);
+  }
+
+  function addResultToScene(uid: string, kind: string) {
+    selectNode(uid, kind);
+    addSeed(uid);
+    setActiveLens({
+      lens: "search",
+      label: "Search results",
+      targetUid: uid,
+      workspaceId: activeWorkspaceId,
+    });
   }
 
   function handleSelect(uid: string, kind: string) {
@@ -324,6 +356,7 @@ export function TopBar() {
     return () => mediaQuery.removeEventListener("change", syncPreference);
   }, []);
 
+  const hasOptions = searchResults.length > 0 || brainSearchResults.length > 0;
   const darkLogo = theme === "dark" || (theme === "system" && prefersDark);
 
   return (
@@ -356,8 +389,9 @@ export function TopBar() {
           onKeyDown={handleInputKeyDown}
           role="combobox"
           aria-autocomplete="list"
-          aria-expanded={searchOpen}
-          aria-controls={searchOpen ? SEARCH_LISTBOX_ID : undefined}
+          aria-expanded={searchOpen && hasOptions}
+          aria-controls={searchOpen && hasOptions ? SEARCH_LISTBOX_ID : undefined}
+          aria-describedby={searchOpen && hasOptions ? SEARCH_HINT_ID : undefined}
           aria-activedescendant={searchOpen && activeOption ? activeOption : undefined}
           onFocus={() => {
             if (searchQuery.trim()) setSearchOpen(true);
@@ -365,7 +399,18 @@ export function TopBar() {
           placeholder="Search"
           className="w-full rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] px-2 py-1.5 text-sm outline-none focus:border-[var(--color-graph-selection)] sm:px-3"
         />
-        {searchOpen && <SearchDropdown onSelect={handleSelect} activeDescendant={activeOption ?? undefined} />}
+        <span id={SEARCH_HINT_ID} className="sr-only">
+          Use the arrow keys to choose a result. Enter explores it, Shift plus Enter opens its detail, and Alt plus Enter adds it to the scene.
+        </span>
+        {searchOpen && (
+          <SearchDropdown
+            onSelect={handleSelect}
+            onDetail={openDetail}
+            onAdd={addResultToScene}
+            onActivate={setActiveOption}
+            activeDescendant={activeOption ?? undefined}
+          />
+        )}
       </div>
 
       <div className="order-6 shrink-0 sm:order-none sm:contents">

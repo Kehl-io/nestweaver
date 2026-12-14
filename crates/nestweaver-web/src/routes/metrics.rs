@@ -255,6 +255,9 @@ pub async fn metrics_handler() -> impl IntoResponse {
 pub struct MetricsAuthState {
     pub auth_token: Option<String>,
     pub admin_token: Option<String>,
+    /// The server's one failed-authentication limiter, shared with `/mcp`,
+    /// `/admin/api` and gRPC (nw-oy9s). `None` keeps the plain 401.
+    pub auth_failure_limiter: Option<std::sync::Arc<nestweaver_schema::http_auth::AuthRateLimiter>>,
 }
 
 /// Authenticated Prometheus `/metrics` endpoint for the network-facing MCP
@@ -269,13 +272,14 @@ pub struct MetricsAuthState {
 /// non-loopback bind, so on the network this route is always gated.
 pub async fn metrics_authenticated(
     axum::extract::State(auth): axum::extract::State<MetricsAuthState>,
-    headers: axum::http::HeaderMap,
+    request: axum::extract::Request,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use subtle::ConstantTimeEq;
 
     if let Some(ref expected) = auth.auth_token {
-        let provided = headers
+        let provided = request
+            .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(nestweaver_schema::http_auth::bearer_token);
@@ -292,6 +296,24 @@ pub async fn metrics_authenticated(
             None => false,
         };
         if !ok {
+            // nw-oy9s: a wrong bearer counts against the peer's shared
+            // failed-authentication budget, keyed by the direct TCP peer.
+            let peer = request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|info| info.0.ip());
+            if let Some(retry_after) = auth
+                .auth_failure_limiter
+                .as_ref()
+                .and_then(|limiter| limiter.record_failure(peer))
+            {
+                return (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, retry_after.to_string())],
+                    "too many failed authentication attempts",
+                )
+                    .into_response();
+            }
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
                 "unauthorized: valid Bearer token required",
@@ -319,6 +341,7 @@ mod tests {
             .with_state(MetricsAuthState {
                 auth_token: auth_token.map(String::from),
                 admin_token: admin_token.map(String::from),
+                auth_failure_limiter: None,
             })
     }
 
@@ -357,6 +380,42 @@ mod tests {
             get_metrics(app(Some("query-tok"), Some("admin-tok")), Some("admin-tok")).await,
             StatusCode::OK
         );
+    }
+
+    /// nw-oy9s: wrong bearers count against the shared failed-authentication
+    /// budget. The 31st from one peer is answered 429 with `Retry-After`; a
+    /// valid admin token from the same peer still answers 200.
+    #[tokio::test]
+    async fn wrong_metrics_bearers_are_throttled_per_peer_and_a_valid_token_still_passes() {
+        init_metrics();
+        let app = Router::new()
+            .route("/metrics", get(metrics_authenticated))
+            .with_state(MetricsAuthState {
+                auth_token: Some("query-tok".to_string()),
+                admin_token: Some("admin-tok".to_string()),
+                auth_failure_limiter: Some(std::sync::Arc::new(
+                    nestweaver_schema::http_auth::AuthRateLimiter::for_auth_failures(),
+                )),
+            });
+        let peer: std::net::SocketAddr = "192.0.2.8:40000".parse().unwrap();
+        let call = |token: &str| {
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .header("authorization", format!("Bearer {token}"))
+                .extension(axum::extract::ConnectInfo(peer))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for _ in 0..nestweaver_schema::http_auth::AUTH_FAILURE_LIMIT_PER_MIN {
+            let resp = app.clone().oneshot(call("nope")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let resp = app.clone().oneshot(call("nope")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+        let resp = app.oneshot(call("admin-tok")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     /// With no auth configured (loopback-only dev bind) the endpoint stays open

@@ -193,7 +193,7 @@ export function OverviewCommandShelf({
               onClick={exploreTarget}
               disabled={!exploreActionTarget}
               title={!exploreActionTarget ? "Explore is available for symbols and notes" : undefined}
-              className="rounded bg-[var(--color-graph-selection)] px-2 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--color-graph-selection)]"
+              className="rounded bg-[var(--color-graph-selection)] px-2 py-1.5 text-xs font-medium text-[var(--color-on-accent)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--color-graph-selection)]"
             >
               Explore
             </button>

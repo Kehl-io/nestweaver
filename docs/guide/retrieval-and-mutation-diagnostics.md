@@ -335,8 +335,10 @@ property from it (the single positional is then the key). Passing both a uid and
 exits 64.
 
 `set_extension` (MCP and `extensions set`) refuses a blank key and a key with an
-invisible Unicode format or bidi character (ZWJ and ZWNJ are allowed), the same
-rule it applies to uids. `unset_extension` and `query_extensions` can still name
+invisible, separator or bidi character (Unicode format characters, Hangul
+fillers, the Braille blank, Khmer inherent vowels and U+2028/U+2029; ZWJ and
+ZWNJ are allowed), the same rule it applies to uids. A key may not start with a
+combining mark. `unset_extension` and `query_extensions` can still name
 an existing key of that kind, so it can be removed.
 
 Crash recurrence diagnostics qualify the exact NestWeaver CLI process name,

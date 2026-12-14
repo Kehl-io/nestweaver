@@ -118,6 +118,17 @@ class FixtureSafetyTests(unittest.TestCase):
                         make.assert_not_called()
                 self.assertEqual(list(Path(selected).iterdir()), [])
 
+    def test_fixture_daemon_uses_a_private_authority_registry(self):
+        with patch.dict(os.environ, {"NESTWEAVER_AUTHORITY_DIR": "/elsewhere"}):
+            fixture = self.make_fixture()
+        authority = Path(fixture.env["NESTWEAVER_AUTHORITY_DIR"])
+        self.assertEqual(authority.parent, fixture.root)
+        self.assertTrue(authority.is_dir())
+        self.assertEqual(authority.stat().st_mode & 0o777, 0o700)
+        # Browsers and other children keep the caller's temp dir; a private
+        # root there can exceed the Unix socket path limit.
+        self.assertEqual(fixture.env.get("TMPDIR"), os.environ.get("TMPDIR"))
+
     def test_native_executable_still_accepted(self):
         fixture = self.make_fixture()
         self.assertEqual(fixture.binary, Path(sys.executable).resolve())

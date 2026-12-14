@@ -19,7 +19,7 @@ const kindMeta: Record<
     Icon: CheckCircle2,
     label: "Success",
     border: "border-green-500/50",
-    icon: "text-green-500",
+    icon: "text-[var(--color-status-ok)]",
     dismissAfterMs: 5_000,
   },
   warning: {

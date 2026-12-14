@@ -1163,6 +1163,26 @@ impl IndexingConfig {
     }
 }
 
+/// Parse a `[[repos]] poll` value: exactly `never`, `manual` or a
+/// [`parse_duration`] value. Anything else (`Manual`, `nevr`, `""`) is an
+/// error naming the value; matching is case-sensitive on purpose, since a
+/// case-insensitive match would silently change which repos take webhooks
+/// (nw-8f6b). The one parser behind the scheduler seed, the admin reload and
+/// `config validate`.
+pub fn parse_poll_override(value: &str) -> Result<crate::scheduler::PollOverride, String> {
+    match value {
+        "never" => Ok(crate::scheduler::PollOverride::Never),
+        "manual" => Ok(crate::scheduler::PollOverride::Manual),
+        other => parse_duration(other)
+            .map(crate::scheduler::PollOverride::Fixed)
+            .ok_or_else(|| {
+                format!(
+                    "poll = {other:?} is not \"never\", \"manual\" or a duration such as \"30s\""
+                )
+            }),
+    }
+}
+
 pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
     if s.is_empty() {
@@ -1621,6 +1641,17 @@ impl InstanceConfig {
             }
         }
         let sum: f64 = weights.iter().map(|(_, weight)| weight).sum();
+        // Each weight is finite and non-negative but their sum overflows: the
+        // runtime multiplies them into the scores, which would overflow and
+        // tie. Refuse through the refusing `WeightValue` rule (a
+        // `WeightSum` problem only warns at runtime).
+        if !sum.is_finite() && weights.iter().all(|(_, w)| w.is_finite() && *w >= 0.0) {
+            problems.push(SemanticProblem {
+                rule: SemanticRule::WeightValue,
+                message: "[embedding] the weights are too large: their sum is not a finite number"
+                    .to_string(),
+            });
+        }
         if sum.is_finite() && (sum - 1.0).abs() > 1e-6 {
             problems.push(SemanticProblem {
                 rule: SemanticRule::WeightSum,
@@ -1630,6 +1661,16 @@ impl InstanceConfig {
                     bounded_number(sum)
                 ),
             });
+        }
+        for repo in &self.repos {
+            if let Some(poll) = repo.poll.as_deref()
+                && let Err(reason) = parse_poll_override(poll)
+            {
+                problems.push(SemanticProblem {
+                    rule: SemanticRule::PollValue,
+                    message: format!("[[repos]] {:?}: {reason}", repo.url),
+                });
+            }
         }
         let mut names = std::collections::HashSet::new();
         let mut urls: std::collections::HashMap<RepoUrlKey, &str> =
@@ -1688,6 +1729,9 @@ pub enum SemanticRule {
     WeightSum,
     DuplicateRepoName,
     DuplicateRepoUrl,
+    /// A `[[repos]] poll` value that is not `never`, `manual` or a duration
+    /// (nw-8f6b). Warns at runtime and keeps the adaptive fallback.
+    PollValue,
 }
 
 impl SemanticRule {
@@ -3656,12 +3700,88 @@ path_deboost = []
         assert!(all.iter().any(|m| m.contains("non-negative")));
     }
 
+    /// nw-997: three weights that are each finite but whose sum overflows are
+    /// refused at runtime; a single extreme weight keeps the short warning.
+    #[test]
+    fn overflowing_weight_sum_is_refused_at_runtime() {
+        let toml =
+            "[embedding]\nweight_ppr = 1e308\nweight_bm25 = 1e308\nweight_semantic = 1e308\n";
+        let problems = semantic_problems(toml);
+        let refusing: Vec<_> = problems
+            .iter()
+            .filter(|p| p.rule.refuses_at_runtime())
+            .collect();
+        assert_eq!(refusing.len(), 1, "{problems:?}");
+        assert!(
+            refusing[0].message.contains("not a finite number"),
+            "{problems:?}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.toml");
+        std::fs::write(&path, format!("{MINIMAL_TOML}{toml}")).unwrap();
+        let error = InstanceConfig::from_file_validated(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("not a finite number"),
+            "{error:#}"
+        );
+        let single = semantic_problems(
+            "[embedding]\nweight_ppr = 1e308\nweight_bm25 = 0.0\nweight_semantic = 0.0\n",
+        );
+        assert!(
+            single.iter().all(|p| !p.rule.refuses_at_runtime()),
+            "{single:?}"
+        );
+    }
+
+    /// nw-8f6b: one parser for the poll value.
+    #[test]
+    fn parse_poll_override_accepts_three_forms_and_refuses_the_rest() {
+        use crate::scheduler::PollOverride;
+        assert_eq!(parse_poll_override("never"), Ok(PollOverride::Never));
+        assert_eq!(parse_poll_override("manual"), Ok(PollOverride::Manual));
+        assert_eq!(
+            parse_poll_override("30s"),
+            Ok(PollOverride::Fixed(std::time::Duration::from_secs(30)))
+        );
+        for bad in ["Manual", "nevr", ""] {
+            let error = parse_poll_override(bad).unwrap_err();
+            assert!(error.contains(&format!("{bad:?}")), "{error}");
+        }
+    }
+
+    /// nw-8f6b: `config validate` (all rules refuse) names the repo and the
+    /// value; a valid `manual` is clean; start and reload only warn.
+    #[test]
+    fn unknown_poll_value_is_a_validate_problem_that_only_warns_at_runtime() {
+        let bad = semantic_problems("[[repos]]\nurl = \"https://h/a\"\npoll = \"Manual\"\n");
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(bad[0].rule, SemanticRule::PollValue);
+        assert!(!bad[0].rule.refuses_at_runtime());
+        assert!(bad[0].message.contains("https://h/a"), "{bad:?}");
+        assert!(bad[0].message.contains("Manual"), "{bad:?}");
+        let good = semantic_problems("[[repos]]\nurl = \"https://h/a\"\npoll = \"manual\"\n");
+        assert!(good.is_empty(), "{good:?}");
+        // Start and reload load through `from_file_validated`: one warning
+        // naming the repo, and the load still succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.toml");
+        std::fs::write(
+            &path,
+            format!("{MINIMAL_TOML}[[repos]]\nurl = \"https://h/a\"\npoll = \"Manual\"\n"),
+        )
+        .unwrap();
+        let (_, warnings) = InstanceConfig::from_file_validated(&path).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("https://h/a"), "{warnings:?}");
+    }
+
     #[test]
     fn semantic_rules_refuse_only_value_and_url() {
         assert!(SemanticRule::WeightValue.refuses_at_runtime());
         assert!(SemanticRule::DuplicateRepoUrl.refuses_at_runtime());
         assert!(!SemanticRule::WeightSum.refuses_at_runtime());
         assert!(!SemanticRule::DuplicateRepoName.refuses_at_runtime());
+        assert!(!SemanticRule::PollValue.refuses_at_runtime());
     }
 
     #[cfg(unix)]

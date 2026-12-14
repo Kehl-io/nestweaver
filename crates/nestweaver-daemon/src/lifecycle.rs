@@ -2748,18 +2748,41 @@ fn pidfile_lock_held_at(_pidfile: &Path) -> bool {
     true
 }
 
-/// A diagnostic can name a daemon only when the kernel confirms that the
-/// exact pidfile is locked. An inconclusive probe is left to the write lease.
-pub fn pidfile_has_lock_holder(pidfile: &Path) -> bool {
+/// What a probe of a pidfile's `flock` established (nw-101b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PidfileLock {
+    /// A running process holds the lock.
+    Held,
+    /// No process holds the lock, or there is no pidfile.
+    Free,
+    /// The probe was inconclusive: the pidfile could not be opened or locked
+    /// for a reason other than contention, or the platform has no probe.
+    Unknown,
+}
+
+/// Probe the pidfile's lock without treating an inconclusive probe as either
+/// answer. Callers that permit a destructive action must require
+/// [`PidfileLock::Free`].
+pub fn pidfile_lock_state(pidfile: &Path) -> PidfileLock {
     #[cfg(unix)]
     {
-        probe_pidfile_lock(pidfile).unwrap_or(false)
+        match probe_pidfile_lock(pidfile) {
+            Ok(true) => PidfileLock::Held,
+            Ok(false) => PidfileLock::Free,
+            Err(_) => PidfileLock::Unknown,
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = pidfile;
-        false
+        PidfileLock::Unknown
     }
+}
+
+/// A diagnostic can name a daemon only when the kernel confirms that the
+/// exact pidfile is locked. An inconclusive probe is left to the write lease.
+pub fn pidfile_has_lock_holder(pidfile: &Path) -> bool {
+    matches!(pidfile_lock_state(pidfile), PidfileLock::Held)
 }
 
 #[cfg(unix)]
@@ -5863,6 +5886,48 @@ mod tests {
         std::fs::write(dir.join("daemon.log"), b"").unwrap();
         write_daemon_meta(&dir, db_path, None, None).unwrap();
         instance
+    }
+
+    /// nw-101b: the tri-state probe reports `Free` for an unlocked or absent
+    /// pidfile, `Held` while another descriptor holds the flock, and
+    /// `Unknown` when the pidfile cannot be opened at all.
+    #[cfg(unix)]
+    #[test]
+    fn pidfile_lock_state_reports_free_and_held() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("daemon.pid");
+        assert_eq!(pidfile_lock_state(&pidfile), PidfileLock::Free);
+        std::fs::write(&pidfile, "not-a-pid\n").unwrap();
+        assert_eq!(pidfile_lock_state(&pidfile), PidfileLock::Free);
+        assert!(!pidfile_has_lock_holder(&pidfile));
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pidfile)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        assert_eq!(pidfile_lock_state(&pidfile), PidfileLock::Held);
+        assert!(pidfile_has_lock_holder(&pidfile));
+        unsafe {
+            libc::flock(held.as_raw_fd(), libc::LOCK_UN);
+        }
+        assert_eq!(pidfile_lock_state(&pidfile), PidfileLock::Free);
+
+        // Root opens anything, so the EACCES leg only runs unprivileged.
+        if unsafe { libc::geteuid() } != 0 {
+            let locked_dir = dir.path().join("sealed");
+            std::fs::create_dir(&locked_dir).unwrap();
+            let sealed = locked_dir.join("daemon.pid");
+            std::fs::write(&sealed, "not-a-pid\n").unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let state = pidfile_lock_state(&sealed);
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(state, PidfileLock::Unknown);
+            assert!(!pidfile_has_lock_holder(&sealed));
+        }
     }
 
     #[cfg(unix)]

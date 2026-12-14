@@ -85,6 +85,47 @@ pub fn bearer_auth_interceptor(
     admin_token: Option<String>,
     rate_limiters: Option<Arc<ClientRateLimiters>>,
 ) -> impl Fn(Request<()>) -> Result<Request<()>, Status> + Clone {
+    bearer_auth_interceptor_with_auth_failures(expected_token, admin_token, rate_limiters, None)
+}
+
+/// Count one failed authentication against the request's peer. Returns
+/// `RESOURCE_EXHAUSTED` with a `retry-after` hint once the peer key has spent
+/// the server's shared failed-authentication budget, else the ordinary
+/// `UNAUTHENTICATED` (nw-oy9s).
+fn unauthenticated(
+    req: &Request<()>,
+    auth_failures: Option<&nestweaver_schema::http_auth::AuthRateLimiter>,
+) -> Status {
+    let peer = req.remote_addr().map(|addr| addr.ip());
+    match auth_failures.and_then(|limiter| limiter.record_failure(peer)) {
+        Some(retry_after) => {
+            let mut status = Status::resource_exhausted(format!(
+                "too many failed authentication attempts; retry after {retry_after}s"
+            ));
+            if let Ok(value) = retry_after
+                .to_string()
+                .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+            {
+                status.metadata_mut().insert("retry-after", value);
+            }
+            status
+        }
+        None => Status::unauthenticated("missing or invalid bearer token"),
+    }
+}
+
+/// [`bearer_auth_interceptor`] that also counts each failed authentication
+/// in `auth_failures`, the limiter the server shares across `/mcp`,
+/// `/admin/api`, `/metrics` and gRPC, keyed by the TCP peer (IPv6 folded to
+/// its /64). A peer that has spent its budget gets `RESOURCE_EXHAUSTED`
+/// instead of `UNAUTHENTICATED`; an accepted token never consults it
+/// (nw-oy9s).
+pub fn bearer_auth_interceptor_with_auth_failures(
+    expected_token: Option<String>,
+    admin_token: Option<String>,
+    rate_limiters: Option<Arc<ClientRateLimiters>>,
+    auth_failures: Option<Arc<nestweaver_schema::http_auth::AuthRateLimiter>>,
+) -> impl Fn(Request<()>) -> Result<Request<()>, Status> + Clone {
     move |req: Request<()>| {
         let req = capture_tool_delivery(req)?;
         let Some(ref token) = expected_token else {
@@ -105,7 +146,7 @@ pub fn bearer_auth_interceptor(
                     .unwrap_or(false);
 
                 if !token_match && !is_admin {
-                    return Err(Status::unauthenticated("missing or invalid bearer token"));
+                    return Err(unauthenticated(&req, auth_failures.as_deref()));
                 }
 
                 // Rate limit check — admin tokens are exempt.
@@ -127,7 +168,7 @@ pub fn bearer_auth_interceptor(
                 req.extensions_mut().insert(identity);
                 Ok(req)
             }
-            _ => Err(Status::unauthenticated("missing or invalid bearer token")),
+            _ => Err(unauthenticated(&req, auth_failures.as_deref())),
         }
     }
 }
@@ -239,6 +280,33 @@ mod tests {
             )),
         });
         req
+    }
+
+    /// nw-oy9s: wrong tokens from one TCP peer count against the shared
+    /// failed-authentication budget; the 31st is `ResourceExhausted` with a
+    /// retry hint, and a valid token from the same peer still passes.
+    #[test]
+    fn wrong_tokens_are_throttled_per_peer_and_a_valid_token_still_passes() {
+        let limiter = Arc::new(nestweaver_schema::http_auth::AuthRateLimiter::for_auth_failures());
+        let f = bearer_auth_interceptor_with_auth_failures(
+            Some("query-token".into()),
+            Some("admin-token".into()),
+            None,
+            Some(limiter.clone()),
+        );
+        for _ in 0..nestweaver_schema::http_auth::AUTH_FAILURE_LIMIT_PER_MIN {
+            let err = f(request_with_token_from_ip("wrong", [192, 0, 2, 9])).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        }
+        let err = f(request_with_token_from_ip("wrong", [192, 0, 2, 9])).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(err.metadata().get("retry-after").is_some());
+        assert!(f(request_with_token_from_ip("query-token", [192, 0, 2, 9])).is_ok());
+        assert!(f(request_with_token_from_ip("admin-token", [192, 0, 2, 9])).is_ok());
+        // Another peer keeps its own budget.
+        let err = f(request_with_token_from_ip("wrong", [192, 0, 2, 10])).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert_eq!(limiter.tracked_keys(), 2);
     }
 
     #[test]

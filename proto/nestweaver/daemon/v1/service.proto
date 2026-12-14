@@ -8,7 +8,10 @@ message HealthCheckRequest {}
 
 message HealthCheckResponse {
   string version = 1;
+  // Derived from the database path. Set for admin and local callers; empty
+  // for a non-admin caller under an enabled policy (nw-h6k5).
   string instance_id = 2;
+  // Empty for a non-admin caller under an enabled policy (nw-1098).
   string db_path = 3;
   uint64 uptime_seconds = 4;
   uint32 active_connections = 5;
@@ -34,9 +37,10 @@ message HealthCheckResponse {
   // every mutating RPC. Absent on older daemons, which clients read as not
   // read-only (nw-1013): a stdio MCP proxy uses it to hide mutating tools.
   optional bool read_only = 14;
-  // Fingerprint of the selected database path (nw-1098). Always set by a
-  // current daemon. `db_path` is empty for a non-admin caller under an
-  // enabled policy, so a client matches the endpoint on this field when it is
+  // Fingerprint of the selected database path (nw-1098). Set for admin and
+  // local callers; empty, like `db_path` and `instance_id`, for a non-admin
+  // caller under an enabled policy, which never verifies the endpoint
+  // binding (nw-h6k5). A client matches the endpoint on this field when it is
   // non-empty and falls back to `db_path` against an older daemon.
   string db_path_fingerprint = 15;
 }
@@ -447,6 +451,10 @@ message SearchResultItem {
   optional string canonical_id = 8;
   // Vault the note/section hit belongs to (notes only; absent for symbols).
   optional string vault_uid = 9;
+  // Repository a symbol hit belongs to: display name and permanent uid
+  // (symbols only; absent for notes). nw-gsd4 / mcp-01.
+  optional string repo = 10;
+  optional string repo_uid = 11;
 }
 
 // brain_status

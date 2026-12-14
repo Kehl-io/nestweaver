@@ -66,6 +66,17 @@ pub struct IndexResult {
     /// index-time PageRank guard consults this so surviving nodes' ranks are
     /// recomputed after a deletion instead of left stale.
     pub files_deleted: usize,
+    /// Files that were in the graph before this run and are gone from the
+    /// working tree (or newly excluded) now. Unlike `files_deleted` it does not
+    /// count rows that a bulk replacement deleted and rewrote, so it is the
+    /// figure to report as "removed" (nw-7sj7).
+    pub files_removed: usize,
+    /// The repository's symbol total read from the store after the commit, for
+    /// a run over a repository that already had a graph. `symbols_count`
+    /// counts only the symbols this run parsed or took from the parsed cache,
+    /// which undercounts when an unchanged file has no cache entry (nw-7sj7).
+    /// `None` for a first index of the repository.
+    pub repo_symbols_total: Option<usize>,
     /// Symbols removed by replacement/deletion transactions during this run.
     pub symbols_deleted: usize,
     pub skipped_files: Vec<SkippedFile>,
@@ -5533,6 +5544,8 @@ fn deferred_index_for_read_error(
         files_count: 0,
         files_unchanged: 0,
         files_deleted: 0,
+        files_removed: 0,
+        repo_symbols_total: None,
         symbols_deleted: 0,
         skipped_files: std::mem::take(skipped_files),
         publication_deferred: true,
@@ -6138,6 +6151,7 @@ where
     let mut files_count = 0usize;
     let mut files_unchanged = 0usize;
     let mut files_deleted = 0usize;
+    let mut files_removed = 0usize;
     let mut symbols_deleted = 0usize;
     let mut symbols_count = 0usize;
     let mut skipped_files: Vec<SkippedFile> = scan_skipped_files;
@@ -6787,6 +6801,31 @@ where
         let publication_edges = resolution.all_edges();
 
         if force_reindex {
+            // nw-7sj7: the bulk replacement deletes and rewrites every row, so
+            // `files_deleted` cannot say how many files left the working tree.
+            // Count the stored files that are no longer present before the
+            // replacement removes them.
+            if existing_repo.is_some() {
+                // The count is cosmetic: a listing failure must not fail the
+                // whole index.
+                files_removed = match store.list_files_by_repo(&r_uid) {
+                    Ok(files) => files
+                        .iter()
+                        .filter(|(_, path)| {
+                            !present_files.contains(path)
+                                && !path_under_unreadable_dir(path, &unreadable_dirs)
+                        })
+                        .count(),
+                    Err(error) => {
+                        tracing::warn!(
+                            repo_uid = %r_uid,
+                            %error,
+                            "could not list indexed files for the removed-file count"
+                        );
+                        0
+                    }
+                };
+            }
             // Atomic delete+insert: old data is only removed within the same
             // transaction that inserts the replacement symbols AND their
             // resolved edges, so concurrent readers never see an empty repo
@@ -6866,6 +6905,7 @@ where
                     GraphStore::clear_repo_services_on(&txn, &r_uid)?;
                 }
                 files_deleted += vanished_files.len();
+                files_removed = vanished_files.len();
                 #[cfg(test)]
                 fail_index_delta_at(IndexDeltaFault::AfterFileRemoval)?;
             }
@@ -7171,6 +7211,18 @@ where
             "indexing complete"
         );
 
+        // nw-7sj7: an incremental run's own symbol count misses unchanged files
+        // that have no parsed-cache entry, so read the repository's total from
+        // the committed graph. A failed count is not worth failing the index.
+        // A forced run counted every symbol itself, so it skips the scan.
+        let repo_symbols_total = if existing_repo.is_some() && !force_reindex {
+            store
+                .count_symbols_in_repos(std::slice::from_ref(&r_uid))
+                .ok()
+        } else {
+            None
+        };
+
         let result = IndexResult {
             repo_uid: r_uid.clone(),
             symbols_count,
@@ -7178,6 +7230,8 @@ where
             files_count,
             files_unchanged,
             files_deleted,
+            files_removed,
+            repo_symbols_total,
             symbols_deleted,
             skipped_files,
             publication_deferred: false,
@@ -19074,6 +19128,51 @@ function hello(name) { return "Hello " + name; }
             .unwrap();
             assert!(!steady.fell_back_to_full);
         }
+    }
+
+    /// nw-7sj7: files a newly added exclude pattern removes from the graph left
+    /// it in this run, so the run reports them as removed.
+    #[test]
+    fn an_exclude_pattern_reports_newly_excluded_files_as_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join("gen")).unwrap();
+        fs::write(root.join("keep_a.rs"), "pub fn keep_a() {}\n").unwrap();
+        fs::write(root.join("keep_b.rs"), "pub fn keep_b() {}\n").unwrap();
+        for name in ["one", "two", "three"] {
+            fs::write(
+                root.join(format!("gen/{name}.rs")),
+                format!("pub fn gen_{name}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let db = dir.path().join("index.lbug");
+        let url = "https://example.test/newly-excluded";
+        let first =
+            index_directory_with_opts(&root, &db, &IndexOptions::new("test", url, "before"))
+                .unwrap();
+        assert_eq!(first.files_count, 5);
+        let excludes = vec!["gen/**".to_string()];
+        let second = index_directory_with_opts(
+            &root,
+            &db,
+            &IndexOptions::new("test", url, "after").excludes(&excludes),
+        )
+        .unwrap();
+        assert_eq!(second.files_removed, 3);
+        let store = GraphStore::open_read_only(&db).unwrap();
+        let repo = store.list_repos(None).unwrap().remove(0);
+        let mut paths: Vec<String> = store
+            .list_files_by_repo(&repo.uid)
+            .unwrap()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec!["keep_a.rs".to_string(), "keep_b.rs".to_string()]
+        );
     }
 
     #[test]

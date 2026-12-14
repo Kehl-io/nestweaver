@@ -4,7 +4,7 @@ import { normalizeBrainContext } from "../src/api/context";
 async function select(page: Page, name: string) {
   await page.getByTestId("search-input").fill(name);
   await page.getByRole("listbox", { name: "Search results" })
-    .getByRole("option", { name: new RegExp(name) }).first().click();
+    .getByRole("option", { name: new RegExp(name) }).first().dblclick();
 }
 
 test("context decoder accepts documented omitted empty field and refuses absent populations", () => {

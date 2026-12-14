@@ -252,6 +252,10 @@ fn dead_code_page_refusal_note(reason: &str) -> &'static str {
             "The graph changed since the first page. Retry from offset 0 on the same database; \
              retain the new graph_generation and page_token for subsequent pages."
         }
+        "page_generation_mismatch" => {
+            "expected_generation does not match this listing's graph_generation; pass the value \
+             from the first page."
+        }
         "page_population_or_database_changed" => {
             "The result set changed (a different filter, scope, database or ranking than the one \
              the page_token was issued for). Restart from offset 0 without a page_token."
@@ -264,6 +268,33 @@ fn dead_code_page_refusal_note(reason: &str) -> &'static str {
             "Review page unavailable. Retry from offset 0 on the same database; retain its \
              generation and page_token for subsequent pages."
         }
+    }
+}
+
+/// nw-5thz: the CLI's wording of the continuation refusal. The shared note
+/// names the MCP arguments (`expected_generation`, `page_token`), which are not
+/// flags on `nestweaver dead-code`; the CLI's flags are `--generation`,
+/// `--page-token` and `--offset`.
+const DEAD_CODE_CLI_CONTINUATION_NOTE: &str = "Pass --generation (the first page's \
+     graph_generation) and --page-token (its page_token) together with --offset to continue \
+     past the first page.";
+
+/// nw-5thz: the CLI's wording of the generation-mismatch refusal.
+const DEAD_CODE_CLI_MISMATCH_NOTE: &str = "--generation does not match this listing's \
+     graph_generation; pass the value from the first page.";
+
+/// Rewrite a `page_continuation_required` or `page_generation_mismatch` refusal's `note` so it names the CLI
+/// flags. Any other payload is left as it is. The CLI calls this on both
+/// routes; the MCP tool keeps the argument names.
+pub fn name_cli_flags_in_page_refusal(payload: &mut serde_json::Value) {
+    match payload.get("reason").and_then(serde_json::Value::as_str) {
+        Some("page_continuation_required") => {
+            payload["note"] = serde_json::json!(DEAD_CODE_CLI_CONTINUATION_NOTE);
+        }
+        Some("page_generation_mismatch") => {
+            payload["note"] = serde_json::json!(DEAD_CODE_CLI_MISMATCH_NOTE);
+        }
+        _ => {}
     }
 }
 
@@ -363,12 +394,13 @@ fn dead_code_page_state_refusal(
     }
     let reason = if publication_dirty {
         Some("publication_in_progress")
-    } else if generation != current_generation
-        || request
-            .expected_generation
-            .is_some_and(|expected| expected != generation)
-    {
+    } else if generation != current_generation {
         Some("page_generation_changed")
+    } else if request
+        .expected_generation
+        .is_some_and(|expected| expected != generation)
+    {
+        Some("page_generation_mismatch")
     } else if request.offset > 0
         && (request.expected_generation.is_none() || request.page_token.is_none())
     {
@@ -399,7 +431,9 @@ pub fn serialize_dead_code_page(
         .expected_generation
         .is_some_and(|expected| expected != generation)
     {
-        return Ok(dead_code_page_refusal("page_generation_changed"));
+        // The state guard has already caught a moved graph, so a differing
+        // expected generation here is a wrong argument (nw-5thz).
+        return Ok(dead_code_page_refusal("page_generation_mismatch"));
     }
     if request.offset > 0 && (request.expected_generation.is_none() || request.page_token.is_none())
     {
@@ -1519,6 +1553,38 @@ mod page_contract_tests {
         assert!(dead_code_page_state_refusal(42, 42, false, &first_request()).is_none());
     }
 
+    /// nw-5thz: a wrong `expected_generation` on an unchanged graph is a
+    /// mismatch, not a changed graph.
+    #[test]
+    fn a_wrong_expected_generation_on_an_unchanged_graph_is_a_mismatch() {
+        let request = DeadCodePageRequest {
+            expected_generation: Some(99),
+            ..first_request()
+        };
+        let refusal = dead_code_page_state_refusal(42, 42, false, &request).unwrap();
+        assert_eq!(refusal["reason"], "page_generation_mismatch");
+        assert!(!refusal["note"].as_str().unwrap().contains("changed"));
+    }
+
+    #[test]
+    fn a_moved_graph_is_still_page_generation_changed() {
+        let request = DeadCodePageRequest {
+            expected_generation: Some(99),
+            ..first_request()
+        };
+        let refusal = dead_code_page_state_refusal(42, 43, false, &request).unwrap();
+        assert_eq!(refusal["reason"], "page_generation_changed");
+    }
+
+    #[test]
+    fn the_cli_names_generation_flag_for_a_mismatch() {
+        let mut payload = dead_code_page_refusal("page_generation_mismatch");
+        name_cli_flags_in_page_refusal(&mut payload);
+        let note = payload["note"].as_str().unwrap();
+        assert!(note.contains("--generation"), "{note}");
+        assert!(!note.contains("expected_generation"), "{note}");
+    }
+
     /// nw-1082: every refusal reason gives its own remedy, and the missing
     /// continuation names `expected_generation`.
     #[test]
@@ -1533,11 +1599,13 @@ mod page_contract_tests {
         assert!(note("page_continuation_required").contains("page_token"));
         assert!(note("publication_in_progress").contains("publication"));
         assert!(note("page_generation_changed").contains("graph changed"));
+        assert!(note("page_generation_mismatch").contains("expected_generation"));
         assert!(note("page_population_or_database_changed").contains("result set changed"));
         let reasons = [
             "page_continuation_required",
             "publication_in_progress",
             "page_generation_changed",
+            "page_generation_mismatch",
             "page_population_or_database_changed",
         ];
         for (index, left) in reasons.iter().enumerate() {
@@ -1582,6 +1650,28 @@ mod page_contract_tests {
             text.contains(&format!("matching_count {matching}")),
             "{text}"
         );
+    }
+
+    /// nw-5thz: the CLI's continuation refusal names the CLI flags, not the MCP
+    /// argument names, and other refusals are left alone.
+    #[test]
+    fn the_cli_continuation_refusal_names_the_cli_flags() {
+        let missing = DeadCodePageRequest {
+            offset: 2,
+            ..first_request()
+        };
+        let mut refusal = dead_code_page_state_refusal(42, 42, false, &missing).unwrap();
+        name_cli_flags_in_page_refusal(&mut refusal);
+        let note = refusal["note"].as_str().unwrap();
+        assert!(note.contains("--generation"), "{note}");
+        assert!(note.contains("--page-token"), "{note}");
+        assert!(note.contains("--offset"), "{note}");
+        assert!(!note.contains("expected_generation"), "{note}");
+
+        let mut other = dead_code_page_refusal("page_offset_out_of_range");
+        let before = other.clone();
+        name_cli_flags_in_page_refusal(&mut other);
+        assert_eq!(other, before);
     }
 
     /// nw-657: a malformed page_token (right shape of value, wrong contents —

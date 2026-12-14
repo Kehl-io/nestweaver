@@ -5288,7 +5288,7 @@ fn dead_code_refuses_to_list_on_a_generation_stale_graph_on_every_route() {
             .as_str()
             .unwrap_or_else(|| panic!("{label}: no remedy command: {payload}"));
         assert!(
-            command.starts_with("nestweaver index --repo ")
+            command.starts_with("nestweaver index --repo=")
                 && command.ends_with(" --force")
                 && !command.contains("<path>"),
             "{label}: the remedy must name the REAL path, not the `<path>` \
@@ -5339,8 +5339,12 @@ fn dead_code_refuses_to_list_on_a_generation_stale_graph_on_every_route() {
         .to_string();
     assert_eq!(
         stale_json["remedies"][0]["command"],
-        serde_json::json!(format!("nestweaver index --repo {remedy_path} --force")),
-        "the printed command must be exactly the one executed here"
+        serde_json::json!(nestweaver_engine::resolver_generation::index_force_command(
+            &remedy_path,
+            Some(db.as_path())
+        )),
+        "the printed command must name the diagnosed database and be exactly the one \
+         executed here"
     );
 
     let unforced = run_direct(db, &["index", "--repo", &remedy_path]);

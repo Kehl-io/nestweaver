@@ -2605,6 +2605,76 @@ mod tests {
         assert!(verify_snapshot(&snapshot).is_err());
     }
 
+    /// nw-3glg: materialising a snapshot whose resolver sidecar is a generation
+    /// ahead names the generation found, the one this binary reads and the
+    /// remedy. The daemon wraps the error in `failed to materialize snapshot`;
+    /// the engine's own chain must carry the generation text.
+    #[test]
+    fn materializing_a_snapshot_from_a_newer_resolver_names_the_generation() {
+        use crate::resolver_generation::{RESOLVER_GENERATION, RESOLVER_GENERATION_SIDECAR};
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("origin.lbug");
+        let snapshot = dir.path().join("snapshot");
+        let replica = dir.path().join("replica");
+        let store = nestweaver_store::GraphStore::create(&database).unwrap();
+        store
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:fixture".into(),
+                url: "file:///fixture".into(),
+                indexed_sha: "abc123".into(),
+                staleness_commits_behind: 0,
+                instance_id: "default".into(),
+                name: None,
+                root_path: None,
+            })
+            .unwrap();
+        drop(store);
+        std::fs::write(
+            crate::sidecar_path(&database, RESOLVER_GENERATION_SIDECAR),
+            format!(r#"{{"repos":{{"repo:fixture":{RESOLVER_GENERATION}}}}}"#),
+        )
+        .unwrap();
+        let stamp = make_stamp(
+            env!("CARGO_PKG_VERSION"),
+            MIN_SNAPSHOT_READER_VERSION,
+            &nestweaver_schema::core_schema_hash(),
+            "",
+        );
+        build_snapshot(&snapshot, &stamp, &make_manifest(), &database).unwrap();
+
+        // The origin was upgraded: its sidecar is one generation ahead. Re-seal
+        // the checksum so the resolver contract check is the one that refuses.
+        let newer = RESOLVER_GENERATION + 1;
+        std::fs::write(
+            snapshot.join(SIDECAR_RESOLVER),
+            format!(r#"{{"repos":{{"repo:fixture":{newer}}}}}"#),
+        )
+        .unwrap();
+        let checksums = compute_checksums(&snapshot).unwrap();
+        std::fs::write(snapshot.join(CHECKSUM_FILE), checksums).unwrap();
+
+        let error = materialize_replica_snapshot(
+            &snapshot,
+            &replica,
+            env!("CARGO_PKG_VERSION"),
+            None,
+            None,
+        )
+        .err()
+        .expect("a snapshot from a newer resolver must be refused");
+        let chain = format!("{error:#}");
+        assert!(chain.contains("future generation"), "{chain}");
+        assert!(chain.contains("repo:fixture"), "{chain}");
+        assert!(chain.contains(&newer.to_string()), "{chain}");
+        assert!(
+            chain.contains(&format!("up to generation {RESOLVER_GENERATION}")),
+            "{chain}"
+        );
+        assert!(chain.contains("Upgrade"), "{chain}");
+        assert!(!replica.exists());
+    }
+
     #[test]
     fn failed_restore_preserves_existing_replica() {
         let dir = tempfile::tempdir().unwrap();
