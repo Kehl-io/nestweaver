@@ -28,7 +28,8 @@ pub fn resolve_path(workspace_root: &Path, repo_name: &str, file_path: &str) -> 
 }
 
 /// Derive a repo's display/identity basename from its URL: the trailing path
-/// segment with any `.git` suffix stripped and path separators sanitized.
+/// segment without query, fragment, userinfo or scp host, with any `.git`
+/// suffix stripped and path separators sanitized.
 ///
 /// This is the user-facing basename used for display, name matching, and
 /// scheduler ids when a repo has no explicit `name` override (see
@@ -36,11 +37,33 @@ pub fn resolve_path(workspace_root: &Path, repo_name: &str, file_path: &str) -> 
 /// or orgs that share a basename — for naming an on-disk clone directory use
 /// [`clone_dir_name_from_url`] instead.
 pub fn repo_name_from_url(url: &str) -> String {
+    let without_suffix = url.split(['?', '#']).next().unwrap_or(url);
+    let trimmed = without_suffix.trim_end_matches('/');
+    let mut segment = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    if let Some((_, after_userinfo)) = segment.rsplit_once('@') {
+        segment = after_userinfo;
+    }
+    // An scp remote with no slash (`git@host:r.git`) keeps its repository
+    // name after the host's colon.
+    if let Some((_, after_colon)) = segment.rsplit_once(':') {
+        segment = after_colon;
+    }
+    sanitize_basename(segment.trim_end_matches(".git"))
+}
+
+/// The basename derivation `repo_name_from_url` used before it dropped query,
+/// fragment and userinfo text. Clone directory names keep it byte for byte, so
+/// existing server clones neither move nor re-clone.
+fn legacy_clone_basename(url: &str) -> String {
     let raw = url
         .rsplit('/')
         .next()
         .unwrap_or(url)
         .trim_end_matches(".git");
+    sanitize_basename(raw)
+}
+
+fn sanitize_basename(raw: &str) -> String {
     raw.replace("..", "")
         .chars()
         .map(|c| if c == '/' || c == '\\' { '_' } else { c })
@@ -54,7 +77,7 @@ pub fn repo_name_from_url(url: &str) -> String {
 /// on-disk clone dir only; it is not a persisted identity key (that role
 /// belongs to `canonical_repo_id`).
 pub fn clone_dir_name_from_url(url: &str) -> String {
-    let sanitized = repo_name_from_url(url);
+    let sanitized = legacy_clone_basename(url);
     let hash = crate::hash::blake3_hex(url);
     format!("{sanitized}_{}", &hash[..8])
 }
@@ -398,6 +421,45 @@ mod tests {
         // Full SCP-style SSH URL parsing (handling the colon) can be improved later.
         let name = repo_name_from_url("git@github.com:user/my-repo.git");
         assert_eq!(name, "my-repo");
+    }
+
+    #[test]
+    fn repo_name_from_url_drops_query_fragment_and_userinfo() {
+        assert_eq!(repo_name_from_url("https://h/o/r.git?private_token=X"), "r");
+        assert_eq!(repo_name_from_url("https://h/o/r.git#frag"), "r");
+        assert_eq!(repo_name_from_url("https://user:tok@host"), "host");
+        assert_eq!(repo_name_from_url("https://user:tok@host/"), "host");
+        assert_eq!(repo_name_from_url("git@host:r.git"), "r");
+        // The existing cases are unchanged.
+        assert_eq!(
+            repo_name_from_url("https://github.com/user/my-repo.git"),
+            "my-repo"
+        );
+        assert_eq!(
+            repo_name_from_url("git@github.com:user/my-repo.git"),
+            "my-repo"
+        );
+        assert_eq!(repo_name_from_url("https://github.com/acme/api"), "api");
+    }
+
+    #[test]
+    fn clone_dir_name_from_url_is_unchanged_by_the_display_hardening() {
+        // The clone directory keeps the pre-hardening basename (query text
+        // included) so existing server clones do not move; FC4 tracks it.
+        let url = "https://h/o/r.git?t=x";
+        let name = clone_dir_name_from_url(url);
+        assert_eq!(
+            name,
+            format!("r.git?t=x_{}", &crate::hash::blake3_hex(url)[..8])
+        );
+        assert_eq!(name.len(), "r.git?t=x_".len() + 8);
+        assert_eq!(
+            clone_dir_name_from_url("https://github.com/acme/api.git"),
+            format!(
+                "api_{}",
+                &crate::hash::blake3_hex("https://github.com/acme/api.git")[..8]
+            )
+        );
     }
 
     #[test]

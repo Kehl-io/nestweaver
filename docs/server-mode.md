@@ -1244,6 +1244,12 @@ the first request; subsequent calls use the warm query deadline. With no query
 latency samples yet, the mode ceiling is used directly. Query provenance includes
 `_meta.upstream_attempts` with the outcome and ejection state; upstream status
 includes `last_query_outcome`, `ejected` and effective `fallback_timeout_ms`.
+The outcome is `unusable` when the upstream answered but its body was not that
+tool's answer (for example a search reply with no `results` array), so the
+client discarded it and used the local result. An `unusable` upstream is not
+ejected and is not named in `_meta.sources`. A resolver-stale `affected_tests`
+refusal (`refused: true` with a `recommendation`) is an answer, not an
+`unusable` body.
 
 A timeout does not by itself eject the upstream. A timed-out call raises that tool's latency estimate (so the next deadline widens instead of staying near the 50ms floor), and the upstream is passively ejected only after **two consecutive timeouts at the full mode ceiling**; any successful call resets the count. Connection failures and `Unavailable`/`DeadlineExceeded` statuses returned by the server still eject immediately; the client's own deadline always fires first (the transport backstop is above both the query and cold-connect ceilings), so a plain slow response is a timeout, not a `DeadlineExceeded` status. An upstream that rejects a query with some other status (for example a `note_get` for a note the server does not hold) is healthy and is not ejected; its real gRPC status is logged.
 
@@ -1385,9 +1391,11 @@ with the repository's current HEAD.
 
 When no healthy upstream is configured, the response degrades to
 `tier: "local_only"` (the local result plus a `tier` marker, with no
-`org_wide_impact`). When an upstream is configured but the org-wide query fails
-or times out, `tier` stays `"two_tier"` and `org_wide_impact` becomes
-`{ "source_server": ..., "status": "unavailable", "note": ... }`.
+`org_wide_impact`). When an upstream is configured but the org-wide query fails,
+times out or answers with an unusable body, `tier` stays `"two_tier"` and
+`org_wide_impact` becomes
+`{ "source_server": ..., "status": "unavailable", "note": ... }`. An unusable
+body records the `unusable` outcome in `_meta.upstream_attempts`.
 
 ---
 

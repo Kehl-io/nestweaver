@@ -12579,10 +12579,12 @@ impl NestWeaverDaemon for DaemonService {
             .filter(|repo| visible.allows(&repo.repo_uid))
             .cloned()
             .collect();
-        // nw-dpj7: a repository-restricted caller gets the identity
-        // `ListReposJson` gives it: no host checkout path, and a URL and name
-        // without userinfo, query or local location. The hybrid client matches
-        // rows by `normalized_repo_key`, which already ignores userinfo.
+        // nw-dpj7: a repository-restricted caller gets no host checkout path,
+        // and a URL and name without userinfo, query or local location. Unlike
+        // `ListReposJson`, an scp remote is rewritten to its credential-free
+        // `ssh://host/path` form rather than withheld, so the hybrid client's
+        // `normalized_repo_key` still pairs it with a local checkout. File URLs
+        // and bare paths stay withheld.
         if matches!(visible, nestweaver_engine::authz::VisibleRepos::Only(_)) {
             let stored: std::collections::HashMap<String, nestweaver_schema::Repo> = self
                 .state
@@ -12609,7 +12611,7 @@ impl NestWeaverDaemon for DaemonService {
                         },
                     ),
                 };
-                row.repo_url = nestweaver_engine::authz::restricted_repo_url(&row.repo_url);
+                row.repo_url = nestweaver_engine::authz::restricted_repo_match_url(&row.repo_url);
                 row.local_checkout_path = String::new();
             }
         }
@@ -37905,6 +37907,84 @@ external_model = "unavailable-test-model"
         );
     }
 
+    /// nw-gsd4: two repositories that share the display name `api` stay
+    /// distinguishable over the typed `Search` RPC: every symbol row carries
+    /// `repo` and `repo_uid`, and the two `repo_uid`s differ.
+    #[tokio::test]
+    async fn search_rpc_returns_distinct_repo_uid_for_same_named_repos() {
+        use nestweaver_engine::authz::Identity;
+        use nestweaver_schema::{Symbol, SymbolKind, Visibility};
+
+        let store = Arc::new(GraphStore::in_memory().unwrap());
+        for repo in [
+            test_repo(
+                "repo:api-one",
+                "file:///work/one/api",
+                Some("/work/one/api"),
+            ),
+            test_repo(
+                "repo:api-two",
+                "file:///work/two/api",
+                Some("/work/two/api"),
+            ),
+        ] {
+            store.insert_repo(&repo).unwrap();
+        }
+        for (uid, repo_uid, name) in [
+            ("sym:api-one", "repo:api-one", "gsd4needle_one"),
+            ("sym:api-two", "repo:api-two", "gsd4needle_two"),
+        ] {
+            store
+                .insert_symbol(&Symbol {
+                    uid: uid.to_string(),
+                    name: name.to_string(),
+                    kind: SymbolKind::Function,
+                    repo_uid: repo_uid.to_string(),
+                    file_path: format!("src/{name}.rs"),
+                    start_line: 1,
+                    end_line: 2,
+                    signature: format!("fn {name}()"),
+                    summary: None,
+                    content_hash: format!("hash:{uid}"),
+                    embedding: None,
+                    pagerank_score: None,
+                    is_entry_point: false,
+                    entry_point_kind: None,
+                    visibility: Visibility::Public,
+                    type_info: None,
+                    framework_hint: None,
+                    canonical_id: Some(format!("canonical:{uid}")),
+                })
+                .unwrap();
+        }
+        let service = DaemonService::new(test_state_with_authz(
+            store,
+            build_daemon_permission_source(None),
+        ));
+        let mut request = Request::new(BrainSearchRequest {
+            query: "gsd4needle".to_string(),
+            limit: 10,
+            response_format: None,
+            include_bodies: false,
+            prf: false,
+            rerank: false,
+            root: None,
+        });
+        request.extensions_mut().insert(Identity::Admin);
+        let response = service.search(request).await.unwrap().into_inner();
+
+        assert_eq!(response.results.len(), 2, "{:?}", response.results);
+        for row in &response.results {
+            assert_eq!(row.repo.as_deref(), Some("api"), "{row:?}");
+            assert!(row.repo_uid.is_some(), "{row:?}");
+        }
+        assert_ne!(
+            response.results[0].repo_uid, response.results[1].repo_uid,
+            "{:?}",
+            response.results
+        );
+    }
+
     // ── nw-415 ──────────────────────────────────────────────────────
     //
     // Six typed gRPC RPCs hand-built their args and called
@@ -42644,10 +42724,20 @@ external_model = "unavailable-test-model"
         store
             .insert_repo(&test_repo("repo:dpj7-granted", RAW_URL, Some(ROOT)))
             .unwrap();
+        // An scp remote stays matchable: it comes back in its credential-free
+        // `ssh://` form, not withheld.
+        const SCP_URL: &str = "git@git.example.test:acme/scp.git";
+        store
+            .insert_repo(&test_repo(
+                "repo:dpj7-scp",
+                SCP_URL,
+                Some("/private/worktree/scp"),
+            ))
+            .unwrap();
         let source = Arc::new(StaticConfigPermissionSource::new(
             [(
                 NW415_TOKEN.to_string(),
-                vec!["repo:dpj7-granted".to_string()],
+                vec!["repo:dpj7-granted".to_string(), "repo:dpj7-scp".to_string()],
             )]
             .into_iter()
             .collect(),
@@ -42663,8 +42753,12 @@ external_model = "unavailable-test-model"
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(restricted.repos.len(), 1);
-        let row = &restricted.repos[0];
+        assert_eq!(restricted.repos.len(), 2);
+        let row = restricted
+            .repos
+            .iter()
+            .find(|row| row.repo_uid == "repo:dpj7-granted")
+            .expect("granted row");
         assert_eq!(row.repo_url, "https://example.test/team/dpj7.git");
         assert!(row.local_checkout_path.is_empty(), "{row:?}");
         assert!(!row.repo_name.is_empty(), "{row:?}");
@@ -42673,13 +42767,29 @@ external_model = "unavailable-test-model"
             assert!(!field.contains("deploy"), "{row:?}");
             assert!(!field.contains("/private/worktree"), "{row:?}");
         }
+        let scp_row = restricted
+            .repos
+            .iter()
+            .find(|row| row.repo_uid == "repo:dpj7-scp")
+            .expect("scp row");
+        assert_eq!(scp_row.repo_url, "ssh://git.example.test/acme/scp.git");
+        assert_eq!(
+            nestweaver_schema::normalized_repo_key(&scp_row.repo_url),
+            nestweaver_schema::normalized_repo_key(SCP_URL)
+        );
+        assert!(scp_row.local_checkout_path.is_empty(), "{scp_row:?}");
         let admin = service
             .repo_states(nw415_request(RepoStatesRequest {}, Identity::Admin))
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(admin.repos[0].repo_url, RAW_URL);
-        assert_eq!(admin.repos[0].local_checkout_path, ROOT);
+        let admin_row = admin
+            .repos
+            .iter()
+            .find(|row| row.repo_uid == "repo:dpj7-granted")
+            .expect("admin granted row");
+        assert_eq!(admin_row.repo_url, RAW_URL);
+        assert_eq!(admin_row.local_checkout_path, ROOT);
 
         let json_request = |identity| {
             nw415_request(

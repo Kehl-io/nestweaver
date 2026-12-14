@@ -388,29 +388,35 @@ impl HybridClient {
                 // Try to enrich with upstream status data (best-effort).
                 if self.has_upstreams() {
                     let timeout = self.upstream_timeout(tool_name, params);
-                    if let Ok(server) = self.query_upstream(tool_name, params, timeout).await
-                        && reply_usable(tool_name, &server)
-                    {
-                        // Merge scalar/missing keys from server into local result.
-                        if let (Some(local_obj), Some(server_obj)) =
-                            (result.as_object_mut(), server.as_object())
-                        {
-                            // Do not expose daemon config provenance through this
-                            // Combined JSON merge. A missing local key is backfilled
-                            // from upstream, which could falsely label the local
-                            // daemon with a remote server's effective config.
-                            for (k, v) in server_obj {
-                                if k.starts_with('_') {
-                                    continue;
-                                }
-                                if !local_obj.contains_key(k) {
-                                    local_obj.insert(k.clone(), v.clone());
+                    match self.query_upstream(tool_name, params, timeout).await {
+                        Ok(server) if reply_usable(tool_name, &server) => {
+                            // Merge scalar/missing keys from server into local result.
+                            if let (Some(local_obj), Some(server_obj)) =
+                                (result.as_object_mut(), server.as_object())
+                            {
+                                // Do not expose daemon config provenance through this
+                                // Combined JSON merge. A missing local key is backfilled
+                                // from upstream, which could falsely label the local
+                                // daemon with a remote server's effective config.
+                                for (k, v) in server_obj {
+                                    if k.starts_with('_') {
+                                        continue;
+                                    }
+                                    if !local_obj.contains_key(k) {
+                                        local_obj.insert(k.clone(), v.clone());
+                                    }
                                 }
                             }
+                            inject_or_wrap_provenance(&mut result, &["local", "server"], &[]);
                         }
-                        inject_or_wrap_provenance(&mut result, &["local", "server"], &[]);
-                    } else {
-                        inject_or_wrap_provenance(&mut result, &["local"], &[]);
+                        Ok(_) => {
+                            // nw-tw8v: answered, but the body is discarded.
+                            self.record_unusable_upstream(tool_name, params);
+                            inject_or_wrap_provenance(&mut result, &["local"], &[]);
+                        }
+                        Err(_) => {
+                            inject_or_wrap_provenance(&mut result, &["local"], &[]);
+                        }
                     }
                 } else {
                     inject_or_wrap_provenance(&mut result, &["local"], &[]);
@@ -541,6 +547,7 @@ impl HybridClient {
                     tool = tool_name,
                     "fallback: upstream reply is not a usable answer, returning local-only results"
                 );
+                self.record_unusable_upstream(tool_name, params);
                 inject_or_wrap_provenance(&mut local_result, &["local"], &[]);
                 Ok(local_result)
             }
@@ -637,17 +644,11 @@ impl HybridClient {
                 )
                 .await;
                 match &res {
-                    Ok(Ok(body)) => {
+                    Ok(Ok(_)) => {
                         u.record_query_outcome(
                             nestweaver_federation::upstream::QueryOutcome::Success,
                         );
                         u.record_tool_latency(&tool, started.elapsed());
-                        if !nestweaver_federation::results::reply_usable_for(&tool, &p, body) {
-                            // nw-tw8v: the body is discarded below.
-                            u.record_query_outcome(
-                                nestweaver_federation::upstream::QueryOutcome::Unusable,
-                            );
-                        }
                     }
                     Ok(Err(e)) => u.record_query_outcome(if is_upstream_down(e) {
                         nestweaver_federation::upstream::QueryOutcome::Unavailable
@@ -693,6 +694,13 @@ impl HybridClient {
                     tool = tool_name,
                     "merge: upstream reply is not a usable answer, using local only"
                 );
+                // nw-tw8v: the body is discarded. Record it on the exact handle
+                // this task queried, as the failure arms below do.
+                if let Some(idx) = selected_idx {
+                    self.upstreams[idx].record_query_outcome(
+                        nestweaver_federation::upstream::QueryOutcome::Unusable,
+                    );
+                }
                 let mut result = local;
                 inject_or_wrap_provenance(&mut result, &["local"], &[]);
                 Ok(result)
@@ -783,6 +791,7 @@ impl HybridClient {
                     tool = tool_name,
                     "fanout: upstream reply is not a usable answer, using local only"
                 );
+                self.record_unusable_upstream(tool_name, params);
                 let mut result = local;
                 inject_or_wrap_provenance(&mut result, &["local"], &[]);
                 Ok(result)
@@ -1001,14 +1010,10 @@ impl HybridClient {
         .await
         {
             Ok(Ok(result)) => {
+                // Recorded as a success here. A caller that discards the body
+                // records `Unusable` itself (`record_unusable_upstream`);
+                // server-preferred routing returns the body as the answer.
                 upstream.record_tool_latency(tool_name, started.elapsed());
-                if !nestweaver_federation::results::reply_usable_for(tool_name, params, &result) {
-                    // nw-tw8v: answered, but not with this tool's answer. The
-                    // caller discards the body, so the attempt is not a success.
-                    upstream.record_query_outcome(
-                        nestweaver_federation::upstream::QueryOutcome::Unusable,
-                    );
-                }
                 Ok(result)
             }
             Ok(Err(e)) => {
@@ -1048,6 +1053,17 @@ impl HybridClient {
                 );
                 anyhow::bail!("upstream query timed out after {}ms", timeout.as_millis())
             }
+        }
+    }
+
+    /// nw-tw8v: record that the upstream `query_upstream` used for this
+    /// request answered with a body the caller is about to discard, so the
+    /// attempt reads `unusable` rather than `success`. Resolves the upstream
+    /// exactly as `query_upstream` does.
+    fn record_unusable_upstream(&self, tool_name: &str, params: &Value) {
+        if let Some(upstream) = find_upstream_for_repo(&self.upstreams, extract_repo_hint(params)) {
+            debug!(upstream = %upstream.name, tool = tool_name, "upstream reply discarded as unusable");
+            upstream.record_query_outcome(nestweaver_federation::upstream::QueryOutcome::Unusable);
         }
     }
 
@@ -2940,6 +2956,34 @@ mod tests {
         }
     }
 
+    /// nw-tw8v: server-preferred routing returns the upstream body as the
+    /// answer even when it is not this tool's usual shape, so the attempt is
+    /// a `success`, not `unusable`. FC1 tracks whether that body should be
+    /// returned at all.
+    #[tokio::test]
+    async fn server_preferred_bare_reply_is_not_recorded_unusable() {
+        // `Primary` promotes the Merge tool `search_symbols` to ServerPreferred.
+        let (mut client, _local_calls, server_calls, tasks) = fake_regex_hybrid(
+            RoutingMode::Primary,
+            FakeRegexReply::Body(json!({"results": []}).to_string()),
+            FakeRegexReply::Body("not json".to_string()),
+        )
+        .await;
+        let result = client
+            .query("search_symbols", &json!({"query": "needle"}))
+            .await
+            .expect("query");
+        assert_eq!(calls(&server_calls), 1, "upstream was asked");
+        assert_eq!(result["_meta"]["sources"], json!(["server"]), "{result}");
+        assert_eq!(
+            result["_meta"]["upstream_attempts"][0]["outcome"], "success",
+            "{result}"
+        );
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     /// nw-tw8v: the two-tier tools judge an upstream reply's usability. A body
     /// that is not this tool's answer yields an `unavailable` org tier, names
     /// only `local` in `_meta.sources`, and records an `unusable` attempt. A
@@ -3020,6 +3064,43 @@ mod tests {
         }
     }
 
+    /// nw-tw8v: a resolver-stale `affected_tests` refusal carries no tiers,
+    /// only `refused: true` and a `recommendation`. It is the org tier's
+    /// answer, so it reaches the caller and the attempt is a `success`.
+    #[tokio::test]
+    async fn two_tier_affected_tests_refusal_reaches_the_org_tier() {
+        let params = json!({"changed_files": ["a.rs"]});
+        let local_body = json!({"tier_1": [], "tier_2": [], "tier_3": []});
+        let refusal = json!({"refused": true, "recommendation": "run-full-suite"});
+        let (mut client, _local_calls, server_calls, tasks) = fake_regex_hybrid(
+            RoutingMode::Merge,
+            FakeRegexReply::Body(local_body.to_string()),
+            FakeRegexReply::Body(refusal.to_string()),
+        )
+        .await;
+        let result = client
+            .query("affected_tests", &params)
+            .await
+            .expect("query");
+        assert_eq!(calls(&server_calls), 1, "upstream was asked");
+        assert_ne!(
+            result["org_wide_impact"]["status"], "unavailable",
+            "{result}"
+        );
+        assert_eq!(
+            result["_meta"]["sources"],
+            json!(["local", "fake-upstream"]),
+            "{result}"
+        );
+        assert_eq!(
+            result["_meta"]["upstream_attempts"][0]["outcome"], "success",
+            "{result}"
+        );
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     /// nw-tw8v: `blast_radius` with `format: "sarif"` is usable only with a
     /// `runs` array.
     #[test]
@@ -3045,6 +3126,18 @@ mod tests {
             "blast_radius",
             &json!({}),
             &json!({"runs": []})
+        ));
+        // A resolver-stale `affected_tests` refusal is an answer; a reply
+        // with `refused: false` and no tiers is not.
+        assert!(reply_usable_for(
+            "affected_tests",
+            &json!({}),
+            &json!({"refused": true, "recommendation": "run-full-suite"})
+        ));
+        assert!(!reply_usable_for(
+            "affected_tests",
+            &json!({}),
+            &json!({"refused": false})
         ));
     }
 

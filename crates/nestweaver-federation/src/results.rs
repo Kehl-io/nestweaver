@@ -1336,8 +1336,12 @@ pub fn reply_usable_for(tool: &str, params: &Value, reply: &Value) -> bool {
                 array_at("affected_symbols")
             }
         }
-        // `AffectedTestsResult` always serialises its three tier arrays.
-        "affected_tests" => array_at("tier_1"),
+        // `AffectedTestsResult` always serialises its three tier arrays. A
+        // resolver-stale refusal carries no tiers, only `refused: true` and a
+        // `recommendation`; it is still the answer the caller needs.
+        "affected_tests" => {
+            array_at("tier_1") || reply.get("refused").and_then(Value::as_bool) == Some(true)
+        }
         _ => reply.is_object() || reply.is_array(),
     }
 }

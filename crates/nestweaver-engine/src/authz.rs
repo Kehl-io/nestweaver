@@ -548,6 +548,41 @@ pub fn restricted_repo_url(raw: &str) -> String {
     url.to_string()
 }
 
+/// The URL `RepoStates` gives a repository-restricted caller. It is
+/// [`restricted_repo_url`], except that an scp-style remote
+/// (`[user@]host:path`) is rewritten to its credential-free `ssh://host/path`
+/// form rather than withheld, so the hybrid client's `normalized_repo_key`
+/// still pairs it with a local checkout of the same remote. File URLs, bare
+/// paths and scp remotes with an absolute or home path stay withheld as `""`,
+/// because they name host layout (nw-dpj7).
+pub fn restricted_repo_match_url(raw: &str) -> String {
+    let scrubbed = restricted_repo_url(raw);
+    if !scrubbed.is_empty() {
+        return scrubbed;
+    }
+    scp_remote_as_ssh_url(raw).unwrap_or_default()
+}
+
+/// `[user@]host:path` as `ssh://host/path`, without the user and without any
+/// query or fragment. `None` for anything that is not a relative scp remote.
+fn scp_remote_as_ssh_url(raw: &str) -> Option<String> {
+    if raw.contains("://") {
+        return None;
+    }
+    let (authority, path) = raw.split_once(':')?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host.is_empty() || host.contains('/') || host.contains('\\') {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if path.is_empty() || path.starts_with('/') || path.starts_with('~') || path.starts_with('\\') {
+        return None;
+    }
+    Some(format!("ssh://{host}/{path}"))
+}
+
 /// Derive a display name for a repository-restricted caller without carrying
 /// URL credentials or query and fragment text. Explicit configured names
 /// remain user-facing labels (nw-dpj7).
@@ -617,6 +652,35 @@ mod tests {
     fn restricted_repo_url_withholds_local_and_scp_forms() {
         assert_eq!(restricted_repo_url("file:///srv/checkouts/r"), "");
         assert_eq!(restricted_repo_url("/srv/checkouts/r"), "");
+        assert_eq!(restricted_repo_url("git@h:o/r.git"), "");
+    }
+
+    #[test]
+    fn restricted_repo_match_url_keeps_scp_remotes_matchable() {
+        assert_eq!(
+            restricted_repo_match_url("git@h:o/r.git"),
+            "ssh://h/o/r.git"
+        );
+        assert_eq!(
+            restricted_repo_match_url("deploy@h:o/r.git?x=1#f"),
+            "ssh://h/o/r.git"
+        );
+        for raw in ["git@h:o/r.git", "deploy@h:o/r.git?x=1#f"] {
+            assert_eq!(
+                nestweaver_schema::normalized_repo_key(&restricted_repo_match_url(raw)),
+                nestweaver_schema::normalized_repo_key(raw),
+                "{raw}"
+            );
+        }
+        assert_eq!(restricted_repo_match_url("git@h:/srv/r.git"), "");
+        assert_eq!(restricted_repo_match_url("git@h:~/r.git"), "");
+        assert_eq!(restricted_repo_match_url("file:///srv/r"), "");
+        assert_eq!(restricted_repo_match_url("/srv/r"), "");
+        assert_eq!(
+            restricted_repo_match_url("https://u:p@h/o/r.git?x"),
+            "https://h/o/r.git"
+        );
+        // The ListReposJson form is unchanged: it still withholds scp remotes.
         assert_eq!(restricted_repo_url("git@h:o/r.git"), "");
     }
 

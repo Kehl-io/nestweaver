@@ -718,6 +718,21 @@ mod tests {
         );
     }
 
+    /// nw-dpj7: a restricted token's `RepoStates` gives an scp remote back in
+    /// its `ssh://host/path` form; it must still pair with the local scp
+    /// remote of the same repository.
+    #[test]
+    fn a_server_ssh_form_matches_a_local_scp_remote() {
+        let local_states = std::collections::HashMap::from([(
+            "git@github.example.test:acme/api.git".to_string(),
+            "local-sha".to_string(),
+        )]);
+        assert_eq!(
+            local_entry_for_server_repo(&local_states, "ssh://github.example.test/acme/api.git"),
+            Some(("git@github.example.test:acme/api.git", "local-sha"))
+        );
+    }
+
     #[tokio::test]
     async fn mass_ejection_capped_keeps_last_upstream() {
         // Two upstreams, 50% cap → at most one may be ejected at a time. A

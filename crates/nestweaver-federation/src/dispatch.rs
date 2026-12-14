@@ -663,8 +663,9 @@ mod tests {
                 matched_headings: vec!["Needle heading".to_string()],
                 inline_body: Some("detailed body".to_string()),
                 vault_uid: None,
-                repo: None,
-                repo_uid: None,
+                // nw-gsd4: set both so a mapping typo between them fails.
+                repo: Some("api".to_string()),
+                repo_uid: Some("repo:x".to_string()),
             }],
             expansion_terms: vec!["expanded".to_string()],
             returned_matches: 0,
@@ -684,6 +685,8 @@ mod tests {
         assert_eq!(value["returned_matches"], 1);
         assert_eq!(value["truncated"], true);
         assert_eq!(value["results"][0]["canonical_id"], "canonical-needle");
+        assert_eq!(value["results"][0]["repo"], "api");
+        assert_eq!(value["results"][0]["repo_uid"], "repo:x");
         assert_eq!(value["expansion_terms"], serde_json::json!(["expanded"]));
 
         let concise = brain_search_response_to_json(&response, true);
