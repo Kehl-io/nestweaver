@@ -6806,15 +6806,25 @@ where
             // Count the stored files that are no longer present before the
             // replacement removes them.
             if existing_repo.is_some() {
-                files_removed = store
-                    .list_files_by_repo(&r_uid)
-                    .context("list indexed files for removed-file count")?
-                    .iter()
-                    .filter(|(_, path)| {
-                        !present_files.contains(path)
-                            && !path_under_unreadable_dir(path, &unreadable_dirs)
-                    })
-                    .count();
+                // The count is cosmetic: a listing failure must not fail the
+                // whole index.
+                files_removed = match store.list_files_by_repo(&r_uid) {
+                    Ok(files) => files
+                        .iter()
+                        .filter(|(_, path)| {
+                            !present_files.contains(path)
+                                && !path_under_unreadable_dir(path, &unreadable_dirs)
+                        })
+                        .count(),
+                    Err(error) => {
+                        tracing::warn!(
+                            repo_uid = %r_uid,
+                            %error,
+                            "could not list indexed files for the removed-file count"
+                        );
+                        0
+                    }
+                };
             }
             // Atomic delete+insert: old data is only removed within the same
             // transaction that inserts the replacement symbols AND their
@@ -19117,6 +19127,48 @@ function hello(name) { return "Hello " + name; }
             .unwrap();
             assert!(!steady.fell_back_to_full);
         }
+    }
+
+    /// nw-7sj7: files a newly added exclude pattern removes from the graph left
+    /// it in this run, so the run reports them as removed.
+    #[test]
+    fn an_exclude_pattern_reports_newly_excluded_files_as_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join("gen")).unwrap();
+        fs::write(root.join("keep_a.rs"), "pub fn keep_a() {}\n").unwrap();
+        fs::write(root.join("keep_b.rs"), "pub fn keep_b() {}\n").unwrap();
+        for name in ["one", "two", "three"] {
+            fs::write(
+                root.join(format!("gen/{name}.rs")),
+                format!("pub fn gen_{name}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let db = dir.path().join("index.lbug");
+        let url = "https://example.test/newly-excluded";
+        let first =
+            index_directory_with_opts(&root, &db, &IndexOptions::new("test", url, "before"))
+                .unwrap();
+        assert_eq!(first.files_count, 5);
+        let excludes = vec!["gen/**".to_string()];
+        let second = index_directory_with_opts(
+            &root,
+            &db,
+            &IndexOptions::new("test", url, "after").excludes(&excludes),
+        )
+        .unwrap();
+        assert_eq!(second.files_removed, 3);
+        let store = GraphStore::open_read_only(&db).unwrap();
+        let repo = store.list_repos(None).unwrap().remove(0);
+        let mut paths: Vec<String> = store
+            .list_files_by_repo(&repo.uid)
+            .unwrap()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["keep_a.rs".to_string(), "keep_b.rs".to_string()]);
     }
 
     #[test]

@@ -1184,15 +1184,6 @@ impl StaleRepoRemedy {
         let command = path.as_deref().map(|path| index_force_command(path, None));
         Self { uid, path, command }
     }
-
-    /// The same remedy with the database the refusal was diagnosed against
-    /// (nw-ubqp). Run from another directory, the database-free command would
-    /// build a new database next to the repository and leave this one stale.
-    pub fn command_for_db(&self, db: &Path) -> Option<String> {
-        self.path
-            .as_deref()
-            .map(|path| index_force_command(path, Some(db)))
-    }
 }
 
 /// The pasteable `index --force` repair for one repository, as an argv with
@@ -1565,14 +1556,8 @@ mod tests {
             remedy.command.as_deref(),
             Some("nestweaver index --repo='/src/my repo' --force")
         );
-        assert_eq!(
-            remedy
-                .command_for_db(Path::new("/tmp/a b/g.lbug"))
-                .as_deref(),
-            Some("nestweaver index --repo='/src/my repo' --db='/tmp/a b/g.lbug' --force")
-        );
         let bare = StaleRepoRemedy::new("repo:bare".into(), None);
-        assert!(bare.command_for_db(Path::new("/tmp/g.lbug")).is_none());
+        assert!(bare.command.is_none());
 
         let refusal = DeadCodeRefusal::OutdatedResolver {
             repos: vec![remedy],
