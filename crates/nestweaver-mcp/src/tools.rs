@@ -14564,7 +14564,7 @@ fn inline_ensure_daemon(db_path: &std::path::Path) -> anyhow::Result<std::path::
     }
     let exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("failed to determine current exe: {e}"))?;
-    let mut child = std::process::Command::new(&exe)
+    let child = std::process::Command::new(&exe)
         .args(inline_daemon_start_args(db_path))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -14572,43 +14572,118 @@ fn inline_ensure_daemon(db_path: &std::path::Path) -> anyhow::Result<std::path::
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to spawn daemon: {e}"))?;
 
+    let waiting_for = format!(
+        "daemon socket to accept connections at {}",
+        candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" or ")
+    );
+    wait_for_inline_start(
+        child,
+        || {
+            candidates
+                .iter()
+                .find(|sock| {
+                    mcp_socket_candidate_is_trusted(sock)
+                        && std::os::unix::net::UnixStream::connect(sock).is_ok()
+                })
+                .cloned()
+        },
+        std::time::Duration::from_secs(5),
+        &waiting_for,
+    )
+}
+
+/// How much of the launcher's stderr is kept for the error. The same cap as
+/// `nestweaver_client::autostart`.
+#[cfg(feature = "daemon")]
+const INLINE_LAUNCHER_STDERR_CAP: usize = 8 * 1024;
+
+/// Wait until `ready` yields a value, the spawned launcher fails, or `timeout`
+/// passes (nw-taxz).
+///
+/// The launcher's stderr is drained on a detached thread from the start, as
+/// `nestweaver_client::autostart::spawn_daemon` does. Reading the pipe at
+/// failure time would block while a daemonized grandchild still holds its
+/// write end, and an undrained pipe stalls a chatty launcher once the OS
+/// buffer fills. The first `INLINE_LAUNCHER_STDERR_CAP` bytes are kept and the
+/// rest is read and discarded.
+///
+/// On timeout the launcher is not killed (autostart does not kill it either);
+/// a detached thread reaps it.
+#[cfg(feature = "daemon")]
+fn wait_for_inline_start<T>(
+    mut child: std::process::Child,
+    mut ready: impl FnMut() -> Option<T>,
+    timeout: std::time::Duration,
+    waiting_for: &str,
+) -> anyhow::Result<T> {
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut pipe) = child.stderr.take() {
+        let sink = std::sync::Arc::clone(&captured);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 1024];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let Ok(mut held) = sink.lock() else { break };
+                        if held.len() < INLINE_LAUNCHER_STDERR_CAP {
+                            held.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            while held.len() > INLINE_LAUNCHER_STDERR_CAP {
+                                held.pop();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let captured_text = || captured.lock().map(|held| held.clone()).unwrap_or_default();
+
     let start = std::time::Instant::now();
-    let timeout = std::time::Duration::from_secs(5);
     let mut delay = std::time::Duration::from_millis(50);
     while start.elapsed() < timeout {
-        for sock in &candidates {
-            if mcp_socket_candidate_is_trusted(sock)
-                && std::os::unix::net::UnixStream::connect(sock).is_ok()
-            {
-                return Ok(sock.clone());
-            }
+        if let Some(value) = ready() {
+            return Ok(value);
         }
         // nw-taxz: a child that has already failed will never bring the socket
         // up. Report why instead of waiting out the timeout.
         if let Ok(Some(status)) = child.try_wait()
             && !status.success()
         {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                use std::io::Read;
-                let _ = pipe.read_to_string(&mut stderr);
-            }
+            // Give the drainer a moment to read what the child wrote last.
+            std::thread::sleep(std::time::Duration::from_millis(100));
             return Err(anyhow::anyhow!(
                 "{}",
-                inline_daemon_start_failure(&status.to_string(), &stderr)
+                inline_daemon_start_failure(&status.to_string(), &captured_text())
             ));
         }
-        std::thread::sleep(delay);
+        std::thread::sleep(delay.min(timeout.saturating_sub(start.elapsed())));
         delay = (delay * 2).min(std::time::Duration::from_millis(500));
     }
-    Err(anyhow::anyhow!(
-        "daemon socket did not accept connections within 5s at {}",
-        candidates
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(" or ")
-    ))
+    if let Some(value) = ready() {
+        return Ok(value);
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    let stderr = captured_text();
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        Err(anyhow::anyhow!(
+            "timed out after {}ms waiting for {waiting_for}; daemon start printed nothing",
+            timeout.as_millis()
+        ))
+    } else {
+        Err(anyhow::anyhow!(
+            "timed out after {}ms waiting for {waiting_for}; daemon start printed: {stderr}",
+            timeout.as_millis()
+        ))
+    }
 }
 
 // ── 7. cross_repo_contracts ─────────────────────────────────────────────────
@@ -34888,6 +34963,41 @@ mod blast_radius_visibility_tests {
         assert!(impact.contains("--force"), "{impact}");
     }
 
+    /// nw-ubqp counterweight: the MCP `dead_code` refusal for a
+    /// repository-restricted caller names a repair command, but never the
+    /// database path; only the CLI adds `--db`, from its own argument.
+    #[test]
+    fn restricted_dead_code_refusal_carries_no_database_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restricted-dead-code.lbug");
+        let store = GraphStore::open_or_create(&db).unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        store
+            .insert_repo(&Repo {
+                uid: "repo:visible".to_string(),
+                url: "https://example.test/visible".to_string(),
+                indexed_sha: String::new(),
+                staleness_commits_behind: 0,
+                instance_id: "inst".to_string(),
+                name: None,
+                root_path: Some(checkout.display().to_string()),
+            })
+            .unwrap();
+
+        // No resolver-generation sidecar: the repository is stale.
+        let visible = VisibleRepos::Only(["repo:visible".to_string()].into_iter().collect());
+        let payload = tool_dead_code(&store, json!({}), None, Some(&visible)).unwrap();
+        assert_eq!(payload["refused"], true, "{payload}");
+        let db_text = db.display().to_string();
+        let remedies = serde_json::to_string(&payload["remedies"]).unwrap();
+        let note = payload["note"].as_str().unwrap_or_default();
+        assert!(!remedies.contains("--db"), "{remedies}");
+        assert!(!remedies.contains(&db_text), "{remedies}");
+        assert!(!note.contains("--db"), "{note}");
+        assert!(!note.contains(&db_text), "{note}");
+    }
+
     /// The shared `resolver-generation-incompatible` descriptor is what a CI
     /// consumer keys on -- the prose message is redacted for a restricted
     /// caller, so the descriptor is the only machine-readable signal left. The
@@ -43907,6 +44017,75 @@ mod daemon_supervision_tests {
         assert!(message.contains("unexpected argument '-d'"), "{message}");
         let silent = super::inline_daemon_start_failure("exit status: 1", "  \n");
         assert!(silent.contains("printed nothing"), "{silent}");
+    }
+
+    /// nw-taxz: a launcher that floods stderr past the pipe buffer and then
+    /// fails is reported promptly, with a bounded capture. Reading the pipe
+    /// only after `try_wait` let the child block on a full pipe and never exit.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_that_floods_stderr_and_fails_reports_promptly() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "head -c 200000 /dev/zero | tr '\\0' x >&2; exit 3"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = super::wait_for_inline_start(
+            child,
+            || None::<()>,
+            std::time::Duration::from_secs(30),
+            "test socket",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("exit status: 3"),
+            "{}",
+            error.chars().take(200).collect::<String>()
+        );
+        // The message ends with the captured stderr after the last ": ".
+        let captured = error.rsplit(": ").next().unwrap_or_default();
+        assert!(
+            !captured.is_empty() && captured.chars().all(|c| c == 'x'),
+            "the capture must hold the child's stderr"
+        );
+        assert!(
+            captured.len() <= super::INLINE_LAUNCHER_STDERR_CAP,
+            "captured {} bytes",
+            captured.len()
+        );
+    }
+
+    /// nw-taxz: the timeout error carries what the launcher printed, rather
+    /// than a bare "did not accept connections".
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_launcher_carries_its_stderr() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "echo boom >&2; sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let error = super::wait_for_inline_start(
+            child,
+            || None::<()>,
+            std::time::Duration::from_millis(300),
+            "test socket",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("boom"), "{error}");
+        assert!(error.contains("timed out"), "{error}");
     }
 
     #[test]

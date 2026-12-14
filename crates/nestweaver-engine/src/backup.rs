@@ -1749,11 +1749,6 @@ fn restoring_dir_for(data_dir: &Path) -> PathBuf {
     data_dir.with_extension("restoring")
 }
 
-/// The journal lives BESIDE `<data>.restoring`, in the parent of the data
-/// directory — never inside it. Everything inside the data directory is
-/// renamed aside, copied over, or deleted by the very operation the journal
-/// exists to describe, so a marker kept there would be destroyed by its own
-/// subject.
 /// The directory that holds `path`. A bare file name has an EMPTY parent
 /// (`Path::parent` returns `Some("")`, not `None`), which `fsync_dir` cannot
 /// open, so an empty or missing parent maps to `.` (nw-egdo).
@@ -1763,6 +1758,11 @@ fn parent_or_dot(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// The journal lives BESIDE `<data>.restoring`, in the parent of the data
+/// directory — never inside it. Everything inside the data directory is
+/// renamed aside, copied over, or deleted by the very operation the journal
+/// exists to describe, so a marker kept there would be destroyed by its own
+/// subject.
 fn restore_journal_path(data_dir: &Path) -> PathBuf {
     let mut name = restoring_dir_for(data_dir).into_os_string();
     name.push(".journal");

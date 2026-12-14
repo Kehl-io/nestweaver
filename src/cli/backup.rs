@@ -601,6 +601,17 @@ impl RestoreOwnershipUnconfirmed {
     }
 }
 
+/// Why a pidfile that names no PID must be refused, or `None` when its lock is
+/// provably free (nw-101b). An inconclusive probe refuses, as a held lock does.
+fn garbage_pidfile_refusal(pidfile: &Path) -> Option<&'static str> {
+    use nestweaver_daemon::lifecycle::PidfileLock;
+    match nestweaver_daemon::lifecycle::pidfile_lock_state(pidfile) {
+        PidfileLock::Free => None,
+        PidfileLock::Held => Some("a running process holds the pidfile lock"),
+        PidfileLock::Unknown => Some("the pidfile lock could not be probed"),
+    }
+}
+
 fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
     let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(db);
     let pidfile = nestweaver_daemon::lifecycle::pidfile_path(&instance_id);
@@ -625,21 +636,21 @@ fn check_restore_daemon(db: &Path) -> anyhow::Result<()> {
         // whole branch exists to stop provoking.
         Ok(contents) if contents.trim().is_empty() => Ok(()),
         Ok(contents) => match contents.trim().parse::<i32>() {
-            // Present but garbage (non-numeric), and no process holds the
-            // pidfile lock → no live claimant, exactly as for an unlocked
-            // numeric pidfile below; the exclusive database and namespace
-            // leases still guard the cutover (nw-101b).
-            Err(_) if !nestweaver_daemon::lifecycle::pidfile_has_lock_holder(&pidfile) => Ok(()),
-            // Garbage, and the lock is held → a running daemon owns this
-            // pidfile; fail closed.
-            Err(_) => Err(RestoreOwnershipUnconfirmed {
-                pidfile: pidfile.display().to_string(),
-                action: "parsed",
-                detail: " (a running process holds the pidfile lock, so a daemon is running)"
-                    .to_string(),
-                status_command,
-            }
-            .into()),
+            // Present but garbage (non-numeric). Permitted only when the
+            // pidfile lock is provably free: no live claimant, exactly as for
+            // an unlocked numeric pidfile below, and the exclusive database
+            // and namespace leases still guard the cutover. A held lock or an
+            // inconclusive probe fails closed (nw-101b).
+            Err(_) => match garbage_pidfile_refusal(&pidfile) {
+                None => Ok(()),
+                Some(reason) => Err(RestoreOwnershipUnconfirmed {
+                    pidfile: pidfile.display().to_string(),
+                    action: "parsed",
+                    detail: format!(" ({reason})"),
+                    status_command,
+                }
+                .into()),
+            },
             // A recycled PID in an unlocked file supplies no daemon evidence.
             // The exclusive database and namespace leases still guard cutover.
             Ok(pid)
@@ -693,17 +704,19 @@ pub(crate) fn ensure_no_live_daemon_for_snapshot_build(db_path: &Path) -> anyhow
         // behind via `retract_failed_start_pidfile`.
         Ok(contents) if contents.trim().is_empty() => Ok(()),
         Ok(contents) => match contents.trim().parse::<i32>() {
-            // Present but garbage (non-numeric) and no process holds its
-            // lock → no live claimant; the database write lock below still
-            // guards the build (nw-101b).
-            Err(_) if !nestweaver_daemon::lifecycle::pidfile_has_lock_holder(&pidfile) => Ok(()),
-            // Garbage, and the lock is held → a running daemon owns it.
-            Err(_) => anyhow::bail!(
-                "a pidfile exists at {} but could not be parsed to confirm the daemon is \
-                 stopped, and a running process holds its lock — refusing to build a \
-                 possibly-torn snapshot. Stop the daemon (`nestweaver daemon stop`), then retry.",
-                pidfile.display(),
-            ),
+            // Present but garbage (non-numeric). Permitted only when its
+            // lock is provably free; the database write lock below still
+            // guards the build. A held lock or an inconclusive probe fails
+            // closed (nw-101b).
+            Err(_) => match garbage_pidfile_refusal(&pidfile) {
+                None => Ok(()),
+                Some(reason) => anyhow::bail!(
+                    "a pidfile exists at {} but could not be parsed to confirm the daemon is \
+                     stopped, and {reason} — refusing to build a possibly-torn snapshot. Stop \
+                     the daemon (`nestweaver daemon stop`), then retry.",
+                    pidfile.display(),
+                ),
+            },
             // Live pid → daemon is writing this DB → refuse.
             Ok(pid) if nestweaver_client::autostart::is_process_alive(pid) => anyhow::bail!(
                 "a daemon (pid {pid}) is running on this database {} — a raw snapshot could \
@@ -1071,6 +1084,32 @@ pub(crate) fn run_snapshot(command: SnapshotCommands, _use_daemon: bool) -> anyh
 #[cfg(test)]
 mod restore_authority_inventory_tests {
     use super::*;
+
+    /// nw-101b: a garbage pidfile whose lock cannot be probed refuses, as a
+    /// held lock does; only a provably free lock permits.
+    #[cfg(unix)]
+    #[test]
+    fn garbage_pidfile_with_an_unprobeable_lock_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let free = dir.path().join("daemon.pid");
+        std::fs::write(&free, "not-a-pid\n").unwrap();
+        assert_eq!(garbage_pidfile_refusal(&free), None);
+
+        // Root opens anything, so the EACCES case cannot be built as root.
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let sealed_dir = dir.path().join("sealed");
+        std::fs::create_dir(&sealed_dir).unwrap();
+        let sealed = sealed_dir.join("daemon.pid");
+        std::fs::write(&sealed, "not-a-pid\n").unwrap();
+        std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refusal = garbage_pidfile_refusal(&sealed);
+        std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(refusal, Some("the pidfile lock could not be probed"));
+    }
 
     #[test]
     fn outer_restore_inventory_matches_engine_for_custom_kuzu_partial_and_aside_databases() {

@@ -566,23 +566,16 @@ pub(crate) fn run_brain(
                 // nw-7b1h: the daemon has already answered. A persisted config
                 // that no longer validates only matters for a future cold
                 // start, so it must not fail this read. An explicit --config
-                // is still the caller's intent and stays strict.
-                let mut config_warning: Option<String> = None;
+                // is still the caller's intent and stays strict. The warning
+                // joins the daemon's own `warnings` array in both modes, so
+                // every daemon warning is kept.
                 let effective = match nestweaver_client::RestartConfig::for_automatic_cold_start(
                     db_path,
                     config.as_deref(),
                 ) {
                     Ok(effective) => Some(effective),
                     Err(error) if config.is_none() => {
-                        config_warning = Some(format!(
-                            "persisted daemon config is not usable ({}); upstreams not listed",
-                            error
-                                .to_string()
-                                .lines()
-                                .next()
-                                .unwrap_or("no detail")
-                                .trim()
-                        ));
+                        push_status_warning(&mut value, persisted_config_unusable_warning(&error));
                         None
                     }
                     Err(error) => return Err(error),
@@ -602,9 +595,6 @@ pub(crate) fn run_brain(
                     Some(collect_vault_sources(db_path, config.as_deref())?)
                 };
                 if json {
-                    if let Some(warning) = &config_warning {
-                        value["warnings"] = serde_json::json!([warning]);
-                    }
                     if !upstream_configs.is_empty() {
                         // Retain the established metadata key without exposing
                         // credential-bearing endpoint URLs.
@@ -616,9 +606,6 @@ pub(crate) fn run_brain(
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 } else {
                     println!("Brain status:");
-                    if let Some(warning) = &config_warning {
-                        println!("  Warning:   {warning}");
-                    }
                     if let Some(observation) = value
                         .get("status_observation")
                         .filter(|observation| observation.is_object())
@@ -5239,6 +5226,87 @@ mod direct_vault_derivation_tests {
         assert_eq!(std::fs::read(&sidecar).unwrap(), foreign);
         let store = GraphStore::open_read_only(&db).unwrap();
         assert_eq!(store.list_notes(None).unwrap()[0].content_hash, note_hash);
+    }
+}
+
+/// Append one structured warning to a `brain status` document's `warnings`
+/// array, creating the array when it is absent. The daemon's own warnings
+/// (`{kind, warning, ...}` objects) are kept in order (nw-7b1h).
+fn push_status_warning(value: &mut serde_json::Value, warning: serde_json::Value) {
+    match value.get_mut("warnings") {
+        Some(serde_json::Value::Array(warnings)) => warnings.push(warning),
+        _ => value["warnings"] = serde_json::json!([warning]),
+    }
+}
+
+/// The `brain status` warning for a persisted daemon config that no longer
+/// validates (nw-7b1h). The first line of the error names the file and the
+/// cause; its last non-empty line is the reset command.
+fn persisted_config_unusable_warning(error: &anyhow::Error) -> serde_json::Value {
+    let detail = format!("{error:#}");
+    let first_line = detail.lines().next().unwrap_or("no detail").trim();
+    let action = detail
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .filter(|line| line.starts_with("nestweaver "))
+        .unwrap_or("fix the config file named above");
+    serde_json::json!({
+        "kind": "persisted_config_unusable",
+        "warning": format!("{first_line}; upstreams are not listed"),
+        "action": action,
+    })
+}
+
+#[cfg(test)]
+mod status_warning_tests {
+    use super::*;
+
+    #[test]
+    fn push_status_warning_appends_to_existing_daemon_warnings() {
+        let mut value = serde_json::json!({
+            "warnings": [{"kind": "manifest_recovery", "warning": "x"}]
+        });
+        push_status_warning(
+            &mut value,
+            serde_json::json!({"kind": "persisted_config_unusable", "warning": "y"}),
+        );
+        let warnings = value["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(serde_json::Value::is_object));
+        assert_eq!(warnings[0]["kind"], "manifest_recovery");
+        assert_eq!(warnings[1]["kind"], "persisted_config_unusable");
+    }
+
+    #[test]
+    fn push_status_warning_creates_the_array_when_absent() {
+        let mut value = serde_json::json!({"notes": 1});
+        push_status_warning(&mut value, serde_json::json!({"kind": "k", "warning": "w"}));
+        assert_eq!(
+            value["warnings"],
+            serde_json::json!([{"kind": "k", "warning": "w"}])
+        );
+    }
+
+    #[test]
+    fn persisted_config_warning_keeps_the_file_and_the_reset_command() {
+        let error = anyhow::anyhow!(
+            "persisted daemon config /x/cfg.toml for /x/db is no longer usable: bad toml\n\
+             Fixing that file is the normal remedy. To deliberately reset, run:\n\n\
+             nestweaver daemon --db /x/db start --reset"
+        );
+        let warning = persisted_config_unusable_warning(&error);
+        assert_eq!(warning["kind"], "persisted_config_unusable");
+        let text = warning["warning"].as_str().unwrap();
+        assert!(text.contains("cfg.toml"), "{text}");
+        assert!(text.ends_with("; upstreams are not listed"), "{text}");
+        assert_eq!(
+            warning["action"],
+            "nestweaver daemon --db /x/db start --reset"
+        );
+        let rendered = crate::format_brain_status_warnings(&[warning]);
+        assert!(rendered.contains("cfg.toml"), "{rendered}");
+        assert!(rendered.contains("start --reset"), "{rendered}");
     }
 }
 

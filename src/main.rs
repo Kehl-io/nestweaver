@@ -30257,7 +30257,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     // have the database open, and probing a WAL a live
                     // writer is actively extending is not this guard's
                     // business.
-                    let refuse_if_wal_unreadable = || -> anyhow::Result<()> {
+                    let before_spawn = || -> anyhow::Result<()> {
                         // nw-1109: never start a second daemon on a running
                         // replica's private working copy.
                         if let Some(refusal) =
@@ -30777,7 +30777,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             // start about to install a fresh plist against
                             // `db_path`, and the last moment before that
                             // process exists.
-                            refuse_if_wal_unreadable()?;
+                            before_spawn()?;
 
                             if let Ok(pid_str) = std::fs::read_to_string(&pidfile)
                                 && let Ok(pid) = pid_str.trim().parse::<i32>()
@@ -30907,7 +30907,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // `daemon start --db <corrupt-wal>` used to print
                         // `Child PID: ...` and spawn against it before the
                         // health wait failed. Refuse before the child exists.
-                        refuse_if_wal_unreadable()?;
+                        before_spawn()?;
                         let mut child_command = macos_temp_daemon_command(
                             &executable,
                             &db_path_abs,
@@ -31133,7 +31133,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         // no daemon holds this pidfile, so this is a cold
                         // start and the double-fork below is the last step
                         // before a process exists.
-                        if let Err(refusal) = refuse_if_wal_unreadable() {
+                        if let Err(refusal) = before_spawn() {
                             // Still holding the flock, so no daemon owns the
                             // file: remove it only if this start created it.
                             if !pidfile_preexisted {

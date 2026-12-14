@@ -2969,6 +2969,45 @@ fn daemon_replica_anchor_commands_name_the_read_only_replica_not_db_not_found() 
     );
 }
 
+/// nw-0mfo counterweight: a running replica's file-less anchor is not a
+/// non-database, so the create-command admission check does not refuse it.
+/// Whatever `index` then says about the replica, it is not `db_unusable`.
+/// Route: the daemon route, against the real replica fixture. Named `daemon_`
+/// so CI runs it in the daemon job.
+#[test]
+fn daemon_replica_anchor_is_not_refused_by_the_create_admission_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_replica, replica_dir, _grpc_port, _working_dir) = spawn_snapshot_replica(dir.path());
+    let anchor = std::fs::canonicalize(&replica_dir)
+        .unwrap()
+        .join("brain.lbug");
+    assert!(!anchor.exists(), "the anchor must have no database file");
+    let repo = dir.path().join("admission-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("main.js"), "function f() {}\n").unwrap();
+    let output = nestweaver_cmd()
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .args(["index", "--repo"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&anchor)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !text.contains("db_unusable")
+            && !text.contains("not a NestWeaver database")
+            && !text.contains("is a directory"),
+        "the replica anchor must pass the create admission check: {text}"
+    );
+}
+
 #[test]
 fn cli_snapshot_push_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -9121,6 +9160,249 @@ fn forget_resolver_generation(db: &std::path::Path) {
     std::fs::remove_file(&sidecar).unwrap();
 }
 
+/// Split one printed command line into argv words the way a POSIX shell does
+/// for the quoting `shell_quote` emits: single quotes, backslash escapes
+/// outside them, and whitespace between words.
+fn split_shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !quoted => {
+                quoted = true;
+                in_word = true;
+            }
+            '\'' => quoted = false,
+            '\\' if !quoted => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                    in_word = true;
+                }
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+#[test]
+fn split_shell_words_reads_shell_quote_output_back() {
+    let path = "/tmp/a b/it's";
+    let line = format!(
+        "nestweaver index {} --force",
+        nestweaver_engine::shell_flag("repo", path)
+    );
+    let expected: Vec<String> = vec![
+        "nestweaver".into(),
+        "index".into(),
+        format!("--repo={path}"),
+        "--force".into(),
+    ];
+    assert_eq!(split_shell_words(&line), expected);
+}
+
+/// A two-file JavaScript repository with a space in its directory name.
+fn write_two_file_repo(repo: &std::path::Path) {
+    std::fs::create_dir_all(repo).unwrap();
+    std::fs::write(
+        repo.join("a.js"),
+        "import { b } from './b.js';\nexport function a() { return b(); }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("b.js"), "export function b() { return 1; }\n").unwrap();
+}
+
+/// nw-ubqp: the `index --force` repair printed on a resolver-stale incremental
+/// run names the diagnosed database. Copied as printed and run from another
+/// directory, it repairs that database and builds no stray `nestweaver.lbug`.
+/// Route: the hint is the daemon's Done line, so the daemon route.
+#[test]
+fn index_force_remedy_round_trips_from_another_directory() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap().to_path_buf();
+    let repo = root.join("r 2");
+    write_two_file_repo(&repo);
+    nestweaver_cmd()
+        .args(["index", "--repo"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&fixture.db)
+        .assert()
+        .success();
+    forget_resolver_generation(&fixture.db);
+
+    let first_cwd = root.join("first-cwd");
+    std::fs::create_dir(&first_cwd).unwrap();
+    let output = fixture
+        .command()
+        .current_dir(&first_cwd)
+        .args(["index", "--repo"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let start = text
+        .find("run: nestweaver index")
+        .unwrap_or_else(|| panic!("no printed repair: {text}"))
+        + "run: ".len();
+    let line = text[start..].lines().next().unwrap().trim();
+    let words = split_shell_words(line);
+    assert_eq!(words[0], "nestweaver", "{line}");
+    assert!(
+        words.iter().any(|word| word.starts_with("--db=")),
+        "the repair must name the database: {line}"
+    );
+
+    let other_cwd = root.join("other-cwd");
+    std::fs::create_dir(&other_cwd).unwrap();
+    let repaired = fixture
+        .command()
+        .current_dir(&other_cwd)
+        .args(&words[1..])
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert_eq!(
+        repaired.status.code(),
+        Some(0),
+        "{line}: {}",
+        String::from_utf8_lossy(&repaired.stderr)
+    );
+
+    let stale = fixture
+        .command()
+        .args(["stale-check", "--db"])
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert_eq!(
+        stale.status.code(),
+        Some(0),
+        "the printed repair must clear the diagnosed database: {}{}",
+        String::from_utf8_lossy(&stale.stdout),
+        String::from_utf8_lossy(&stale.stderr)
+    );
+    for dir in [&repo, &first_cwd, &other_cwd] {
+        assert!(
+            !dir.join("nestweaver.lbug").exists(),
+            "the repair built a stray database in {}",
+            dir.display()
+        );
+    }
+}
+
+/// Assert that `dead-code --db <db>` on a resolver-stale graph names `--db=`
+/// with that database and `--repo=` with the repository in every printed
+/// repair, on stderr and in the `--json` `remedies[].command`.
+fn assert_dead_code_remedies_name_the_database(
+    command: impl Fn() -> Command,
+    db: &std::path::Path,
+    repo: &std::path::Path,
+) {
+    let db_flag = nestweaver_engine::shell_flag("db", &db.display().to_string());
+    let repo_flag = nestweaver_engine::shell_flag("repo", &repo.display().to_string());
+
+    let text = command()
+        .args(["dead-code", "--db"])
+        .arg(db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert_eq!(text.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&db_flag) && stderr.contains(&repo_flag),
+        "expected {db_flag} and {repo_flag} in: {stderr}"
+    );
+
+    let json = command()
+        .args(["dead-code", "--json", "--db"])
+        .arg(db)
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert_eq!(
+        json.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let payload = one_json_document(&json);
+    let remedies = payload["remedies"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no remedies: {payload}"));
+    assert!(!remedies.is_empty(), "{payload}");
+    for remedy in remedies {
+        let printed = remedy["command"].as_str().unwrap_or_default();
+        assert!(
+            printed.contains(&db_flag) && printed.contains(&repo_flag),
+            "expected {db_flag} and {repo_flag} in: {remedy}"
+        );
+    }
+}
+
+/// nw-ubqp, direct route.
+#[test]
+fn dead_code_remedies_name_the_database_direct_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let repo = root.join("r 1");
+    write_two_file_repo(&repo);
+    let db = root.join("g.lbug");
+    nestweaver_cmd()
+        .args(["index", "--repo"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&db)
+        .assert()
+        .success();
+    forget_resolver_generation(&db);
+    assert_dead_code_remedies_name_the_database(nestweaver_cmd, &db, &repo);
+}
+
+/// nw-ubqp, daemon route: the daemon's remedies are database-free, and the CLI
+/// names its own `--db` in them.
+#[test]
+fn dead_code_remedies_name_the_database_daemon_route() {
+    let fixture = ExistingDbCliFixture::new();
+    let root = fixture.db.parent().unwrap().to_path_buf();
+    let repo = root.join("r 1");
+    write_two_file_repo(&repo);
+    nestweaver_cmd()
+        .args(["index", "--repo"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&fixture.db)
+        .assert()
+        .success();
+    forget_resolver_generation(&fixture.db);
+    assert_dead_code_remedies_name_the_database(|| fixture.command(), &fixture.db, &repo);
+}
+
 #[test]
 fn hubs_json_discloses_stale_rankings() {
     let dir = tempfile::tempdir().unwrap();
@@ -9675,6 +9957,183 @@ fn write_commands_refuse_a_non_database_db_without_spawning_a_daemon() {
         .filter(|name| name.ends_with(".publications") || name.ends_with(".write.lock"))
         .collect();
     assert!(litter.is_empty(), "refused commands left {litter:?}");
+}
+
+/// nw-0mfo, the rest of the card's list: the commands that may create their
+/// database (`index`, `daemon start`, `pull`) and the ones that copy or export
+/// it refuse a directory and a header-garbage file with the typed admission
+/// refusal, before any daemon, pidfile, socket or sidecar exists. `backup
+/// save` and `snapshot build` therefore also refuse a garbage file now.
+/// Route: the daemon route (the fixture scrubs the no-daemon variables), in an
+/// isolated runtime tree so a stray pidfile or socket would be seen.
+#[test]
+fn create_and_copy_commands_refuse_a_non_database_db_without_litter() {
+    // (name, takes --json). The argv for each is built below from the
+    // fixture root and the database path.
+    let commands: [(&str, bool); 8] = [
+        ("index", true),
+        ("daemon start", false),
+        ("pull", false),
+        ("export", false),
+        ("snapshot build", false),
+        ("backup save", false),
+        ("rerank export-training", false),
+        ("instance identity", true),
+    ];
+    let argv = |name: &str, root: &std::path::Path, db: &std::path::Path| {
+        let words: Vec<std::ffi::OsString> = match name {
+            "index" => vec![
+                "index".into(),
+                "--repo".into(),
+                root.join("repo").into(),
+                "--db".into(),
+                db.into(),
+            ],
+            "daemon start" => vec!["daemon".into(), "--db".into(), db.into(), "start".into()],
+            "pull" => vec![
+                "pull".into(),
+                "https://example.invalid/owner/repo.git".into(),
+                "--db".into(),
+                db.into(),
+            ],
+            "export" => vec!["export".into(), "--db".into(), db.into()],
+            "snapshot build" => vec![
+                "snapshot".into(),
+                "build".into(),
+                "--output".into(),
+                root.join("snapshot-out").into(),
+                "--db".into(),
+                db.into(),
+            ],
+            "backup save" => vec![
+                "backup".into(),
+                "save".into(),
+                root.join("out.nwsnap.zst").into(),
+                "--db".into(),
+                db.into(),
+            ],
+            "rerank export-training" => vec![
+                "rerank".into(),
+                "export-training".into(),
+                "--db".into(),
+                db.into(),
+            ],
+            "instance identity" => vec![
+                "instance".into(),
+                "identity".into(),
+                "--db".into(),
+                db.into(),
+            ],
+            other => panic!("no argv for {other}"),
+        };
+        words
+    };
+    let litter = |name: &str| {
+        name.ends_with(".rerank-training.jsonl")
+            || name == "daemon.pid"
+            || name == "daemon.sock"
+            || name.ends_with(".spawnlock")
+            || name.ends_with(".publications")
+            || name.ends_with(".write.lock")
+            || name == "out.nwsnap.zst"
+            || name == "snapshot-out"
+    };
+    let mut failures = Vec::new();
+    for shape in ["directory", "text"] {
+        for (name, takes_json) in commands {
+            for json in [false, true] {
+                if json && !takes_json {
+                    continue;
+                }
+                let fixture = ExistingDbCliFixture::new();
+                let root = fixture.db.parent().unwrap().to_path_buf();
+                std::fs::create_dir(root.join("repo")).unwrap();
+                std::fs::write(root.join("repo").join("main.js"), "function f() {}\n").unwrap();
+                match shape {
+                    "directory" => std::fs::create_dir(&fixture.db).unwrap(),
+                    _ => std::fs::write(&fixture.db, b"important user notes\n").unwrap(),
+                }
+                let before = fixture.tree();
+                let mut command = fixture.command();
+                command.args(argv(name, &root, &fixture.db));
+                if json {
+                    command.arg("--json");
+                }
+                let output = match command.output() {
+                    Ok(output) => output,
+                    Err(error) => {
+                        failures.push(format!(
+                            "{shape} {name}: bounded invocation failed: {error}"
+                        ));
+                        continue;
+                    }
+                };
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if output.status.success() {
+                    failures.push(format!("{shape} {name}: exited 0: {stderr}"));
+                }
+                if json {
+                    match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                        Ok(envelope) if envelope["code"] == "nestweaver::db_unusable" => {}
+                        other => failures.push(format!(
+                            "{shape} {name} --json: no admission envelope: {other:?}"
+                        )),
+                    }
+                } else if !(stderr.contains("not a NestWeaver database")
+                    || stderr.contains("is a directory"))
+                {
+                    failures.push(format!("{shape} {name}: not the typed refusal: {stderr}"));
+                }
+                let after = fixture.tree();
+                let created: Vec<_> = after
+                    .keys()
+                    .filter(|path| !before.contains_key(*path))
+                    .filter(|path| {
+                        path.file_name()
+                            .is_some_and(|file| litter(&file.to_string_lossy()))
+                    })
+                    .collect();
+                if !created.is_empty() {
+                    failures.push(format!("{shape} {name}: left {created:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// nw-0mfo counterweight: `index` still creates a database at a fresh path
+/// and initialises a zero-byte file.
+#[test]
+fn index_admits_a_fresh_db_path_and_a_zero_byte_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("main.js"), "function f() {}\n").unwrap();
+    let fresh = dir.path().join("fresh.lbug");
+    let zero = dir.path().join("zero.lbug");
+    std::fs::write(&zero, b"").unwrap();
+    for db in [&fresh, &zero] {
+        let output = nestweaver_cmd()
+            .args(["index", "--repo"])
+            .arg(&repo)
+            .arg("--db")
+            .arg(db)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}: {}",
+            db.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            std::fs::metadata(db).unwrap().len() > 0,
+            "{} must hold a database",
+            db.display()
+        );
+    }
 }
 
 // ── nw-295: `--since` was never parsed ────────────────────────────────────
@@ -15670,6 +16129,100 @@ fn daemon_route_detect_implicit_projects_json() {
     }
 }
 
+/// nw-7b1h: a running daemon answers `brain status` even after its persisted
+/// config stops validating. The CLI warns with a structured entry in the
+/// daemon's own `warnings` array (JSON) or on stderr (text), and keeps every
+/// warning the daemon sent. An explicit `--config` stays strict.
+#[test]
+fn brain_status_with_an_unusable_persisted_config_warns_and_keeps_daemon_warnings() {
+    let fixture = ExistingDbCliFixture::new();
+    nestweaver_store::GraphStore::open_or_create(&fixture.db).unwrap();
+    fixture
+        .command()
+        .args(["daemon", "--db"])
+        .arg(&fixture.db)
+        .args(["start", "--config"])
+        .arg(&fixture.config)
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success();
+    let config_name = fixture
+        .config
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(&fixture.config, "this is = [not valid toml\n").unwrap();
+
+    let output = fixture
+        .command()
+        .args(["brain", "status", "--json", "--db"])
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload = one_json_document(&output);
+    let warnings = payload["warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("warnings must be an array: {payload}"));
+    assert!(
+        warnings.iter().all(serde_json::Value::is_object),
+        "every warning keeps the daemon's object schema: {payload}"
+    );
+    let warning = warnings
+        .iter()
+        .find(|warning| warning["kind"] == "persisted_config_unusable")
+        .unwrap_or_else(|| panic!("no persisted_config_unusable warning: {payload}"));
+    let text = warning["warning"].as_str().unwrap();
+    assert!(text.contains(&config_name), "{warning}");
+    assert!(
+        warning["action"].as_str().unwrap().contains("--reset"),
+        "{warning}"
+    );
+
+    let output = fixture
+        .command()
+        .args(["brain", "status", "--db"])
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&config_name) && stderr.contains("--reset"),
+        "the text-mode warning belongs on stderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("persisted daemon config"),
+        "the warning must not be on stdout: {stdout}"
+    );
+
+    // Counterweight: an explicit --config is the caller's intent and fails.
+    let output = fixture
+        .command()
+        .args(["brain", "status", "--json", "--config"])
+        .arg(&fixture.config)
+        .arg("--db")
+        .arg(&fixture.db)
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 // ── Storage-engine cutover (LadybugDB 0.21) ─────────────────────────────────
 //
 // LadybugDB 0.21 changed how text keys are hashed and kept the same storage
@@ -16543,6 +17096,51 @@ fn backup_save_works_on_a_pre_cutover_database_and_the_restore_warns() {
             .err()
             .expect("the restored pre-cutover database must be refused")
             .is_rebuild_required()
+    );
+}
+
+/// nw-egdo: `backup restore --data-dir <bare name>` resolves the name against
+/// the working directory. A bare name has an empty parent, which the restore
+/// journal's directory sync could not open.
+#[test]
+fn backup_restore_accepts_a_bare_data_dir_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("source.lbug");
+    drop(nestweaver_store::GraphStore::open_or_create(&db).unwrap());
+    let saved = nestweaver_cmd()
+        .current_dir(dir.path())
+        .args(["backup", "save", "bare.nwsnap.zst", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert_eq!(
+        saved.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    assert!(dir.path().join("bare.nwsnap.zst").is_file());
+
+    let restored = nestweaver_cmd()
+        .current_dir(dir.path())
+        .args([
+            "backup",
+            "restore",
+            "bare.nwsnap.zst",
+            "--data-dir",
+            "restored",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        restored.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert!(
+        dir.path().join("restored").join("brain.lbug").exists(),
+        "the database must land under the working directory's `restored`"
     );
 }
 
@@ -18140,6 +18738,72 @@ fn existing_db_fixture_autostart_writes_only_inside_its_root_and_is_reaped() {
     assert!(
         !alive(&root_text),
         "dropping the fixture must reap the daemon it started"
+    );
+}
+
+/// An existing-database fixture whose config carries one warn-only problem:
+/// search weights that do not sum to 1.0 (nw-hud6).
+fn soft_config_warning_fixture() -> ExistingDbCliFixture {
+    let fixture = ExistingDbCliFixture::new();
+    let text = std::fs::read_to_string(&fixture.config).unwrap();
+    let text = text.replacen(
+        "[embedding]\n",
+        "[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
+        1,
+    );
+    assert!(text.contains("weight_ppr"), "{text}");
+    std::fs::write(&fixture.config, text).unwrap();
+    nestweaver_engine::config::InstanceConfig::from_file(&fixture.config).unwrap();
+    nestweaver_store::GraphStore::open_or_create(&fixture.db).unwrap();
+    fixture
+}
+
+fn start_fixture_daemon(fixture: &ExistingDbCliFixture) -> std::process::Output {
+    fixture
+        .command()
+        .args(["daemon", "--db"])
+        .arg(&fixture.db)
+        .args(["start", "--config"])
+        .arg(&fixture.config)
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap()
+}
+
+/// nw-hud6: a `daemon start` that finds the daemon already running starts
+/// nothing, so it must not print the config's soft warnings as if that config
+/// had just come into force.
+#[test]
+fn daemon_start_against_a_running_daemon_prints_no_soft_config_warning() {
+    let fixture = soft_config_warning_fixture();
+    let first = start_fixture_daemon(&fixture);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let again = start_fixture_daemon(&fixture);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(
+        !stderr.contains("must sum to 1.0"),
+        "a no-op start printed the soft warning: {stderr}"
+    );
+}
+
+/// nw-hud6 counterweight: a start that really spawns the daemon still shows
+/// the soft config warning.
+#[test]
+fn a_real_daemon_start_still_prints_the_soft_config_warning() {
+    let fixture = soft_config_warning_fixture();
+    let output = start_fixture_daemon(&fixture);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stderr.matches("must sum to 1.0").count(),
+        1,
+        "a real start prints the warning once: {stderr}"
     );
 }
 

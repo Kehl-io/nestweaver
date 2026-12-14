@@ -1557,6 +1557,33 @@ pub(crate) fn doc_stats_text_lines(stats: &nestweaver_engine::DocStats) -> Vec<S
 }
 
 #[cfg(test)]
+mod search_row_json_tests {
+    use super::brain_search_result_item_json;
+
+    /// nw-gsd4: a search row carries both the repository's name and its UID,
+    /// so two same-named repositories stay distinguishable by `repo_uid`.
+    #[test]
+    fn search_row_json_renders_repo_and_repo_uid() {
+        let item = nestweaver_proto::SearchResultItem {
+            uid: "sym:needle".to_string(),
+            canonical_id: None,
+            kind: "Symbol/Function".to_string(),
+            title: "needle".to_string(),
+            score: 1.0,
+            location: Some("src/lib.rs:1".to_string()),
+            matched_headings: Vec::new(),
+            inline_body: None,
+            vault_uid: None,
+            repo: Some("api".to_string()),
+            repo_uid: Some("repo:api-2".to_string()),
+        };
+        let row = brain_search_result_item_json(&item);
+        assert_eq!(row["repo"], "api", "{row}");
+        assert_eq!(row["repo_uid"], "repo:api-2", "{row}");
+    }
+}
+
+#[cfg(test)]
 mod doc_stats_text_tests {
     use super::doc_stats_text_lines;
 
