@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn clone_dir_name_from_url_is_unchanged_by_the_display_hardening() {
         // The clone directory keeps the pre-hardening basename (query text
-        // included) so existing server clones do not move; FC4 tracks it.
+        // included) so existing server clones do not move; nw-y2rm tracks it.
         let url = "https://h/o/r.git?t=x";
         let name = clone_dir_name_from_url(url);
         assert_eq!(

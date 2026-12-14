@@ -583,7 +583,7 @@ impl BrainWatcher {
         )
     }
 
-    /// nw-0rmg (s2 S5): finalize a publication whose batch wrote nothing to
+    /// nw-0rmg: finalize a publication whose batch wrote nothing to
     /// the graph, so its `.index-dirty` marker does not outlive the refused
     /// batch. The ordinary finalize is correct for an unchanged graph. This
     /// takes the mutation lease directly: `try_acquire_batch_lease` re-checks
@@ -1692,7 +1692,7 @@ impl BrainWatcher {
                     phase_timings.sidecars_ms = sidecars_started.elapsed().as_millis() as u64;
                     None
                 }
-                // nw-0rmg (s2 S5): the root went away during planning.
+                // nw-0rmg: the root went away during planning.
                 // `VaultRootGone` is only raised before the plan commits, so
                 // the graph is still the pre-batch graph. Release the
                 // publication marker unchanged; leaving it would fail ranked
@@ -5084,7 +5084,7 @@ mod tests {
         assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 3);
     }
 
-    /// nw-0rmg (s2 S2): a remount gives the root a new device, and FUSE or
+    /// nw-0rmg: a remount gives the root a new device, and FUSE or
     /// CIFS file systems may not keep inode numbers stable. A populated
     /// directory at the configured path is the vault: the baseline is
     /// re-taken and the root stays present, instead of ending the watcher.
@@ -5106,7 +5106,7 @@ mod tests {
         );
     }
 
-    /// nw-0rmg (s2 S2) counterweight: an empty directory with another
+    /// nw-0rmg counterweight: an empty directory with another
     /// identity (an empty mount point, or a fresh folder) is still a gone
     /// root, and hidden entries do not make it populated.
     #[cfg(unix)]
@@ -5131,7 +5131,7 @@ mod tests {
         );
     }
 
-    /// nw-0rmg (s2 S5): the root moves while `refresh_watched_paths` plans
+    /// nw-0rmg: the root moves while `refresh_watched_paths` plans
     /// the batch, after the publication marker was established. The batch
     /// wrote nothing, so the marker is released unchanged instead of failing
     /// ranked reads closed until a repair the live lease refuses.

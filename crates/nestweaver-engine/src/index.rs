@@ -7214,7 +7214,8 @@ where
         // nw-7sj7: an incremental run's own symbol count misses unchanged files
         // that have no parsed-cache entry, so read the repository's total from
         // the committed graph. A failed count is not worth failing the index.
-        let repo_symbols_total = if existing_repo.is_some() {
+        // A forced run counted every symbol itself, so it skips the scan.
+        let repo_symbols_total = if existing_repo.is_some() && !force_reindex {
             store
                 .count_symbols_in_repos(std::slice::from_ref(&r_uid))
                 .ok()

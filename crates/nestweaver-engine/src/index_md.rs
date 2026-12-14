@@ -9436,7 +9436,7 @@ mod tests {
         }
     }
 
-    /// nw-0rmg (s2 S1): the cache lists each directory once. A root that
+    /// nw-0rmg: the cache lists each directory once. A root that
     /// moved after its listing was cached made a path in an uncached
     /// subdirectory (or a name the cached listing lacks) read `Absent`, so a
     /// watched batch deleted it. Absence is only trusted while the root is
@@ -9463,7 +9463,7 @@ mod tests {
         );
     }
 
-    /// nw-0rmg (s2 S1): the root moves after the first path of a watched
+    /// nw-0rmg: the root moves after the first path of a watched
     /// batch. The later paths must refuse the batch, not plan the deletion
     /// of notes the batch never saw gone.
     #[test]
