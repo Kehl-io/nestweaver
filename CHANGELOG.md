@@ -3,69 +3,112 @@
 ## [12.4.2](https://github.com/Kehl-io/nestweaver/compare/v12.4.1...v12.4.2) (2026-12-15)
 
 
+### Upgrade notes
+
+1. **Force-index every repository once.** This release uses resolver
+   generation 29 and parsed cache 23, up from 28 and 22. Generation
+   compatibility is an exact match, so every repository indexed by an earlier
+   release reads as stale. Run `nestweaver stale-check` with your database and
+   config, and run `nestweaver index --repo <path> --force` for each
+   repository it reports as `outdated_resolver`; until then `dead-code`
+   refuses and rankings are disclosed as stale. JavaScript and TypeScript
+   repositories gain calls through destructured whole-module bindings and the
+   any-case `App`/`Main` entry roots (nw-809). This release does not change
+   the storage format or Markdown derivation.
+2. **Restricted callers no longer receive host identity from `HealthCheck`.**
+   Under an enabled `[authz]` policy, `HealthCheck` no longer sends the
+   database path, the path fingerprint or the instance id to a
+   repository-restricted caller; those fields are empty. No client reads them
+   over a remote connection, and local-socket callers are always admin, so no
+   client action is needed (nw-1098, nw-h6k5).
+3. **Regenerate the macOS launch agent to change the index timeout.**
+   `nestweaver daemon start` now writes `NESTWEAVER_INDEX_TIMEOUT_SECS`, when
+   it is set to a valid value in its shell, into the launch agent. Export it, then run `daemon start` (or
+   `daemon restart`) again whenever you change or unset it (nw-1024).
+4. **Upgrade read-only snapshot replicas before or with their origin.** Once
+   an upgraded origin has force-indexed a repository (note 1), the snapshots
+   it builds carry resolver generation 29. A replica from an older release
+   refuses such a snapshot and stops at its next restart. Upgrade every
+   replica first, or together with the origin (nw-3glg).
+5. **Update scripts that parse printed remedies or `brain status` skip
+   counts.** Remedy text now uses the `--repo=<path> --db=<path>` form
+   (previously `--repo <path>`, with no database), including the
+   `StaleRepoRemedy` command that MCP callers receive. In
+   `brain status --json` and MCP `brain_status`, `skipped_notes.count` no
+   longer includes notes still owed a watcher replay (they are listed only
+   under `reconciliation_pending_notes`), and `skipped_notes` gains `rows`
+   (nw-ubqp, nw-p8p1).
+
 ### Bug Fixes
 
-* **brain status:** stop asking for a manual refresh while the daemon re-derives, and print compatibility rows as text (nw-1066, nw-1124) ([f9e576b](https://github.com/Kehl-io/nestweaver/commit/f9e576b05a70f31293919d51ed1a1ffd1a5172be))
-* **brain:** keep a consolidated note's modification time and permissions (nw-1086) ([f1ddf5e](https://github.com/Kehl-io/nestweaver/commit/f1ddf5e302303e49a272b6e5cb0bd5dad24daf27))
-* **brain:** name the vault in index progress, and tell MCP callers how to initialize an uninitialized database (nw-1063, nw-991) ([66e1972](https://github.com/Kehl-io/nestweaver/commit/66e19724b4511c8a246ba55028315e33997c53c3))
-* **cli:** keep daemon warnings and harden restart and restore checks ([0a74ad7](https://github.com/Kehl-io/nestweaver/commit/0a74ad79322094cfa425442634192419227d5d12))
-* **cli:** name the read-only replica instead of reporting database not found at its anchor (nw-1106) ([84677f9](https://github.com/Kehl-io/nestweaver/commit/84677f96c9caa4dd57ab29b3739bb2fcc738ae6c))
-* **cli:** plain error output, usage exit codes and hidden-flag tips (nw-1072, nw-1074, nw-1010, nw-1012) ([2aada64](https://github.com/Kehl-io/nestweaver/commit/2aada6470ba8904be86f8b2daa888a7f3c04b779))
-* **cli:** refuse non-database paths and make lifecycle remedies work ([90d8806](https://github.com/Kehl-io/nestweaver/commit/90d880614fbb36f35b2ec09f51fc3ebe7adec662))
-* **cli:** route contracts and instance reads past an unreadable database ([a4071a1](https://github.com/Kehl-io/nestweaver/commit/a4071a113cbb40c11a8c5863ab2eed359fd32f80))
-* **daemon:** dash-leading --db, macOS index timeout, one-time config warnings and gc counts (nw-1076, nw-1024, nw-1112, nw-1114) ([365a560](https://github.com/Kehl-io/nestweaver/commit/365a5601e77ce33a8a2dc957a851648a5c0ebdb9))
-* **daemon:** incremental labels, --force repair hint, repo naming and eligibility cache (nw-1057, nw-1000, nw-1016, nw-1018) ([b073483](https://github.com/Kehl-io/nestweaver/commit/b0734839a38d4aa8512fea9ac2cfdc87724cb09a))
-* **daemon:** refuse a second daemon on a running replica's working copy (nw-1109) ([45ea106](https://github.com/Kehl-io/nestweaver/commit/45ea106b8a3595e8a6a445b2dbccfb8242b445ec))
-* **daemon:** report systemd-user supervision only when the user manager confirms the unit runs this daemon ([ff6ea5c](https://github.com/Kehl-io/nestweaver/commit/ff6ea5c3d147af36d4d4a4eab5a08609c732657c))
-* **daemon:** wait for a new status key's own observation in server mode (nw-1042) ([9f5e028](https://github.com/Kehl-io/nestweaver/commit/9f5e0285b65fcbb0bbeb8d5ba11f11ec49d6ca67))
-* **daemon:** withhold the host database path from restricted HealthCheck callers (nw-1098) ([c7971cd](https://github.com/Kehl-io/nestweaver/commit/c7971cd5afdba88975e2cc62ae1a5027b5bd7700))
-* **engine:** order suggest-links output deterministically (nw-1053) ([f1010ba](https://github.com/Kehl-io/nestweaver/commit/f1010ba32cf2de14b21bb2853339beeadb3c1a7e))
-* **engine:** skip the repository symbol scan on a forced index ([e08bf4a](https://github.com/Kehl-io/nestweaver/commit/e08bf4a01294142fdfdd7bbe299850d79fda75b3))
-* **engine:** split a wrong page generation from a changed graph ([572a479](https://github.com/Kehl-io/nestweaver/commit/572a4795307d674e3002b5bdad8936058104e51f))
-* **index:** print database-specific repairs and true incremental counts ([fd0d9aa](https://github.com/Kehl-io/nestweaver/commit/fd0d9aab48556299b128a3814b8f188a807d2528))
-* **js:** resolve names destructured from whole-module bindings and root any-case App/Main entry files (nw-809) ([fc3754e](https://github.com/Kehl-io/nestweaver/commit/fc3754e45d74d4a5f90f662de926983ef4d5b2d6))
-* let the daemon answer for an unreadable database and fix CI tests ([7bd6131](https://github.com/Kehl-io/nestweaver/commit/7bd6131aa2473b5382c43a972339564533de2f6a))
-* make the combined hardening changes build and pass ([8e8d196](https://github.com/Kehl-io/nestweaver/commit/8e8d196d1783d0c857cf1ea8e5514a384be7412a))
-* **mcp,web:** hide mutating tools and perspective writes on a read-only replica (nw-1013) ([bc98602](https://github.com/Kehl-io/nestweaver/commit/bc986023594a808b9d25cb3d3308f7bbfd43b73f))
-* **mcp:** attach stdio MCP to a verified read-only replica when the anchor has no file (nw-1085) ([d9cc122](https://github.com/Kehl-io/nestweaver/commit/d9cc122ae872170d22dc93c41b57fc17eb8049d6))
-* **mcp:** dead_code remedies, extension key rules and brain_search counts (nw-1082, nw-1125, nw-1083, nw-996, nw-1087, nw-999) ([0f2e117](https://github.com/Kehl-io/nestweaver/commit/0f2e1172bde56369011cdf7fbee8624cdc5f0cb9))
-* **mcp:** judge upstream replies per tool and tighten clusters and extension inputs ([6a0457e](https://github.com/Kehl-io/nestweaver/commit/6a0457e5271f6b7f69fd8a27946c1b06e5ff351e))
-* **replica:** keep investigate bundles in memory instead of writing a sidecar into a snapshot replica (nw-1102) ([f3b74f4](https://github.com/Kehl-io/nestweaver/commit/f3b74f4573f05aeda340238f3257b6cf70523f28))
-* **restore:** print a portable, standalone daemon status command (nw-1155) ([ad2ae6b](https://github.com/Kehl-io/nestweaver/commit/ad2ae6b59e4acd63fbbc761e7bafe68c6fb09337))
-* **server:** keep scp remotes matchable and scrub repo display names ([0ad8c24](https://github.com/Kehl-io/nestweaver/commit/0ad8c24a944d7bfd31bbfcb3a1f7ce7a0dc1e754))
-* **server:** manual-poll webhooks, private-CA status, auth throttling and denied replies (nw-1099, nw-1105, nw-1107, nw-1110, nw-1015) ([a7ecd5c](https://github.com/Kehl-io/nestweaver/commit/a7ecd5cc51b666b81ffdbe8a604005c5660a7588))
-* **server:** validate poll values, CA files and query bounds ([386861f](https://github.com/Kehl-io/nestweaver/commit/386861fedd782d2a6be8bf16f907493e6ba56be1))
-* **server:** withhold repo credentials and throttle failed auth ([9d3262b](https://github.com/Kehl-io/nestweaver/commit/9d3262b0451974300379efabbaef133ae7d80388))
-* **stale-check:** call an interrupted first index incomplete instead of a resolver problem (nw-1115) ([a66eff2](https://github.com/Kehl-io/nestweaver/commit/a66eff2db2d37f8001041825229a518a68958c5e))
-* **store,engine:** honour symbol-load deadlines and fold cluster edges cheaply (nw-1037, nw-1017) ([7001e27](https://github.com/Kehl-io/nestweaver/commit/7001e270d33ceaeb318575d5caacdbd8665dda12))
-* **store,web:** page tagged notes after the note join and send the tag total on the first page only (nw-1139) ([62099a0](https://github.com/Kehl-io/nestweaver/commit/62099a083596cf6bd471f6584bcca6351474a07b))
-* **store:** list services for one instance without the nested query the engine rejects ([415a1f0](https://github.com/Kehl-io/nestweaver/commit/415a1f094a1b12002124e180ac01552250e04b57))
-* **watcher:** disclose unreadable directories found by the startup walk on non-inotify hosts (nw-666) ([d7be344](https://github.com/Kehl-io/nestweaver/commit/d7be3444a40b14425b8b52fef97f710d8d3b5bb8))
-* **watcher:** keep one unreadable owed note from failing the whole replay, and keep it owed (nw-666) ([f7c599d](https://github.com/Kehl-io/nestweaver/commit/f7c599d46726963d5f799f076934b68c747f2654))
-* **watcher:** name the path kind in unreadable changed-note rows and never suggest chmod on the current directory (nw-666) ([0d631f7](https://github.com/Kehl-io/nestweaver/commit/0d631f77dd0c3b53c221efa8f501c21c67aee4a6))
-* **watcher:** stop rewriting the skipped-notes file after every batch while a directory is unwatchable (nw-1145) ([0a00d90](https://github.com/Kehl-io/nestweaver/commit/0a00d908f4cbdd9af555f3459160ace404b9db07))
-* **watch:** keep a vault intact when its root moves or a note is unreadable ([068bac7](https://github.com/Kehl-io/nestweaver/commit/068bac7415a4f2822c19893a58aaa1ad8a6e70be))
-* **watch:** refuse a batch when the vault root moves mid-batch ([ee04a40](https://github.com/Kehl-io/nestweaver/commit/ee04a4091808b88f695924e5982c9108602e561e))
-* **web:** add a document heading and label task checkboxes in note previews ([ea70bcc](https://github.com/Kehl-io/nestweaver/commit/ea70bcc655ddd2e35a2f2db93d01d06184ffeb71))
-* **web:** keep a saved view when the server refuses to delete it and show why ([f3dfc00](https://github.com/Kehl-io/nestweaver/commit/f3dfc0083c1b12751fb90ce102c5459b1f49ad92))
-* **web:** keep graph labels inside the bundled font so they never fetch fonts from a CDN ([1f4e42b](https://github.com/Kehl-io/nestweaver/commit/1f4e42b640686aaf386a79b42496dd17f10e55a7))
-* **web:** keep the breadcrumb on one row and the Inspector toggle on screen at phone widths ([b0be53f](https://github.com/Kehl-io/nestweaver/commit/b0be53ff106d3d09d862028a8a7b5c3e24a95131))
-* **web:** let keyboard users reach and scroll source, signature and JSON blocks ([6b0495f](https://github.com/Kehl-io/nestweaver/commit/6b0495ff8cf3724b40bd0b16f523fecaa4db3984))
-* **web:** make search results a valid listbox and meet contrast ([2d6d6ef](https://github.com/Kehl-io/nestweaver/commit/2d6d6ef2c514cb7ecf56394706f7d0c2f4ec3224))
-* **web:** make the header search box an accessible combobox with arrow-key navigation ([2732409](https://github.com/Kehl-io/nestweaver/commit/27324096844b172fa92ce2c55cb4d3f0de0f84ab))
-* **web:** make the perspective delete button reachable by keyboard and touch (nw-1130) ([34b9793](https://github.com/Kehl-io/nestweaver/commit/34b97932da96e4e0675682680cd6874d5de8e010))
-* **web:** name the note title and folder separately in Notes rows ([9337814](https://github.com/Kehl-io/nestweaver/commit/9337814ab2d46dab4759ccfbb90cd425ed1a2895))
-* **web:** say the impact request timed out instead of blaming rank computation ([d63aea5](https://github.com/Kehl-io/nestweaver/commit/d63aea5f0b42a9553619ffddf34876a606809599))
-* **web:** select search results on click and bound llm query echoes ([cef72ac](https://github.com/Kehl-io/nestweaver/commit/cef72ac2f664a3479b217c8b9c7abebccc57ffbc))
-* **web:** share one note or source read between the panels that show the same node ([fcc95d2](https://github.com/Kehl-io/nestweaver/commit/fcc95d20b58a83d6b929d3bf6b239de6fccf8b1c))
-* **web:** show one node-action strip in the Details pane ([3beb107](https://github.com/Kehl-io/nestweaver/commit/3beb1074c78576e246188a248e02ff79adf6433e))
-* **web:** stop offering Load more at the tag total and keep tag-view focus and retries honest ([cb8a031](https://github.com/Kehl-io/nestweaver/commit/cb8a031ed204bbe39f6e625fcafd87edc8dc270b))
-* **web:** stop old build output leaking styles into the next frontend build ([afc3c65](https://github.com/Kehl-io/nestweaver/commit/afc3c658c8e31e8ad7f878b487e9ff27e7646a13))
+* **security:** a repository-restricted token no longer receives URL credentials or host checkout paths from `stale_check` (MCP and gRPC), `RepoStates`, `_meta.index_compatibility`, `brain_diff` errors or `affected_tests` `base_ref` errors. URLs come back without userinfo, query or fragment, and local URLs come back empty; the `stale_check` summary names such a repository by uid. A restricted token's `RepoStates` returns scp remotes in their `ssh://host/path` form so hybrid staleness pairing still works. Admin and policy-disabled callers are unchanged (nw-dpj7)
+* **security:** repository display names no longer carry URL query, fragment or userinfo text. Clone directory names are unchanged (nw-dpj7)
+* **security:** `/api/v1/llm/query` caps seeds at 100 after deduplication, limits the body to 64 KiB, runs under the 5 s read deadline, admits vault derivation before reading, and reports each dropped token once with the echoed `dropped_tokens` capped (`dropped_tokens_truncated`) (nw-39mx)
+* **security:** `config validate` rejects an unknown `[[repos]] poll` value, and the daemon warns at start and reload instead of polling adaptively (nw-8f6b)
+* **security:** `HealthCheck` no longer returns the host database path or a path-bearing backing-file error to restricted callers, and index-publication errors for repository-restricted callers no longer name the marker path, database path or repair command (nw-1098). Under an enabled `[authz]` policy it also no longer sends them the path fingerprint or the instance id, which would confirm a guessed database path; the fields are empty (nw-h6k5)
+* **js:** calls through a name destructured from a whole-module binding (`const { f: g } = mod` after `import * as mod` or `const mod = require(...)`) now resolve to the exported function. `mod as X`, `mod!` and a renamed property with a default (`{ f: g = d }`) are not handled yet (nw-809)
+* **js:** a `main` or `app` entry file whose stem matches in any case, such as the Expo and React Native root `App.tsx`, now roots its exports in any directory like lower-case `app`/`main`, so `dead-code` no longer lists them (nw-809)
+* **cli:** `--no-color`, `--plain` and `NO_COLOR` now remove colour from error reports and usage errors, and error reports are no longer wrapped at 80 columns when stderr is a pipe or file; `NESTWEAVER_DIAGNOSTIC_WIDTH` still pins a width (nw-1072)
+* **cli:** `hooks` with no action, `investigate-expand` without `--targets` and an invalid `extensions set` argument now exit 64, and `instance remove` of an unknown id exits 2 (nw-1074)
+* **cli:** `--json` database-refusal envelopes for a `--db` that is not a usable database now carry `nestweaver::db_unusable`, for write commands as well as reads: a write command refuses before it starts a daemon on the path. `backup save` and `snapshot build` also refuse a zero-byte or garbage `--db`; `index`, `daemon start` and `pull` still accept an absent path. Blank names are rejected with exit 64 (`cluster ""` no longer prints the first cluster); the usage-error tip no longer suggests hidden flags (nw-1010, nw-1012)
+* **cli:** commands pointed at a read-only snapshot replica's anchor no longer report `database not found`: `list-repos` reads from the replica, and write commands such as `remove-repo`, `prune-stale`, `embed` and `backup save` exit with `nestweaver::read_only_replica_anchor`, naming the replica (nw-1106)
+* **index:** a plain `index` on a repository written by another resolver generation now ends its `Done` line with the `nestweaver index --repo=<path> --db=<path> --force` repair, naming the database and quoting the path, and incremental runs label their counts as changed files and re-resolved edges, with the repository's true symbol total and removed files counted as changed files. The `dead-code` and replica `--force` remedies use the same form (nw-1057, nw-ubqp, nw-7sj7)
+* **search:** `search` names the repository on each row when results span several repositories (with its UID when two share a name), and `search --json` rows then carry `repo` and `repo_uid`; `list-repos` text shows the display name (nw-1057)
+* **index:** an index that finishes as its timeout fires no longer reports a false failure (nw-1016), and a cancelled vault index stops waiting for another publisher at once (nw-1018)
+* **stale-check:** an interrupted first index is now reported as incomplete with a plain `nestweaver index --repo <path>` remedy, instead of as a resolver problem needing `--force` (nw-1115)
+* **brain:** `brain add --json` and `brain refresh --json` now report the vault's stored name in `vault`, not the directory name of the path given, when `--name` is omitted; the daemon sends it in the new `IndexProgress.vault_name` field (field 14), and an older daemon still reports the directory name (nw-1063)
+* **brain:** direct reads on a database with no publication identity now name the database and say to reopen it writable, for example by starting the daemon, instead of failing with an unexplained internal error (nw-991)
+* **brain status:** no longer asks for a manual refresh while the daemon is re-deriving a vault after an upgrade, prints compatibility rows as plain text, labels a stale observation as such, and the status row for a pending migration says it clears by itself once the daemon has re-derived the vault (nw-1066, nw-1124). It also answers from a running daemon while the persisted daemon config is invalid, keeping the daemon's warnings and adding a `persisted_config_unusable` warning that names the file and prints the reset command on its own line (nw-7b1h)
+* **brain status:** names a vault directory the watcher cannot read at startup on macOS and other non-Linux hosts, not only on Linux (nw-666)
+* **watcher:** one note whose directory became unreadable no longer fails the whole replay of owed notes; the readable notes are indexed and the unreadable one stays indexed and owed (nw-666). The same holds for a note the watcher cannot read, a folder named `Something.md`, or a linking note under a folder that became unreadable: the note keeps its last indexed text, is disclosed and stays owed. The printed remedy for a dead vault watcher is now `nestweaver brain watch <vault> --db=<db>` (nw-bj7i)
+* **watcher:** the brain watcher no longer deletes a vault's notes when its folder is moved, renamed or unmounted, or replaced by an empty mount point: the batch is refused, nothing is written, the index is not left marked dirty, and the watcher exits with "vault root ... was deleted or unmounted". A folder whose parent refuses search no longer ends the watcher; its edits are owed and land once it is reachable. A remounted or FUSE/CIFS vault whose directory identity changes stays watched while it is populated (nw-0rmg)
+* **watcher:** no longer rewrites the skipped-notes file after every edit batch while a directory is unwatchable (nw-1145)
+* **brain status:** each skipped note is shown with its vault and reason (`<vault>: <path> - <reason>`), and a note still owed a watcher replay is listed once under "Watcher reconciliation pending" and no longer counts as skipped. `skipped_notes` in `--json` and MCP `brain_status` gains `rows` (up to 10 entries of `vault_root`, `path`, `reason_code` and `reason`) and `paths` is unchanged (nw-p8p1)
+* **brain:** a full `brain refresh` of a vault with an unreadable folder reports the vault's distinct tag count instead of a per-note sum, and keeps its `.brainignore` exclusions in `skipped_files` and `excluded_by_request_count` (nw-kqpx)
+* **brain:** `brain_memory_consolidate` with `apply` keeps a moved note's modification time and permissions (nw-1086)
+* **daemon:** a command whose database path starts with a dash now autostarts the daemon instead of failing with a usage error, and an MCP session that restarts its daemon passes the database as one `--db=` word and shows the child's error. The inline daemon start no longer hangs on a chatty or wedged launcher, and its timeout error includes the launcher's stderr (nw-1076, nw-taxz)
+* **daemon:** `daemon start` and `daemon restart` print config warnings (retrieval weights that do not sum to 1.0, duplicate repository names) once in the terminal, not only in the daemon log, and the weight-sum warning no longer prints hundreds of digits. The soft warnings print only for a config that is actually booted, not for a `daemon start` that is refused or finds a daemon already running; a retrieval-weight sum that overflows is refused at start and reload (nw-1112, nw-hud6)
+* **restore:** `backup restore --data-dir <bare name>` works instead of failing on an empty journal directory, and an unparsable pidfile whose lock cannot be probed is refused with a remedy that clears it, for `backup restore` and `snapshot build` (nw-egdo, nw-101b)
+* **cli:** blank symbol and note arguments are reported as usage errors, and `extensions unset --uid-digest` usage text says the positional is the key (nw-29pd, nw-l2ja)
+* **daemon:** `daemon gc` counts removed instances separately from their directories and names every spared instance; `daemon gc --dry-run` warns about an unsafe authority registry and exits 0 like the real run, and groups its per-instance list by decision (nw-1114, nw-1078)
+* **daemon:** Linux `daemon status` reports `systemd-user` only when the user's systemd manager confirms the unit's main process is this daemon; a daemon merely running inside an unrelated user service reports `unknown/unverifiable`
+* **daemon:** in server mode, the first `brain status` from a new caller or with new arguments waits for its own observation instead of failing with "retry shortly". The waiting caller's status key is refreshed before stale prewarmed keys, so a new principal's first call no longer times out (nw-1042, nw-zfz0)
+* **restore:** `backup restore` prints a copyable `daemon status` command that targets the restored database from any directory, on its own line even when a pidfile cannot be read (nw-1155)
+* **replica:** on a read-only replica, a resolver refusal tells callers to re-index on the origin and rebuild the snapshot rather than printing `index --force` with origin paths, and a replica that refuses a snapshot from a newer origin names both resolver generations and the upgrade remedy (nw-sqng, nw-3glg)
+* **replica:** a running snapshot replica owns its private working copy: `nestweaver mcp`, autostart and `daemon start` pointed at `replica-work-*/graph.lbug` are refused and name the anchor to use (nw-1109)
+* **replica:** stdio `nestweaver mcp --db <anchor>` attaches to a running, verified read-only replica even when the anchor has no database file, instead of failing with `database not found` (nw-1085)
+* **replica:** a stdio MCP session attached to a read-only replica no longer lists the mutating tools the replica refuses, and the web UI disables saving and deleting perspectives on a replica; `HealthCheck` gains `read_only` (nw-1013)
+* **replica:** a read-only replica keeps its `investigate` bundles in memory instead of writing a bundles file into its working copy (nw-1102)
+* **mcp:** `dead_code` page refusals now say how to recover, including that `expected_generation` is required to continue, the CLI refusal names `--generation` and `--page-token`, and a wrong generation is reported as the new reason `page_generation_mismatch`, apart from `page_generation_changed` (the graph moved). The manifest warning says to re-run shortly instead of naming an unreachable endpoint (nw-1082, nw-1125)
+* **mcp:** `set_extension` refuses blank keys and keys with invisible or bidi characters, as it does for uids, and now also blank-rendering fillers, line and paragraph separators and a leading combining mark in keys (fillers and separators in uids); `extensions unset --uid-digest HEX KEY` removes a legacy oversized entry, and `extensions list` shows it as a short digest (nw-1083, nw-996, nw-9j7f)
+* **mcp:** `clusters` continuation refusals each name the missing argument and say `expected_generation` and `page_token` are required, and a `cluster_id` outside the i64 range is an argument error instead of silently dropping the filter (nw-8oue, nw-itcj)
+* **mcp:** search rows returned through the daemon route carry `repo` and `repo_uid` (nw-gsd4)
+* **mcp:** `brain_search`'s `returned_matches` counts the rows actually delivered when the output cap trims the list, and federated `brain_search` caps notes and tags together and treats a capitalised `Note` row as the same note (nw-1087, nw-999)
+* **server:** a webhook push for a repository with `poll = "manual"` is answered with the reason and logged once as a warning; the server-mode guide now says `never` is the setting for webhook-driven repositories (nw-1099)
+* **server:** `nestweaver server status` accepts `--ca-cert` (or `NESTWEAVER_CA_CERT`) to trust a private CA such as one from `server init-tls`, and a certificate failure names `--ca-cert`. A CA file with no certificate is rejected, a CA that does not sign the server is hinted at, and the raw TLS log line is hidden (nw-1105, nw-knuq)
+* **security:** failed authentication is throttled per peer on every server listener (`/mcp`, `/admin/api`, `/metrics` and gRPC), sharing one budget of 30 failures a minute. Past it the answer is `429` with `Retry-After` (gRPC `RESOURCE_EXHAUSTED`) instead of `401`. IPv6 peers are keyed by their /64, IPv4-mapped addresses by their IPv4 address, and at most 4096 peers are tracked. A local UI user who mistypes the admin token 30 times in a minute now sees `429`, and every rate-limit `429` carries a `Retry-After` header (nw-1107, nw-oy9s)
+* **server:** the device-flow guide no longer describes a Host-derived verification URI that the server never sends (nw-hxqm)
+* **federation:** a hybrid client no longer labels a result as server-contributed when the upstream replied with an unusable body, and a repository-restricted upstream token is reported as permission denied in the log and the web federation status, not as a token to check. Two-tier impact tools and `brain_status` apply the same test, and an unusable reply is recorded as a failed attempt (reported as `unusable`) rather than presented as the org-wide tier (nw-1015, nw-1110, nw-tw8v)
+* **store:** `list-services --instance <id>` no longer fails with a database parser error (nw-1153)
+* **engine:** `suggest-links` returns suggestions in a stable order instead of varying from run to run (nw-1053)
+* **web:** `GET /api/v1/brain/notes?tag=` sends `X-Total-Count` on the first page only; cursor pages (`after=`) omit it. A section whose note row is missing no longer shortens a page or ends paging early, and a tag with exactly one page of notes no longer offers an empty next page (nw-1139)
+* **web:** the tag view stops offering Load more once every note is shown, keeps keyboard focus after the last page, announces loading, ignores stale results across a re-index, and Retry also reloads the tag name (nw-1139)
+* **web:** the Impact lens says the request did not answer within 30 seconds instead of saying ranks are computing (nw-1132)
+* **web:** deleting a saved view that the server refuses keeps the view and shows a Delete failed message with the server's reason
+* **web:** the saved-view delete button is reachable by keyboard and touch and is announced with the view's name (nw-1130)
+* **web:** graph labels no longer fetch fonts from a remote CDN; characters the bundled font lacks show as `?` on the canvas, and the detail panels keep the full name
+* **web:** the header search box is an accessible combobox: screen readers hear the results popup open, and the arrow keys move through results. The popup is now a valid listbox with no buttons inside options: a click or tap selects a result, and double-click, Enter or the toolbar explores it (the toolbar shows each shortcut). Choosing a heading or section result opens its note (nw-irf1, nw-f5v6)
+* **web:** the active explorer tab, kind badges and accent buttons meet 4.5:1 contrast in both themes (nw-u9f4)
+* **web:** the page has a document heading, task-list checkboxes in note previews are labelled, Notes rows announce title and folder separately, and source, signature and JSON blocks can be reached and scrolled with the keyboard
+* **web:** the Details pane shows one node-action strip instead of two, and panels showing the same note or symbol share one read
+* **web:** the breadcrumb stays on one row and the Inspector toggle stays on screen at phone widths (360-414 px)
 
 
 ### Performance Improvements
 
-* **web:** load impact layer edges in one query among the reached nodes (nw-1132) ([0c11be5](https://github.com/Kehl-io/nestweaver/commit/0c11be53fdb4fc7415454d35d4b1267ea7550123))
+* **web:** the Impact lens loads the edges among the reached nodes in one query per edge type instead of several queries per node (nw-1132)
+* **engine:** code clustering no longer allocates per node pair while building its graph, and the whole-graph symbol load honours request read deadlines (nw-1017, nw-1037)
+* **daemon:** index and watch admission reuse the parsed instance config until the config file changes (nw-1000)
 
 ## [12.4.1](https://github.com/Kehl-io/nestweaver/compare/v12.4.0...v12.4.1) (2026-12-09)
 
