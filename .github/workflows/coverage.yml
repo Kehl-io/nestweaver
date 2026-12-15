@@ -106,7 +106,12 @@ jobs:
       - name: Generate coverage
         # --workspace so coverage reflects the whole codebase, not just the root
         # package (see the Tests step note on the [package]+[workspace] manifest).
-        run: cargo llvm-cov --workspace --features ci-direct-tests --no-fail-fast --lcov --output-path lcov.info -- --skip daemon_
+        # Same private fixture scratch as the CI Tests step, so the isolated
+        # daemon fixture tells sibling test daemons from a production daemon.
+        run: |
+          nw_fixture_scratch=$(mktemp -d /tmp/nwf-XXXXXXXX)
+          export TMPDIR="$nw_fixture_scratch" NW_FIXTURE_SCRATCH_ROOT="$nw_fixture_scratch"
+          cargo llvm-cov --workspace --features ci-direct-tests --no-fail-fast --lcov --output-path lcov.info -- --skip daemon_
         env:
           # Explicit, because this PR stops `CI`/`GITHUB_ACTIONS` from conferring
           # the bypass. An ambient variable set by dozens of unrelated tools must

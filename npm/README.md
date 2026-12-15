@@ -27,8 +27,8 @@ its service), and run `nestweaver backup save <file> --db <db> --config <config>
 Save the archive outside the database directory. Update any editor or service
 that pins an older binary before restarting it.
 
-NestWeaver 12.4.0 uses LadybugDB 0.23.1. The first writable checkpoint upgrades
-a format-49 database to storage format 53. To roll back, stop the new daemon
+NestWeaver 12.4.0 and later use LadybugDB 0.23.1. The first writable checkpoint
+upgrades a format-49 database to storage format 53. To roll back, stop the new daemon
 and restore the pre-upgrade archive into a fresh data directory using the old
 binary. Then point verified clients at the restored database. See
 [After you upgrade](#after-you-upgrade) for the resolver and vault checks.
@@ -91,21 +91,25 @@ Use the same database and configuration bindings throughout the upgrade.
    resolver generation 29 and parsed cache 23. Force-index each repository
    reported as `outdated_resolver` with
    `nestweaver index --repo <path> --db <db> --config <config> --force`.
-   This includes repositories indexed successfully by 12.4.0. An incremental
-   index at the same Git commit can leave old edges in place.
+   This includes every repository indexed by an earlier release. An
+   incremental index at the same Git commit can leave old edges in place.
 3. The daemon re-derives eligible vaults for Markdown derivation 6. If a vault
    still needs a refresh, run
    `nestweaver brain refresh <vault> --db <db> --config <config>`.
 4. Restart editors and agents after the reindex and vault checks. Compare
    `nestweaver daemon --db <db> status` with `nestweaver --version`.
 
+Upgrade read-only snapshot replicas before their origin, or together with it.
+Once an upgraded origin force-indexes a repository, its snapshots carry the new
+resolver generation, and an older replica refuses them at its next restart.
+
 Restore with `nestweaver backup restore <file> --data-dir <fresh-dir>` using
 the old binary. The archive returns the graph to the point when it was saved.
 The engine recovery directory next to an upgraded database is for manual
 recovery. Use your backup archive for a supported downgrade.
 
-See the [12.4.0 upgrade notes](https://github.com/Kehl-io/nestweaver/blob/v12.4.0/CHANGELOG.md#upgrade-notes)
-and the [storage and rollback guide](https://github.com/Kehl-io/nestweaver/blob/v12.4.0/docs/guide/publication-rebuild.md#ladybugdb-023-upgrade).
+See the [installation and upgrade guides](https://docs.nestweaver.kehl.io/getting-started/)
+for the current release, and the [storage and rollback guide](https://github.com/Kehl-io/nestweaver/blob/v12.4.0/docs/guide/publication-rebuild.md#ladybugdb-023-upgrade).
 
 ## License
 
