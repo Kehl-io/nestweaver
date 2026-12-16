@@ -3695,10 +3695,10 @@ fn normalize_stale_check(value: &serde_json::Value) -> serde_json::Value {
 fn stale_check_warnings(normalized: &serde_json::Value) -> Vec<String> {
     let rows = normalized["repos"].as_array().cloned().unwrap_or_default();
     let (mut unfinished, mut resolver) = (Vec::new(), Vec::new());
-    for row in rows
-        .iter()
-        .filter(|r| r["resolver_stale"].as_bool().unwrap_or(false))
-    {
+    for row in rows.iter().filter(|r| {
+        r["resolver_stale"].as_bool().unwrap_or(false)
+            && r["status"].as_str() != Some("unverifiable")
+    }) {
         let Some(url) = row["url"].as_str().map(String::from) else {
             continue;
         };
@@ -3992,6 +3992,34 @@ mod stale_check_tests {
             stale_check_row_line(&row("outdated_resolver", false, head(), json!(0))),
             format!("  [OLD-RESOLVER] {base}  (edges built by an older resolver — re-index)")
         );
+    }
+
+    #[test]
+    fn stale_check_unverifiable_checkout_omits_head_and_force_index_advice() {
+        let row = json!({
+            "url": "https://example.test/r",
+            "indexed_sha": "abcdef0123456789",
+            "current_head": null,
+            "status": "unverifiable",
+            "status_reason": "restore the registered checkout",
+            "is_stale": false,
+            "needs_reindex": true,
+            "resolver_stale": true,
+            "staleness_commits_behind": null,
+        });
+        assert_eq!(
+            stale_check_row_line(&row),
+            "  [unverifiable] https://example.test/r  indexed=abcdef01  (restore the registered checkout)"
+        );
+        let document = normalize_stale_check(&json!({
+            "repos": [row],
+            "repo_count": 1,
+            "any_stale": false,
+            "any_needs_reindex": true,
+        }));
+        assert_eq!(document["any_needs_reindex"], true);
+        assert_eq!(document["stale_repos"], json!([]));
+        assert!(stale_check_warnings(&document).is_empty());
     }
 
     /// nw-1115. An interrupted first index (no indexed commit, or status

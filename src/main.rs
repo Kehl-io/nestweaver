@@ -6867,6 +6867,12 @@ fn stale_check_row_line(r: &serde_json::Value) -> String {
     let stale = r["is_stale"].as_bool().unwrap_or(false);
     let indexed_full = r["indexed_sha"].as_str().unwrap_or("?");
     let indexed = &indexed_full[..8.min(indexed_full.len())];
+    if r["status"].as_str() == Some("unverifiable") {
+        let reason = r["status_reason"]
+            .as_str()
+            .unwrap_or("checkout ownership could not be verified; restore the registered checkout");
+        return format!("  [unverifiable] {url}  indexed={indexed}  ({reason})");
+    }
     let head = r["current_head"]
         .as_str()
         .map(|h| &h[..8.min(h.len())])
@@ -21490,7 +21496,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 // nw-634: additive `display_name` per row, the SAME resolver
                 // the daemon route (`list_repos_json`) already calls — see
                 // `repos_json_with_display_name`.
-                let value = nestweaver_engine::repos_json_with_display_name(&repos);
+                let value =
+                    nestweaver_engine::repos_json_with_display_name_from_store(&store, &repos);
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else if repos.is_empty() {
                 println!("No repositories found.");

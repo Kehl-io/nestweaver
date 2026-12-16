@@ -1184,18 +1184,38 @@ pub fn read_symbols_from_repo_roots(
     _fallback_root: &Path,
     limits: crate::index_limits::IndexLimits,
 ) -> ReadSymbolsResult {
-    use crate::content_reader::FilesystemReader;
+    use crate::content_reader::{ContentReader, FilesystemReader};
+
+    struct UnavailableReader;
+    impl ContentReader for UnavailableReader {
+        fn read_file(&self, _: &Path) -> anyhow::Result<String> {
+            anyhow::bail!("registered source root unavailable")
+        }
+        fn list_files(&self) -> anyhow::Result<Vec<std::path::PathBuf>> {
+            Ok(Vec::new())
+        }
+        fn file_meta_nanos(&self, _: &Path) -> anyhow::Result<Option<(u64, u64)>> {
+            Ok(None)
+        }
+        fn root(&self) -> &Path {
+            Path::new("")
+        }
+        fn version_id(&self) -> &str {
+            "unavailable"
+        }
+    }
 
     if specs
         .iter()
         .all(|spec| repo_uid_for_spec(store, spec).is_none())
     {
-        let reader = FilesystemReader::with_limits(Path::new(""), limits);
+        let reader = UnavailableReader;
         return read_symbols(store, specs, &reader, neighbors, token_budget);
     }
 
     let mut merged = ReadSymbolsResult::default();
     let mut remaining_budget = token_budget;
+    let mut roots = std::collections::HashMap::new();
 
     // Process each requested spec in order. Grouping by repo would reorder an
     // A/B/A request into A/A/B and could spend the budget on a later target.
@@ -1204,8 +1224,13 @@ pub fn read_symbols_from_repo_roots(
             merged.not_found.push(spec.clone());
             continue;
         };
-        let root = repo_local_root(store, &repo_uid).unwrap_or_default();
-        let reader = FilesystemReader::with_limits(&root, limits);
+        let root = roots
+            .entry(repo_uid.clone())
+            .or_insert_with(|| repo_local_root(store, &repo_uid));
+        let reader: Box<dyn ContentReader> = match root {
+            Some(root) => Box::new(FilesystemReader::with_limits(root, limits)),
+            None => Box::new(UnavailableReader),
+        };
         // Only the overall first returned window may exceed the budget.
         // Passing the leftover budget into a fresh `read_symbols` would
         // re-apply that exemption for every repo group (nw-542).
@@ -1213,7 +1238,7 @@ pub fn read_symbols_from_repo_roots(
         let partial = read_symbols_budgeted(
             store,
             std::slice::from_ref(spec),
-            &reader,
+            reader.as_ref(),
             neighbors,
             remaining_budget,
             exempt_first,
@@ -1246,12 +1271,14 @@ fn repo_uid_for_spec(store: &GraphStore, spec: &str) -> Option<String> {
 /// lookup→local_root→is_dir chain, which is exactly the kind of duplicate
 /// this repo's "sibling gaps" review rule exists to catch.
 pub(crate) fn repo_local_root(store: &GraphStore, repo_uid: &str) -> Option<std::path::PathBuf> {
-    store
-        .lookup_repo(repo_uid)
-        .ok()
-        .flatten()
-        .and_then(|repo| repo.local_root().map(std::path::PathBuf::from))
-        .filter(|path| path.is_dir())
+    store.lookup_repo(repo_uid).ok().flatten().and_then(|repo| {
+        match crate::repo_head::registered_root_in_store(store, &repo) {
+            crate::repo_head::RegisteredRoot::Local { .. } => {
+                repo.local_root().map(std::path::PathBuf::from)
+            }
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]

@@ -2511,6 +2511,24 @@ fn fetch_full_body(
     match UidKind::of(uid) {
         Some(UidKind::Symbol) => {
             let resolved_root = resolve_symbol_body_root(store, uid, root);
+            let path = || {
+                store
+                    .lookup_symbol(uid)
+                    .map(|symbol| symbol.file_path)
+                    .unwrap_or_default()
+            };
+            match &resolved_root {
+                SymbolRootSource::MissingLocalRoot(_) => {
+                    return Err(BodyUnavailable::NoRecordedLocalRoot { path: path() });
+                }
+                SymbolRootSource::RecordedRootMissing(_, root) => {
+                    return Err(BodyUnavailable::RecordedLocalRootMissing {
+                        path: path(),
+                        root: root.clone(),
+                    });
+                }
+                _ => {}
+            }
             let reader = crate::content_reader::FilesystemReader::new(resolved_root.path());
             let res =
                 crate::read_symbols::read_symbols(store, &[uid.to_string()], &reader, 0, None);

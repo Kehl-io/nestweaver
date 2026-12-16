@@ -2264,9 +2264,22 @@ impl CodeWatcher {
         )
         .map_err(anyhow::Error::from)?;
         reject_recovered_publication(&publication)?;
+        let retain_directory_provenance =
+            store.lookup_repo(r_uid).ok().flatten().is_some_and(|repo| {
+                let proof = store.get_repo_directory_provenance(r_uid).ok().flatten();
+                proof.is_some()
+                    && matches!(
+                        crate::repo_head::registered_root_in_store(store, &repo),
+                        crate::repo_head::RegisteredRoot::Local { .. }
+                    )
+            });
         let txn = store
             .begin_transaction()
             .context("begin code watcher batch transaction")?;
+        if !retain_directory_provenance {
+            GraphStore::set_repo_directory_provenance_on(&txn, r_uid, None)
+                .context("clear directory provenance for watcher publication")?;
+        }
         if insert_initial_repo {
             nestweaver_store::GraphStore::insert_repo_on(
                 &txn,

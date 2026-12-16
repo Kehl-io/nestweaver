@@ -13009,12 +13009,18 @@ pub fn brain_status_json(
             continue;
         }
         // Check git HEAD vs indexed SHA — fast (no network), just reads .git/HEAD
-        if let Ok(output) = nestweaver_engine::git_cmd::git_for_registered_checkout(repo_path)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            && output.status.success()
-        {
-            let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let verdict = nestweaver_engine::repo_head::registered_root_in_store(store, repo);
+        if matches!(
+            verdict,
+            nestweaver_engine::repo_head::RegisteredRoot::Unverifiable
+        ) {
+            staleness_warnings.push(json!({
+                "repo": repo.name.as_deref().unwrap_or(&repo.url),
+                "warning": "registered checkout could not be verified",
+                "action": "restore or verify the original checkout before updating the index"
+            }));
+        }
+        if let nestweaver_engine::repo_head::RegisteredRoot::Local { head: Some(head) } = verdict {
             if !head.is_empty() && head != repo.indexed_sha {
                 staleness_warnings.push(json!({
                     "repo": repo.name.as_deref().unwrap_or(&repo.url),
@@ -20128,17 +20134,24 @@ fn tool_stale_check(
         // A local working tree that no longer exists on disk is
         // unverifiable — flag it `[missing]` and count it as stale instead of
         // silently reporting `[ok]`.
-        let local_missing = repo
-            .local_root()
-            .map(|p| !std::path::Path::new(p).exists())
-            .unwrap_or(false);
+        let root = nestweaver_engine::repo_head::registered_root_in_store(store, repo);
+        let local_missing = matches!(root, nestweaver_engine::repo_head::RegisteredRoot::Missing);
+        let local_unverifiable = matches!(
+            root,
+            nestweaver_engine::repo_head::RegisteredRoot::Unverifiable
+        );
 
         // Local working tree → read HEAD from disk; otherwise ask the remote.
         // nw-266: the CLI direct route used to hand-roll this and dropped the
         // remote branch entirely; it now calls this tool, so there is one row
         // builder (nw-661). See `repo_head`.
-        let current_head =
-            nestweaver_engine::repo_head::current_head(local_missing, repo.local_root(), &repo.url);
+        let current_head = match root {
+            nestweaver_engine::repo_head::RegisteredRoot::Local { head } => head,
+            nestweaver_engine::repo_head::RegisteredRoot::Remote => {
+                nestweaver_engine::repo_head::remote_head(&repo.url)
+            }
+            _ => None,
+        };
 
         // Compute commits behind for local repos when HEAD differs from indexed SHA.
         //
@@ -20152,12 +20165,16 @@ fn tool_stale_check(
         // rev-list` actually tells us, and is distinguishable from a real zero.
         // Shared with the CLI route and with `list-repos` so a stored `0` cannot
         // outlive the live distance on only one of them.
-        let commits_behind = nestweaver_engine::repo_head::commits_behind(
-            current_head.as_deref(),
-            repo.local_root(),
-            &repo.indexed_sha,
-            repo.staleness_commits_behind,
-        );
+        let commits_behind = if local_unverifiable {
+            None
+        } else {
+            nestweaver_engine::repo_head::commits_behind(
+                current_head.as_deref(),
+                repo.local_root(),
+                &repo.indexed_sha,
+                repo.staleness_commits_behind,
+            )
+        };
 
         // nw-163: `is_stale` means BEHIND HEAD, and nothing else.
         //
@@ -20172,7 +20189,7 @@ fn tool_stale_check(
             // be asserted. The stored counter is a leftover from the last
             // successful check. `status: "missing"` + `needs_reindex` carry
             // the actionable truth without guessing.
-            None if local_missing => false,
+            None if local_missing || local_unverifiable => false,
             // An uncountable distance is not a claim of zero: if HEAD is
             // unknown AND the stored counter cannot be read, staleness is
             // simply not assertable here.
@@ -20202,6 +20219,8 @@ fn tool_stale_check(
         let repo_resolver_stale = resolver_stale.contains(&repo.uid);
         let status = if local_missing {
             "missing"
+        } else if local_unverifiable {
+            "unverifiable"
         } else if content_missing {
             "incomplete"
         } else if empty_complete {
@@ -20256,6 +20275,7 @@ fn tool_stale_check(
             "needs_reindex": needs_reindex,
             "staleness_commits_behind": commits_behind,
             "status": status,
+            "status_reason": if local_unverifiable { Some("The registered checkout could not be verified. Restore the original checkout; for an intentional directory index, verify the directory and explicitly index it again to record its provenance.") } else { None },
         });
         if restricted && let Some(fields) = row.as_object_mut() {
             fields.remove("root_path");
@@ -20685,8 +20705,12 @@ fn tool_brain_diff(
     let base_sha = since_sha_arg.unwrap_or(&repo.indexed_sha);
 
     // Get the current HEAD SHA.
-    let head_sha = git_diff::current_head_sha(std::path::Path::new(repo_path))
-        .unwrap_or_else(|_| "unknown".to_string());
+    let head_sha = match nestweaver_engine::repo_head::registered_root_in_store(store, repo) {
+        nestweaver_engine::repo_head::RegisteredRoot::Local { head: Some(head) } => head,
+        _ => anyhow::bail!(
+            "brain_diff cannot verify the registered checkout; restore or verify the original checkout before updating the index"
+        ),
+    };
 
     // If base == head there is nothing to show.
     if base_sha == head_sha {

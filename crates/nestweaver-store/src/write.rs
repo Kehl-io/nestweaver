@@ -2136,6 +2136,34 @@ impl GraphStore {
         resolved_edges: &[ResolvedEdge],
         strategy: Option<&RepoStrategyReplacement>,
     ) -> Result<(usize, usize, Vec<String>), StoreError> {
+        self.bulk_reindex_write_with_strategy_and_provenance(
+            repo_uid,
+            files,
+            symbols,
+            repo_file_edges,
+            file_symbol_edges,
+            services,
+            service_symbol_edges,
+            resolved_edges,
+            strategy,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bulk_reindex_write_with_strategy_and_provenance(
+        &self,
+        repo_uid: &str,
+        files: &[File],
+        symbols: &[Symbol],
+        repo_file_edges: &[(&str, &str)],
+        file_symbol_edges: &[(&str, &str)],
+        services: &[Service],
+        service_symbol_edges: &[(&str, &str)],
+        resolved_edges: &[ResolvedEdge],
+        strategy: Option<&RepoStrategyReplacement>,
+        provenance: Option<&str>,
+    ) -> Result<(usize, usize, Vec<String>), StoreError> {
         Self::validate_repo_replacement_input(
             repo_uid,
             files,
@@ -2176,6 +2204,7 @@ impl GraphStore {
         Self::batch_insert_edges_on(&conn, resolved_edges)?;
 
         Self::mark_regex_scope_dirty_on(&conn, repo_uid, false)?;
+        Self::set_repo_directory_provenance_on(&conn, repo_uid, provenance)?;
 
         if let Some(strategy) = strategy {
             if repo_exists {
@@ -5886,6 +5915,7 @@ impl GraphStore {
     pub fn delete_repo_node(&self, repo_uid: &str) -> Result<(), StoreError> {
         let conn = self.begin_transaction()?;
         Self::clear_repo_resolver_inputs_on(&conn, repo_uid)?;
+        Self::set_repo_directory_provenance_on(&conn, repo_uid, None)?;
         exec_params(
             &conn,
             "MATCH (r:Repo {uid: $uid}) DETACH DELETE r",
@@ -9647,6 +9677,34 @@ impl GraphStore {
         )
     }
 
+    /// Replace or clear directory provenance within the source publication transaction.
+    pub fn set_repo_directory_provenance_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        proof: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let key = format!("repo-directory-provenance-v1:{repo_uid}");
+        exec_params(
+            conn,
+            "MATCH (m:Meta {key: $k}) DETACH DELETE m",
+            vec![("k", lbug::Value::String(key.clone()))],
+        )?;
+        if let Some(proof) = proof {
+            if proof.is_empty() {
+                return Err(StoreError::Query("empty directory provenance".into()));
+            }
+            exec_params(
+                conn,
+                "CREATE (:Meta {key: $k, value: $v})",
+                vec![
+                    ("k", lbug::Value::String(key)),
+                    ("v", lbug::Value::String(proof.to_owned())),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Publish the resolver input proof with the edges it describes.
     pub fn set_repo_resolver_inputs_on(
         conn: &crate::db::StoreConnection<'_>,
@@ -12677,6 +12735,32 @@ mod tests {
             store.get_embedding_metadata().unwrap(),
             Some((weird.to_string(), 384))
         );
+    }
+
+    #[test]
+    fn repo_directory_provenance_rolls_back_with_publication() {
+        let store = GraphStore::in_memory().unwrap();
+        let uid = "repo:directory";
+        {
+            let tx = store.begin_transaction().unwrap();
+            GraphStore::set_repo_directory_provenance_on(&tx, uid, Some("first")).unwrap();
+            store.commit_transaction(&tx).unwrap();
+        }
+        {
+            let tx = store.begin_transaction().unwrap();
+            GraphStore::set_repo_directory_provenance_on(&tx, uid, Some("discarded")).unwrap();
+            tx.query("ROLLBACK").unwrap();
+        }
+        assert_eq!(
+            store.get_repo_directory_provenance(uid).unwrap().as_deref(),
+            Some("first")
+        );
+        {
+            let tx = store.begin_transaction().unwrap();
+            GraphStore::set_repo_directory_provenance_on(&tx, uid, None).unwrap();
+            store.commit_transaction(&tx).unwrap();
+        }
+        assert_eq!(store.get_repo_directory_provenance(uid).unwrap(), None);
     }
 
     #[test]

@@ -289,7 +289,31 @@ pub fn repo_display_name(repo: &nestweaver_schema::Repo) -> String {
 /// route call this one function so the added field cannot drift between them
 /// (CONTRIBUTING "sibling gaps").
 pub fn repos_json_with_display_name(repos: &[nestweaver_schema::Repo]) -> serde_json::Value {
-    let distances = listing_distances(repos);
+    repos_json_with_proofs(repos, &vec![None; repos.len()])
+}
+
+/// Store-aware listing preserves verified intentional directory indexes.
+pub fn repos_json_with_display_name_from_store(
+    store: &nestweaver_store::GraphStore,
+    repos: &[nestweaver_schema::Repo],
+) -> serde_json::Value {
+    let proofs = repos
+        .iter()
+        .map(|repo| {
+            store
+                .get_repo_directory_provenance(&repo.uid)
+                .ok()
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    repos_json_with_proofs(repos, &proofs)
+}
+
+fn repos_json_with_proofs(
+    repos: &[nestweaver_schema::Repo],
+    proofs: &[Option<String>],
+) -> serde_json::Value {
+    let distances = listing_distances(repos, proofs);
     serde_json::Value::Array(
         repos
             .iter()
@@ -337,14 +361,25 @@ pub fn repos_json_with_display_name(repos: &[nestweaver_schema::Repo]) -> serde_
 /// processes; a wide inventory used to run those one after another, so one
 /// slow tree stalled the whole list. Eight at a time keeps the wall clock
 /// near the slowest repo instead of the sum.
-fn listing_distances(repos: &[nestweaver_schema::Repo]) -> Vec<Option<u64>> {
+fn listing_distances(
+    repos: &[nestweaver_schema::Repo],
+    proofs: &[Option<String>],
+) -> Vec<Option<u64>> {
     const WIDTH: usize = 8;
     let mut distances = Vec::with_capacity(repos.len());
-    for chunk in repos.chunks(WIDTH) {
+    for (chunk, proof_chunk) in repos.chunks(WIDTH).zip(proofs.chunks(WIDTH)) {
         std::thread::scope(|scope| {
             let handles: Vec<_> = chunk
                 .iter()
-                .map(|repo| scope.spawn(|| crate::repo_head::listing_commits_behind(repo)))
+                .zip(proof_chunk)
+                .map(|(repo, proof)| {
+                    scope.spawn(|| {
+                        crate::repo_head::listing_commits_behind_with_provenance(
+                            repo,
+                            proof.as_deref(),
+                        )
+                    })
+                })
                 .collect();
             for handle in handles {
                 distances.push(handle.join().unwrap_or(None));

@@ -13192,7 +13192,7 @@ impl NestWeaverDaemon for DaemonService {
                         .collect(),
                 )
             } else {
-                nestweaver_engine::repos_json_with_display_name(&repos)
+                nestweaver_engine::repos_json_with_display_name_from_store(&state.store, &repos)
             };
             serde_json::to_string(&value)
                 .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))
