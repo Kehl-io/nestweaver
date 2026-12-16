@@ -20275,8 +20275,12 @@ fn tool_stale_check(
             "needs_reindex": needs_reindex,
             "staleness_commits_behind": commits_behind,
             "status": status,
-            "status_reason": if local_unverifiable { Some("The registered checkout could not be verified. Restore the original checkout; for an intentional directory index, verify the directory and explicitly index it again to record its provenance.") } else { None },
         });
+        if local_unverifiable {
+            row["status_reason"] = json!(
+                "The registered checkout could not be verified. Restore the original checkout; for an intentional directory index, verify the directory and explicitly index it again to record its provenance."
+            );
+        }
         if restricted && let Some(fields) = row.as_object_mut() {
             fields.remove("root_path");
             fields.insert(

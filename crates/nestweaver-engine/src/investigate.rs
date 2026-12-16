@@ -2334,20 +2334,9 @@ pub enum BodyUnavailable {
     /// multi-repo bundle; an omitted `root` no longer has that limitation,
     /// since each symbol resolves its own repo's root independently.
     SourceUnreadable { path: String },
-    /// `root` was omitted AND the symbol's owning repo has no recorded
-    /// `local_root` (or that path no longer exists on disk), so the read
-    /// fell back to the server's own working directory — a directory the
-    /// caller never named and cannot fix by pointing `--root` at "their"
-    /// repo, because the graph itself has no repo root on file for this
-    /// symbol. Distinct from `SourceUnreadable`, which means a real root
-    /// (explicit or a genuinely recorded repo `local_root`) was tried and
-    /// still didn't contain the file.
+    /// No source root was recorded for this symbol's repository.
     NoRecordedLocalRoot { path: String },
-    /// `root` was omitted and the symbol's repo HAS a recorded `local_root`,
-    /// but that directory no longer exists (the checkout moved or was
-    /// deleted), so the read fell back to the server's working directory.
-    /// Saying "no recorded local_root" here sent the reader looking for a
-    /// missing record instead of a moved checkout.
+    /// The recorded source root is absent or its checkout could not be verified.
     RecordedLocalRootMissing { path: String, root: String },
     /// nw-689: the file WAS read, but it changed since indexing and the stored
     /// span no longer holds the symbol (and it could not be re-located).
@@ -2374,8 +2363,8 @@ impl BodyUnavailable {
             }
             BodyUnavailable::RecordedLocalRootMissing { path, root } => {
                 format!(
-                    "this symbol's repo was indexed at {root}, which no longer exists (moved or \
-                     deleted); source bytes are unavailable: {path}. \
+                    "this symbol's repo was indexed at {root}, which no longer exists or could not \
+                     be verified, so source bytes are unavailable: {path}. \
                      Re-index the repo from its current location, or supply its checkout as the \
                      root"
                 )
@@ -2457,8 +2446,7 @@ fn resolve_symbol_body_root(
         return SymbolRootSource::RepoLocalRoot(local_root);
     }
     let unavailable_root = std::path::PathBuf::new();
-    // A recorded root that is no longer a directory is a moved checkout, not
-    // a missing record: say which.
+    // Distinguish an unavailable or unverifiable root from an absent registration.
     let recorded = repo_uid
         .as_deref()
         .and_then(|repo_uid| store.lookup_repo(repo_uid).ok().flatten())
