@@ -50,7 +50,8 @@ suppress.
 All CLI commands and MCP tool calls route through a background daemon process
 that owns the LadybugDB write lock. The daemon auto-starts on the first CLI
 invocation and self-terminates after an idle timeout. The client auto-restarts
-the daemon on version mismatch.
+the daemon only when the client is provably newer. Older or unorderable clients
+require an update or an explicit operator-controlled rollback.
 
 **One shutdown path.** Both operator-initiated routes — the gRPC `Shutdown` RPC
 (`daemon restart`) and SIGTERM (`daemon stop`) — go through
