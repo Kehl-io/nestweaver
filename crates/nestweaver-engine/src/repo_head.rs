@@ -153,18 +153,27 @@ pub fn registered_root(repo: &nestweaver_schema::Repo) -> RegisteredRoot {
         return RegisteredRoot::Unverifiable;
     };
     if !output.status.success() {
-        // Only untracked directory indexes are eligible without Git. A stored
-        // Git revision cannot prove that this is the original directory.
-        let mut probe = crate::git_cmd::git_for_registered_checkout(path);
-        probe.args(["rev-parse", "--is-inside-work-tree"]);
-        let non_git = !path.join(".git").exists()
-            && crate::git_cmd::run_git_with_timeout(probe, std::time::Duration::from_secs(15))
-                .is_ok_and(|out| !out.status.success());
-        return if non_git
-            && (repo.indexed_sha == "local"
-                || repo.indexed_sha == "watch"
-                || repo.indexed_sha.is_empty())
+        // Directory indexes can carry caller-supplied revision labels. A full
+        // Git object ID is ambiguous without Git, since the registered
+        // checkout may have been replaced by an ordinary directory.
+        if is_git_object_id(&repo.indexed_sha)
+            || !matches!(
+                path.join(".git").symlink_metadata(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
         {
+            return RegisteredRoot::Unverifiable;
+        }
+        let mut probe = crate::git_cmd::git_for_registered_checkout(path);
+        probe
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .env("LC_ALL", "C");
+        let non_git =
+            crate::git_cmd::run_git_with_timeout(probe, std::time::Duration::from_secs(15))
+                .is_ok_and(|out| {
+                    !out.status.success() && out.stderr.starts_with(b"fatal: not a git repository")
+                });
+        return if non_git {
             RegisteredRoot::Local { head: None }
         } else {
             RegisteredRoot::Unverifiable
@@ -179,8 +188,7 @@ pub fn registered_root(repo: &nestweaver_schema::Repo) -> RegisteredRoot {
     else {
         return RegisteredRoot::Unverifiable;
     };
-    if !matches!(head.len(), 40 | 64)
-        || !head.bytes().all(|c| c.is_ascii_hexdigit())
+    if !is_git_object_id(head)
         || !path.join(".git").exists()
         || crate::ensure_own_git_metadata(path).is_err()
     {
@@ -207,6 +215,10 @@ pub fn registered_root(repo: &nestweaver_schema::Repo) -> RegisteredRoot {
     RegisteredRoot::Local {
         head: Some(head.to_owned()),
     }
+}
+
+fn is_git_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The HEAD sha of a local working tree, or `None` if it cannot be read.
@@ -606,10 +618,10 @@ mod tests {
     }
 
     #[test]
-    fn non_git_watcher_directory_remains_readable_without_a_head() {
+    fn non_git_directory_labels_remain_readable_without_a_head() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("file://{}", dir.path().display());
-        let repo = nestweaver_schema::Repo {
+        let mut repo = nestweaver_schema::Repo {
             uid: nestweaver_schema::uid::repo_uid("test", &url),
             url,
             indexed_sha: "watch".into(),
@@ -618,7 +630,12 @@ mod tests {
             name: None,
             root_path: Some(dir.path().to_string_lossy().into_owned()),
         };
-        assert_eq!(registered_root(&repo), RegisteredRoot::Local { head: None });
+        for label in ["watch", "local", "abc123", ""] {
+            repo.indexed_sha = label.to_owned();
+            assert_eq!(registered_root(&repo), RegisteredRoot::Local { head: None });
+        }
+        repo.indexed_sha = "a".repeat(40);
+        assert_eq!(registered_root(&repo), RegisteredRoot::Unverifiable);
     }
 
     #[test]
