@@ -542,6 +542,9 @@ fn try_hybrid_json_rpc_checked_inner(
             }
         },
         Err(e) => {
+            if rebuild_refusal(&e).is_some() {
+                return Err(e);
+            }
             if let Some(effective) = validated_upstream_fallback_config(db_path, config, &e)? {
                 let config = effective.as_path();
                 if !nestweaver_client::discovery::discover_upstreams_with_config(&start_dir, config)
@@ -593,6 +596,9 @@ pub(crate) fn try_local_daemon_json_rpc(
     let client = match rt.block_on(nestweaver_client::DaemonClient::connect(db_path, config)) {
         Ok(client) => client,
         Err(error) => {
+            if rebuild_refusal(&error).is_some() {
+                return Err(error);
+            }
             ensure_direct_store_fallback_allowed(db_path, config).with_context(|| {
                 format!(
                     "daemon unavailable ({error:#}); {}; refusing direct fallback",

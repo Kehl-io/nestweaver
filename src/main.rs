@@ -990,10 +990,21 @@ fn rebuild_required_diagnostic(path: String, reason: String) -> miette::Report {
     .into()
 }
 
+fn rebuild_refusal(error: &anyhow::Error) -> Option<(&Path, &str)> {
+    error.chain().find_map(
+        |cause| match cause.downcast_ref::<nestweaver_store::StoreError>()? {
+            nestweaver_store::StoreError::RebuildRequired { path, reason } => {
+                Some((path.as_path(), reason.as_ref()))
+            }
+            _ => None,
+        },
+    )
+}
+
 /// Recover path and reason from the RENDERED [`nestweaver_store::StoreError::RebuildRequired`]
 /// when an intermediate frame flattened it to text (a relayed daemon error, or
 /// an `anyhow!("...: {error}")`).
-fn parse_rebuild_required(message: &str) -> Option<(String, String)> {
+fn parse_rebuild_required(message: &str, selected: Option<&Path>) -> Option<(String, String)> {
     let marker = format!("({}): ", nestweaver_store::DB_REBUILD_REQUIRED_CODE);
     let rest = &message[message.find(&marker)? + marker.len()..];
     const REASON_STARTS: &[&str] = &[
@@ -1002,15 +1013,37 @@ fn parse_rebuild_required(message: &str) -> Option<(String, String)> {
         " carries an engine-format marker",
         " records an engine format",
     ];
-    let (at, _) = REASON_STARTS
-        .iter()
-        .filter_map(|start| rest.find(start).map(|at| (at, start)))
-        .min_by_key(|(at, _)| *at)?;
-    let path = rest[..at].trim().to_string();
+    let at = if let Some(path) = selected {
+        let path = path.to_str()?;
+        let suffix = rest.strip_prefix(path)?;
+        if !REASON_STARTS.iter().any(|start| suffix.starts_with(start)) {
+            return None;
+        }
+        path.len()
+    } else {
+        // Flattened prose cannot disambiguate a reason phrase in a path from
+        // the actual reason. Never derive a rebuild target from an ambiguous split.
+        let mut matches = REASON_STARTS
+            .iter()
+            .flat_map(|start| rest.match_indices(start));
+        let (at, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        at
+    };
+    let path = rest[..at].to_owned();
     let reason_end = rest[at..]
-        .find(". This NestWeaver")
-        .map(|end| at + end)
-        .unwrap_or(rest.len());
+        .rmatch_indices(". This NestWeaver")
+        .map(|(offset, _)| at + offset)
+        .find(|offset| {
+            let tail = &rest[*offset..];
+            tail.starts_with(
+                ". This NestWeaver build left the database and its recovery files untouched. To rebuild:",
+            ) || tail
+                .strip_prefix(". This NestWeaver's storage engine")
+                .is_some_and(|tail| tail.trim_start().starts_with("(LadybugDB 0.21) hashes text keys differently"))
+        })?;
     Some((path, rest[at..reason_end].trim().to_string()))
 }
 
@@ -1171,7 +1204,7 @@ mod query_database_diagnostic_tests {
         let reason = "has no engine-format marker and has crash debris beside it";
         let old = format!(
             "database rebuild required (nestweaver::db_rebuild_required): {path} {reason}. \
-             This NestWeaver's storage engine (LadybugDB 0.21) hashes text keys differently"
+             This NestWeaver's storage engine          (LadybugDB 0.21) hashes text keys differently"
         );
         let current = nestweaver_store::StoreError::RebuildRequired {
             path: Box::new(PathBuf::from(path)),
@@ -1179,13 +1212,43 @@ mod query_database_diagnostic_tests {
         }
         .to_string();
         for message in [old, current] {
-            let (path, reason) = parse_rebuild_required(&message).unwrap();
+            let (path, reason) = parse_rebuild_required(&message, None).unwrap();
             let report = rebuild_required_diagnostic(path, reason);
             let help = report.help().unwrap().to_string();
             assert!(help.contains("has no engine-format marker and has crash debris beside it"));
             assert!(help.contains("left the database and its recovery files untouched"));
             assert!(!help.contains("LadybugDB 0.21"));
         }
+    }
+
+    #[test]
+    fn rebuild_refusal_uses_selected_path_when_reason_occurs_in_path() {
+        let path = Path::new("/test has no engine-format marker/graph.lbug");
+        let reason = "has no engine-format marker and has crash debris beside it (/test has no engine-format marker. This NestWeaver/graph.lbug.shadow)";
+        let message = format!(
+            "database rebuild required (nestweaver::db_rebuild_required): {} {reason}. This NestWeaver build left the database and its recovery files untouched. To rebuild: remedy",
+            path.display()
+        );
+        let (parsed, parsed_reason) = parse_rebuild_required(&message, Some(path)).unwrap();
+        assert_eq!(parsed, path.to_str().unwrap());
+        assert_eq!(parsed_reason, reason);
+        assert!(parse_rebuild_required(&message, None).is_none());
+        assert!(parse_rebuild_required(&message, Some(Path::new("/wrong"))).is_none());
+        let report = rebuild_required_diagnostic(parsed, parsed_reason);
+        let help = report.help().unwrap().to_string();
+        assert!(help.contains("'/test has no engine-format marker/graph-rebuilt.lbug'"));
+
+        let error = anyhow::Error::new(tonic::Status::failed_precondition(message.clone()))
+            .context(QueryDatabaseIdentity::Local(
+                path.to_path_buf(),
+                message.clone(),
+            ))
+            .context(format!("query failed: {message}"));
+        let relayed = into_diagnostic(error);
+        let help = relayed.help().unwrap().to_string();
+        assert!(help.contains(reason));
+        assert!(help.contains("'/test has no engine-format marker/graph-rebuilt.lbug'"));
+        assert!(!help.contains(nestweaver_store::DB_REBUILD_REQUIRED_CODE));
     }
 
     #[test]
@@ -1640,17 +1703,26 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
     // survived to consult.
     // A database an older storage engine built. Asked before corruption:
     // the file is intact, and the corruption remedies would all be wrong.
-    if let Some(nestweaver_store::StoreError::RebuildRequired { path, reason }) = err
-        .chain()
-        .filter_map(|source| source.downcast_ref::<nestweaver_store::StoreError>())
-        .find(|store_error| store_error.is_rebuild_required())
-    {
+    if let Some((path, reason)) = rebuild_refusal(&err) {
         return rebuild_required_diagnostic(
             redact_build_paths(&path.display().to_string()),
             reason.to_string(),
         );
     }
-    if let Some((path, reason)) = parse_rebuild_required(&format!("{err:#}")) {
+    let selected = match err.downcast_ref::<QueryDatabaseIdentity>() {
+        Some(QueryDatabaseIdentity::Local(path, _)) => Some(path.as_path()),
+        _ => None,
+    };
+    let rendered = format!("{err:#}");
+    // Contexts often quote the source error again. Parse one source at a time
+    // so a repeated diagnostic in the chain does not change the path/reason split.
+    if let Some((path, reason)) = err.chain().rev().find_map(|cause| {
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            parse_rebuild_required(status.message(), selected)
+        } else {
+            parse_rebuild_required(&cause.to_string(), selected)
+        }
+    }) {
         if unattributed_rpc_database(&err) {
             return unknown_database_diagnostic("a storage rebuild requirement");
         }
@@ -1660,6 +1732,9 @@ fn into_diagnostic(err: anyhow::Error) -> miette::Report {
             path
         };
         return rebuild_required_diagnostic(path, reason);
+    }
+    if rendered.contains(nestweaver_store::DB_REBUILD_REQUIRED_CODE) {
+        return unknown_database_diagnostic("a storage rebuild requirement");
     }
     // LadybugDB 0.21's two non-corruption checkpoint states. Their store
     // errors already carry the one safe remedy in their own words; they must
