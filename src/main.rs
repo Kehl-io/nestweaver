@@ -914,6 +914,10 @@ fn record_config_path(path: &Path) {
 /// refused one; it never names the refused path as a write target.
 fn rebuild_remedy_command(db_path: &str) -> String {
     let config = LAST_CONFIG_PATH.lock().ok().and_then(|slot| slot.clone());
+    rebuild_remedy_command_with_config(db_path, config.as_deref())
+}
+
+fn rebuild_remedy_command_with_config(db_path: &str, config: Option<&Path>) -> String {
     match config {
         Some(config) => format!(
             "nestweaver publication rebuild --config {}",
@@ -1009,7 +1013,7 @@ fn parse_rebuild_required(message: &str, selected: Option<&Path>) -> Option<(Str
     let rest = &message[message.find(&marker)? + marker.len()..];
     const REASON_STARTS: &[&str] = &[
         " was built by",
-        " has no engine-format marker",
+        " has no engine-format marker and has crash debris beside it",
         " carries an engine-format marker",
         " records an engine format",
     ];
@@ -1222,8 +1226,21 @@ mod query_database_diagnostic_tests {
     }
 
     #[test]
+    fn legacy_rebuild_reason_with_nested_marker_phrase_is_unambiguous() {
+        let error = nestweaver_store::StoreError::RebuildRequired {
+            path: Box::new(PathBuf::from("/tmp/legacy.lbug")),
+            reason: "was built by a storage engine older than LadybugDB 0.21 (it has no engine-format marker)".into(),
+        };
+        let (path, reason) = parse_rebuild_required(&error.to_string(), None).unwrap();
+        assert_eq!(path, "/tmp/legacy.lbug");
+        assert!(reason.starts_with("was built by a storage engine older"));
+    }
+
+    #[test]
     fn rebuild_refusal_uses_selected_path_when_reason_occurs_in_path() {
-        let path = Path::new("/test has no engine-format marker/graph.lbug");
+        let path = Path::new(
+            "/test has no engine-format marker and has crash debris beside it/graph.lbug",
+        );
         let reason = "has no engine-format marker and has crash debris beside it (/test has no engine-format marker. This NestWeaver/graph.lbug.shadow)";
         let message = format!(
             "database rebuild required (nestweaver::db_rebuild_required): {} {reason}. This NestWeaver build left the database and its recovery files untouched. To rebuild: remedy",
@@ -1234,9 +1251,9 @@ mod query_database_diagnostic_tests {
         assert_eq!(parsed_reason, reason);
         assert!(parse_rebuild_required(&message, None).is_none());
         assert!(parse_rebuild_required(&message, Some(Path::new("/wrong"))).is_none());
-        let report = rebuild_required_diagnostic(parsed, parsed_reason);
-        let help = report.help().unwrap().to_string();
-        assert!(help.contains("'/test has no engine-format marker/graph-rebuilt.lbug'"));
+        assert!(rebuild_remedy_command_with_config(&parsed, None).contains(
+            "'/test has no engine-format marker and has crash debris beside it/graph-rebuilt.lbug'"
+        ));
 
         let error = anyhow::Error::new(tonic::Status::failed_precondition(message.clone()))
             .context(QueryDatabaseIdentity::Local(
@@ -1247,7 +1264,7 @@ mod query_database_diagnostic_tests {
         let relayed = into_diagnostic(error);
         let help = relayed.help().unwrap().to_string();
         assert!(help.contains(reason));
-        assert!(help.contains("'/test has no engine-format marker/graph-rebuilt.lbug'"));
+        assert!(relayed.to_string().contains(path.to_str().unwrap()));
         assert!(!help.contains(nestweaver_store::DB_REBUILD_REQUIRED_CODE));
     }
 
@@ -26882,6 +26899,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             config.as_deref().map(std::path::Path::as_ref),
                         )) {
                             Ok(client) => Some((rt, client)),
+                            Err(error) if rebuild_refusal(&error).is_some() => return Err(error),
                             Err(error) => {
                                 ensure_direct_store_fallback_allowed(&db_path, config.as_deref())
                                 .with_context(|| {

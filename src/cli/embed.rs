@@ -415,13 +415,8 @@ where
     let path = selected.as_path();
     let write_lease = require_exclusive_store_access(path, "embed")?;
 
-    let store =
-        nestweaver_store::GraphStore::open_with_authority(path, &write_lease).map_err(|e| {
-            anyhow::anyhow!(
-                "failed to open database for writing at {}: {e}",
-                path.display()
-            )
-        })?;
+    let store = nestweaver_store::GraphStore::open_with_authority(path, &write_lease)
+        .with_context(|| format!("failed to open database for writing at {}", path.display()))?;
     if repair_identity {
         let discarded = store
             .reset_embedding_space_for_identity_repair()
