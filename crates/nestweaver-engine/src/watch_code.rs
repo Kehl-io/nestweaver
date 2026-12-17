@@ -6048,7 +6048,7 @@ mod tests {
                 &store,
                 &uid,
                 url,
-                &[manifest.clone()],
+                std::slice::from_ref(&manifest),
                 &crate::index::FileSystemIndexEpilogueIo,
                 || {},
             )
