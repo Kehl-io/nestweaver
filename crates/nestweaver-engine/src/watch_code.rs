@@ -793,9 +793,7 @@ impl CodeWatcher {
         {
             return false;
         }
-        let Some(identity) =
-            crate::repo_head::checkout_origin_identity(root, repo.local_root().unwrap_or_default())
-        else {
+        let Some(identity) = crate::repo_head::registered_checkout_identity(root, repo) else {
             return false;
         };
         nestweaver_schema::repo_uid(&repo.instance_id, &identity) == repo.uid
@@ -5983,6 +5981,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
                 .args([
@@ -6094,6 +6093,8 @@ mod tests {
         let parent = dir.path().join("parent");
         let root = parent.join("component");
         std::fs::create_dir_all(&root).unwrap();
+        let parent = std::fs::canonicalize(parent).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
         git_init(&parent);
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
@@ -6152,6 +6153,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
         git_init(&root);
         let file = root.join("main.js");
         std::fs::write(&file, "export function before() { return 1; }\n").unwrap();
@@ -6208,11 +6210,103 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn watcher_accepts_legacy_no_origin_path_alias_but_rejects_changed_origin() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, uid, root) = index_fixture_repo(&dir);
+        let alias = dir.path().join("repo-alias");
+        symlink(&root, &alias).unwrap();
+        store
+            .update_repo_root_path(&uid, alias.to_str().unwrap())
+            .unwrap();
+        git_init(&root);
+        let watcher = CodeWatcher::new(dir.path().join("graph.lbug"), &root, "test");
+        assert!(matches!(
+            watcher.verified_registration(&store, &uid).unwrap(),
+            Some(crate::repo_head::RegisteredRoot::Local { head: None })
+        ));
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["commit", "--allow-empty", "-qm", "initial"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        store.update_repo_sha(&uid, &head).unwrap();
+        let repo = store.lookup_repo(&uid).unwrap().unwrap();
+        assert!(
+            matches!(crate::repo_head::registered_root_in_store(&store, &repo), crate::repo_head::RegisteredRoot::Local { head: Some(found) } if found == head)
+        );
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.test/foreign.git",
+        ]);
+        assert!(watcher.verified_registration(&store, &uid).is_err());
+        git(&["remote", "remove", "origin"]);
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        git_init(&other);
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "other",
+            ])
+            .current_dir(&other)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        store
+            .update_repo_root_path(&uid, other.to_str().unwrap())
+            .unwrap();
+        let repo = store.lookup_repo(&uid).unwrap().unwrap();
+        assert_eq!(
+            crate::repo_head::registered_root_in_store(&store, &repo),
+            crate::repo_head::RegisteredRoot::Unverifiable
+        );
+    }
+
     #[test]
     fn watch_first_refuses_identity_change_before_initial_publication() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
         git_init(&root);
         let file = root.join("main.js");
         std::fs::write(&file, "export function initial() { return 1; }\n").unwrap();
@@ -6220,6 +6314,7 @@ mod tests {
         let uid = nestweaver_schema::repo_uid("test", &url);
         let store = GraphStore::in_memory().unwrap();
         let watcher = CodeWatcher::new(dir.path().join("graph.lbug"), &root, "test");
+        let mut origin_changed = false;
         let result = watcher
             .process_batch_with_io_and_hook(
                 &store,
@@ -6239,10 +6334,15 @@ mod tests {
                         .output()
                         .unwrap();
                     assert!(output.status.success());
+                    origin_changed = true;
                 },
             )
             .unwrap();
         assert!(matches!(result, WatchBatchOutcome::Skipped { .. }));
+        assert!(
+            origin_changed,
+            "fixture must change identity after preparation"
+        );
         assert!(store.lookup_repo(&uid).unwrap().is_none());
     }
 

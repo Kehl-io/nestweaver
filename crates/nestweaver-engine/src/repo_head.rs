@@ -130,6 +130,13 @@ fn registered_root_with_provenance(
 /// from an unreadable Git configuration. `local_root` preserves the original
 /// registration spelling for no-origin checkouts.
 pub(crate) fn checkout_origin_identity(path: &std::path::Path, local_root: &str) -> Option<String> {
+    checkout_origin_identity_with_presence(path, local_root).map(|(identity, _)| identity)
+}
+
+fn checkout_origin_identity_with_presence(
+    path: &std::path::Path,
+    local_root: &str,
+) -> Option<(String, bool)> {
     let mut config = crate::git_cmd::git_for_registered_checkout(path);
     config.args(["config", "--get", "remote.origin.url"]);
     let output =
@@ -137,11 +144,32 @@ pub(crate) fn checkout_origin_identity(path: &std::path::Path, local_root: &str)
     match output.status.code()? {
         0 => {
             let url = String::from_utf8(output.stdout).ok()?;
-            (!url.trim().is_empty()).then(|| url.trim().to_owned())
+            (!url.trim().is_empty()).then(|| (url.trim().to_owned(), true))
         }
-        1 => Some(format!("file://{local_root}")),
+        1 => Some((format!("file://{local_root}"), false)),
         _ => None,
     }
+}
+
+/// Retain a legacy path identity when the recorded URL and local root are
+/// aliases of the same checkout and Git positively reports no origin.
+pub(crate) fn registered_checkout_identity(
+    path: &std::path::Path,
+    repo: &nestweaver_schema::Repo,
+) -> Option<String> {
+    let root = repo.local_root()?;
+    let (identity, has_origin) = checkout_origin_identity_with_presence(path, root)?;
+    if !has_origin
+        && identity != repo.url
+        && let Some(url_path) = repo.url.strip_prefix("file://")
+        && nestweaver_schema::uid::repo_uid(&repo.instance_id, &repo.url) == repo.uid
+        && let (Ok(registered), Ok(url_root)) =
+            (std::fs::canonicalize(path), std::fs::canonicalize(url_path))
+        && registered == url_root
+    {
+        return Some(repo.url.clone());
+    }
+    Some(identity)
 }
 
 /// Check a registered binding before using its live contents or Git history.
@@ -212,8 +240,7 @@ pub fn registered_root(repo: &nestweaver_schema::Repo) -> RegisteredRoot {
     {
         return RegisteredRoot::Unverifiable;
     }
-    let Some(identity) = checkout_origin_identity(path, repo.local_root().unwrap_or_default())
-    else {
+    let Some(identity) = registered_checkout_identity(path, repo) else {
         return RegisteredRoot::Unverifiable;
     };
     if nestweaver_schema::uid::repo_uid(&repo.instance_id, &identity) != repo.uid {
