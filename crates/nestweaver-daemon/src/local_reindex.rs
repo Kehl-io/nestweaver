@@ -89,6 +89,16 @@ pub(super) fn enqueue(
     if !already_pending && !needs_catch_up {
         return Ok(false);
     }
+    // A Git job needs an authorized checkout with a commit. Leave unborn
+    // checkouts and refused identities to the guarded inline watcher.
+    if !already_pending && root.join(".git").try_exists()? {
+        let shutdown = AtomicBool::new(false);
+        if checkout_matches_identity(&repo, root, &shutdown) != Some(true)
+            || checkout_head(root, &shutdown).is_none()
+        {
+            return Ok(false);
+        }
+    }
     if needs_catch_up || startup_drift || source_events || head.is_some() {
         // A Git HEAD is not a complete worktree fingerprint. The worker
         // snapshots the authorized worktree, including any uncommitted edits.
@@ -366,11 +376,54 @@ fn is_registered_checkout_path(root: &Path) -> bool {
 fn checkout_matches_identity(repo: &Repo, root: &Path, shutdown: &AtomicBool) -> Option<bool> {
     let output = checkout_git(root, &["config", "--get", "remote.origin.url"], shutdown)?;
     let url = match output.status.code() {
-        Some(0) => std::str::from_utf8(&output.stdout).ok()?.trim().to_owned(),
+        Some(0) => {
+            let url = std::str::from_utf8(&output.stdout).ok()?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            url.to_owned()
+        }
+        Some(1) if nestweaver_engine::repo_head::file_identity_matches_checkout(repo, root) => {
+            repo.url.clone()
+        }
         Some(1) => format!("file://{}", root.display()),
         _ => return None,
     };
     Some(nestweaver_schema::uid::repo_uid(&repo.instance_id, &url) == repo.uid)
+}
+
+#[derive(Debug)]
+struct ForeignCheckout;
+impl std::fmt::Display for ForeignCheckout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local reindex checkout no longer matches its registered identity")
+    }
+}
+impl std::error::Error for ForeignCheckout {}
+
+fn validate_checkout_for_publication(
+    repo: &Repo,
+    root: &Path,
+    git_backed: bool,
+    expected_head: &str,
+    shutdown: &AtomicBool,
+) -> anyhow::Result<()> {
+    ensure!(
+        root.join(".git").try_exists()? == git_backed,
+        "local reindex Git metadata presence changed"
+    );
+    if git_backed {
+        if !checkout_matches_identity(repo, root, shutdown)
+            .context("could not verify the registered local checkout's origin")?
+        {
+            return Err(ForeignCheckout.into());
+        }
+        ensure!(
+            checkout_head(root, shutdown).as_deref() == Some(expected_head),
+            "local reindex checkout HEAD or Git metadata changed during preparation"
+        );
+    }
+    Ok(())
 }
 
 fn checkout_git(root: &Path, args: &[&str], shutdown: &AtomicBool) -> Option<Output> {
@@ -403,13 +456,16 @@ fn run_next(
     };
     let repo_uid = &claim.repo_uid;
     let outcome = index_claim(state, queue, &claim);
-    let published = matches!(&outcome, Ok(true));
+    let complete = matches!(
+        &outcome,
+        Ok(ClaimOutcome::Published | ClaimOutcome::Discarded)
+    );
     queue
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .finish(&claim, published)?;
+        .finish(&claim, complete)?;
     match outcome {
-        Ok(true) => {
+        Ok(ClaimOutcome::Published) => {
             tracing::info!(
                 repo_uid,
                 generation = claim.generation,
@@ -427,7 +483,8 @@ fn run_next(
                 }
             }
         }
-        Ok(false) => tracing::debug!(repo_uid, "local reindex remains pending"),
+        Ok(ClaimOutcome::Discarded) => tracing::debug!(repo_uid, "local reindex claim discarded"),
+        Ok(ClaimOutcome::Pending) => tracing::debug!(repo_uid, "local reindex remains pending"),
         Err(error) if error.is::<BackgroundIndexInputsChanged>() => {
             tracing::debug!(repo_uid, %error, "local reindex inputs changed; queued retry");
         }
@@ -438,20 +495,26 @@ fn run_next(
     Ok(true)
 }
 
+enum ClaimOutcome {
+    Published,
+    Discarded,
+    Pending,
+}
+
 fn index_claim(
     state: &DaemonState,
     queue: &Mutex<LocalIndexQueue>,
     claim: &LocalIndexClaim,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<ClaimOutcome> {
     let Some(repo) = state.store.lookup_repo(&claim.repo_uid)? else {
         // Removal may have committed before its SQLite cancellation.
-        return Ok(true);
+        return Ok(ClaimOutcome::Discarded);
     };
     if !repo
         .local_root()
         .is_some_and(|path| Path::new(path) == claim.root)
     {
-        return Ok(true);
+        return Ok(ClaimOutcome::Discarded);
     }
     ensure!(
         is_registered_checkout_path(&claim.root),
@@ -461,21 +524,21 @@ fn index_claim(
         nestweaver_schema::uid::repo_uid(&claim.instance_id, &repo.url) == claim.repo_uid,
         "local reindex claim does not match the registered repository"
     );
-    let head = if claim.root.join(".git").try_exists()? {
+    let git_backed = claim.root.join(".git").try_exists()?;
+    let head = if git_backed {
         let head = checkout_head(&claim.root, &state.shutdown_started)
             .context("could not verify HEAD for the registered local checkout")?;
-        if !repo.url.starts_with("file://")
-            && !checkout_matches_identity(&repo, &claim.root, &state.shutdown_started)
-                .context("could not verify the registered local checkout's origin")?
+        if !checkout_matches_identity(&repo, &claim.root, &state.shutdown_started)
+            .context("could not verify the registered local checkout's origin")?
         {
-            return Ok(true);
+            return Ok(ClaimOutcome::Discarded);
         }
         head
-    } else if is_git_revision(&repo.indexed_sha) {
+    } else if is_git_revision(&repo.indexed_sha) || !repo.url.starts_with("file://") {
         // The durable job may outlive a checkout move or a temporarily
         // unavailable .git file. Do not reclassify its published Git graph as
         // a non-Git directory, which could retract the previous revision.
-        return Ok(false);
+        return Ok(ClaimOutcome::Pending);
     } else {
         "local".to_string()
     };
@@ -521,6 +584,17 @@ fn index_claim(
                     .is_some_and(|path| Path::new(path) == claim.root),
             "local reindex repository root changed"
         );
+        ensure!(
+            current.instance_id == repo.instance_id && current.url == repo.url,
+            "local reindex repository identity changed"
+        );
+        validate_checkout_for_publication(
+            &current,
+            &claim.root,
+            git_backed,
+            &head,
+            &state.shutdown_started,
+        )?;
         Ok(())
     };
     tracing::info!(repo_uid = %claim.repo_uid, generation = claim.generation, %head, "local reindex preparation started");
@@ -535,6 +609,14 @@ fn index_claim(
     );
     if result
         .as_ref()
+        .is_err_and(|error| error.is::<ForeignCheckout>())
+    {
+        // A proven foreign owner is not transient. Discard this claim rather
+        // than repeatedly attempting to publish it under the old identity.
+        return Ok(ClaimOutcome::Discarded);
+    }
+    if result
+        .as_ref()
         .is_ok_and(|outcome| !outcome.publication_deferred)
         || state.store.graph_generation() != old_generation
     {
@@ -542,7 +624,11 @@ fn index_claim(
         nestweaver_engine::code_links::mark_code_links_pending(&state.db_path, &reason);
         nestweaver_engine::cross_repo_links::mark_cross_repo_links_owed(&state.store, &reason);
     }
-    Ok(!result?.publication_deferred)
+    Ok(if result?.publication_deferred {
+        ClaimOutcome::Pending
+    } else {
+        ClaimOutcome::Published
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -574,6 +660,127 @@ fn config_stamp(path: &Path) -> std::io::Result<ConfigStamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_identity_claim_and_publication_recheck_origin_and_git_presence() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "initial"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let alias = dir.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        let url = format!("file://{}", alias.display());
+        let repo = Repo {
+            uid: nestweaver_schema::uid::repo_uid("test", &url),
+            url,
+            indexed_sha: head.clone(),
+            staleness_commits_behind: 0,
+            instance_id: "test".into(),
+            name: None,
+            root_path: Some(root.to_string_lossy().into_owned()),
+        };
+        let shutdown = AtomicBool::new(false);
+        assert_eq!(
+            checkout_matches_identity(&repo, &root, &shutdown),
+            Some(true)
+        );
+        validate_checkout_for_publication(&repo, &root, true, &head, &shutdown).unwrap();
+        let store = GraphStore::in_memory().unwrap();
+        store.insert_repo(&repo).unwrap();
+        let queue = Mutex::new(LocalIndexQueue::open(&dir.path().join("queue.sqlite")).unwrap());
+        assert!(
+            enqueue(
+                &queue,
+                &store,
+                &repo.uid,
+                "test",
+                &root,
+                (512, true, false, false)
+            )
+            .unwrap()
+        );
+        {
+            let queue = queue.lock().unwrap();
+            let claim = queue.claim_next().unwrap().unwrap();
+            queue.finish(&claim, true).unwrap();
+        }
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.test/foreign.git",
+        ]);
+        assert_eq!(
+            checkout_matches_identity(&repo, &root, &shutdown),
+            Some(false)
+        );
+        assert!(
+            !enqueue(
+                &queue,
+                &store,
+                &repo.uid,
+                "test",
+                &root,
+                (512, true, false, false)
+            )
+            .unwrap()
+        );
+        assert!(!queue.lock().unwrap().has_pending(&repo.uid).unwrap());
+        assert!(
+            validate_checkout_for_publication(&repo, &root, true, &head, &shutdown)
+                .unwrap_err()
+                .is::<ForeignCheckout>()
+        );
+        git(&["remote", "remove", "origin"]);
+        std::fs::rename(root.join(".git"), dir.path().join("saved-git")).unwrap();
+        assert!(validate_checkout_for_publication(&repo, &root, true, &head, &shutdown).is_err());
+        validate_checkout_for_publication(&repo, &root, false, "local", &shutdown).unwrap();
+        git(&["init", "-q"]);
+        assert!(
+            validate_checkout_for_publication(&repo, &root, false, "local", &shutdown).is_err()
+        );
+        assert!(
+            !enqueue(
+                &queue,
+                &store,
+                &repo.uid,
+                "test",
+                &root,
+                (512, true, false, false)
+            )
+            .unwrap()
+        );
+    }
 
     #[test]
     fn head_poll_requires_an_explicit_git_checkout_registration() {

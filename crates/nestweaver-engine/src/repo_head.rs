@@ -159,17 +159,26 @@ pub(crate) fn registered_checkout_identity(
 ) -> Option<String> {
     let root = repo.local_root()?;
     let (identity, has_origin) = checkout_origin_identity_with_presence(path, root)?;
-    if !has_origin
-        && identity != repo.url
-        && let Some(url_path) = repo.url.strip_prefix("file://")
-        && nestweaver_schema::uid::repo_uid(&repo.instance_id, &repo.url) == repo.uid
-        && let (Ok(registered), Ok(url_root)) =
-            (std::fs::canonicalize(path), std::fs::canonicalize(url_path))
-        && registered == url_root
-    {
+    if !has_origin && identity != repo.url && file_identity_matches_checkout(repo, path) {
         return Some(repo.url.clone());
     }
     Some(identity)
+}
+
+/// After Git has positively reported no origin, verify that a legacy file URL
+/// names this physical checkout and hashes to the stored repository UID.
+pub fn file_identity_matches_checkout(
+    repo: &nestweaver_schema::Repo,
+    path: &std::path::Path,
+) -> bool {
+    let Some(url_path) = repo.url.strip_prefix("file://") else {
+        return false;
+    };
+    nestweaver_schema::uid::repo_uid(&repo.instance_id, &repo.url) == repo.uid
+        && std::fs::canonicalize(path)
+            .ok()
+            .zip(std::fs::canonicalize(url_path).ok())
+            .is_some_and(|(checkout, url_root)| checkout == url_root)
 }
 
 /// Check a registered binding before using its live contents or Git history.
