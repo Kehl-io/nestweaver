@@ -126,6 +126,24 @@ fn registered_root_with_provenance(
     }
 }
 
+/// Resolve a checkout's origin identity, distinguishing an absent origin
+/// from an unreadable Git configuration. `local_root` preserves the original
+/// registration spelling for no-origin checkouts.
+pub(crate) fn checkout_origin_identity(path: &std::path::Path, local_root: &str) -> Option<String> {
+    let mut config = crate::git_cmd::git_for_registered_checkout(path);
+    config.args(["config", "--get", "remote.origin.url"]);
+    let output =
+        crate::git_cmd::run_git_with_timeout(config, std::time::Duration::from_secs(15)).ok()?;
+    match output.status.code()? {
+        0 => {
+            let url = String::from_utf8(output.stdout).ok()?;
+            (!url.trim().is_empty()).then(|| url.trim().to_owned())
+        }
+        1 => Some(format!("file://{local_root}")),
+        _ => None,
+    }
+}
+
 /// Check a registered binding before using its live contents or Git history.
 /// Legacy Git-backed subdirectories lack enough provenance to distinguish them
 /// from a relocated checkout; fail closed until they are explicitly reindexed.
@@ -194,20 +212,9 @@ pub fn registered_root(repo: &nestweaver_schema::Repo) -> RegisteredRoot {
     {
         return RegisteredRoot::Unverifiable;
     }
-    let mut config = crate::git_cmd::git_for_registered_checkout(path);
-    config.args(["config", "--get", "remote.origin.url"]);
-    let Ok(config) =
-        crate::git_cmd::run_git_with_timeout(config, std::time::Duration::from_secs(15))
+    let Some(identity) = checkout_origin_identity(path, repo.local_root().unwrap_or_default())
     else {
         return RegisteredRoot::Unverifiable;
-    };
-    let identity = match config.status.code() {
-        Some(0) => match String::from_utf8(config.stdout) {
-            Ok(url) if !url.trim().is_empty() => url.trim().to_owned(),
-            _ => return RegisteredRoot::Unverifiable,
-        },
-        Some(1) => format!("file://{}", path.display()),
-        _ => return RegisteredRoot::Unverifiable,
     };
     if nestweaver_schema::uid::repo_uid(&repo.instance_id, &identity) != repo.uid {
         return RegisteredRoot::Unverifiable;

@@ -119,6 +119,10 @@ enum WatchBatchOutcome {
 #[error("code watcher stopping; batch abandoned before publication (graph unchanged)")]
 struct WatchBatchStopped;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct WatchOwnershipRefused(String);
+
 enum PreparedPath {
     Replace(Box<PreparedCodeFile>),
     Delete { rel_path: String },
@@ -688,6 +692,113 @@ impl CodeWatcher {
             .as_ref()
             .map(|factory| factory(label))
             .transpose()
+    }
+
+    /// Revalidate the binding after acquiring mutation ownership. A path
+    /// collision check alone does not establish that its current Git metadata
+    /// still belongs to the indexed repository.
+    fn verified_registration(
+        &self,
+        store: &GraphStore,
+        r_uid: &str,
+    ) -> anyhow::Result<Option<crate::repo_head::RegisteredRoot>> {
+        let Some(mut repo) = store.lookup_repo(r_uid)? else {
+            let candidate = std::fs::canonicalize(&self.repo_root).ok();
+            if candidate.is_some()
+                && store.list_repos(None)?.iter().any(|other| {
+                    other.instance_id == self.instance_id
+                        && other
+                            .local_root()
+                            .and_then(|root| std::fs::canonicalize(root).ok())
+                            == candidate
+                })
+            {
+                anyhow::bail!(
+                    "watcher checkout is already registered under another repository identity"
+                );
+            }
+            anyhow::ensure!(self.repo_root.is_dir(), "watcher checkout is missing");
+            let identity = if self.repo_root.join(".git").exists() {
+                crate::ensure_own_git_metadata(&self.repo_root)?;
+                crate::repo_head::checkout_origin_identity(
+                    &self.repo_root,
+                    &self.repo_root.to_string_lossy(),
+                )
+                .ok_or_else(|| anyhow::anyhow!("cannot verify watcher origin identity"))?
+            } else {
+                format!("file://{}", self.repo_root.display())
+            };
+            anyhow::ensure!(
+                nestweaver_schema::repo_uid(&self.instance_id, &identity) == r_uid,
+                "watcher checkout identity changed before its first publication"
+            );
+            return Ok(None);
+        };
+        crate::bare_clone::ensure_repo_root_matches_identity(store, r_uid, &self.repo_root)?;
+        let same_root = repo
+            .local_root()
+            .and_then(|root| std::fs::canonicalize(root).ok())
+            .zip(std::fs::canonicalize(&self.repo_root).ok())
+            .is_some_and(|(stored, candidate)| stored == candidate);
+        if !same_root {
+            repo.root_path = Some(self.repo_root.to_string_lossy().into_owned());
+        }
+        let verdict = crate::repo_head::registered_root_in_store(store, &repo);
+        if matches!(verdict, crate::repo_head::RegisteredRoot::Local { .. }) {
+            return Ok(Some(verdict));
+        }
+        // Watch-first and ordinary directory registrations can acquire Git
+        // metadata before their first commit. A previously recorded Git
+        // revision or directory proof must still verify as such.
+        let permits_unborn = !crate::repo_head::is_full_sha(&repo.indexed_sha)
+            && (repo.indexed_sha == "watch" || repo.url.starts_with("file://"))
+            && store.get_repo_directory_provenance(r_uid)?.is_none();
+        if permits_unborn && self.verified_unborn_git_root(&repo) {
+            return Ok(Some(crate::repo_head::RegisteredRoot::Local { head: None }));
+        }
+        anyhow::bail!(
+            "watcher cannot verify the registered checkout; restore or verify the original checkout before updating the index"
+        );
+    }
+
+    fn verified_unborn_git_root(&self, repo: &nestweaver_schema::Repo) -> bool {
+        let root = &self.repo_root;
+        if !root.join(".git").exists() || crate::ensure_own_git_metadata(root).is_err() {
+            return false;
+        }
+        let probe = |args: &[&str]| {
+            let mut cmd = crate::git_cmd::git_for_registered_checkout(root);
+            cmd.args(args);
+            crate::git_cmd::run_git_with_timeout(cmd, Duration::from_secs(15)).ok()
+        };
+        if !probe(&["rev-parse", "--is-inside-work-tree", "--show-prefix"])
+            .is_some_and(|out| out.status.success() && out.stdout == b"true\n\n")
+            || probe(&["rev-parse", "--verify", "HEAD^{commit}"])
+                .is_none_or(|out| out.status.success())
+        {
+            return false;
+        }
+        let Some(reference) = probe(&["symbolic-ref", "--quiet", "HEAD"])
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+        else {
+            return false;
+        };
+        let Some(reference) = reference.strip_suffix('\n') else {
+            return false;
+        };
+        // A broken existing branch is not a fresh unborn checkout.
+        if !probe(&["show-ref", "--verify", "--quiet", reference])
+            .is_some_and(|out| out.status.code() == Some(1))
+        {
+            return false;
+        }
+        let Some(identity) =
+            crate::repo_head::checkout_origin_identity(root, repo.local_root().unwrap_or_default())
+        else {
+            return false;
+        };
+        nestweaver_schema::repo_uid(&repo.instance_id, &identity) == repo.uid
     }
 
     /// Returns a handle that can request graceful shutdown from another
@@ -1753,6 +1864,9 @@ impl CodeWatcher {
         let base = (store.graph_generation(), store.index_publication_revision());
         let event_paths = relevant.to_vec();
         let insert_initial_repo = store.lookup_repo(r_uid)?.is_none();
+        let initial_directory_provenance = insert_initial_repo
+            .then(|| crate::repo_head::directory_provenance(&self.repo_root, "watch"))
+            .flatten();
         let reader = self.reader_for(repo_url)?;
         // Manifest edits do not require source parsing or symbol writes. Debt
         // must precede generation invalidation so interruption cannot leave a
@@ -1835,10 +1949,19 @@ impl CodeWatcher {
             ) {
                 return Ok(WatchBatchOutcome::Skipped { reason });
             }
-            if !self.publish_manifest_invalidation(store, r_uid)? {
-                return Ok(WatchBatchOutcome::Skipped {
-                    reason: anyhow::anyhow!("publication busy; manifest watcher batch must retry"),
-                });
+            match self.publish_manifest_invalidation(store, r_uid) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(WatchBatchOutcome::Skipped {
+                        reason: anyhow::anyhow!(
+                            "publication busy; manifest watcher batch must retry"
+                        ),
+                    });
+                }
+                Err(reason) if reason.is::<WatchOwnershipRefused>() => {
+                    return Ok(WatchBatchOutcome::Skipped { reason });
+                }
+                Err(reason) => return Err(reason),
             }
             return Ok(WatchBatchOutcome::ManifestPending);
         }
@@ -2229,12 +2352,37 @@ impl CodeWatcher {
         // Never wait for publication while owning the write gate: the
         // incumbent may need that gate to finish. A skipped batch is retained
         // by the ordinary reconciliation/backoff path and prepared afresh.
-        crate::bare_clone::ensure_repo_root_matches_identity(store, r_uid, &self.repo_root)?;
         let Some(lease) = store.try_acquire_index_publication_lease()? else {
             return Ok(WatchBatchOutcome::Skipped {
                 reason: anyhow::anyhow!("publication busy; code watcher batch must retry"),
             });
         };
+        match self.verified_registration(store, r_uid) {
+            Ok(registration) if registration.is_none() == insert_initial_repo => {}
+            Ok(_) => {
+                return Ok(WatchBatchOutcome::Skipped {
+                    reason: anyhow::anyhow!(
+                        "watcher registration changed before publication; retry"
+                    ),
+                });
+            }
+            Err(reason) => return Ok(WatchBatchOutcome::Skipped { reason }),
+        }
+        if insert_initial_repo
+            && crate::repo_head::directory_provenance(&self.repo_root, "watch")
+                != initial_directory_provenance
+        {
+            return Ok(WatchBatchOutcome::Skipped {
+                reason: anyhow::anyhow!(
+                    "watcher directory provenance changed before publication; retry"
+                ),
+            });
+        }
+        if let Err(reason) =
+            self.validate_prepared_batch(store, &reader, base, &snapshot_paths, &source_snapshot)
+        {
+            return Ok(WatchBatchOutcome::Skipped { reason });
+        }
         if let Err(reason) = crate::extensions::verify_annotated_symbol_replacements(
             store,
             prepared_paths
@@ -2277,8 +2425,12 @@ impl CodeWatcher {
             .begin_transaction()
             .context("begin code watcher batch transaction")?;
         if !retain_directory_provenance {
-            GraphStore::set_repo_directory_provenance_on(&txn, r_uid, None)
-                .context("clear directory provenance for watcher publication")?;
+            GraphStore::set_repo_directory_provenance_on(
+                &txn,
+                r_uid,
+                initial_directory_provenance.as_deref(),
+            )
+            .context("clear directory provenance for watcher publication")?;
         }
         if insert_initial_repo {
             nestweaver_store::GraphStore::insert_repo_on(
@@ -2525,6 +2677,16 @@ impl CodeWatcher {
         let Some(lease) = store.try_acquire_index_publication_lease()? else {
             return Ok(false);
         };
+        match self.verified_registration(store, r_uid) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(WatchOwnershipRefused(
+                    "watcher registration disappeared before manifest publication".into(),
+                )
+                .into());
+            }
+            Err(error) => return Err(WatchOwnershipRefused(format!("{error:#}")).into()),
+        }
         crate::manifest::mark_manifest_reconciliation_pending(
             &self.db_path,
             "code watcher manifest edit",
@@ -3333,6 +3495,11 @@ impl CodeWatcher {
         if self.stop_flag.load(Ordering::Acquire) {
             return Err(WatchMutationRefused.into());
         }
+        match self.verified_registration(store, r_uid) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(WatchBatchOutcome::Unchanged),
+            Err(reason) => return Ok(WatchBatchOutcome::Skipped { reason }),
+        }
         let reader = self.reader_for(repo_url)?;
         let manifest_check = crate::manifest::working_tree_manifest_requires_reconciliation(
             store,
@@ -3428,9 +3595,10 @@ impl CodeWatcher {
             let mut mutation_lease = None;
             let last = index + 1 == total_chunks;
             if let Some(plan) = &contract_plan {
+                let mut ownership_error = None;
                 let start = ((index % chunks) * chunk_size).min(drift.replay.len());
                 let end = (start + chunk_size).min(drift.replay.len());
-                match self.process_batch_with_plan_and_admission(
+                let outcome = self.process_batch_with_plan_and_admission(
                     store,
                     r_uid,
                     repo_url,
@@ -3447,6 +3615,10 @@ impl CodeWatcher {
                         if store.lookup_repo(r_uid)?.is_none() {
                             return Ok(false);
                         }
+                        if let Err(reason) = self.verified_registration(store, r_uid) {
+                            ownership_error = Some(reason);
+                            return Ok(false);
+                        }
                         if index == 0 && chunks > 1 {
                             self.save_resolution_debt(r_uid, &drift.replay)?;
                             store.set_contract_derivation_failed(
@@ -3456,7 +3628,11 @@ impl CodeWatcher {
                         }
                         Ok(true)
                     },
-                )? {
+                )?;
+                if let Some(reason) = ownership_error {
+                    return Ok(WatchBatchOutcome::Skipped { reason });
+                }
+                match outcome {
                     WatchBatchOutcome::Published { files_processed } => {
                         processed += files_processed
                     }
@@ -3475,6 +3651,9 @@ impl CodeWatcher {
                 mutation_lease = self.acquire_mutation_lease("watch_code_batch")?;
                 if store.lookup_repo(r_uid)?.is_none() {
                     return Ok(WatchBatchOutcome::Unchanged);
+                }
+                if let Err(reason) = self.verified_registration(store, r_uid) {
+                    return Ok(WatchBatchOutcome::Skipped { reason });
                 }
                 let io = crate::index::FileSystemIndexEpilogueIo;
                 let publication = self.establish_graph_publication_with_io(store, &io)?;
@@ -4183,6 +4362,13 @@ impl CodeWatcher {
         let Some(repo) = store.lookup_repo(r_uid)? else {
             return Ok(());
         };
+        let verified_head = match self.verified_registration(store, r_uid)? {
+            Some(crate::repo_head::RegisteredRoot::Local { head: Some(head) }) => head,
+            _ => return Ok(()),
+        };
+        if verified_head != head {
+            return Ok(());
+        }
         if repo.indexed_sha == head {
             return Ok(());
         }
@@ -5778,6 +5964,274 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "git init failed");
+    }
+
+    #[test]
+    fn watcher_refuses_foreign_origin_during_batch_and_head_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.test/original.git",
+        ]);
+        let file = root.join("main.js");
+        std::fs::write(&file, "export function trusted() { return 1; }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+        let indexed = git(&["rev-parse", "HEAD"]);
+        let url = "https://example.test/original.git";
+        let uid = nestweaver_schema::repo_uid("test", url);
+        let db = dir.path().join("graph.lbug");
+        crate::index::index_directory(&root, &db, "test", url, &indexed).unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let watcher = CodeWatcher::new(&db, &root, "test");
+        std::fs::write(&file, "export function foreign() { return 2; }\n").unwrap();
+        // The origin flips after preparation but before mutation admission.
+        let outcome = watcher
+            .process_batch_with_io_and_hook(
+                &store,
+                &uid,
+                url,
+                std::slice::from_ref(&file),
+                &crate::index::FileSystemIndexEpilogueIo,
+                || {
+                    git(&[
+                        "remote",
+                        "set-url",
+                        "origin",
+                        "https://example.test/foreign.git",
+                    ]);
+                },
+            )
+            .unwrap();
+        assert!(matches!(outcome, WatchBatchOutcome::Skipped { .. }));
+        assert!(repo_symbol_names(&store, &uid).contains("trusted"));
+        assert!(!repo_symbol_names(&store, &uid).contains("foreign"));
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            indexed
+        );
+        let generation = store.graph_generation();
+        let manifest = root.join("package.json");
+        std::fs::write(&manifest, "{\"name\":\"foreign\"}\n").unwrap();
+        let manifest_outcome = watcher
+            .process_batch_with_io_and_hook(
+                &store,
+                &uid,
+                url,
+                &[manifest.clone()],
+                &crate::index::FileSystemIndexEpilogueIo,
+                || {},
+            )
+            .unwrap();
+        assert!(matches!(
+            manifest_outcome,
+            WatchBatchOutcome::Skipped { .. }
+        ));
+        assert_eq!(store.graph_generation(), generation);
+        std::fs::remove_file(manifest).unwrap();
+        // An empty commit exercises the separate HEAD-only path.
+        std::fs::write(&file, "export function trusted() { return 1; }\n").unwrap();
+        git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+        assert!(watcher.record_applied_head(&store, &uid, false).is_err());
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            indexed
+        );
+        git(&["remote", "set-url", "origin", url]);
+        watcher.record_applied_head(&store, &uid, false).unwrap();
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            git(&["rev-parse", "HEAD"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_accepts_verified_git_directory_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let root = parent.join("component");
+        std::fs::create_dir_all(&root).unwrap();
+        git_init(&parent);
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&parent)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let file = root.join("main.js");
+        std::fs::write(&file, "export function before() { return 1; }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let url = format!("file://{}", root.display());
+        let uid = nestweaver_schema::repo_uid("test", &url);
+        let (_result, store) =
+            crate::index::index_directory_in_memory(&root, "test", &url, &head).unwrap();
+        let watcher = CodeWatcher::new(dir.path().join("graph.lbug"), &root, "test");
+        std::fs::write(&file, "export function after() { return 2; }\n").unwrap();
+        assert!(matches!(
+            watcher
+                .process_batch_with_io_and_hook(
+                    &store,
+                    &uid,
+                    &url,
+                    &[file],
+                    &crate::index::FileSystemIndexEpilogueIo,
+                    || {}
+                )
+                .unwrap(),
+            WatchBatchOutcome::Published { .. }
+        ));
+        assert!(repo_symbol_names(&store, &uid).contains("after"));
+    }
+
+    #[test]
+    fn watch_first_unborn_git_root_accepts_later_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git_init(&root);
+        let file = root.join("main.js");
+        std::fs::write(&file, "export function before() { return 1; }\n").unwrap();
+        let url = format!("file://{}", root.display());
+        let uid = nestweaver_schema::repo_uid("test", &url);
+        let store = GraphStore::in_memory().unwrap();
+        let watcher = CodeWatcher::new(dir.path().join("graph.lbug"), &root, "test");
+        assert!(matches!(
+            watcher
+                .process_batch_with_io_and_hook(
+                    &store,
+                    &uid,
+                    &url,
+                    std::slice::from_ref(&file),
+                    &crate::index::FileSystemIndexEpilogueIo,
+                    || {}
+                )
+                .unwrap(),
+            WatchBatchOutcome::Published { .. }
+        ));
+        assert_eq!(
+            store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+            "watch"
+        );
+        std::fs::write(&file, "export function after() { return 2; }\n").unwrap();
+        assert!(matches!(
+            watcher
+                .process_batch_with_io_and_hook(
+                    &store,
+                    &uid,
+                    &url,
+                    &[file],
+                    &crate::index::FileSystemIndexEpilogueIo,
+                    || {}
+                )
+                .unwrap(),
+            WatchBatchOutcome::Published { .. }
+        ));
+        assert!(repo_symbol_names(&store, &uid).contains("after"));
+    }
+
+    #[test]
+    fn watcher_new_registration_collision_is_scoped_to_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _, root) = index_fixture_repo(&dir);
+        let url = format!("file://{}", root.display());
+        let other_uid = nestweaver_schema::repo_uid("other", &url);
+        let watcher = CodeWatcher::new(dir.path().join("graph.lbug"), &root, "other");
+        assert!(
+            watcher
+                .verified_registration(&store, &other_uid)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn watch_first_refuses_identity_change_before_initial_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git_init(&root);
+        let file = root.join("main.js");
+        std::fs::write(&file, "export function initial() { return 1; }\n").unwrap();
+        let url = format!("file://{}", root.display());
+        let uid = nestweaver_schema::repo_uid("test", &url);
+        let store = GraphStore::in_memory().unwrap();
+        let watcher = CodeWatcher::new(dir.path().join("graph.lbug"), &root, "test");
+        let result = watcher
+            .process_batch_with_io_and_hook(
+                &store,
+                &uid,
+                &url,
+                &[file],
+                &crate::index::FileSystemIndexEpilogueIo,
+                || {
+                    let output = std::process::Command::new("git")
+                        .args([
+                            "remote",
+                            "add",
+                            "origin",
+                            "https://example.test/foreign.git",
+                        ])
+                        .current_dir(&root)
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success());
+                },
+            )
+            .unwrap();
+        assert!(matches!(result, WatchBatchOutcome::Skipped { .. }));
+        assert!(store.lookup_repo(&uid).unwrap().is_none());
     }
 
     fn graphed_paths(store: &GraphStore, r_uid: &str) -> Vec<String> {
