@@ -840,29 +840,19 @@ enum CliDiagnostic {
     )]
     ExportScopeUnsupported { format: String, scope: String },
 
-    /// A database built by a storage engine older than the one this binary
-    /// links (LadybugDB before 0.21), refused before the engine opened it.
-    ///
-    /// Not corruption and not an outage that clears: the file is intact, it is
-    /// the wrong format for this engine, and the engine itself cannot tell
-    /// because the upgrade changed the string hash without bumping the storage
-    /// version. Opening it anyway would silently miss lookups on non-ASCII keys.
+    /// Refusal to use a database whose engine format is incompatible or
+    /// cannot be verified without replaying its recovery files.
     /// The remedy is ONE command, rendered by [`rebuild_remedy_command`]: a
     /// `publication rebuild` when the invocation named a config, or a fresh
     /// `index` into a NEW path when it did not. Neither writes to this file.
-    #[error("Database must be rebuilt for this version of NestWeaver: {path}")]
+    #[error("NestWeaver cannot safely open the database at {path}")]
     #[diagnostic(
         code(nestweaver::db_rebuild_required),
         help(
             "{path} {reason}.\n\
-             This NestWeaver's storage engine (LadybugDB 0.21) hashes text keys \
-             differently from the engine that built this database, and the file \
-             format did not change to say so, so the database was NOT opened and \
-             nothing in it was changed.\n\
-             Stop the daemon, then rebuild. The rebuild writes a new database \
-             beside this one and switches to it only after it validates; this \
-             file is left exactly as it is, so it remains your rollback copy for \
-             the previous NestWeaver version:\n  \
+             NestWeaver left the database and its recovery files untouched. Keep them together.\n\
+             To rebuild from sources, stop the daemon first. The rebuild writes a new database \
+             beside this one and validates it before switching:\n  \
              {remedy}"
         )
     )]
@@ -1174,6 +1164,29 @@ mod query_database_diagnostic_tests {
 
     const CORRUPTION: &str = "Runtime exception: idx: 18446744073709551614 of the DiskArray \
         to be accessed is >= numElements in DiskArray 1. The database file may be corrupted.";
+
+    #[test]
+    fn rebuild_refusal_preserves_the_reason_from_old_and_new_daemons() {
+        let path = "/test/with space/graph.lbug";
+        let reason = "has no engine-format marker and has crash debris beside it";
+        let old = format!(
+            "database rebuild required (nestweaver::db_rebuild_required): {path} {reason}. \
+             This NestWeaver's storage engine (LadybugDB 0.21) hashes text keys differently"
+        );
+        let current = nestweaver_store::StoreError::RebuildRequired {
+            path: Box::new(PathBuf::from(path)),
+            reason: reason.into(),
+        }
+        .to_string();
+        for message in [old, current] {
+            let (path, reason) = parse_rebuild_required(&message).unwrap();
+            let report = rebuild_required_diagnostic(path, reason);
+            let help = report.help().unwrap().to_string();
+            assert!(help.contains("has no engine-format marker and has crash debris beside it"));
+            assert!(help.contains("left the database and its recovery files untouched"));
+            assert!(!help.contains("LadybugDB 0.21"));
+        }
+    }
 
     #[test]
     fn local_query_identity_ignores_prose_and_the_last_direct_open() {

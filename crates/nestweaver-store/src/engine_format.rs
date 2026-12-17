@@ -260,8 +260,10 @@ pub(crate) fn check(db_path: &Path) -> Result<Precheck, crate::StoreError> {
             format!(
                 "has no engine-format marker and has crash debris beside it ({}), so its \
                  format cannot be verified without replaying a log this engine may not be \
-                 able to read. If the previous NestWeaver version built it, open it once with \
-                 that version to finish its checkpoint, then back it up and rebuild",
+                 able to read. If this is a copy, verify that the format marker and recovery \
+                 files came from the same stopped database. If the previous NestWeaver version \
+                 built it, open it once with that version to finish its checkpoint, then back \
+                 it up and rebuild",
                 debris.display()
             ),
         ));
@@ -340,7 +342,13 @@ mod tests {
             std::fs::write(&debris, b"x").unwrap();
             let error = check(&db).unwrap_err();
             assert!(error.is_rebuild_required(), "{suffix}: {error}");
-            assert!(error.to_string().contains(suffix), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(suffix), "{message}");
+            assert!(message.contains("came from the same stopped database"));
+            assert!(message.contains("left the database and its recovery files untouched"));
+            assert!(!message.contains("LadybugDB 0.21"));
+            assert_eq!(std::fs::read(&db).unwrap(), b"not empty");
+            assert_eq!(std::fs::read(&debris).unwrap(), b"x");
             std::fs::remove_file(&debris).unwrap();
         }
     }
