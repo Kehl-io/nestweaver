@@ -13020,16 +13020,16 @@ pub fn brain_status_json(
                 "action": "restore or verify the original checkout before updating the index"
             }));
         }
-        if let nestweaver_engine::repo_head::RegisteredRoot::Local { head: Some(head) } = verdict {
-            if !head.is_empty() && head != repo.indexed_sha {
-                staleness_warnings.push(json!({
-                    "repo": repo.name.as_deref().unwrap_or(&repo.url),
-                    "indexed_sha": &repo.indexed_sha[..8.min(repo.indexed_sha.len())],
-                    "head_sha": &head[..8.min(head.len())],
-                    "warning": "index is behind git HEAD",
-                    "action": "run `nestweaver index --repo <path>` to update"
-                }));
-            }
+        if let nestweaver_engine::repo_head::RegisteredRoot::Local { head: Some(head) } = verdict
+            && head != repo.indexed_sha
+        {
+            staleness_warnings.push(json!({
+                "repo": repo.name.as_deref().unwrap_or(&repo.url),
+                "indexed_sha": &repo.indexed_sha[..8.min(repo.indexed_sha.len())],
+                "head_sha": &head[..8.min(head.len())],
+                "warning": "index is behind git HEAD",
+                "action": "run `nestweaver index --repo <path>` to update"
+            }));
         }
     }
 
