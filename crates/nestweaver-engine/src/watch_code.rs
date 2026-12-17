@@ -2378,9 +2378,16 @@ impl CodeWatcher {
                 ),
             });
         }
-        if let Err(reason) =
-            self.validate_prepared_batch(store, &reader, base, &snapshot_paths, &source_snapshot)
-        {
+        // Our own lease acquisition advances the publication revision once.
+        // Any additional change still indicates an intervening publication.
+        let owned_base = (base.0, base.1.wrapping_add(1));
+        if let Err(reason) = self.validate_prepared_batch(
+            store,
+            &reader,
+            owned_base,
+            &snapshot_paths,
+            &source_snapshot,
+        ) {
             return Ok(WatchBatchOutcome::Skipped { reason });
         }
         if let Err(reason) = crate::extensions::verify_annotated_symbol_replacements(
@@ -9733,6 +9740,50 @@ mod tests {
         assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
         assert!(gate.mutex().try_lock_owned().is_ok());
         assert!(!crate::sidecar_path(&db, ".index-dirty").exists());
+    }
+
+    #[test]
+    fn cold_empty_snapshot_accepts_its_own_publication_lease_but_rejects_an_intervening_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let db = dir.path().join("graph.lbug");
+        let store = GraphStore::open_or_create(&db).unwrap();
+        let url = format!("file://{}", root.display());
+        let uid = nestweaver_schema::repo_uid("test", &url);
+        let watcher = CodeWatcher::new(&db, &root, "test");
+        let raced = watcher
+            .process_batch_with_io_and_hook(
+                &store,
+                &uid,
+                &url,
+                &[],
+                &crate::index::FileSystemIndexEpilogueIo,
+                || {
+                    drop(store.acquire_index_publication_lease().unwrap());
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(raced, WatchBatchOutcome::Skipped { reason } if reason.to_string().contains("graph changed"))
+        );
+        assert!(store.lookup_repo(&uid).unwrap().is_none());
+        let clean = watcher
+            .process_batch_with_io_and_hook(
+                &store,
+                &uid,
+                &url,
+                &[],
+                &crate::index::FileSystemIndexEpilogueIo,
+                || {},
+            )
+            .unwrap();
+        assert!(
+            matches!(clean, WatchBatchOutcome::Published { files_processed: 0 }),
+            "{clean:?}"
+        );
+        assert!(store.lookup_repo(&uid).unwrap().is_some());
     }
 
     #[test]
