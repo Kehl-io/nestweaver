@@ -5012,15 +5012,25 @@ pub fn dispatch_cancellable(
     // None advance the graph generation or indexed scope digest, so caching
     // this request can replay an empty diff or bypass repository validation.
     // Mirror the producer's precedence: explicit files use graph data only.
-    let live_git_diff = name == "affected_tests"
-        && args.get("changed_files").is_none()
-        && args.get("base_ref").and_then(Value::as_str).is_some();
-    let result =
-        if is_cacheable_tool(name) && !cache_bypassed(&args) && !live_note_body && !live_git_diff {
-            maybe_cached(store, tantivy, name, args, embed_model, cancel, visible)
-        } else {
-            dispatch_uncached(store, tantivy, name, args, embed_model, cancel, visible)
-        };
+    let live_git_diff = name == "brain_diff"
+        || (name == "affected_tests"
+            && args.get("changed_files").is_none()
+            && args.get("base_ref").and_then(Value::as_str).is_some());
+    // Opted-in inline bodies read the working tree, which can change or move
+    // without advancing the graph generation. Skip both cached results and
+    // single-flight sharing, including for explicit roots and legacy entries.
+    let live_symbol_bodies = matches!(name, "brain_search" | "brain_context")
+        && args.get("include_bodies").and_then(Value::as_bool) == Some(true);
+    let result = if is_cacheable_tool(name)
+        && !cache_bypassed(&args)
+        && !live_note_body
+        && !live_git_diff
+        && !live_symbol_bodies
+    {
+        maybe_cached(store, tantivy, name, args, embed_model, cancel, visible)
+    } else {
+        dispatch_uncached(store, tantivy, name, args, embed_model, cancel, visible)
+    };
 
     // nw-315: THE tool layer is the author of provenance, because it is the
     // only layer every route passes through.
@@ -5645,9 +5655,8 @@ fn dispatch_tool_arm(
 // `crates/nestweaver-mcp/build.rs` for the scope and its one documented gap.
 include!(concat!(env!("OUT_DIR"), "/response_shape_version.rs"));
 
-/// Deterministic READ tools whose responses are safe to cache. A tool qualifies
-/// only if, given the same graph (same generation + scope digest) and the same
-/// normalized args, it returns the same response.
+/// Tools offering cache controls. Dispatch excludes individual requests that
+/// read live filesystem state even when their tool appears in this list.
 ///
 /// Deliberately EXCLUDED:
 /// - write/mutation tools (`brain_add_source`, `set_extension`) — they change
@@ -12810,14 +12819,33 @@ fn counts_disclosure(
 /// Render each status repository using its own stored root. URLs are not
 /// unique across instances, so callers must not reassociate rows by URL alone.
 pub fn brain_status_repo_inventory(
+    store: &GraphStore,
     repos: &[nestweaver_schema::Repo],
     config: Option<&nestweaver_engine::InstanceConfig>,
 ) -> Vec<Value> {
+    let roots: Vec<_> = repos
+        .iter()
+        .map(|repo| nestweaver_engine::repo_head::registered_root_in_store(store, repo))
+        .collect();
+    brain_status_repo_inventory_with_roots(repos, config, &roots)
+}
+
+fn brain_status_repo_inventory_with_roots(
+    repos: &[nestweaver_schema::Repo],
+    config: Option<&nestweaver_engine::InstanceConfig>,
+    roots: &[nestweaver_engine::repo_head::RegisteredRoot],
+) -> Vec<Value> {
     repos
         .iter()
-        .map(|repo| {
+        .zip(roots)
+        .map(|(repo, verdict)| {
             use nestweaver_engine::content_reader::{ContentReader, FilesystemReader};
-            let root = repo.local_root().map(Path::new);
+            let root = match verdict {
+                nestweaver_engine::repo_head::RegisteredRoot::Local { .. } => {
+                    repo.local_root().map(Path::new)
+                }
+                _ => None,
+            };
             let excludes = config
                 .map(|config| config.exclude_globs_for(&repo.url, root))
                 .unwrap_or(&[]);
@@ -12973,7 +13001,12 @@ pub fn brain_status_json(
     // subset locally.
     let warnings = brain_status_warnings_for(store, store.db_path(), publication_status.as_ref());
     let eligibility_config = current_instance_config();
-    let repos_json = brain_status_repo_inventory(&repos, eligibility_config.as_deref());
+    let roots: Vec<_> = repos
+        .iter()
+        .map(|repo| nestweaver_engine::repo_head::registered_root_in_store(store, repo))
+        .collect();
+    let repos_json =
+        brain_status_repo_inventory_with_roots(&repos, eligibility_config.as_deref(), &roots);
 
     // Every instance id present in this database, sorted for a stable
     // document. Previously a direct-path-only key; the daemon path gains it
@@ -12985,7 +13018,7 @@ pub fn brain_status_json(
 
     // P0-3: Surface staleness warnings proactively.
     let mut staleness_warnings: Vec<Value> = Vec::new();
-    for repo in &repos {
+    for (repo, verdict) in repos.iter().zip(&roots) {
         if repo.indexed_sha == "local" || repo.indexed_sha.is_empty() {
             staleness_warnings.push(json!({
                 "repo": repo.name.as_deref().unwrap_or(&repo.url),
@@ -12996,11 +13029,16 @@ pub fn brain_status_json(
         }
         // Disk checks only apply to repos with a known local working tree;
         // remote-identity repos without one (root_path: None) are skipped.
-        let Some(path) = repo.local_root() else {
+        if matches!(
+            verdict,
+            nestweaver_engine::repo_head::RegisteredRoot::Remote
+        ) {
             continue;
-        };
-        let repo_path = std::path::Path::new(path);
-        if !repo_path.exists() {
+        }
+        if matches!(
+            verdict,
+            nestweaver_engine::repo_head::RegisteredRoot::Missing
+        ) {
             staleness_warnings.push(json!({
                 "repo": repo.name.as_deref().unwrap_or(&repo.url),
                 "warning": "path does not exist on disk",
@@ -13008,8 +13046,6 @@ pub fn brain_status_json(
             }));
             continue;
         }
-        // Check git HEAD vs indexed SHA — fast (no network), just reads .git/HEAD
-        let verdict = nestweaver_engine::repo_head::registered_root_in_store(store, repo);
         if matches!(
             verdict,
             nestweaver_engine::repo_head::RegisteredRoot::Unverifiable
@@ -13021,7 +13057,7 @@ pub fn brain_status_json(
             }));
         }
         if let nestweaver_engine::repo_head::RegisteredRoot::Local { head: Some(head) } = verdict
-            && head != repo.indexed_sha
+            && head != &repo.indexed_sha
         {
             staleness_warnings.push(json!({
                 "repo": repo.name.as_deref().unwrap_or(&repo.url),
@@ -28117,6 +28153,174 @@ mod cache_dispatch_tests {
         FLUSH_COUNTER.with(|c| c.set(0));
     }
 
+    #[test]
+    fn brain_diff_rechecks_checkout_after_a_warm_cached_answer() {
+        reset_session();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(root.join("main.js"), "function greet(){return 1;}\n").unwrap();
+        git(&["add", "main.js"]);
+        git(&["commit", "-q", "-m", "initial"]);
+        let sha = nestweaver_engine::repo_head::local_head(&root).unwrap();
+        let url = format!("file://{}", root.display());
+        let db = dir.path().join("test.lbug");
+        nestweaver_engine::index_directory(&root, &db, "test", &url, &sha).unwrap();
+        set_current_db_path(db.clone());
+        let store = GraphStore::open(&db).unwrap();
+        let args = json!({"repo": url});
+        // A matching entry left by an older binary must also be ignored.
+        let cached =
+            maybe_cached(&store, None, "brain_diff", args.clone(), None, None, None).unwrap();
+        assert_eq!(cached["head_sha"], sha);
+        flush_response_cache();
+        reset_session();
+        assert_eq!(
+            dispatch(&store, None, "brain_diff", args.clone(), None).unwrap()["head_sha"],
+            sha
+        );
+        for option in [json!({"no_cache": true}), json!({"cache": "bypass"})] {
+            let mut bypass_args = args.clone();
+            bypass_args
+                .as_object_mut()
+                .unwrap()
+                .extend(option.as_object().unwrap().clone());
+            assert_eq!(
+                dispatch(&store, None, "brain_diff", bypass_args, None).unwrap()["head_sha"],
+                sha
+            );
+        }
+        fs::rename(&root, dir.path().join("saved")).unwrap();
+        let missing = dispatch(&store, None, "brain_diff", args.clone(), None).unwrap_err();
+        assert!(missing.to_string().contains("cannot verify"), "{missing:#}");
+        fs::create_dir(&root).unwrap();
+        git(&["init", "-q"]);
+        fs::write(root.join("main.js"), "function greet(){return 999;}\n").unwrap();
+        git(&["add", "main.js"]);
+        git(&["commit", "-q", "-m", "replacement"]);
+        // The replacement has a distinct registered identity.
+        git(&["remote", "add", "origin", "https://example.test/foreign"]);
+        let foreign = dispatch(&store, None, "brain_diff", args, None).unwrap_err();
+        assert!(foreign.to_string().contains("cannot verify"), "{foreign:#}");
+        assert_eq!(CACHE_HITS.with(|c| c.get()), 0);
+        assert_eq!(CACHE_MISSES.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    fn inline_symbol_bodies_bypass_warm_entries_and_follow_live_source() {
+        for (name, args) in [
+            (
+                "brain_context",
+                json!({"seeds": ["greet"], "include_bodies": true, "weight_semantic": 0}),
+            ),
+            (
+                "brain_search",
+                json!({"query": "greet", "include_bodies": true, "response_format": "detailed"}),
+            ),
+        ] {
+            reset_session();
+            let (dir, db) = index_on_disk();
+            set_current_db_path(db.clone());
+            let store = GraphStore::open(&db).unwrap();
+            let admitted = admit_tool_arguments(name, args.clone(), None).unwrap();
+            let key = response_cache_key(name, &admitted, &db, None, None);
+            let mut cache = nestweaver_store::cache::ResponseCache::open(
+                &db,
+                nestweaver_store::cache::DEFAULT_MAX_SIZE_MB,
+                RESPONSE_SHAPE_VERSION,
+            );
+            cache.insert(
+                key,
+                name,
+                br#"{"legacy_probe":true}"#,
+                store.graph_generation(),
+                whole_db_scope_digest(&db),
+            );
+            RESPONSE_CACHE.with(|map| {
+                map.borrow_mut().insert(db.clone(), cache);
+            });
+            let warm = dispatch(&store, None, name, args.clone(), None).unwrap();
+            assert!(
+                warm.get("legacy_probe").is_none(),
+                "{name} served cached live data"
+            );
+            assert!(
+                warm.to_string().contains("return hello(n)"),
+                "{name}: {warm}"
+            );
+            let root = dir.path().join("repo");
+            fs::write(
+                root.join("main.js"),
+                "function greet(n){return hello(n)+123;}\nfunction hello(n){return n;}\n",
+            )
+            .unwrap();
+            let edited = dispatch(&store, None, name, args.clone(), None).unwrap();
+            assert!(edited.to_string().contains("+123"), "{name}: {edited}");
+            fs::rename(&root, dir.path().join("moved")).unwrap();
+            let missing = dispatch(&store, None, name, args, None).unwrap();
+            assert!(!missing.to_string().contains("+123"), "{name}: {missing}");
+            assert_eq!(CACHE_HITS.with(|c| c.get()), 0, "{name}");
+            assert_eq!(CACHE_MISSES.with(|c| c.get()), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn project_context_does_not_accept_live_body_options() {
+        let schema = tool_schema_project_context();
+        assert_eq!(schema["inputSchema"]["additionalProperties"], false);
+        assert!(
+            schema["inputSchema"]["properties"]
+                .get("include_bodies")
+                .is_none()
+        );
+        assert!(
+            admit_tool_arguments(
+                "project_context",
+                json!({"project":"p", "include_bodies":true}),
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn graph_only_search_still_uses_response_cache() {
+        reset_session();
+        let (_dir, db) = index_on_disk();
+        set_current_db_path(db.clone());
+        let store = GraphStore::open(&db).unwrap();
+        let args = json!({"query":"greet"});
+        dispatch(&store, None, "brain_search", args.clone(), None).unwrap();
+        dispatch(&store, None, "brain_search", args, None).unwrap();
+        assert_eq!(CACHE_MISSES.with(|c| c.get()), 1);
+        assert_eq!(CACHE_HITS.with(|c| c.get()), 1);
+    }
+
     /// Repeating a base-ref request must observe live files and metadata even
     /// while the graph and indexed scope stay unchanged. Exercise dispatch,
     /// including its disk-backed cache, rather than just the Git helper.
@@ -31409,6 +31613,97 @@ mod cache_dispatch_tests {
         let status = dispatch(&store, None, "brain_status", json!({}), None).unwrap();
         assert_eq!(status["index_publication"]["dirty"], json!(false));
         assert_eq!(status["index_publication"]["wedged"], json!(false));
+    }
+
+    #[test]
+    fn brain_status_inventory_withholds_unverified_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foreign.txt"), "foreign").unwrap();
+        let repo = nestweaver_schema::Repo {
+            uid: "repo:unverified".into(),
+            url: "https://example.test/original".into(),
+            indexed_sha: "a".repeat(40),
+            staleness_commits_behind: 0,
+            instance_id: "test".into(),
+            name: None,
+            root_path: Some(dir.path().to_string_lossy().into_owned()),
+        };
+        let store = GraphStore::in_memory().unwrap();
+        let rows = brain_status_repo_inventory(&store, &[repo], None);
+        assert!(rows[0]["exclusion_inventory"].is_null());
+    }
+
+    #[test]
+    fn brain_status_inventory_counts_excluded_tracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init"]);
+        std::fs::write(dir.path().join("excluded.js"), "hello").unwrap();
+        git(&["add", "excluded.js"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-m",
+            "initial",
+        ]);
+        let sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let url = format!("file://{}", dir.path().display());
+        let repo = nestweaver_schema::Repo {
+            uid: nestweaver_schema::uid::repo_uid("test", &url),
+            url: url.clone(),
+            indexed_sha: sha,
+            staleness_commits_behind: 0,
+            instance_id: "test".into(),
+            name: None,
+            root_path: Some(dir.path().to_string_lossy().into_owned()),
+        };
+        let config = nestweaver_engine::InstanceConfig::from_toml_str(&format!(
+            r#"
+instance_id = "test"
+[snapshot_storage]
+backend = "local"
+path = "/tmp/snapshots"
+[workspace]
+backend = "local"
+path = "/tmp/workspace"
+[inference]
+endpoint = "http://localhost:8080"
+embedding_model = "text-embedding-3-small"
+summary_model = "gpt-4o-mini"
+[git]
+credential_method = "ssh"
+[[repos]]
+url = {url:?}
+exclude = ["excluded.js"]
+"#
+        ))
+        .unwrap();
+        let store = GraphStore::in_memory().unwrap();
+        let rows = brain_status_repo_inventory(&store, &[repo], Some(&config));
+        assert_eq!(rows[0]["exclusion_inventory"]["tracked_files"], 1);
     }
 
     /// The shared builder serves ONE top-level schema on every path: the
