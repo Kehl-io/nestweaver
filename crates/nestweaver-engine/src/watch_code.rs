@@ -2333,10 +2333,15 @@ impl CodeWatcher {
             lease_wait_ms: wait_started.elapsed().as_millis() as u64,
             publication_started: Instant::now(),
         };
-        if let Err(reason) =
-            self.validate_prepared_batch(store, &reader, base, &snapshot_paths, &source_snapshot)
-        {
-            return Ok(WatchBatchOutcome::Skipped { reason });
+        // Reject a changed graph before taking the publication lease without
+        // repeating the full source/probe walk. The authoritative snapshot
+        // validation still runs under both mutation and publication ownership.
+        if base != (store.graph_generation(), store.index_publication_revision()) {
+            return Ok(WatchBatchOutcome::Skipped {
+                reason: anyhow::anyhow!(
+                    "graph changed while code watcher prepared or waited; batch must be prepared again"
+                ),
+            });
         }
         match crate::index::watcher_contract_input_snapshot(&reader) {
             Ok(snapshot) if snapshot == contract_plan.observed_input_hashes => {}
