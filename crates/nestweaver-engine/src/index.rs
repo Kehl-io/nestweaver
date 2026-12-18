@@ -5644,17 +5644,29 @@ where
     F: FnMut() -> Result<G, anyhow::Error>,
 {
     let started = Instant::now();
+    let r_uid = repo_uid(instance_id, repo_url);
     let directory_provenance_before_scan = if background.is_none() {
         root_path
             .and_then(|path| crate::repo_head::directory_provenance(Path::new(path), indexed_sha))
     } else {
-        None
+        // An automatic catch-up must retain an existing physical directory
+        // binding and must never establish a new one for a replacement root.
+        let proof = store
+            .get_repo_directory_provenance(&r_uid)?
+            .filter(|proof| crate::repo_head::is_plain_directory_provenance(proof));
+        if proof.is_some()
+            && root_path
+                .and_then(|path| crate::repo_head::plain_directory_provenance(Path::new(path)))
+                != proof
+        {
+            return Err(BackgroundIndexInputsChanged("registered directory changed").into());
+        }
+        proof
     };
 
     // 1. Compute the Repo UID. Graph mutations are deferred until after file
     // scan/parse/collection so worker threads can fan out expensive parsing and
     // only serialize LadybugDB writes.
-    let r_uid = repo_uid(instance_id, repo_url);
     let watcher_debt = background
         .zip(store.db_path())
         .map(|(background, db_path)| WatcherDebtInput::capture(db_path, &r_uid, &background.source))
@@ -6529,6 +6541,13 @@ where
             return Err(BackgroundIndexInputsChanged("graph changed during preparation").into());
         }
         (background.validate_claim)()?;
+        if directory_provenance_before_scan.is_some()
+            && root_path
+                .and_then(|path| crate::repo_head::plain_directory_provenance(Path::new(path)))
+                != directory_provenance_before_scan
+        {
+            return Err(BackgroundIndexInputsChanged("registered directory changed").into());
+        }
         if let Some(debt) = &watcher_debt {
             debt.ensure_current()?;
         }
@@ -6675,7 +6694,11 @@ where
             .as_ref()
             .and_then(|before| {
                 let after = root_path.and_then(|path| {
-                    crate::repo_head::directory_provenance(Path::new(path), indexed_sha)
+                    if background.is_some() {
+                        crate::repo_head::plain_directory_provenance(Path::new(path))
+                    } else {
+                        crate::repo_head::directory_provenance(Path::new(path), indexed_sha)
+                    }
                 });
                 (after.as_ref() == Some(before)).then(|| before.clone())
             });
@@ -26312,6 +26335,13 @@ module.exports = { check, plain };\n";
         let uid = repo_uid("test", url);
         index_directory(&repo, &db_path, "test", url, "before").unwrap();
         let store = GraphStore::open_or_create(&db_path).unwrap();
+        let initial_proof = store.get_repo_directory_provenance(&uid).unwrap();
+        #[cfg(unix)]
+        assert!(
+            initial_proof
+                .as_deref()
+                .is_some_and(crate::repo_head::is_plain_directory_provenance)
+        );
         let write_gate = crate::WriteGate::new();
         let opts = IndexOptions::new("test", url, "after")
             .write_gate(write_gate.clone(), "test_automatic_index");
@@ -26347,6 +26377,10 @@ module.exports = { check, plain };\n";
         assert_eq!(
             store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
             "after"
+        );
+        assert_eq!(
+            store.get_repo_directory_provenance(&uid).unwrap(),
+            initial_proof
         );
         assert!(store.lookup_symbols_by_name("previous").unwrap().is_empty());
         assert!(!store.lookup_symbols_by_name("next").unwrap().is_empty());

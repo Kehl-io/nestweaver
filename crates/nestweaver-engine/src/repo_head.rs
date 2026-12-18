@@ -32,6 +32,33 @@ pub enum RegisteredRoot {
     Local { head: Option<String> },
 }
 
+/// Physical identity for an explicitly indexed ordinary directory. This is
+/// independent of Git so the same directory may later become a checkout.
+#[cfg(unix)]
+pub fn plain_directory_provenance(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&root).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    Some(serde_json::json!({"version": 1, "kind": "plain", "root": root.to_str()?, "dev": meta.dev(), "ino": meta.ino()}).to_string())
+}
+
+#[cfg(not(unix))]
+pub fn plain_directory_provenance(_: &std::path::Path) -> Option<String> {
+    None
+}
+
+pub fn is_plain_directory_provenance(proof: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(proof)
+        .ok()
+        .is_some_and(|v| {
+            v.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+                && v.get("kind").and_then(serde_json::Value::as_str) == Some("plain")
+        })
+}
+
 /// Capture a deliberate subdirectory binding. The Git admin inode binds the
 /// registration to this checkout, while the prefix binds it to this directory.
 /// The stored revision is a publication binding, not proof of source bytes.
@@ -50,7 +77,28 @@ pub fn directory_provenance(path: &std::path::Path, indexed_sha: &str) -> Option
         let output = output.strip_suffix('\n')?;
         Some(output.to_owned())
     };
-    let prefix = git(&["rev-parse", "--show-prefix"])?;
+    let prefix = match git(&["rev-parse", "--show-prefix"]) {
+        Some(prefix) => prefix,
+        None => {
+            // Failure alone is not evidence of a non-Git directory.
+            if !matches!(path.join(".git").symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return None;
+            }
+            let mut probe = crate::git_cmd::git_for_registered_checkout(path);
+            probe
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .env("LC_ALL", "C");
+            let output =
+                crate::git_cmd::run_git_with_timeout(probe, std::time::Duration::from_secs(15))
+                    .ok()?;
+            if output.status.success() || !output.stderr.starts_with(b"fatal: not a git repository")
+            {
+                return None;
+            }
+            return plain_directory_provenance(path);
+        }
+    };
     if prefix.is_empty() {
         return None;
     }
@@ -96,10 +144,13 @@ pub fn registered_root_in_store(
     store: &nestweaver_store::GraphStore,
     repo: &nestweaver_schema::Repo,
 ) -> RegisteredRoot {
-    let proof = store
-        .get_repo_directory_provenance(&repo.uid)
-        .ok()
-        .flatten();
+    let Ok(proof) = store.get_repo_directory_provenance(&repo.uid) else {
+        return if repo.local_root().is_none() {
+            RegisteredRoot::Remote
+        } else {
+            RegisteredRoot::Unverifiable
+        };
+    };
     registered_root_with_provenance(repo, proof.as_deref())
 }
 
@@ -108,22 +159,80 @@ fn registered_root_with_provenance(
     proof: Option<&str>,
 ) -> RegisteredRoot {
     let verdict = registered_root(repo);
-    if verdict != RegisteredRoot::Unverifiable {
-        return verdict;
-    }
     let Some(path) = repo.local_root().map(std::path::Path::new) else {
         return verdict;
     };
-    let Some(stored) = proof else {
+    if let Some(stored) = proof {
+        if matches!(verdict, RegisteredRoot::Missing) {
+            return verdict;
+        }
+        let is_plain = is_plain_directory_provenance(stored);
+        if is_plain {
+            if plain_directory_provenance(path).as_deref() != Some(stored) {
+                return RegisteredRoot::Unverifiable;
+            }
+            if matches!(verdict, RegisteredRoot::Local { .. }) {
+                return verdict;
+            }
+            if !is_git_object_id(&repo.indexed_sha) && verified_unborn_git_root(path, repo) {
+                return RegisteredRoot::Local { head: None };
+            }
+            return RegisteredRoot::Unverifiable;
+        }
+        if directory_provenance(path, &repo.indexed_sha).as_deref() != Some(stored) {
+            return RegisteredRoot::Unverifiable;
+        }
+        return match local_head(path) {
+            Some(head) => RegisteredRoot::Local { head: Some(head) },
+            None => RegisteredRoot::Unverifiable,
+        };
+    }
+    if verdict != RegisteredRoot::Unverifiable {
         return verdict;
+    }
+    if proof.is_none()
+        && !is_git_object_id(&repo.indexed_sha)
+        && verified_unborn_git_root(path, repo)
+    {
+        return RegisteredRoot::Local { head: None };
+    }
+    verdict
+}
+
+/// An unborn root has a symbolic branch that does not yet exist. Broken
+/// refs, detached HEAD, unreadable metadata and mismatched identity refuse.
+fn verified_unborn_git_root(root: &std::path::Path, repo: &nestweaver_schema::Repo) -> bool {
+    if !root.join(".git").exists() || crate::ensure_own_git_metadata(root).is_err() {
+        return false;
+    }
+    let probe = |args: &[&str]| {
+        let mut cmd = crate::git_cmd::git_for_registered_checkout(root);
+        cmd.args(args);
+        crate::git_cmd::run_git_with_timeout(cmd, std::time::Duration::from_secs(15)).ok()
     };
-    if directory_provenance(path, &repo.indexed_sha).as_deref() != Some(stored) {
-        return verdict;
+    if !probe(&["rev-parse", "--is-inside-work-tree", "--show-prefix"])
+        .is_some_and(|out| out.status.success() && out.stdout == b"true\n\n")
+        || probe(&["rev-parse", "--verify", "HEAD^{commit}"]).is_none_or(|out| out.status.success())
+    {
+        return false;
     }
-    match local_head(path) {
-        Some(head) => RegisteredRoot::Local { head: Some(head) },
-        None => RegisteredRoot::Unverifiable,
+    let Some(reference) = probe(&["symbolic-ref", "--quiet", "HEAD"])
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+    else {
+        return false;
+    };
+    let Some(reference) = reference.strip_suffix('\n') else {
+        return false;
+    };
+    if !probe(&["show-ref", "--verify", "--quiet", reference])
+        .is_some_and(|out| out.status.code() == Some(1))
+    {
+        return false;
     }
+    registered_checkout_identity(root, repo).is_some_and(|identity| {
+        nestweaver_schema::uid::repo_uid(&repo.instance_id, &identity) == repo.uid
+    })
 }
 
 /// Resolve a checkout's origin identity, distinguishing an absent origin
@@ -425,6 +534,141 @@ pub fn listing_commits_behind_with_provenance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unborn_checkout_preserves_source_without_inventing_head_and_refuses_broken_identity() {
+        for with_origin in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repo");
+            std::fs::create_dir(&root).unwrap();
+            let root = std::fs::canonicalize(root).unwrap();
+            git(&root, &["init", "-q"]);
+            if with_origin {
+                git(
+                    &root,
+                    &["remote", "add", "origin", "https://example.test/unborn.git"],
+                );
+            }
+            std::fs::write(
+                root.join("main.js"),
+                "export function unborn_source() { return 7; }\n",
+            )
+            .unwrap();
+            let url = if with_origin {
+                "https://example.test/unborn.git".to_string()
+            } else {
+                format!("file://{}", root.display())
+            };
+            let uid = nestweaver_schema::uid::repo_uid("test", &url);
+            let (_, store) =
+                crate::index::index_directory_in_memory(&root, "test", &url, "local").unwrap();
+            let mut repo = store.lookup_repo(&uid).unwrap().unwrap();
+            assert_eq!(
+                registered_root_in_store(&store, &repo),
+                RegisteredRoot::Local { head: None }
+            );
+            let result = crate::read_symbols::read_symbols_from_repo_roots(
+                &store,
+                &["unborn_source".to_owned()],
+                0,
+                None,
+                &root,
+                crate::index_limits::IndexLimits::default(),
+            );
+            assert!(
+                result
+                    .symbols
+                    .iter()
+                    .any(|symbol| symbol.body_available && symbol.body.contains("return 7"))
+            );
+            for sha in ["a".repeat(40), "b".repeat(64)] {
+                repo.indexed_sha = sha;
+                assert_eq!(
+                    registered_root_in_store(&store, &repo),
+                    RegisteredRoot::Unverifiable
+                );
+            }
+            repo.indexed_sha = "local".into();
+            let moved = dir.path().join("moved");
+            std::fs::rename(&root, &moved).unwrap();
+            assert_eq!(
+                registered_root_in_store(&store, &repo),
+                RegisteredRoot::Missing
+            );
+            std::fs::rename(&moved, &root).unwrap();
+            if with_origin {
+                git(
+                    &root,
+                    &[
+                        "remote",
+                        "set-url",
+                        "origin",
+                        "https://example.test/foreign.git",
+                    ],
+                );
+            } else {
+                git(
+                    &root,
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://example.test/foreign.git",
+                    ],
+                );
+            }
+            assert_eq!(
+                registered_root_in_store(&store, &repo),
+                RegisteredRoot::Unverifiable
+            );
+            git(&root, &["remote", "remove", "origin"]);
+            let head = std::fs::read_to_string(root.join(".git/HEAD")).unwrap();
+            let reference = head.strip_prefix("ref: ").unwrap().trim();
+            let broken = root.join(".git").join(reference);
+            std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+            std::fs::write(broken, format!("{}\n", "f".repeat(40))).unwrap();
+            assert_eq!(
+                registered_root_in_store(&store, &repo),
+                RegisteredRoot::Unverifiable
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_directory_proof_refuses_replacement_and_allows_unborn_transition() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        std::fs::write(
+            root.join("main.js"),
+            "export function directory_source() {}\n",
+        )
+        .unwrap();
+        let url = format!("file://{}", root.display());
+        let uid = nestweaver_schema::uid::repo_uid("test", &url);
+        let (_, store) =
+            crate::index::index_directory_in_memory(&root, "test", &url, "local").unwrap();
+        let repo = store.lookup_repo(&uid).unwrap().unwrap();
+        let proof = store.get_repo_directory_provenance(&uid).unwrap().unwrap();
+        assert!(is_plain_directory_provenance(&proof));
+        assert_eq!(
+            registered_root_in_store(&store, &repo),
+            RegisteredRoot::Local { head: None }
+        );
+        git(&root, &["init", "-q"]);
+        assert_eq!(
+            registered_root_in_store(&store, &repo),
+            RegisteredRoot::Local { head: None }
+        );
+        std::fs::rename(&root, dir.path().join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(
+            registered_root_in_store(&store, &repo),
+            RegisteredRoot::Unverifiable
+        );
+    }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
         let status = std::process::Command::new("git")

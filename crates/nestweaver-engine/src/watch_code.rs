@@ -14,7 +14,7 @@
 //! caller owns the thread (the CLI `watch` command runs it in the
 //! foreground).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -747,56 +747,9 @@ impl CodeWatcher {
         if matches!(verdict, crate::repo_head::RegisteredRoot::Local { .. }) {
             return Ok(Some(verdict));
         }
-        // Watch-first and ordinary directory registrations can acquire Git
-        // metadata before their first commit. A previously recorded Git
-        // revision or directory proof must still verify as such.
-        let permits_unborn = !crate::repo_head::is_full_sha(&repo.indexed_sha)
-            && (repo.indexed_sha == "watch" || repo.url.starts_with("file://"))
-            && store.get_repo_directory_provenance(r_uid)?.is_none();
-        if permits_unborn && self.verified_unborn_git_root(&repo) {
-            return Ok(Some(crate::repo_head::RegisteredRoot::Local { head: None }));
-        }
         anyhow::bail!(
             "watcher cannot verify the registered checkout; restore or verify the original checkout before updating the index"
         );
-    }
-
-    fn verified_unborn_git_root(&self, repo: &nestweaver_schema::Repo) -> bool {
-        let root = &self.repo_root;
-        if !root.join(".git").exists() || crate::ensure_own_git_metadata(root).is_err() {
-            return false;
-        }
-        let probe = |args: &[&str]| {
-            let mut cmd = crate::git_cmd::git_for_registered_checkout(root);
-            cmd.args(args);
-            crate::git_cmd::run_git_with_timeout(cmd, Duration::from_secs(15)).ok()
-        };
-        if !probe(&["rev-parse", "--is-inside-work-tree", "--show-prefix"])
-            .is_some_and(|out| out.status.success() && out.stdout == b"true\n\n")
-            || probe(&["rev-parse", "--verify", "HEAD^{commit}"])
-                .is_none_or(|out| out.status.success())
-        {
-            return false;
-        }
-        let Some(reference) = probe(&["symbolic-ref", "--quiet", "HEAD"])
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-        else {
-            return false;
-        };
-        let Some(reference) = reference.strip_suffix('\n') else {
-            return false;
-        };
-        // A broken existing branch is not a fresh unborn checkout.
-        if !probe(&["show-ref", "--verify", "--quiet", reference])
-            .is_some_and(|out| out.status.code() == Some(1))
-        {
-            return false;
-        }
-        let Some(identity) = crate::repo_head::registered_checkout_identity(root, repo) else {
-            return false;
-        };
-        nestweaver_schema::repo_uid(&repo.instance_id, &identity) == repo.uid
     }
 
     /// Returns a handle that can request graceful shutdown from another
@@ -1343,6 +1296,14 @@ impl CodeWatcher {
                          preserved; reconciling with retry"
                     );
                     self.report_batch(Some(&format!("{reason:#}")));
+                    // A later walk may be empty after the last source vanished.
+                    if self.repo_root.join(".git").exists()
+                        || store
+                            .get_repo_directory_provenance(&r_uid)
+                            .is_ok_and(|proof| proof.is_some())
+                    {
+                        self.remember_skipped_paths(&source_events);
+                    }
                     // nw-669 review: only when no retry is owed yet. An owed
                     // retry keeps its schedule — its recomputed drift will
                     // include these paths — so in a permanently blocked repo
@@ -3019,8 +2980,9 @@ impl CodeWatcher {
     /// - a graphed source whose content differs from the graph's
     ///   `content_hash` (a lost edit);
     /// - a graphed source whose file no longer exists (a lost delete). Only
-    ///   inferred when the walk found files at all — an empty scan is an
-    ///   unmounted or unreadable tree, not a deletion (nw-287) — and only on
+    ///   inferred from an empty scan only when the registered root is verified
+    ///   and each absent path is proved through readable, non-symlink parents;
+    ///   otherwise an empty scan may be an unmounted tree (nw-287). Only on
     ///   `NotFound`, so a file under a directory the walk could not read
     ///   (nw-651: EACCES, or an execute-only dir it could stat) is kept.
     ///
@@ -3074,6 +3036,14 @@ impl CodeWatcher {
         let listed = reader
             .list_files()
             .context("list files for code watcher startup reconciliation")?;
+        let mut directory_entries = HashMap::new();
+        let verified_empty = listed.is_empty()
+            && (self.repo_root.join(".git").exists()
+                || store.get_repo_directory_provenance(r_uid)?.is_some())
+            && matches!(self.verified_registration(store, r_uid), Ok(Some(_)))
+            && indexed.keys().all(|path| {
+                verified_missing_path(&self.repo_root, Path::new(path), &mut directory_entries)
+            });
         let max_bytes = reader.max_source_file_bytes();
         let known_spec_paths: HashSet<String> = store
             .list_contracts(Some(r_uid))?
@@ -3089,7 +3059,10 @@ impl CodeWatcher {
                     .is_some()
         };
         let mut seen = HashSet::new();
-        let mut drift = CodeStartupDrift::default();
+        let mut drift = CodeStartupDrift {
+            verified_empty,
+            ..CodeStartupDrift::default()
+        };
         let languages: HashSet<_> = indexed
             .keys()
             .filter_map(|path| detect_language(Path::new(path)))
@@ -3113,7 +3086,7 @@ impl CodeWatcher {
             // The source scan deliberately does not infer mass deletion from
             // an empty inventory. A config replay must preserve that guard.
             anyhow::ensure!(
-                !drift.resolver_config_changed || !listed.is_empty(),
+                !drift.resolver_config_changed || !listed.is_empty() || verified_empty,
                 "cannot reconcile resolver configuration with an empty repository inventory"
             );
         }
@@ -3233,7 +3206,9 @@ impl CodeWatcher {
                 drift.replay.push(abs_path);
             }
         }
-        if !seen.is_empty() {
+        // A verified Git checkout can prove each missing path by enumerating
+        // its ancestors; an empty scan on its own remains inconclusive.
+        if !seen.is_empty() || verified_empty {
             // A graphed source the walk no longer lists either vanished (the
             // batch deletes it) or is still on disk. On disk, it is retracted
             // only when the walk HIDES it (an ignore rule added while nothing
@@ -3249,7 +3224,15 @@ impl CodeWatcher {
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                         ) =>
                     {
-                        drift.replay.push(abs_path);
+                        if !verified_empty
+                            || verified_missing_path(
+                                &self.repo_root,
+                                Path::new(rel_str),
+                                &mut directory_entries,
+                            )
+                        {
+                            drift.replay.push(abs_path);
+                        }
                     }
                     Ok(meta) if meta.is_file() && is_supported_source(&abs_path) => {
                         present.push(PathBuf::from(rel_str));
@@ -3271,7 +3254,7 @@ impl CodeWatcher {
                 }
             }
         }
-        if !seen.is_empty() {
+        if !seen.is_empty() || verified_empty {
             let old_specs: HashSet<String> = filemeta
                 .keys()
                 .filter(|path| crate::contracts::is_spec_file(path))
@@ -3301,7 +3284,15 @@ impl CodeWatcher {
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                         ) =>
                     {
-                        drift.spec_changed = true;
+                        if !verified_empty
+                            || verified_missing_path(
+                                &self.repo_root,
+                                relative,
+                                &mut directory_entries,
+                            )
+                        {
+                            drift.spec_changed = true;
+                        }
                     }
                     Err(error) => {
                         return Err(error).with_context(|| {
@@ -3350,6 +3341,28 @@ impl CodeWatcher {
         drift.replay.dedup();
         drift.unreadable.sort();
         Ok(drift)
+    }
+
+    fn remember_skipped_paths(&self, events: &[PathBuf]) {
+        let mut paths = self
+            .committed_replay_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        paths.extend(
+            events
+                .iter()
+                .filter(|path| {
+                    path.strip_prefix(&self.repo_root).is_ok_and(|relative| {
+                        !relative.as_os_str().is_empty()
+                            && relative
+                                .components()
+                                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    })
+                })
+                .cloned(),
+        );
+        paths.sort();
+        paths.dedup();
     }
 
     /// nw-664: one startup reconciliation attempt, mirroring the brain
@@ -3413,6 +3426,7 @@ impl CodeWatcher {
                 // the new queue owner could not recover memory-only evidence
                 // after a restart.
                 let transferable = startup_drift
+                    && !drift.verified_empty
                     && (self
                         .committed_replay_paths
                         .lock()
@@ -3936,6 +3950,9 @@ fn path_has_symlink(root: &Path, relative: &Path) -> anyhow::Result<bool> {
 struct CodeStartupDrift {
     /// Absolute paths to replay through the batch seam, sorted.
     replay: Vec<PathBuf>,
+    /// The empty inventory was independently verified. Keep this reconciliation
+    /// inline so the watcher publishes the verified deletion set itself.
+    verified_empty: bool,
     spec_changed: bool,
     /// The current resolver inputs differ from the graph's proven inputs.
     resolver_config_changed: bool,
@@ -4504,6 +4521,43 @@ fn status_path_is_indexable(reader: &crate::content_reader::FilesystemReader, pa
     let relative = Path::new(path);
     reader.accepts_path(relative)
         && (is_supported_source(relative) || crate::contracts::is_spec_file(path))
+}
+
+/// Prove absence by enumerating readable parents without following symlinks.
+/// Reuse each directory's entries within a single reconciliation attempt.
+fn verified_missing_path(
+    root: &Path,
+    relative: &Path,
+    inventories: &mut HashMap<PathBuf, Option<HashSet<std::ffi::OsString>>>,
+) -> bool {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        let entries = inventories.entry(current.clone()).or_insert_with(|| {
+            std::fs::read_dir(&current)
+                .ok()?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<HashSet<_>>>()
+                .ok()
+        });
+        let Some(entries) = entries else {
+            return false;
+        };
+        if !entries.contains(name) {
+            return true;
+        }
+        let next = current.join(name);
+        let Ok(metadata) = std::fs::symlink_metadata(&next) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return false;
+        }
+        current = next;
+    }
+    false
 }
 
 /// The `candidates` (repo-relative files) that `FilesystemReader`'s walk would
@@ -12577,6 +12631,151 @@ mod tests {
         );
     }
 
+    #[test]
+    fn verified_git_startup_replays_last_deleted_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let file = root.join("only.js");
+        std::fs::write(&file, "export function lastSource() {}\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "only.js"]);
+        git(&["commit", "-qm", "initial"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let url = format!("file://{}", root.display());
+        let uid = nestweaver_schema::repo_uid("test", &url);
+        let db = dir.path().join("graph.lbug");
+        crate::index::index_directory(&root, &db, "test", &url, &head).unwrap();
+        let store = Arc::new(GraphStore::open_or_create(&db).unwrap());
+        assert!(repo_symbol_names(&store, &uid).contains("lastSource"));
+        std::fs::remove_file(&file).unwrap();
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&failed);
+        let watcher = CodeWatcher::new(&db, &root, "test").with_mutation_lease_factory(Arc::new(
+            move |label| {
+                if label == "watch_code_batch" && !flag.swap(true, Ordering::SeqCst) {
+                    anyhow::bail!("forced publication conflict");
+                }
+                Ok(Box::new(()) as Box<dyn WatchMutationLease>)
+            },
+        ));
+        assert!(
+            watcher
+                .attempt_reconciliation(&store, &uid, &url, None, 0)
+                .unwrap()
+                .is_some()
+        );
+        assert!(repo_symbol_names(&store, &uid).contains("lastSource"));
+        assert!(
+            watcher
+                .attempt_reconciliation(&store, &uid, &url, None, 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!repo_symbol_names(&store, &uid).contains("lastSource"));
+        assert_eq!(code_startup_batches(&db, &root, &store), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_plain_directory_startup_replays_last_deleted_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, root, uid) = index_fixture_repo_on_disk(&dir, &[]);
+        std::fs::remove_dir_all(root.join("src")).unwrap();
+        let store = Arc::new(GraphStore::open_or_create(&db).unwrap());
+        assert!(code_startup_batches(&db, &root, &store) > 0);
+        assert!(repo_file_paths(&store, &uid).is_empty());
+        assert_eq!(code_startup_batches(&db, &root, &store), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_plain_directory_never_authorizes_empty_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, root, uid) = index_fixture_repo_on_disk(&dir, &[]);
+        std::fs::rename(&root, dir.path().join("original")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let store = Arc::new(GraphStore::open_or_create(&db).unwrap());
+        let watcher = CodeWatcher::new(&db, &root, "test");
+        let url = format!("file://{}", root.display());
+        let drift = watcher.startup_drift(&store, &uid, &url).unwrap();
+        assert!(drift.replay.is_empty());
+        assert!(repo_symbol_names(&store, &uid).contains("gamma"));
+    }
+
+    #[test]
+    fn skipped_event_retry_uses_recreated_current_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, root, uid) = index_fixture_repo_on_disk(&dir, &[]);
+        let store = Arc::new(GraphStore::open_or_create(&db).unwrap());
+        let watcher = CodeWatcher::new(&db, &root, "test");
+        let file = root.join("src/c.js");
+        std::fs::remove_file(&file).unwrap();
+        watcher.remember_skipped_paths(std::slice::from_ref(&file));
+        std::fs::write(&file, "export function recreated() {}\n").unwrap();
+        let url = format!("file://{}", root.display());
+        assert!(
+            watcher
+                .attempt_reconciliation(&store, &uid, &url, None, 0)
+                .unwrap()
+                .is_none()
+        );
+        let names = repo_symbol_names(&store, &uid);
+        assert!(names.contains("recreated"));
+        assert!(!names.contains("gamma"));
+        assert!(watcher.committed_replay_paths.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_path_proof_rejects_links_and_accepts_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(verified_missing_path(
+            dir.path(),
+            Path::new("src/only.js"),
+            &mut HashMap::new()
+        ));
+        assert!(!verified_missing_path(
+            dir.path(),
+            Path::new("../outside"),
+            &mut HashMap::new()
+        ));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), dir.path().join("alias")).unwrap();
+            assert!(!verified_missing_path(
+                dir.path(),
+                Path::new("alias/missing.js"),
+                &mut HashMap::new()
+            ));
+        }
+    }
+
     /// nw-664 / nw-287: a scan that finds no files at all (unmounted, emptied)
     /// is not evidence that every source was deleted.
     #[test]
@@ -12585,6 +12784,10 @@ mod tests {
         let (db_path, root, uid) = index_fixture_repo_on_disk(&dir, &[]);
         std::fs::remove_dir_all(root.join("src")).unwrap();
         let store = Arc::new(GraphStore::open_or_create(&db_path).unwrap());
+        // Simulate an older registration with no physical directory proof.
+        let tx = store.begin_transaction().unwrap();
+        GraphStore::set_repo_directory_provenance_on(&tx, &uid, None).unwrap();
+        store.commit_transaction(&tx).unwrap();
         assert_eq!(code_startup_batches(&db_path, &root, &store), 0);
         assert!(repo_symbol_names(&store, &uid).contains("gamma"));
     }

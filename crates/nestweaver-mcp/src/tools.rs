@@ -20747,6 +20747,9 @@ fn tool_brain_diff(
     // Get the current HEAD SHA.
     let head_sha = match nestweaver_engine::repo_head::registered_root_in_store(store, repo) {
         nestweaver_engine::repo_head::RegisteredRoot::Local { head: Some(head) } => head,
+        nestweaver_engine::repo_head::RegisteredRoot::Local { head: None } => anyhow::bail!(
+            "brain_diff requires a Git commit at HEAD; the registered checkout has no current commit"
+        ),
         _ => anyhow::bail!(
             "brain_diff cannot verify the registered checkout; restore or verify the original checkout before updating the index"
         ),
@@ -36277,6 +36280,58 @@ mod honest_count_tests {
 #[cfg(test)]
 mod stale_check_tool_tests {
     use super::*;
+
+    #[test]
+    fn stale_check_accepts_verified_unborn_repositories_without_inventing_head() {
+        for origin in [None, Some("https://example.invalid/unborn.git")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&root)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output.stderr);
+            };
+            git(&["init", "-q"]);
+            if let Some(url) = origin {
+                git(&["remote", "add", "origin", url]);
+            }
+            std::fs::write(root.join("main.rs"), "pub fn unborn_fixture() {}\n").unwrap();
+            let url = origin
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("file://{}", root.display()));
+            let (_, store) =
+                nestweaver_engine::index::index_directory_in_memory(&root, "test", &url, "local")
+                    .unwrap();
+            let result = tool_stale_check(&store, None).unwrap();
+            assert_eq!(result["repos"][0]["status"], "ok", "{result}");
+            assert!(result["repos"][0]["current_head"].is_null(), "{result}");
+            assert_eq!(result["any_needs_reindex"], false, "{result}");
+            if origin.is_none() {
+                git(&[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.invalid/foreign.git",
+                ]);
+            } else {
+                git(&[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://example.invalid/foreign.git",
+                ]);
+            }
+            let result = tool_stale_check(&store, None).unwrap();
+            assert_eq!(result["repos"][0]["status"], "unverifiable", "{result}");
+            assert!(result["repos"][0]["current_head"].is_null(), "{result}");
+            assert_eq!(result["any_needs_reindex"], true, "{result}");
+        }
+    }
 
     /// A repo whose local working tree was deleted must be flagged
     /// `status: "missing"` and counted as NEEDING RE-INDEX — never silently
