@@ -3310,6 +3310,7 @@ impl CodeWatcher {
                 }
             }
         }
+        let unreadable_paths: HashSet<_> = drift.unreadable.iter().map(|(path, _)| path).collect();
         for path in self
             .committed_replay_paths
             .lock()
@@ -3325,7 +3326,7 @@ impl CodeWatcher {
                     .all(|component| matches!(component, std::path::Component::Normal(_))),
                 "invalid committed watcher replay path"
             );
-            if reader.accepts_path(relative) {
+            if reader.accepts_path(relative) && !unreadable_paths.contains(path) {
                 drift.replay.push(path.clone());
             }
         }
@@ -3352,12 +3353,22 @@ impl CodeWatcher {
             events
                 .iter()
                 .filter(|path| {
+                    // Recompute directory events from the current inventory.
+                    // Retaining a directory can replay an unreadable subtree
+                    // forever and block unrelated source edits.
                     path.strip_prefix(&self.repo_root).is_ok_and(|relative| {
                         !relative.as_os_str().is_empty()
                             && relative
                                 .components()
                                 .all(|part| matches!(part, std::path::Component::Normal(_)))
-                    })
+                    }) && is_watcher_input(path)
+                        && match std::fs::symlink_metadata(path) {
+                            Ok(meta) => !meta.is_dir(),
+                            Err(error) => matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ),
+                        }
                 })
                 .cloned(),
         );
@@ -12730,6 +12741,30 @@ mod tests {
     }
 
     #[test]
+    fn skipped_retry_remembers_source_files_but_not_directory_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("made/locked")).unwrap();
+        std::fs::create_dir(root.join("directory.js")).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let watcher = CodeWatcher::new(dir.path().join("db.lbug"), &root, "test");
+        let deleted = root.join("deleted.js");
+        let edited = root.join("edited.js");
+        std::fs::write(&edited, "export function edited() {}\n").unwrap();
+        watcher.remember_skipped_paths(&[
+            root.join("made"),
+            root.join("directory.js"),
+            dir.path().join("outside.js"),
+            deleted.clone(),
+            edited.clone(),
+        ]);
+        assert_eq!(
+            *watcher.committed_replay_paths.lock().unwrap(),
+            vec![deleted, edited]
+        );
+    }
+
+    #[test]
     fn skipped_event_retry_uses_recreated_current_source() {
         let dir = tempfile::tempdir().unwrap();
         let (db, root, uid) = index_fixture_repo_on_disk(&dir, &[]);
@@ -12967,6 +13002,7 @@ mod tests {
         }
         let store = GraphStore::open_or_create(&db_path).unwrap();
         let watcher = CodeWatcher::new(&db_path, &root, "test");
+        watcher.remember_skipped_paths(&[secret.clone(), graphed.clone(), root.join("src/b.js")]);
         let attempt = watcher.attempt_reconciliation(&store, &uid, &repo_url, None, 0);
         for path in [&secret, &graphed] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
