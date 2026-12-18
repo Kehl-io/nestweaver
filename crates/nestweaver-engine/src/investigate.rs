@@ -1588,7 +1588,9 @@ pub fn investigate_hydrate(
             for entry in bundle.entries.iter_mut() {
                 if entry.inline_body.is_some() {
                     already_hydrated += 1;
-                    entry.unavailable_reason = None;
+                    // Hydration reuses the snapshot without reading the source.
+                    // Preserve any warning from a failed refresh until a
+                    // successful fetch replaces the body.
                     continue;
                 }
                 let remaining_tokens = budget.saturating_sub(used_tokens);
@@ -7328,6 +7330,44 @@ mod tests {
             entry.inline_body.as_deref().is_some_and(|b| !b.is_empty()),
             "hydrate must be able to retry an entry expand could not read"
         );
+
+        // An already hydrated snapshot can survive a failed refresh. A
+        // subsequent hydrate does not read the source, even with a valid root,
+        // so it must retain the warning from that failed refresh.
+        let snapshot = entry.inline_body.clone();
+        let failed = investigate_expand(
+            &store,
+            &db_path,
+            Some(&missing_root),
+            "bndl_test",
+            &["a_greet".to_string()],
+        )
+        .unwrap();
+        let warning = failed.expanded[0].unavailable_reason.clone();
+        assert!(warning.is_some());
+        assert!(!failed.expanded[0].expanded);
+        assert_eq!(failed.expanded[0].inline_body, snapshot);
+        let reused =
+            investigate_hydrate(&store, &db_path, Some(&src), "bndl_test", Some(4000)).unwrap();
+        assert_eq!(reused.already_hydrated, 1);
+        assert_eq!(reused.entries[0].inline_body, snapshot);
+        assert_eq!(reused.entries[0].unavailable_reason, warning);
+
+        // A successful refresh replaces the snapshot and clears the warning.
+        let refreshed = investigate_expand(
+            &store,
+            &db_path,
+            Some(&src),
+            "bndl_test",
+            &["a_greet".to_string()],
+        )
+        .unwrap();
+        assert!(refreshed.expanded[0].expanded);
+        assert!(refreshed.expanded[0].unavailable_reason.is_none());
+        let clean =
+            investigate_hydrate(&store, &db_path, Some(&src), "bndl_test", Some(4000)).unwrap();
+        assert_eq!(clean.already_hydrated, 1);
+        assert!(clean.entries[0].unavailable_reason.is_none());
     }
 
     /// nw-689: a span that drifted since indexing is a STALE span, not an
