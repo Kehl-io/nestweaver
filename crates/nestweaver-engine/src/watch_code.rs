@@ -3036,6 +3036,11 @@ impl CodeWatcher {
         let listed = reader
             .list_files()
             .context("list files for code watcher startup reconciliation")?;
+        let remembered_paths = self
+            .committed_replay_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut directory_entries = HashMap::new();
         let verified_empty = listed.is_empty()
             && (self.repo_root.join(".git").exists()
@@ -3155,6 +3160,7 @@ impl CodeWatcher {
             let Ok(Some((mtime_nanos, size_bytes))) = reader.file_meta_nanos(&rel_path) else {
                 continue;
             };
+            let remembered = remembered_paths.binary_search(&abs_path).is_ok();
             let drifted = match recorded {
                 Some(hash) => {
                     let stat_matches = filemeta.get(&rel_str).is_some_and(|cached| {
@@ -3162,7 +3168,10 @@ impl CodeWatcher {
                             && cached.size_bytes == size_bytes
                             && &cached.content_hash == hash
                     });
-                    if stat_matches || hash.is_empty() {
+                    // An explicit skipped event can be a chmod, which leaves
+                    // mtime and size unchanged. Check its readability before
+                    // it can re-enter the replay and block its readable peers.
+                    if (stat_matches || hash.is_empty()) && !remembered {
                         // No recorded hash: leave it alone rather than
                         // re-parse it on every start (nw-653's rule).
                         false
@@ -3185,7 +3194,9 @@ impl CodeWatcher {
                 }
                 None => {
                     let stamp = code_source_stamp(mtime_nanos, size_bytes);
-                    if size_bytes > max_bytes || unindexable.get(&abs_path) == Some(&stamp) {
+                    if size_bytes > max_bytes
+                        || (!remembered && unindexable.get(&abs_path) == Some(&stamp))
+                    {
                         false
                     } else {
                         match reader.read_file(&rel_path) {
@@ -3310,13 +3321,12 @@ impl CodeWatcher {
                 }
             }
         }
-        let unreadable_paths: HashSet<_> = drift.unreadable.iter().map(|(path, _)| path).collect();
-        for path in self
-            .committed_replay_paths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let unreadable_paths: HashSet<_> = drift
+            .unreadable
             .iter()
-        {
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in remembered_paths {
             let relative = path
                 .strip_prefix(&self.repo_root)
                 .context("committed watcher replay path escapes repository")?;
@@ -3326,9 +3336,23 @@ impl CodeWatcher {
                     .all(|component| matches!(component, std::path::Component::Normal(_))),
                 "invalid committed watcher replay path"
             );
-            if reader.accepts_path(relative) && !unreadable_paths.contains(path) {
-                drift.replay.push(path.clone());
+            if !reader.accepts_path(relative) || unreadable_paths.contains(&path) {
+                continue;
             }
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => continue,
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    drift.unreadable.push((path, error.to_string()));
+                    continue;
+                }
+            }
+            drift.replay.push(path);
         }
         if let Some(bytes) = read_resolution_debt(&self.resolution_debt_path(r_uid))? {
             for path in decode_resolution_debt(&bytes)? {
@@ -12985,8 +13009,14 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let (db_path, root, uid) =
-            index_fixture_repo_on_disk(&dir, &[("tools/util.py", "def util():\n    return 1\n")]);
+        let (db_path, root, uid) = index_fixture_repo_on_disk(
+            &dir,
+            &[
+                ("tools/util.py", "def util():\n    return 1\n"),
+                ("tools/unchanged.py", "def unchanged():\n    return 1\n"),
+                ("tools/locked/hidden.py", "def hidden():\n    return 1\n"),
+            ],
+        );
         let repo_url = format!("file://{}", root.display());
         std::fs::write(
             root.join("src/b.js"),
@@ -12997,14 +13027,45 @@ mod tests {
         std::fs::write(&secret, "def secret():\n    return 1\n").unwrap();
         let graphed = root.join("tools/util.py");
         std::fs::write(&graphed, "def util_edited():\n    return 2\n").unwrap();
-        for path in [&secret, &graphed] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        }
+        let unchanged = root.join("tools/unchanged.py");
+        let cached = root.join("src/cached.py");
+        std::fs::write(&cached, b"\0\x01\x02").unwrap();
         let store = GraphStore::open_or_create(&db_path).unwrap();
         let watcher = CodeWatcher::new(&db_path, &root, "test");
-        watcher.remember_skipped_paths(&[secret.clone(), graphed.clone(), root.join("src/b.js")]);
+        let (mtime, size) = watcher
+            .reader_for(&repo_url)
+            .unwrap()
+            .file_meta_nanos(Path::new("src/cached.py"))
+            .unwrap()
+            .unwrap();
+        crate::index_md::record_code_unindexable_stamps(
+            &db_path,
+            &[],
+            &[(cached.clone(), code_source_stamp(mtime, size))],
+        );
+        let locked = root.join("tools/locked");
+        let hidden = locked.join("hidden.py");
+        watcher.remember_skipped_paths(&[
+            secret.clone(),
+            graphed.clone(),
+            unchanged.clone(),
+            cached.clone(),
+            hidden.clone(),
+            root.join("src/b.js"),
+        ]);
+        let before_chmod = std::fs::metadata(&unchanged).unwrap();
+        for path in [&secret, &graphed, &unchanged, &cached, &locked] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let after_chmod = std::fs::metadata(&unchanged).unwrap();
+        assert_eq!(
+            before_chmod.modified().unwrap(),
+            after_chmod.modified().unwrap()
+        );
+        assert_eq!(before_chmod.len(), after_chmod.len());
         let attempt = watcher.attempt_reconciliation(&store, &uid, &repo_url, None, 0);
-        for path in [&secret, &graphed] {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for path in [&secret, &graphed, &unchanged, &cached] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
         assert!(
@@ -13017,7 +13078,10 @@ mod tests {
             "the real lost edit lands: {names:?}"
         );
         assert!(
-            names.contains("util") && !names.contains("secret"),
+            names.contains("util")
+                && names.contains("unchanged")
+                && names.contains("hidden")
+                && !names.contains("secret"),
             "an unreadable source keeps what the graph had: {names:?}"
         );
         let owed = code_debt(&db_path);
@@ -13026,7 +13090,10 @@ mod tests {
                 .map(|(path, _)| path.clone())
                 .collect::<Vec<_>>(),
             vec![
+                cached.to_string_lossy().into_owned(),
                 secret.to_string_lossy().into_owned(),
+                hidden.to_string_lossy().into_owned(),
+                unchanged.to_string_lossy().into_owned(),
                 graphed.to_string_lossy().into_owned()
             ],
             "{owed:?}"
