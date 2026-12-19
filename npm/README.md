@@ -91,13 +91,19 @@ Use the same database and configuration bindings throughout the upgrade.
    resolver generation 29 and parsed cache 23. Force-index each repository
    reported as `outdated_resolver` with
    `nestweaver index --repo <path> --db <db> --config <config> --force`.
-   This includes every repository indexed by an earlier release. An
-   incremental index at the same Git commit can leave old edges in place.
+   A current 12.4.2 database already has these generations; earlier
+   generations may require the force-index. An incremental index at the same
+   Git commit can leave old edges in place. Inspect any repository reported as
+   `unverifiable`: restore the intended checkout, or for an intentionally
+   indexed Git-backed subdirectory, verify its identity and explicitly index
+   that directory again with the same database and config.
 3. The daemon re-derives eligible vaults for Markdown derivation 6. If a vault
    still needs a refresh, run
    `nestweaver brain refresh <vault> --db <db> --config <config>`.
 4. Restart editors and agents after the reindex and vault checks. Compare
-   `nestweaver daemon --db <db> status` with `nestweaver --version`.
+   `nestweaver daemon --db <db> status` with `nestweaver --version`. Older
+   clients refuse to replace a newer running daemon; update their binary
+   paths, or follow the supported downgrade procedure.
 
 Upgrade read-only snapshot replicas before their origin, or together with it.
 Once an upgraded origin force-indexes a repository, its snapshots carry the new
@@ -109,7 +115,7 @@ The engine recovery directory next to an upgraded database is for manual
 recovery. Use your backup archive for a supported downgrade.
 
 See the [installation and upgrade guides](https://docs.nestweaver.kehl.io/getting-started/)
-for the current release, and the [storage and rollback guide](https://github.com/Kehl-io/nestweaver/blob/v12.4.0/docs/guide/publication-rebuild.md#ladybugdb-023-upgrade).
+for the current release, including applicable generation changes, and the [storage and rollback guide](https://github.com/Kehl-io/nestweaver/blob/v12.4.0/docs/guide/publication-rebuild.md#ladybugdb-023-upgrade).
 
 ## License
 

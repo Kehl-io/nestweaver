@@ -3,6 +3,32 @@
 ## [12.4.3](https://github.com/Kehl-io/nestweaver/compare/v12.4.2...v12.4.3) (2026-12-19)
 
 
+### Upgrade notes
+
+- **Upgrade all clients using the same daemon.** An older client now refuses
+  to replace a newer or unorderable running daemon. Update editor and service
+  binary paths; for an intentional downgrade, stop the verified running daemon
+  with its own binary and use the supported backup/restore procedure.
+- **Verify registered checkout paths.** Live source reads, watcher jobs and
+  repository refreshes now validate checkout ownership. If a previously
+  indexed Git-backed subdirectory is reported as `unverifiable`, verify that
+  the intended checkout is present and explicitly index that directory again
+  with the same database and instance configuration to record its provenance.
+  Restore a missing or replaced checkout before indexing; avoid indexing an
+  unrelated replacement. Run `nestweaver stale-check` to inspect the result.
+- **No new storage or index generation in this patch.** LadybugDB 0.23.1,
+  storage format 53, resolver generation 29, parsed cache 23 and Markdown
+  derivation 6 remain the same as 12.4.2. A global force-index or vault refresh
+  is unnecessary for an otherwise current 12.4.2 database. For older
+  databases, back up with the previous binary before upgrading and follow the
+  applicable storage and stale-index instructions.
+- **Rebuild refusals retain the database binding.** The diagnostic names the
+  affected logical database path and distinguishes an unverified format
+  from a proven obsolete format. Follow the reported recovery guidance;
+  preserve the stopped database and its recovery files when format or WAL
+  evidence is incomplete.
+
+
 ### Bug Fixes
 
 * **client:** preserve newer running daemons ([4eb7cd9](https://github.com/Kehl-io/nestweaver/commit/4eb7cd9196f1f071a97b487bc2d4b7a6efc58198))
