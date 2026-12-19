@@ -895,15 +895,32 @@ enum CliDiagnostic {
     General { message: String },
 }
 
-/// The configuration file this invocation loaded, if any. Set by the config
-/// resolvers, read only by [`rebuild_remedy_command`] so the rebuild remedy can
-/// name the real `--config` rather than a placeholder.
-static LAST_CONFIG_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// The config and logical database anchor selected by this invocation.
+static REBUILD_CONTEXT: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
 
-fn record_config_path(path: &Path) {
-    if let Ok(mut slot) = LAST_CONFIG_PATH.lock() {
-        *slot = Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+fn record_rebuild_context(config: Option<&Path>, base: &Path) -> anyhow::Result<()> {
+    let absolute = |path: &Path| -> anyhow::Result<PathBuf> {
+        Ok(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        })
+    };
+    let context = config
+        .map(|path| -> anyhow::Result<_> {
+            Ok((
+                match std::fs::canonicalize(path) {
+                    Ok(path) => path,
+                    Err(_) => absolute(path)?,
+                },
+                absolute(base)?,
+            ))
+        })
+        .transpose()?;
+    if let Ok(mut slot) = REBUILD_CONTEXT.lock() {
+        *slot = context;
     }
+    Ok(())
 }
 
 /// The ONE command that rebuilds a database this engine refused.
@@ -913,15 +930,19 @@ fn record_config_path(path: &Path) {
 /// nothing to rebuild FROM, so the remedy indexes into a NEW file beside the
 /// refused one; it never names the refused path as a write target.
 fn rebuild_remedy_command(db_path: &str) -> String {
-    let config = LAST_CONFIG_PATH.lock().ok().and_then(|slot| slot.clone());
-    rebuild_remedy_command_with_config(db_path, config.as_deref())
+    let context = REBUILD_CONTEXT.lock().ok().and_then(|slot| slot.clone());
+    rebuild_remedy_command_with_anchor(db_path, context.as_ref())
 }
 
-fn rebuild_remedy_command_with_config(db_path: &str, config: Option<&Path>) -> String {
-    match config {
-        Some(config) => format!(
-            "nestweaver publication rebuild --config {}",
-            shell_quote(&config.display().to_string())
+fn rebuild_remedy_command_with_anchor(
+    db_path: &str,
+    context: Option<&(PathBuf, PathBuf)>,
+) -> String {
+    match context {
+        Some((config, base)) => format!(
+            "nestweaver publication rebuild --config {} --db {}",
+            shell_quote(&config.display().to_string()),
+            shell_quote(&base.display().to_string())
         ),
         None => {
             let refused = Path::new(db_path);
@@ -1237,6 +1258,22 @@ mod query_database_diagnostic_tests {
     }
 
     #[test]
+    fn rebuild_remedy_pins_logical_anchor_and_quotes_arguments() {
+        let command = rebuild_remedy_command_with_anchor(
+            "/slot/graph.lbug",
+            Some(&(
+                PathBuf::from("/config dir/it's.toml"),
+                PathBuf::from("/anchor dir/it's.lbug"),
+            )),
+        );
+        assert_eq!(
+            command,
+            r"nestweaver publication rebuild --config '/config dir/it'\''s.toml' --db '/anchor dir/it'\''s.lbug'"
+        );
+        assert!(!command.contains("/slot/graph.lbug"));
+    }
+
+    #[test]
     fn rebuild_refusal_uses_selected_path_when_reason_occurs_in_path() {
         let path = Path::new(
             "/test has no engine-format marker and has crash debris beside it/graph.lbug",
@@ -1251,7 +1288,7 @@ mod query_database_diagnostic_tests {
         assert_eq!(parsed_reason, reason);
         assert!(parse_rebuild_required(&message, None).is_none());
         assert!(parse_rebuild_required(&message, Some(Path::new("/wrong"))).is_none());
-        assert!(rebuild_remedy_command_with_config(&parsed, None).contains(
+        assert!(rebuild_remedy_command_with_anchor(&parsed, None).contains(
             "'/test has no engine-format marker and has crash debris beside it/graph-rebuilt.lbug'"
         ));
 
@@ -12882,9 +12919,6 @@ fn resolve_base_db_with_config_source(
     db: Option<PathBuf>,
     config: Option<&Path>,
 ) -> anyhow::Result<(PathBuf, Option<nestweaver_engine::InstanceConfig>, DbSource)> {
-    if let Some(cfg_path) = config {
-        record_config_path(cfg_path);
-    }
     let cfg = config
         .map(|cfg_path| {
             nestweaver_engine::InstanceConfig::from_file(cfg_path)
@@ -12898,6 +12932,7 @@ fn resolve_base_db_with_config_source(
             None => default_db_path_with_source(),
         },
     };
+    record_rebuild_context(config, &resolved)?;
     Ok((resolved, cfg, source))
 }
 
@@ -14416,6 +14451,7 @@ fn resolve_index_db_path(
             },
         },
     };
+    record_rebuild_context(config, &resolved)?;
     let selected = nestweaver_engine::publication::resolve_selected_database(&resolved)?;
     if let Some(config) = cfg.as_ref() {
         assert_config_expected_brain(config, &selected)?;
