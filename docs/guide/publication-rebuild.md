@@ -102,7 +102,7 @@ lacks it:
 ```text
 Error: nestweaver::db_rebuild_required
 
-  × Database must be rebuilt for this version of NestWeaver: /path/to/brain.lbug
+  × NestWeaver cannot safely open the database at /path/to/brain.lbug
   help: /path/to/brain.lbug was built by a storage engine older than LadybugDB 0.21 ...
           nestweaver publication rebuild --config /path/to/instance.toml
 ```
@@ -111,6 +111,10 @@ The exit code is 1. The refused database is never opened and never changed,
 and no daemon is started against it (both autostart and `daemon start` check
 first, so a supervisor cannot crash-loop on it). MCP clients receive the same
 code and command in the JSON-RPC error.
+
+A database copy that contains recovery files but lacks its engine-format
+marker can trigger the same refusal. Verify the marker and recovery files
+came from the same stopped database before treating the copy as complete.
 
 To upgrade:
 

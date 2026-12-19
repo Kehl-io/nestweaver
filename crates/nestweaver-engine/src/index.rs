@@ -5644,11 +5644,29 @@ where
     F: FnMut() -> Result<G, anyhow::Error>,
 {
     let started = Instant::now();
+    let r_uid = repo_uid(instance_id, repo_url);
+    let directory_provenance_before_scan = if background.is_none() {
+        root_path
+            .and_then(|path| crate::repo_head::directory_provenance(Path::new(path), indexed_sha))
+    } else {
+        // An automatic catch-up must retain an existing physical directory
+        // binding and must never establish a new one for a replacement root.
+        let proof = store
+            .get_repo_directory_provenance(&r_uid)?
+            .filter(|proof| crate::repo_head::is_plain_directory_provenance(proof));
+        if proof.is_some()
+            && root_path
+                .and_then(|path| crate::repo_head::plain_directory_provenance(Path::new(path)))
+                != proof
+        {
+            return Err(BackgroundIndexInputsChanged("registered directory changed").into());
+        }
+        proof
+    };
 
     // 1. Compute the Repo UID. Graph mutations are deferred until after file
     // scan/parse/collection so worker threads can fan out expensive parsing and
     // only serialize LadybugDB writes.
-    let r_uid = repo_uid(instance_id, repo_url);
     let watcher_debt = background
         .zip(store.db_path())
         .map(|(background, db_path)| WatcherDebtInput::capture(db_path, &r_uid, &background.source))
@@ -6523,6 +6541,13 @@ where
             return Err(BackgroundIndexInputsChanged("graph changed during preparation").into());
         }
         (background.validate_claim)()?;
+        if directory_provenance_before_scan.is_some()
+            && root_path
+                .and_then(|path| crate::repo_head::plain_directory_provenance(Path::new(path)))
+                != directory_provenance_before_scan
+        {
+            return Err(BackgroundIndexInputsChanged("registered directory changed").into());
+        }
         if let Some(debt) = &watcher_debt {
             debt.ensure_current()?;
         }
@@ -6663,6 +6688,20 @@ where
             && (reader.strategy_replacement().is_some()
                 || existing_repo.is_some() && files_unchanged == 0 && unreadable_dirs.is_empty());
         let incremental_replacement = !force_reindex && existing_repo.is_some();
+        // Only an explicit filesystem indexing operation establishes a new
+        // directory binding. Publish it with the source rows, never on reads.
+        let directory_provenance = directory_provenance_before_scan
+            .as_ref()
+            .and_then(|before| {
+                let after = root_path.and_then(|path| {
+                    if background.is_some() {
+                        crate::repo_head::plain_directory_provenance(Path::new(path))
+                    } else {
+                        crate::repo_head::directory_provenance(Path::new(path), indexed_sha)
+                    }
+                });
+                (after.as_ref() == Some(before)).then(|| before.clone())
+            });
         if !incremental_replacement || reidentify_old_uid.is_some() {
             graph_mutation_attempted.set(true);
             store
@@ -6831,7 +6870,7 @@ where
             // resolved edges, so concurrent readers never see an empty repo
             // or a repo whose symbols have no CALLS.
             let (deleted_files, deleted_symbols, removed_symbol_uids) = store
-                .bulk_reindex_write_with_strategy(
+                .bulk_reindex_write_with_strategy_and_provenance(
                     &r_uid,
                     &all_files,
                     &all_symbols,
@@ -6841,6 +6880,7 @@ where
                     &svc_sym_refs,
                     &publication_edges,
                     reader.strategy_replacement(),
+                    directory_provenance.as_deref(),
                 )
                 .context("bulk_reindex_write")?;
             files_deleted += deleted_files;
@@ -6975,6 +7015,12 @@ where
                 )
                 .context("persist indexed reader eligibility")?;
             }
+            GraphStore::set_repo_directory_provenance_on(
+                &txn,
+                &r_uid,
+                directory_provenance.as_deref(),
+            )
+            .context("persist directory provenance")?;
             // A COMMIT error can be raised while checkpointing durable data.
             // Finalize conservatively once commit begins, not on a refusal
             // before it that rolled back the whole delta.
@@ -9583,6 +9629,7 @@ fn incremental_index_with_name_and_io_and_authority(
     // If we crash before commit, the next run replays from the old SHA.
     nestweaver_store::GraphStore::update_repo_sha_on(&txn, &r_uid, &new_sha)
         .with_context(|| "update_repo_sha")?;
+    GraphStore::set_repo_directory_provenance_on(&txn, &r_uid, None)?;
     // This incremental pass may leave unchanged workspace callers outside
     // its resolver scope. Reconcile them before trusting a repo-wide proof.
     if !changed_files.is_empty() || !removed_files.is_empty() {
@@ -10172,6 +10219,7 @@ where
 
     nestweaver_store::GraphStore::update_repo_sha_on(&txn, &r_uid, new_sha)
         .with_context(|| "update_repo_sha")?;
+    GraphStore::set_repo_directory_provenance_on(&txn, &r_uid, None)?;
     GraphStore::clear_repo_resolver_inputs_on(&txn, &r_uid)?;
     nestweaver_store::GraphStore::set_repo_index_policy_on(
         &txn,
@@ -26287,6 +26335,13 @@ module.exports = { check, plain };\n";
         let uid = repo_uid("test", url);
         index_directory(&repo, &db_path, "test", url, "before").unwrap();
         let store = GraphStore::open_or_create(&db_path).unwrap();
+        let initial_proof = store.get_repo_directory_provenance(&uid).unwrap();
+        #[cfg(unix)]
+        assert!(
+            initial_proof
+                .as_deref()
+                .is_some_and(crate::repo_head::is_plain_directory_provenance)
+        );
         let write_gate = crate::WriteGate::new();
         let opts = IndexOptions::new("test", url, "after")
             .write_gate(write_gate.clone(), "test_automatic_index");
@@ -26322,6 +26377,10 @@ module.exports = { check, plain };\n";
         assert_eq!(
             store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
             "after"
+        );
+        assert_eq!(
+            store.get_repo_directory_provenance(&uid).unwrap(),
+            initial_proof
         );
         assert!(store.lookup_symbols_by_name("previous").unwrap().is_empty());
         assert!(!store.lookup_symbols_by_name("next").unwrap().is_empty());

@@ -817,18 +817,17 @@ pub enum StoreError {
         "embedding artifact payload failed its checksum; semantic search is unavailable until a re-embed"
     )]
     EmbeddingArtifactCorrupt,
-    /// The database was built by a storage engine older than the one this
-    /// binary links, and the two disagree about how text keys are hashed.
+    /// The database's engine format is incompatible or could not be verified
+    /// without opening its recovery files.
     ///
     /// LadybugDB 0.21 changed the string hash for bytes at or above 0x80 on
     /// signed-char platforms without bumping its storage version, so the
     /// engine itself opens an older file without complaint and then silently
     /// misses primary-key lookups on non-ASCII keys. Refused BEFORE the engine
     /// opens the file (a writable 0.21 open replays and checkpoints the log),
-    /// so the bytes on disk are untouched. Never [`Self::Corruption`]: the file
-    /// is intact, it is simply the wrong format for this engine.
+    /// so a compatibility refusal leaves the database and recovery files intact.
     #[error(
-        "database rebuild required ({code}): {path} {reason}. This NestWeaver's storage engine          (LadybugDB 0.21) hashes text keys differently from the engine that built it, so the          database was NOT opened and nothing in it was changed. To rebuild: {remedy}",
+        "database rebuild required ({code}): {path} {reason}. This NestWeaver build left the database and its recovery files untouched. To rebuild: {remedy}",
         path = .path.display(),
         code = DB_REBUILD_REQUIRED_CODE,
         remedy = DB_REBUILD_REQUIRED_REMEDY

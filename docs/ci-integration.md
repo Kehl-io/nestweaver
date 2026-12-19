@@ -513,13 +513,14 @@ Collapsing "found drift" into the error code is how a gate ends up unable to
 distinguish a stale graph from a crashed check — the two need opposite
 responses.
 
-Four conditions produce exit `2`, all fixed the same way:
+These conditions produce exit `2`:
 
 | `status` | Meaning |
 |----------|---------|
 | `stale` | indexed SHA is behind git HEAD |
 | `incomplete` | the SHA was recorded but the content never landed (interrupted index) — the repo compares equal to HEAD while serving an empty graph |
-| `missing` | the working tree has been deleted |
+| `missing` | the registered working tree is absent |
+| `unverifiable` | the path exists, but NestWeaver could not verify the registered checkout. The result omits live HEAD. |
 | `outdated_resolver` | the repo is at HEAD and fully indexed, but its edges were written by an older resolver generation (**new in 9.0.0**) |
 
 `outdated_resolver` is the only one no git comparison can find: such a repo sits
@@ -533,13 +534,18 @@ a git reason instead, and `resolver_stale_repos` lists the URLs.
 is a no-op on an `outdated_resolver` repo — it reports `0 modified`, writes
 nothing, and leaves the old generation recorded. Only `--force` clears it.
 
+For `unverifiable`, check the path before updating the index. Restore the
+registered checkout if it moved. For a deliberately indexed Git subdirectory
+that predates checkout provenance, confirm the enclosing checkout and
+explicitly re-index the intended directory to record its binding.
+
 **Gate on `any_needs_reindex`** (or on exit `2`). `any_stale` and `is_stale`
 mean *behind HEAD* specifically, so a repo that is at HEAD but incompletely
 indexed reports `is_stale: false` with `needs_reindex: true`. The JSON also
 carries two arrays so a job can name what to act on: `needs_reindex_repos` is
 the actionable set matching the exit code, and `stale_repos` is the
 behind-HEAD subset. Gate on `needs_reindex_repos` — `stale_repos` will not
-name an `incomplete`, `missing` or `outdated_resolver` repo. A third array,
+name an `incomplete`, `missing`, `unverifiable` or `outdated_resolver` repo. A third array,
 `resolver_stale_repos`, names the generation-stale subset. Note that
 `stale_repos` means *behind HEAD* on this command and *generation-stale repo
 UIDs* on `hub_nodes`/`bridge_nodes` — different populations under one name,

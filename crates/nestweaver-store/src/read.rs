@@ -5775,6 +5775,27 @@ impl GraphStore {
         Ok(Some(fingerprint))
     }
 
+    /// Read a directory-index provenance record; absence is legacy/unverified.
+    pub fn get_repo_directory_provenance(
+        &self,
+        repo_uid: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn()?;
+        let mut statement = conn
+            .prepare("MATCH (m:Meta {key: $k}) RETURN m.value")
+            .map_err(|e| StoreError::Query(format!("prepare directory provenance: {e}")))?;
+        let mut rows = conn
+            .execute(
+                &mut statement,
+                vec![(
+                    "k",
+                    Value::String(format!("repo-directory-provenance-v1:{repo_uid}")),
+                )],
+            )
+            .map_err(|e| StoreError::Query(format!("read directory provenance: {e}")))?;
+        rows.next().map(|row| extract_string(&row, 0)).transpose()
+    }
+
     /// Read the stored embedding metadata (model ID and dimension).
     ///
     /// Returns `Some((model_id, dimension))` when a valid record has been

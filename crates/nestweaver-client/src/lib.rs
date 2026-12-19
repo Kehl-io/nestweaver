@@ -1013,7 +1013,7 @@ fn verify_replacement_evidence(
     binding: nestweaver_daemon::lifecycle::EffectiveConfigBinding,
 ) -> Result<()> {
     anyhow::ensure!(
-        health.version == env!("CARGO_PKG_VERSION"),
+        version_action(&health.version, env!("CARGO_PKG_VERSION")) == VersionAction::Reuse,
         "replacement daemon version {} does not match client version {}",
         health.version,
         env!("CARGO_PKG_VERSION")
@@ -1363,19 +1363,57 @@ fn check_agent_restart(
     }
 }
 
-/// Whether release `a` is newer than release `b` (`X.Y.Z`, build suffix
-/// ignored). `None` when either does not parse.
+/// Compare SemVer precedence, ignoring build metadata.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn release_is_newer(a: &str, b: &str) -> Option<bool> {
-    let parse = |version: &str| -> Option<(u64, u64, u64)> {
-        let mut parts = version
-            .split('+')
-            .next()?
-            .split('.')
-            .map(|part| part.parse().ok());
-        Some((parts.next()??, parts.next()??, parts.next()??))
+    let a = semver::Version::parse(a).ok()?;
+    let b = semver::Version::parse(b).ok()?;
+    Some(a.cmp_precedence(&b).is_gt())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VersionAction {
+    Reuse,
+    Upgrade,
+    UpdateRequired,
+}
+
+fn version_action(daemon: &str, client: &str) -> VersionAction {
+    if daemon == client {
+        return VersionAction::Reuse;
+    }
+    let (Ok(daemon), Ok(client)) = (
+        semver::Version::parse(daemon),
+        semver::Version::parse(client),
+    ) else {
+        return VersionAction::UpdateRequired;
     };
-    Some(parse(a)? > parse(b)?)
+    match client.cmp_precedence(&daemon) {
+        std::cmp::Ordering::Greater => VersionAction::Upgrade,
+        std::cmp::Ordering::Equal => VersionAction::Reuse,
+        std::cmp::Ordering::Less => VersionAction::UpdateRequired,
+    }
+}
+
+fn client_update_required(daemon: &str, client: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "daemon version {daemon} is newer than or cannot be ordered against client {client}; update the client to match the daemon. An intentional downgrade requires an explicit daemon restart or rollback with the appropriate storage checks"
+    )
+}
+
+/// Guard the shutdown RPC with the version observed under the spawn lock.
+async fn shutdown_for_upgrade<F, Fut>(daemon: &str, client: &str, shutdown: F) -> Result<bool>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    match version_action(daemon, client) {
+        VersionAction::Upgrade => shutdown().await,
+        VersionAction::Reuse => {
+            anyhow::bail!("daemon already matches client; no shutdown requested")
+        }
+        VersionAction::UpdateRequired => Err(client_update_required(daemon, client)),
+    }
 }
 
 /// The version `program --version` prints (`nestweaver X.Y.Z`), bounded so a
@@ -1483,8 +1521,9 @@ impl DaemonClient {
     /// Connect to the daemon for the given database, auto-starting if needed.
     ///
     /// After connecting, performs a version check. If the running daemon's
-    /// version doesn't match this binary's version, it asks the daemon to
-    /// gracefully drain active writes and shut down, then restarts.
+    /// version is older than this binary's version, it asks the daemon to
+    /// gracefully drain active writes and shut down, then restarts. A newer
+    /// or unorderable daemon requires updating the client.
     ///
     /// Autostarts with [`autostart::DaemonUsage::OneShot`] — the daemon this
     /// spawns gets the shortened ephemeral idle-timeout when `db_path` looks
@@ -1496,8 +1535,8 @@ impl DaemonClient {
     }
 
     /// Connect the way [`Self::connect`] does, but DECLARE this session as
-    /// long-running: the daemon autostarted (or restarted mid-session, on a
-    /// version mismatch) here always gets the normal idle-timeout budget,
+    /// long-running: the daemon autostarted (or restarted for an upgrade)
+    /// here always gets the normal idle-timeout budget,
     /// regardless of where `db_path` lives.
     ///
     /// nw-088 leg (2) FOLLOW-UP. Reproduced three times: `ui --db <path
@@ -1582,14 +1621,12 @@ impl DaemonClient {
         };
 
         let our_version = env!("CARGO_PKG_VERSION");
-        if resp.version != our_version {
+        let action = version_action(&resp.version, our_version);
+        if action == VersionAction::UpdateRequired {
+            return Err(client_update_required(&resp.version, our_version));
+        }
+        if action == VersionAction::Upgrade {
             refuse_restart_that_cannot_change_the_version(db_path, &resp.version, our_version)?;
-            warn!(
-                daemon_version = %resp.version,
-                client_version = %our_version,
-                "version mismatch — requesting graceful daemon restart"
-            );
-
             // Capture the ORIGINAL daemon's trustworthy plan before waiting
             // for the transaction lock. A concurrent/manual winner must later
             // prove continuity with this plan; its own provenance can never be
@@ -1607,7 +1644,11 @@ impl DaemonClient {
             let locked_health = client.health_check().await.context(
                 "refusing automatic daemon restart: could not revalidate the live daemon after acquiring the spawn lock; no shutdown was requested",
             )?;
-            if locked_health.version == our_version {
+            let locked_action = version_action(&locked_health.version, our_version);
+            if locked_action == VersionAction::UpdateRequired {
+                return Err(client_update_required(&locked_health.version, our_version));
+            }
+            if locked_action == VersionAction::Reuse {
                 let verified = connect_verified_replacement(
                     &sock_path,
                     db_path,
@@ -1628,16 +1669,26 @@ impl DaemonClient {
                 Ok(value)
             });
             drop(original_prepared);
+            warn!(
+                daemon_version = %locked_health.version,
+                client_version = %our_version,
+                "newer client — requesting graceful daemon upgrade"
+            );
             client = run_prepared_restart(
                 prepared,
                 || async {
-                    let shutdown = client
-                        .inner
-                        .shutdown(nestweaver_proto::ShutdownRequest {})
-                        .await
-                        .context("daemon shutdown request failed; refusing to spawn a replacement")?
-                        .into_inner();
-                    Ok(shutdown.ok)
+                    shutdown_for_upgrade(&locked_health.version, our_version, || async {
+                        let shutdown = client
+                            .inner
+                            .shutdown(nestweaver_proto::ShutdownRequest {})
+                            .await
+                            .context(
+                                "daemon shutdown request failed; refusing to spawn a replacement",
+                            )?
+                            .into_inner();
+                        Ok(shutdown.ok)
+                    })
+                    .await
                 },
                 |mut prepared| async move {
                     // Wait on the already-open inode whose lock and PID were
@@ -1678,7 +1729,7 @@ impl DaemonClient {
 
             info!("reconnected after daemon restart");
         } else if let Some(requested_config) = config_path {
-            // A current-version daemon is not restarted, so success is allowed
+            // A compatible daemon is not restarted, so success is allowed
             // only after proving that the explicit caller config is the same
             // canonical path as the daemon's typed live provenance.
             verify_requested_config_with_health(db_path, &resp, requested_config)?;
@@ -2479,6 +2530,168 @@ mod status_rendering_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_clients_do_not_shutdown_newer_socket_daemon() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tonic::body::Body;
+        use tonic::codegen::http::{Request, Response};
+
+        #[derive(Clone)]
+        struct Incumbent {
+            shutdowns: Arc<AtomicUsize>,
+            health_calls: Arc<AtomicUsize>,
+        }
+        impl tonic::server::NamedService for Incumbent {
+            const NAME: &'static str = "nestweaver.daemon.v1.NestWeaverDaemon";
+        }
+        impl tower::Service<Request<Body>> for Incumbent {
+            type Response = Response<Body>;
+            type Error = std::convert::Infallible;
+            type Future = std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+            >;
+            fn poll_ready(
+                &mut self,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, request: Request<Body>) -> Self::Future {
+                let state = self.clone();
+                Box::pin(async move {
+                    #[derive(Clone)]
+                    struct Health(Incumbent);
+                    impl tonic::server::UnaryService<nestweaver_proto::HealthCheckRequest> for Health {
+                        type Response = nestweaver_proto::HealthCheckResponse;
+                        type Future = std::future::Ready<
+                            Result<tonic::Response<Self::Response>, tonic::Status>,
+                        >;
+                        fn call(
+                            &mut self,
+                            _: tonic::Request<nestweaver_proto::HealthCheckRequest>,
+                        ) -> Self::Future {
+                            self.0.health_calls.fetch_add(1, Ordering::SeqCst);
+                            std::future::ready(Ok(tonic::Response::new(
+                                nestweaver_proto::HealthCheckResponse {
+                                    version: "999999.0.0".into(),
+                                    ..Default::default()
+                                },
+                            )))
+                        }
+                    }
+                    if request.uri().path().ends_with("/HealthCheck") {
+                        Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                            .unary(Health(state), request)
+                            .await)
+                    } else {
+                        if request.uri().path().ends_with("/Shutdown") {
+                            state.shutdowns.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(tonic::Status::unimplemented("unexpected RPC").into_http())
+                    }
+                })
+            }
+        }
+
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.lbug");
+        let id = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db);
+        let runtime = nestweaver_daemon::lifecycle::runtime_dir(&id);
+        fs::create_dir_all(&runtime).unwrap();
+        let pidpath = nestweaver_daemon::lifecycle::pidfile_path(&id);
+        let mut pidfile = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(pidpath)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(pidfile.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        write!(pidfile, "{}", std::process::id()).unwrap();
+        let socket = nestweaver_daemon::lifecycle::socket_path(&id);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let state = Incumbent {
+            shutdowns: Arc::default(),
+            health_calls: Arc::default(),
+        };
+        let service = state.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+                .await
+        });
+        for usage in [
+            autostart::DaemonUsage::OneShot,
+            autostart::DaemonUsage::LongRunning,
+        ] {
+            let error = DaemonClient::connect_with_usage(&db, None, usage)
+                .await
+                .err()
+                .expect("newer daemon requires client update");
+            assert!(
+                format!("{error:#}").contains("update the client"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(state.health_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.shutdowns.load(Ordering::SeqCst), 0);
+        server.abort();
+        let _ = server.await;
+        drop(pidfile);
+        let _ = fs::remove_dir_all(runtime);
+    }
+
+    #[tokio::test]
+    async fn shutdown_guard_calls_rpc_only_for_forward_upgrade() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        for daemon in ["12.4.2", "12.4.1+winner", "unknown"] {
+            let result = super::shutdown_for_upgrade(daemon, "12.4.1", || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        assert!(
+            super::shutdown_for_upgrade("12.4.0", "12.4.1", || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn version_policy_never_replaces_a_newer_or_unknown_daemon() {
+        use super::{VersionAction::*, version_action};
+        assert_eq!(version_action("12.4.2", "12.4.1"), UpdateRequired);
+        assert_eq!(version_action("12.4.1", "12.4.2"), Upgrade);
+        assert_eq!(version_action("12.4.2", "12.4.2"), Reuse);
+        assert_eq!(version_action("12.4.2+abc", "12.4.2+def"), Reuse);
+        assert_eq!(
+            version_action("12.4.2-rc.10", "12.4.2-rc.2"),
+            UpdateRequired
+        );
+        assert_eq!(version_action("12.4.2-rc.2", "12.4.2"), Upgrade);
+        assert_eq!(version_action("12.4.2", "12.4.2-rc.2"), UpdateRequired);
+        assert_eq!(version_action("dev", "12.4.2"), UpdateRequired);
+        assert_eq!(version_action("12.4.2.1", "12.4.2"), UpdateRequired);
+    }
 
     #[test]
     fn repair_capability_is_required_before_the_mutating_rpc() {
@@ -3444,6 +3657,50 @@ but forcing a daemon that is still writing can lose that write.",
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn same_precedence_winner_still_requires_original_config_and_identity() {
+        let health = nestweaver_proto::HealthCheckResponse {
+            version: format!(
+                "{}+winner",
+                env!("CARGO_PKG_VERSION").split('+').next().unwrap()
+            ),
+            instance_id: "expected".into(),
+            pid: 81,
+            ..Default::default()
+        };
+        let defaults = || {
+            binding(
+                81,
+                nestweaver_daemon::lifecycle::EffectiveConfigBindingSource::CompiledDefaults,
+            )
+        };
+        verify_replacement_evidence(
+            "expected",
+            &health,
+            &RestartConfig::CompiledDefaults,
+            defaults(),
+        )
+        .unwrap();
+        assert!(
+            verify_replacement_evidence(
+                "expected",
+                &health,
+                &RestartConfig::Configured(PathBuf::from("/expected/config.toml")),
+                defaults(),
+            )
+            .is_err()
+        );
+        assert!(
+            verify_replacement_evidence(
+                "other",
+                &health,
+                &RestartConfig::CompiledDefaults,
+                defaults(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

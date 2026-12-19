@@ -1588,7 +1588,9 @@ pub fn investigate_hydrate(
             for entry in bundle.entries.iter_mut() {
                 if entry.inline_body.is_some() {
                     already_hydrated += 1;
-                    entry.unavailable_reason = None;
+                    // Hydration reuses the snapshot without reading the source.
+                    // Preserve any warning from a failed refresh until a
+                    // successful fetch replaces the body.
                     continue;
                 }
                 let remaining_tokens = budget.saturating_sub(used_tokens);
@@ -2334,20 +2336,9 @@ pub enum BodyUnavailable {
     /// multi-repo bundle; an omitted `root` no longer has that limitation,
     /// since each symbol resolves its own repo's root independently.
     SourceUnreadable { path: String },
-    /// `root` was omitted AND the symbol's owning repo has no recorded
-    /// `local_root` (or that path no longer exists on disk), so the read
-    /// fell back to the server's own working directory — a directory the
-    /// caller never named and cannot fix by pointing `--root` at "their"
-    /// repo, because the graph itself has no repo root on file for this
-    /// symbol. Distinct from `SourceUnreadable`, which means a real root
-    /// (explicit or a genuinely recorded repo `local_root`) was tried and
-    /// still didn't contain the file.
+    /// No source root was recorded for this symbol's repository.
     NoRecordedLocalRoot { path: String },
-    /// `root` was omitted and the symbol's repo HAS a recorded `local_root`,
-    /// but that directory no longer exists (the checkout moved or was
-    /// deleted), so the read fell back to the server's working directory.
-    /// Saying "no recorded local_root" here sent the reader looking for a
-    /// missing record instead of a moved checkout.
+    /// The recorded source root is absent or its checkout could not be verified.
     RecordedLocalRootMissing { path: String, root: String },
     /// nw-689: the file WAS read, but it changed since indexing and the stored
     /// span no longer holds the symbol (and it could not be re-located).
@@ -2374,8 +2365,8 @@ impl BodyUnavailable {
             }
             BodyUnavailable::RecordedLocalRootMissing { path, root } => {
                 format!(
-                    "this symbol's repo was indexed at {root}, which no longer exists (moved or \
-                     deleted); source bytes are unavailable: {path}. \
+                    "this symbol's repo was indexed at {root}, which no longer exists or could not \
+                     be verified, so source bytes are unavailable: {path}. \
                      Re-index the repo from its current location, or supply its checkout as the \
                      root"
                 )
@@ -2457,8 +2448,7 @@ fn resolve_symbol_body_root(
         return SymbolRootSource::RepoLocalRoot(local_root);
     }
     let unavailable_root = std::path::PathBuf::new();
-    // A recorded root that is no longer a directory is a moved checkout, not
-    // a missing record: say which.
+    // Distinguish an unavailable or unverifiable root from an absent registration.
     let recorded = repo_uid
         .as_deref()
         .and_then(|repo_uid| store.lookup_repo(repo_uid).ok().flatten())
@@ -2511,6 +2501,24 @@ fn fetch_full_body(
     match UidKind::of(uid) {
         Some(UidKind::Symbol) => {
             let resolved_root = resolve_symbol_body_root(store, uid, root);
+            let path = || {
+                store
+                    .lookup_symbol(uid)
+                    .map(|symbol| symbol.file_path)
+                    .unwrap_or_default()
+            };
+            match &resolved_root {
+                SymbolRootSource::MissingLocalRoot(_) => {
+                    return Err(BodyUnavailable::NoRecordedLocalRoot { path: path() });
+                }
+                SymbolRootSource::RecordedRootMissing(_, root) => {
+                    return Err(BodyUnavailable::RecordedLocalRootMissing {
+                        path: path(),
+                        root: root.clone(),
+                    });
+                }
+                _ => {}
+            }
             let reader = crate::content_reader::FilesystemReader::new(resolved_root.path());
             let res =
                 crate::read_symbols::read_symbols(store, &[uid.to_string()], &reader, 0, None);
@@ -7322,6 +7330,44 @@ mod tests {
             entry.inline_body.as_deref().is_some_and(|b| !b.is_empty()),
             "hydrate must be able to retry an entry expand could not read"
         );
+
+        // An already hydrated snapshot can survive a failed refresh. A
+        // subsequent hydrate does not read the source, even with a valid root,
+        // so it must retain the warning from that failed refresh.
+        let snapshot = entry.inline_body.clone();
+        let failed = investigate_expand(
+            &store,
+            &db_path,
+            Some(&missing_root),
+            "bndl_test",
+            &["a_greet".to_string()],
+        )
+        .unwrap();
+        let warning = failed.expanded[0].unavailable_reason.clone();
+        assert!(warning.is_some());
+        assert!(!failed.expanded[0].expanded);
+        assert_eq!(failed.expanded[0].inline_body, snapshot);
+        let reused =
+            investigate_hydrate(&store, &db_path, Some(&src), "bndl_test", Some(4000)).unwrap();
+        assert_eq!(reused.already_hydrated, 1);
+        assert_eq!(reused.entries[0].inline_body, snapshot);
+        assert_eq!(reused.entries[0].unavailable_reason, warning);
+
+        // A successful refresh replaces the snapshot and clears the warning.
+        let refreshed = investigate_expand(
+            &store,
+            &db_path,
+            Some(&src),
+            "bndl_test",
+            &["a_greet".to_string()],
+        )
+        .unwrap();
+        assert!(refreshed.expanded[0].expanded);
+        assert!(refreshed.expanded[0].unavailable_reason.is_none());
+        let clean =
+            investigate_hydrate(&store, &db_path, Some(&src), "bndl_test", Some(4000)).unwrap();
+        assert_eq!(clean.already_hydrated, 1);
+        assert!(clean.entries[0].unavailable_reason.is_none());
     }
 
     /// nw-689: a span that drifted since indexing is a STALE span, not an

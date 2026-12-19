@@ -20,6 +20,7 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 hyper-util = "0.1"
 libc = "0.2"
+semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 # HTTP client for the device-flow (RFC 8628) /auth endpoints. Pinned to the

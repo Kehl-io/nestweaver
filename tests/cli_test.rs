@@ -16301,6 +16301,63 @@ fn pre_cutover_db(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn rebuild_refusal_keeps_reason_phrase_in_database_path() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(root.path())
+        .unwrap()
+        .join("test has no engine-format marker and has crash debris beside it");
+    std::fs::create_dir(&dir).unwrap();
+    let db = dir.join("graph.lbug");
+    let shadow = dir.join("graph.lbug.shadow");
+    std::fs::write(&db, b"LBUGbenign placeholder").unwrap();
+    std::fs::write(&shadow, b"benign sidecar").unwrap();
+    for args in [
+        &["list-repos", "--json"][..],
+        &["embed", "--local"][..],
+        &["ui", "--no-open", "--port", "0"][..],
+    ] {
+        let output = qa_isolated_cmd(root.path())
+            .env_remove("NESTWEAVER_NO_DAEMON")
+            .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+            .args(args)
+            .arg("--db")
+            .arg(&db)
+            .output()
+            .unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {combined}");
+        assert!(
+            combined.contains("nestweaver::db_rebuild_required"),
+            "{args:?}: {combined}"
+        );
+        assert!(
+            combined.contains(&db.display().to_string()),
+            "{args:?}: {combined}"
+        );
+        assert!(
+            combined.contains(&format!("'{}'", dir.join("graph-rebuilt.lbug").display())),
+            "{args:?}: {combined}"
+        );
+        if args.contains(&"--json") {
+            let diagnostic: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(diagnostic["code"], "nestweaver::db_rebuild_required");
+            assert!(
+                diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(db.to_str().unwrap())
+            );
+        }
+    }
+    assert_eq!(std::fs::read(&db).unwrap(), b"LBUGbenign placeholder");
+    assert_eq!(std::fs::read(&shadow).unwrap(), b"benign sidecar");
+}
+
+#[test]
 fn a_pre_cutover_database_is_refused_with_the_rebuild_command_and_left_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let db = pre_cutover_db(dir.path());
@@ -16454,6 +16511,86 @@ fn the_rebuild_remedy_names_the_config_the_invocation_used() {
         )),
         "{combined}"
     );
+}
+
+#[test]
+fn rebuild_remedy_preserves_config_and_explicit_database_anchor() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(root.path())
+        .unwrap()
+        .join("has no engine-format marker and it's here");
+    std::fs::create_dir(&dir).unwrap();
+    let configured = dir.join("configured.lbug");
+    let override_db = dir.join("override's graph.lbug");
+    for db in [&configured, &override_db] {
+        std::fs::write(db, b"LBUGbenign placeholder").unwrap();
+        std::fs::write(format!("{}.shadow", db.display()), b"benign sidecar").unwrap();
+    }
+    let config = dir.join("instance's config.toml");
+    let quote_toml =
+        |path: &std::path::Path| serde_json::to_string(&path.to_string_lossy()).unwrap();
+    std::fs::write(&config, format!(
+        "instance_id = \"cutover\"\ndb = {}\n[snapshot_storage]\nbackend = \"local\"\npath = {}\n[workspace]\nbackend = \"local\"\npath = {}\n[inference]\nendpoint = \"http://localhost:11434\"\nembedding_model = \"unused\"\nsummary_model = \"unused\"\n[git]\ncredential_method = \"gh\"\n",
+        quote_toml(&configured), quote_toml(&dir.join("snapshots")), quote_toml(&dir.join("workspace")),
+    )).unwrap();
+    let before = engine_cutover_tree_bytes(root.path());
+    for override_path in [None, Some(&override_db)] {
+        for json in [false, true] {
+            let mut command = qa_isolated_cmd(scratch.path());
+            command
+                .env_remove("NESTWEAVER_NO_DAEMON")
+                .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+                .args(["list-repos", "--config"])
+                .arg(&config);
+            if let Some(db) = override_path {
+                command.arg("--db").arg(db);
+            }
+            if json {
+                command.arg("--json");
+            }
+            let output = command.output().unwrap();
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.status.code(), Some(1), "{combined}");
+            let target = override_path.unwrap_or(&configured);
+            let diagnostic = if json {
+                let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(value["code"], "nestweaver::db_rebuild_required");
+                assert!(
+                    value["message"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(target.to_str().unwrap())
+                );
+                format!(
+                    "{}\n{}",
+                    value["message"].as_str().unwrap(),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            } else {
+                combined
+            };
+            let expected = format!(
+                "nestweaver publication rebuild --config {} --db {}",
+                nestweaver_engine::shell_quote(
+                    &std::fs::canonicalize(&config)
+                        .unwrap()
+                        .display()
+                        .to_string()
+                ),
+                nestweaver_engine::shell_quote(&target.display().to_string())
+            );
+            assert!(
+                diagnostic.contains(&expected),
+                "expected {expected}: {diagnostic}"
+            );
+            assert_eq!(engine_cutover_tree_bytes(root.path()), before);
+        }
+    }
 }
 
 /// The daemon guard. A daemon started against a pre-cutover database would

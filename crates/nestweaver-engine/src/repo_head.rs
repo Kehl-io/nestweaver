@@ -17,6 +17,362 @@
 //! two implementations together; only one implementation can. So the decision
 //! that keeps diverging lives HERE, and both routes call it.
 
+/// Whether a stored local binding still identifies a checkout we can read.
+///
+/// Compatibility boundaries: legacy Git roots use their registered origin (or
+/// file path for a root without origin), which cannot distinguish independent
+/// replacements carrying that same identity. Non-Git directory registrations
+/// are path-bound and likewise cannot authenticate replacement bytes. Git
+/// subdirectories require the separately persisted directory provenance.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegisteredRoot {
+    Remote,
+    Missing,
+    Unverifiable,
+    Local { head: Option<String> },
+}
+
+/// Physical identity for an explicitly indexed ordinary directory. This is
+/// independent of Git so the same directory may later become a checkout.
+#[cfg(unix)]
+pub fn plain_directory_provenance(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&root).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    Some(serde_json::json!({"version": 1, "kind": "plain", "root": root.to_str()?, "dev": meta.dev(), "ino": meta.ino()}).to_string())
+}
+
+#[cfg(not(unix))]
+pub fn plain_directory_provenance(_: &std::path::Path) -> Option<String> {
+    None
+}
+
+pub fn is_plain_directory_provenance(proof: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(proof)
+        .ok()
+        .is_some_and(|v| {
+            v.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+                && v.get("kind").and_then(serde_json::Value::as_str) == Some("plain")
+        })
+}
+
+/// Capture a deliberate subdirectory binding. The Git admin inode binds the
+/// registration to this checkout, while the prefix binds it to this directory.
+/// The stored revision is a publication binding, not proof of source bytes.
+#[cfg(unix)]
+pub fn directory_provenance(path: &std::path::Path, indexed_sha: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let git = |args: &[&str]| -> Option<String> {
+        let mut cmd = crate::git_cmd::git_for_registered_checkout(path);
+        cmd.args(args);
+        let out =
+            crate::git_cmd::run_git_with_timeout(cmd, std::time::Duration::from_secs(15)).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let output = String::from_utf8(out.stdout).ok()?;
+        let output = output.strip_suffix('\n')?;
+        Some(output.to_owned())
+    };
+    let prefix = match git(&["rev-parse", "--show-prefix"]) {
+        Some(prefix) => prefix,
+        None => {
+            // Failure alone is not evidence of a non-Git directory.
+            if !matches!(path.join(".git").symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return None;
+            }
+            let mut probe = crate::git_cmd::git_for_registered_checkout(path);
+            probe
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .env("LC_ALL", "C");
+            let output =
+                crate::git_cmd::run_git_with_timeout(probe, std::time::Duration::from_secs(15))
+                    .ok()?;
+            if output.status.success() || !output.stderr.starts_with(b"fatal: not a git repository")
+            {
+                return None;
+            }
+            return plain_directory_provenance(path);
+        }
+    };
+    if prefix.is_empty() {
+        return None;
+    }
+    let top = std::fs::canonicalize(git(&["rev-parse", "--show-toplevel"])?).ok()?;
+    let root = std::fs::canonicalize(path).ok()?;
+    let root_metadata = std::fs::metadata(&root).ok()?;
+    if std::fs::canonicalize(top.join(&prefix)).ok()? != root
+        || !top.join(".git").exists()
+        || crate::ensure_own_git_metadata(&top).is_err()
+    {
+        return None;
+    }
+    let admin = std::fs::canonicalize(git(&["rev-parse", "--absolute-git-dir"])?).ok()?;
+    let metadata = std::fs::metadata(&admin).ok()?;
+    let mut config = crate::git_cmd::git_for_registered_checkout(&top);
+    config.args(["config", "--get", "remote.origin.url"]);
+    let output =
+        crate::git_cmd::run_git_with_timeout(config, std::time::Duration::from_secs(15)).ok()?;
+    let origin = match output.status.code()? {
+        0 => {
+            let url = String::from_utf8(output.stdout).ok()?;
+            if url.trim().is_empty() {
+                return None;
+            }
+            Some(nestweaver_schema::uid::repo_uid(
+                "directory-origin",
+                url.trim(),
+            ))
+        }
+        1 => None,
+        _ => return None,
+    };
+    Some(serde_json::json!({"version": 1, "top": top.to_str()?, "prefix": prefix, "admin": admin.to_str()?, "dev": metadata.dev(), "ino": metadata.ino(), "root_dev": root_metadata.dev(), "root_ino": root_metadata.ino(), "origin": origin, "indexed_sha": indexed_sha}).to_string())
+}
+
+#[cfg(not(unix))]
+pub fn directory_provenance(_: &std::path::Path, _: &str) -> Option<String> {
+    None
+}
+
+/// Resolve using provenance persisted with the indexed graph.
+pub fn registered_root_in_store(
+    store: &nestweaver_store::GraphStore,
+    repo: &nestweaver_schema::Repo,
+) -> RegisteredRoot {
+    let Ok(proof) = store.get_repo_directory_provenance(&repo.uid) else {
+        return if repo.local_root().is_none() {
+            RegisteredRoot::Remote
+        } else {
+            RegisteredRoot::Unverifiable
+        };
+    };
+    registered_root_with_provenance(repo, proof.as_deref())
+}
+
+fn registered_root_with_provenance(
+    repo: &nestweaver_schema::Repo,
+    proof: Option<&str>,
+) -> RegisteredRoot {
+    let verdict = registered_root(repo);
+    let Some(path) = repo.local_root().map(std::path::Path::new) else {
+        return verdict;
+    };
+    if let Some(stored) = proof {
+        if matches!(verdict, RegisteredRoot::Missing) {
+            return verdict;
+        }
+        let is_plain = is_plain_directory_provenance(stored);
+        if is_plain {
+            if plain_directory_provenance(path).as_deref() != Some(stored) {
+                return RegisteredRoot::Unverifiable;
+            }
+            if matches!(verdict, RegisteredRoot::Local { .. }) {
+                return verdict;
+            }
+            if !is_git_object_id(&repo.indexed_sha) && verified_unborn_git_root(path, repo) {
+                return RegisteredRoot::Local { head: None };
+            }
+            return RegisteredRoot::Unverifiable;
+        }
+        if directory_provenance(path, &repo.indexed_sha).as_deref() != Some(stored) {
+            return RegisteredRoot::Unverifiable;
+        }
+        return match local_head(path) {
+            Some(head) => RegisteredRoot::Local { head: Some(head) },
+            None => RegisteredRoot::Unverifiable,
+        };
+    }
+    if verdict != RegisteredRoot::Unverifiable {
+        return verdict;
+    }
+    if proof.is_none()
+        && !is_git_object_id(&repo.indexed_sha)
+        && verified_unborn_git_root(path, repo)
+    {
+        return RegisteredRoot::Local { head: None };
+    }
+    verdict
+}
+
+/// An unborn root has a symbolic branch that does not yet exist. Broken
+/// refs, detached HEAD, unreadable metadata and mismatched identity refuse.
+fn verified_unborn_git_root(root: &std::path::Path, repo: &nestweaver_schema::Repo) -> bool {
+    if !root.join(".git").exists() || crate::ensure_own_git_metadata(root).is_err() {
+        return false;
+    }
+    let probe = |args: &[&str]| {
+        let mut cmd = crate::git_cmd::git_for_registered_checkout(root);
+        cmd.args(args);
+        crate::git_cmd::run_git_with_timeout(cmd, std::time::Duration::from_secs(15)).ok()
+    };
+    if !probe(&["rev-parse", "--is-inside-work-tree", "--show-prefix"])
+        .is_some_and(|out| out.status.success() && out.stdout == b"true\n\n")
+        || probe(&["rev-parse", "--verify", "HEAD^{commit}"]).is_none_or(|out| out.status.success())
+    {
+        return false;
+    }
+    let Some(reference) = probe(&["symbolic-ref", "--quiet", "HEAD"])
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+    else {
+        return false;
+    };
+    let Some(reference) = reference.strip_suffix('\n') else {
+        return false;
+    };
+    if !probe(&["show-ref", "--verify", "--quiet", reference])
+        .is_some_and(|out| out.status.code() == Some(1))
+    {
+        return false;
+    }
+    registered_checkout_identity(root, repo).is_some_and(|identity| {
+        nestweaver_schema::uid::repo_uid(&repo.instance_id, &identity) == repo.uid
+    })
+}
+
+/// Resolve a checkout's origin identity, distinguishing an absent origin
+/// from an unreadable Git configuration. `local_root` preserves the original
+/// registration spelling for no-origin checkouts.
+pub(crate) fn checkout_origin_identity(path: &std::path::Path, local_root: &str) -> Option<String> {
+    checkout_origin_identity_with_presence(path, local_root).map(|(identity, _)| identity)
+}
+
+fn checkout_origin_identity_with_presence(
+    path: &std::path::Path,
+    local_root: &str,
+) -> Option<(String, bool)> {
+    let mut config = crate::git_cmd::git_for_registered_checkout(path);
+    config.args(["config", "--get", "remote.origin.url"]);
+    let output =
+        crate::git_cmd::run_git_with_timeout(config, std::time::Duration::from_secs(15)).ok()?;
+    match output.status.code()? {
+        0 => {
+            let url = String::from_utf8(output.stdout).ok()?;
+            (!url.trim().is_empty()).then(|| (url.trim().to_owned(), true))
+        }
+        1 => Some((format!("file://{local_root}"), false)),
+        _ => None,
+    }
+}
+
+/// Retain a legacy path identity when the recorded URL and local root are
+/// aliases of the same checkout and Git positively reports no origin.
+pub(crate) fn registered_checkout_identity(
+    path: &std::path::Path,
+    repo: &nestweaver_schema::Repo,
+) -> Option<String> {
+    let root = repo.local_root()?;
+    let (identity, has_origin) = checkout_origin_identity_with_presence(path, root)?;
+    if !has_origin && identity != repo.url && file_identity_matches_checkout(repo, path) {
+        return Some(repo.url.clone());
+    }
+    Some(identity)
+}
+
+/// After Git has positively reported no origin, verify that a legacy file URL
+/// names this physical checkout and hashes to the stored repository UID.
+pub fn file_identity_matches_checkout(
+    repo: &nestweaver_schema::Repo,
+    path: &std::path::Path,
+) -> bool {
+    let Some(url_path) = repo.url.strip_prefix("file://") else {
+        return false;
+    };
+    nestweaver_schema::uid::repo_uid(&repo.instance_id, &repo.url) == repo.uid
+        && std::fs::canonicalize(path)
+            .ok()
+            .zip(std::fs::canonicalize(url_path).ok())
+            .is_some_and(|(checkout, url_root)| checkout == url_root)
+}
+
+/// Check a registered binding before using its live contents or Git history.
+/// Legacy Git-backed subdirectories lack enough provenance to distinguish them
+/// from a relocated checkout; fail closed until they are explicitly reindexed.
+pub fn registered_root(repo: &nestweaver_schema::Repo) -> RegisteredRoot {
+    use std::path::Path;
+    let Some(path) = repo.local_root().map(Path::new) else {
+        return RegisteredRoot::Remote;
+    };
+    if !path.exists() {
+        return RegisteredRoot::Missing;
+    }
+    if !path.is_dir() {
+        return RegisteredRoot::Unverifiable;
+    }
+    let mut cmd = crate::git_cmd::git_for_registered_checkout(path);
+    cmd.args([
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-prefix",
+        "--verify",
+        "HEAD^{commit}",
+    ]);
+    let output = crate::git_cmd::run_git_with_timeout(cmd, std::time::Duration::from_secs(15));
+    let Ok(output) = output else {
+        return RegisteredRoot::Unverifiable;
+    };
+    if !output.status.success() {
+        // Directory indexes can carry caller-supplied revision labels. A full
+        // Git object ID is ambiguous without Git, since the registered
+        // checkout may have been replaced by an ordinary directory.
+        if is_git_object_id(&repo.indexed_sha)
+            || !matches!(
+                path.join(".git").symlink_metadata(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            return RegisteredRoot::Unverifiable;
+        }
+        let mut probe = crate::git_cmd::git_for_registered_checkout(path);
+        probe
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .env("LC_ALL", "C");
+        let non_git =
+            crate::git_cmd::run_git_with_timeout(probe, std::time::Duration::from_secs(15))
+                .is_ok_and(|out| {
+                    !out.status.success() && out.stderr.starts_with(b"fatal: not a git repository")
+                });
+        return if non_git {
+            RegisteredRoot::Local { head: None }
+        } else {
+            RegisteredRoot::Unverifiable
+        };
+    }
+    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+        return RegisteredRoot::Unverifiable;
+    };
+    let Some(head) = stdout
+        .strip_prefix("true\n\n")
+        .and_then(|s| s.strip_suffix('\n'))
+    else {
+        return RegisteredRoot::Unverifiable;
+    };
+    if !is_git_object_id(head)
+        || !path.join(".git").exists()
+        || crate::ensure_own_git_metadata(path).is_err()
+    {
+        return RegisteredRoot::Unverifiable;
+    }
+    let Some(identity) = registered_checkout_identity(path, repo) else {
+        return RegisteredRoot::Unverifiable;
+    };
+    if nestweaver_schema::uid::repo_uid(&repo.instance_id, &identity) != repo.uid {
+        return RegisteredRoot::Unverifiable;
+    }
+    RegisteredRoot::Local {
+        head: Some(head.to_owned()),
+    }
+}
+
+fn is_git_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// The HEAD sha of a local working tree, or `None` if it cannot be read.
 pub fn local_head(repo_path: impl AsRef<std::path::Path>) -> Option<String> {
     let mut command = crate::git_cmd::git_for_registered_checkout(repo_path.as_ref());
@@ -147,6 +503,13 @@ pub fn commits_behind(
 /// working tree `rev-list` cannot run, and `stale-check` keeps the stored
 /// counter there too.
 pub fn listing_commits_behind(repo: &nestweaver_schema::Repo) -> Option<u64> {
+    listing_commits_behind_with_provenance(repo, None)
+}
+
+pub fn listing_commits_behind_with_provenance(
+    repo: &nestweaver_schema::Repo,
+    proof: Option<&str>,
+) -> Option<u64> {
     let Some(path) = repo.local_root() else {
         return Some(u64::from(repo.staleness_commits_behind));
     };
@@ -156,7 +519,10 @@ pub fn listing_commits_behind(repo: &nestweaver_schema::Repo) -> Option<u64> {
     if !std::path::Path::new(path).exists() {
         return Some(u64::from(repo.staleness_commits_behind));
     }
-    let head = local_head(path)?;
+    let RegisteredRoot::Local { head: Some(head) } = registered_root_with_provenance(repo, proof)
+    else {
+        return None;
+    };
     commits_behind(
         Some(&head),
         Some(path),
@@ -168,6 +534,141 @@ pub fn listing_commits_behind(repo: &nestweaver_schema::Repo) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unborn_checkout_preserves_source_without_inventing_head_and_refuses_broken_identity() {
+        for with_origin in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repo");
+            std::fs::create_dir(&root).unwrap();
+            let root = std::fs::canonicalize(root).unwrap();
+            git(&root, &["init", "-q"]);
+            if with_origin {
+                git(
+                    &root,
+                    &["remote", "add", "origin", "https://example.test/unborn.git"],
+                );
+            }
+            std::fs::write(
+                root.join("main.js"),
+                "export function unborn_source() { return 7; }\n",
+            )
+            .unwrap();
+            let url = if with_origin {
+                "https://example.test/unborn.git".to_string()
+            } else {
+                format!("file://{}", root.display())
+            };
+            let uid = nestweaver_schema::uid::repo_uid("test", &url);
+            let (_, store) =
+                crate::index::index_directory_in_memory(&root, "test", &url, "local").unwrap();
+            let mut repo = store.lookup_repo(&uid).unwrap().unwrap();
+            assert_eq!(
+                registered_root_in_store(&store, &repo),
+                RegisteredRoot::Local { head: None }
+            );
+            let result = crate::read_symbols::read_symbols_from_repo_roots(
+                &store,
+                &["unborn_source".to_owned()],
+                0,
+                None,
+                &root,
+                crate::index_limits::IndexLimits::default(),
+            );
+            assert!(
+                result
+                    .symbols
+                    .iter()
+                    .any(|symbol| symbol.body_available && symbol.body.contains("return 7"))
+            );
+            for sha in ["a".repeat(40), "b".repeat(64)] {
+                repo.indexed_sha = sha;
+                assert_eq!(
+                    registered_root_in_store(&store, &repo),
+                    RegisteredRoot::Unverifiable
+                );
+            }
+            repo.indexed_sha = "local".into();
+            let moved = dir.path().join("moved");
+            std::fs::rename(&root, &moved).unwrap();
+            assert_eq!(
+                registered_root_in_store(&store, &repo),
+                RegisteredRoot::Missing
+            );
+            std::fs::rename(&moved, &root).unwrap();
+            if with_origin {
+                git(
+                    &root,
+                    &[
+                        "remote",
+                        "set-url",
+                        "origin",
+                        "https://example.test/foreign.git",
+                    ],
+                );
+            } else {
+                git(
+                    &root,
+                    &[
+                        "remote",
+                        "add",
+                        "origin",
+                        "https://example.test/foreign.git",
+                    ],
+                );
+            }
+            assert_eq!(
+                registered_root_in_store(&store, &repo),
+                RegisteredRoot::Unverifiable
+            );
+            git(&root, &["remote", "remove", "origin"]);
+            let head = std::fs::read_to_string(root.join(".git/HEAD")).unwrap();
+            let reference = head.strip_prefix("ref: ").unwrap().trim();
+            let broken = root.join(".git").join(reference);
+            std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+            std::fs::write(broken, format!("{}\n", "f".repeat(40))).unwrap();
+            assert_eq!(
+                registered_root_in_store(&store, &repo),
+                RegisteredRoot::Unverifiable
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_directory_proof_refuses_replacement_and_allows_unborn_transition() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        std::fs::write(
+            root.join("main.js"),
+            "export function directory_source() {}\n",
+        )
+        .unwrap();
+        let url = format!("file://{}", root.display());
+        let uid = nestweaver_schema::uid::repo_uid("test", &url);
+        let (_, store) =
+            crate::index::index_directory_in_memory(&root, "test", &url, "local").unwrap();
+        let repo = store.lookup_repo(&uid).unwrap().unwrap();
+        let proof = store.get_repo_directory_provenance(&uid).unwrap().unwrap();
+        assert!(is_plain_directory_provenance(&proof));
+        assert_eq!(
+            registered_root_in_store(&store, &repo),
+            RegisteredRoot::Local { head: None }
+        );
+        git(&root, &["init", "-q"]);
+        assert_eq!(
+            registered_root_in_store(&store, &repo),
+            RegisteredRoot::Local { head: None }
+        );
+        std::fs::rename(&root, dir.path().join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(
+            registered_root_in_store(&store, &repo),
+            RegisteredRoot::Unverifiable
+        );
+    }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
         let status = std::process::Command::new("git")
@@ -299,7 +800,7 @@ mod tests {
         );
 
         let ahead = nestweaver_schema::Repo {
-            uid: "repo:ahead".to_string(),
+            uid: nestweaver_schema::uid::repo_uid("test", &format!("file://{path}")),
             url: format!("file://{path}"),
             indexed_sha: indexed.clone(),
             staleness_commits_behind: 0,
@@ -308,7 +809,7 @@ mod tests {
             root_path: Some(path.to_string()),
         };
         let current = nestweaver_schema::Repo {
-            uid: "repo:current".to_string(),
+            uid: nestweaver_schema::uid::repo_uid("test", &format!("file://{path}")),
             url: format!("file://{path}"),
             indexed_sha: head.clone(),
             staleness_commits_behind: 0,
@@ -376,6 +877,172 @@ mod tests {
             serde_json::json!(true),
             "a stored 0 must be marked uncountable: {row}"
         );
+    }
+
+    #[test]
+    fn registered_root_refuses_enclosing_history_for_a_moved_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init"]);
+        git(dir.path(), &["config", "user.email", "t@t.com"]);
+        git(dir.path(), &["config", "user.name", "T"]);
+        git(dir.path(), &["commit", "--allow-empty", "-m", "one"]);
+        let root = dir.path().join("old-checkout");
+        let url = format!("file://{}", root.display());
+        let repo = nestweaver_schema::Repo {
+            uid: nestweaver_schema::uid::repo_uid("test", &url),
+            url,
+            indexed_sha: local_head(dir.path()).unwrap(),
+            staleness_commits_behind: 0,
+            instance_id: "test".into(),
+            name: None,
+            root_path: Some(root.to_string_lossy().into_owned()),
+        };
+        assert_eq!(registered_root(&repo), RegisteredRoot::Missing);
+        std::fs::create_dir(&root).unwrap();
+        // Even the exact indexed commit in the enclosing history does not
+        // authenticate the legacy directory or its current contents.
+        assert_eq!(registered_root(&repo), RegisteredRoot::Unverifiable);
+    }
+
+    #[test]
+    fn non_git_directory_labels_remain_readable_without_a_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        let mut repo = nestweaver_schema::Repo {
+            uid: nestweaver_schema::uid::repo_uid("test", &url),
+            url,
+            indexed_sha: "watch".into(),
+            staleness_commits_behind: 0,
+            instance_id: "test".into(),
+            name: None,
+            root_path: Some(dir.path().to_string_lossy().into_owned()),
+        };
+        for label in ["watch", "local", "abc123", ""] {
+            repo.indexed_sha = label.to_owned();
+            assert_eq!(registered_root(&repo), RegisteredRoot::Local { head: None });
+        }
+        repo.indexed_sha = "a".repeat(40);
+        assert_eq!(registered_root(&repo), RegisteredRoot::Unverifiable);
+    }
+
+    #[test]
+    fn registered_root_accepts_matching_no_origin_checkout_and_rejects_changed_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init"]);
+        git(dir.path(), &["config", "user.email", "t@t.com"]);
+        git(dir.path(), &["config", "user.name", "T"]);
+        git(dir.path(), &["commit", "--allow-empty", "-m", "one"]);
+        let url = format!("file://{}", dir.path().display());
+        let head = local_head(dir.path()).unwrap();
+        let repo = nestweaver_schema::Repo {
+            uid: nestweaver_schema::uid::repo_uid("test", &url),
+            url,
+            indexed_sha: head.clone(),
+            staleness_commits_behind: 0,
+            instance_id: "test".into(),
+            name: None,
+            root_path: Some(dir.path().to_string_lossy().into_owned()),
+        };
+        assert_eq!(
+            registered_root(&repo),
+            RegisteredRoot::Local { head: Some(head) }
+        );
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.test/foreign.git",
+            ],
+        );
+        assert_eq!(registered_root(&repo), RegisteredRoot::Unverifiable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deliberate_directory_index_records_provenance_and_rejects_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init"]);
+        git(dir.path(), &["config", "user.email", "t@t.com"]);
+        git(dir.path(), &["config", "user.name", "T"]);
+        let root = dir.path().join("component");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn original() {}\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "initial"]);
+        let sha = local_head(dir.path()).unwrap();
+        let url = format!("file://{}", root.display());
+        let (_, store) =
+            crate::index::index_directory_in_memory(&root, "test", &url, &sha).unwrap();
+        let repo = store
+            .lookup_repo(&nestweaver_schema::uid::repo_uid("test", &url))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            registered_root(&repo),
+            RegisteredRoot::Unverifiable,
+            "legacy rows cannot prove directory ownership"
+        );
+        assert_eq!(
+            registered_root_in_store(&store, &repo),
+            RegisteredRoot::Local { head: Some(sha) }
+        );
+        std::fs::rename(&root, dir.path().join("old-component")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(
+            registered_root_in_store(&store, &repo),
+            RegisteredRoot::Unverifiable
+        );
+    }
+
+    #[test]
+    fn registered_root_accepts_linked_worktree_and_separate_git_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init"]);
+        git(&main, &["config", "user.email", "t@t.com"]);
+        git(&main, &["config", "user.name", "T"]);
+        git(&main, &["commit", "--allow-empty", "-m", "initial"]);
+        let linked = dir.path().join("linked");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked-branch",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let separate = dir.path().join("separate");
+        let admin = dir.path().join("separate-admin");
+        std::fs::create_dir(&separate).unwrap();
+        git(
+            &separate,
+            &["init", "--separate-git-dir", admin.to_str().unwrap()],
+        );
+        git(&separate, &["config", "user.email", "t@t.com"]);
+        git(&separate, &["config", "user.name", "T"]);
+        git(&separate, &["commit", "--allow-empty", "-m", "initial"]);
+        for root in [linked, separate] {
+            let url = format!("file://{}", root.display());
+            let sha = local_head(&root).unwrap();
+            let repo = nestweaver_schema::Repo {
+                uid: nestweaver_schema::uid::repo_uid("test", &url),
+                url,
+                indexed_sha: sha.clone(),
+                staleness_commits_behind: 0,
+                instance_id: "test".into(),
+                name: None,
+                root_path: Some(root.to_string_lossy().into_owned()),
+            };
+            assert_eq!(
+                registered_root(&repo),
+                RegisteredRoot::Local { head: Some(sha) }
+            );
+        }
     }
 }
 

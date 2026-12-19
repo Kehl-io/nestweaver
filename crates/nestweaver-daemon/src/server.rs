@@ -3243,7 +3243,8 @@ fn refresh_status_eligibility(
         return Ok(());
     }
     let repos = state.store.list_repos(None)?;
-    *rows = nestweaver_mcp::tools::brain_status_repo_inventory(&repos, config.as_deref());
+    *rows =
+        nestweaver_mcp::tools::brain_status_repo_inventory(&state.store, &repos, config.as_deref());
     Ok(())
 }
 
@@ -13192,7 +13193,7 @@ impl NestWeaverDaemon for DaemonService {
                         .collect(),
                 )
             } else {
-                nestweaver_engine::repos_json_with_display_name(&repos)
+                nestweaver_engine::repos_json_with_display_name_from_store(&state.store, &repos)
             };
             serde_json::to_string(&value)
                 .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))
@@ -35185,7 +35186,9 @@ credential_method = "gh"
                 root_path: Some(root.to_string_lossy().into_owned()),
             })
             .collect();
-        let rows = nestweaver_mcp::tools::brain_status_repo_inventory(&repos, Some(&config));
+        let store = nestweaver_store::GraphStore::in_memory().unwrap();
+        let rows =
+            nestweaver_mcp::tools::brain_status_repo_inventory(&store, &repos, Some(&config));
         assert_eq!(
             rows[0]["exclusion_inventory"]["patterns"],
             serde_json::json!(["first.js"])
