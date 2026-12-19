@@ -101,9 +101,10 @@ Use the same database and configuration bindings throughout the upgrade.
    still needs a refresh, run
    `nestweaver brain refresh <vault> --db <db> --config <config>`.
 4. Restart editors and agents after the reindex and vault checks. Compare
-   `nestweaver daemon --db <db> status` with `nestweaver --version`. Older
-   clients refuse to replace a newer running daemon; update their binary
-   paths, or follow the supported downgrade procedure.
+   `nestweaver daemon --db <db> status` with `nestweaver --version`. Starting
+   with 12.4.3, clients refuse to replace a newer or unorderable daemon.
+   Update every client path before reconnecting, because previous versions
+   lack this guard. For a downgrade, follow the supported rollback procedure.
 
 Upgrade read-only snapshot replicas before their origin, or together with it.
 Once an upgraded origin force-indexes a repository, its snapshots carry the new

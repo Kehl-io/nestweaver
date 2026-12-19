@@ -5,9 +5,10 @@
 
 ### Upgrade notes
 
-- **Upgrade all clients using the same daemon.** An older client now refuses
-  to replace a newer or unorderable running daemon. Update editor and service
-  binary paths; for an intentional downgrade, stop the verified running daemon
+- **Upgrade all clients using the same daemon.** Starting with 12.4.3, clients
+  refuse to replace a newer or unorderable running daemon. Previous client
+  versions lack this guard. Update editor and service binary paths before
+  reconnecting; for an intentional downgrade, stop the verified running daemon
   with its own binary and use the supported backup/restore procedure.
 - **Verify registered checkout paths.** Live source reads, watcher jobs and
   repository refreshes now validate checkout ownership. If a previously
