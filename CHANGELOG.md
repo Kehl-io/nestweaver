@@ -1,5 +1,57 @@
 # Changelog
 
+## [12.4.3](https://github.com/Kehl-io/nestweaver/compare/v12.4.2...v12.4.3) (2026-12-19)
+
+
+### Upgrade notes
+
+- **Upgrade all clients using the same daemon.** Starting with 12.4.3, clients
+  refuse to replace a newer or unorderable running daemon. Previous client
+  versions lack this guard. Update editor and service binary paths before
+  reconnecting; for an intentional downgrade, stop the verified running daemon
+  with its own binary and use the supported backup/restore procedure.
+- **Verify registered checkout paths.** Live source reads, watcher jobs and
+  repository refreshes now validate checkout ownership. If a previously
+  indexed Git-backed subdirectory is reported as `unverifiable`, verify that
+  the intended checkout is present and explicitly index that directory again
+  with the same database and instance configuration to record its provenance.
+  Restore a missing or replaced checkout before indexing; avoid indexing an
+  unrelated replacement. Run `nestweaver stale-check` to inspect the result.
+- **No new storage or index generation in this patch.** LadybugDB 0.23.1,
+  storage format 53, resolver generation 29, parsed cache 23 and Markdown
+  derivation 6 remain the same as 12.4.2. A global force-index or vault refresh
+  is unnecessary for an otherwise current 12.4.2 database. For older
+  databases, back up with the previous binary before upgrading and follow the
+  applicable storage and stale-index instructions.
+- **Rebuild refusals retain the database binding.** The diagnostic names the
+  affected logical database path and distinguishes an unverified format
+  from a proven obsolete format. Follow the reported recovery guidance;
+  preserve the stopped database and its recovery files when format or WAL
+  evidence is incomplete.
+
+
+### Bug Fixes
+
+* **client:** preserve newer running daemons ([4eb7cd9](https://github.com/Kehl-io/nestweaver/commit/4eb7cd9196f1f071a97b487bc2d4b7a6efc58198))
+* **cli:** preserve build refusal errors across entry points ([53941c1](https://github.com/Kehl-io/nestweaver/commit/53941c11ebc9503ce2257174de9fa27035bdadbd))
+* **cli:** preserve logical database anchor in rebuild guidance ([de95736](https://github.com/Kehl-io/nestweaver/commit/de95736bc0fcfa5140f403c2bd4584400047d797))
+* **cli:** preserve the database path in rebuild refusals ([ffd10ce](https://github.com/Kehl-io/nestweaver/commit/ffd10ceb2b3beb27818dce71d4d263ebfde913b3))
+* **daemon:** verify queued checkout ownership before publication ([3e0e2ab](https://github.com/Kehl-io/nestweaver/commit/3e0e2abb5604c2b368eadc91459f43ca6366520b))
+* **engine:** account for the watcher publication lease revision ([0e168f6](https://github.com/Kehl-io/nestweaver/commit/0e168f68a40059d00b63a560a3ee242a469895b5))
+* **engine:** avoid repeating watcher resolver discovery ([98d6f66](https://github.com/Kehl-io/nestweaver/commit/98d6f665c29943350c36a4bd1a2e9b104f24896a))
+* **engine:** check remembered source readability despite unchanged stat ([43df57d](https://github.com/Kehl-io/nestweaver/commit/43df57dad57245b03165689b8ecc3155fe382d08))
+* **engine:** distinguish unavailable checkout evidence ([d7032ae](https://github.com/Kehl-io/nestweaver/commit/d7032ae4e8dbca110c8eafdf36eccdd95a0fadbc))
+* **engine:** keep watcher retry paths scoped to readable source events ([d966132](https://github.com/Kehl-io/nestweaver/commit/d966132a689597882c80e795f000db6663476f35))
+* **engine:** preserve checkout identity across filesystem aliases ([ee25b9d](https://github.com/Kehl-io/nestweaver/commit/ee25b9d8990c4b6f9e778513dbc860a57116d95f))
+* **engine:** preserve non-Git directory revision labels ([2081629](https://github.com/Kehl-io/nestweaver/commit/208162941465d6baf87a80cc06aa62c3de2b8232))
+* **engine:** retain investigation refresh failure on hydrate ([2217eb7](https://github.com/Kehl-io/nestweaver/commit/2217eb7b29b475bf2dccbaa3cdf2e781abf8dfee))
+* **engine:** verify checkout ownership before watcher publication ([09bc5e3](https://github.com/Kehl-io/nestweaver/commit/09bc5e3858fc94c3dff0264dbbbe231032c90c95))
+* **engine:** verify indexed checkout ownership before reading ([e724ba4](https://github.com/Kehl-io/nestweaver/commit/e724ba4ddc20dd8b2faba006d046656a31cac1d2))
+* **engine:** verify unborn checkouts and reconcile final source deletion ([cb96cee](https://github.com/Kehl-io/nestweaver/commit/cb96ceed0eb4093e4227d725e9a6f5e04ac31d57))
+* **mcp:** recheck live source and refs before responding ([385c0a9](https://github.com/Kehl-io/nestweaver/commit/385c0a969f8f988fe1f5528e974864b677fc2589))
+* **mcp:** simplify checkout staleness warning ([214b4a0](https://github.com/Kehl-io/nestweaver/commit/214b4a02b289bca77385833278b1ac21ab3395fc))
+* **store:** clarify unverified engine format refusals ([a0ced80](https://github.com/Kehl-io/nestweaver/commit/a0ced80bfc1e1107885df8b7888b3ae4e6057685))
+
 ## [12.4.2](https://github.com/Kehl-io/nestweaver/compare/v12.4.1...v12.4.2) (2026-12-15)
 
 
