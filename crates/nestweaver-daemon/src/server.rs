@@ -19845,10 +19845,10 @@ pub async fn run_server(
             use nestweaver_engine::scheduler::PollScheduler;
             use std::time::Duration;
             let indexing_cfg = poll_cfg.as_ref().map(|c| &c.server.indexing);
-            let mut min_poll = indexing_cfg
+            let min_poll = indexing_cfg
                 .and_then(|c| nestweaver_engine::config::parse_duration(&c.min_poll))
                 .unwrap_or(Duration::from_secs(45));
-            let mut max_poll = indexing_cfg
+            let max_poll = indexing_cfg
                 .and_then(|c| nestweaver_engine::config::parse_duration(&c.max_poll))
                 .unwrap_or(Duration::from_secs(8 * 3600));
             let mut scheduler = PollScheduler::new(min_poll, max_poll);
@@ -19872,7 +19872,7 @@ pub async fn run_server(
                         poll_override,
                         repo_cfg.branch.clone(),
                     );
-                    seeded_urls.insert(repo_cfg.url.clone());
+                    seeded_urls.insert(nestweaver_engine::jobs::canonical_repo_id(&repo_cfg.url));
                 }
             }
 
@@ -19880,7 +19880,8 @@ pub async fn run_server(
             if let Ok(repos) = poll_store.list_repos(Some(&poll_state.effective_data_instance_id()))
             {
                 for repo in repos {
-                    if seeded_urls.contains(&repo.url) {
+                    if seeded_urls.contains(&nestweaver_engine::jobs::canonical_repo_id(&repo.url))
+                    {
                         continue;
                     }
                     let repo_name = repo
@@ -19914,19 +19915,18 @@ pub async fn run_server(
                         if let Some(cmd) = cmd {
                             match cmd {
                                 nestweaver_engine::scheduler::SchedulerCommand::AddRepo { repo_id, repo_url, poll_override, branch } => {
-                                    scheduler.add_repo(repo_id, repo_url, poll_override, branch);
+                                    let canonical = nestweaver_engine::jobs::canonical_repo_id(&repo_url);
+                                    if scheduler.add_repo(repo_id, repo_url, poll_override, branch) {
+                                        in_flight.forget_repo(&canonical);
+                                    }
                                 }
                                 nestweaver_engine::scheduler::SchedulerCommand::RemoveRepo { repo_url } => {
                                     scheduler.remove_repo(&repo_url);
                                     in_flight.forget_repo(&repo_url);
                                 }
                                 nestweaver_engine::scheduler::SchedulerCommand::ReloadConfig { repos, min_poll: new_min, max_poll: new_max } => {
-                                    if let Some(m) = new_min { min_poll = m; }
-                                    if let Some(m) = new_max { max_poll = m; }
-                                    scheduler = PollScheduler::new(min_poll, max_poll);
-                                    in_flight.reset();
-                                    for (id, url, ovr, branch) in repos {
-                                        scheduler.add_repo(id, url, ovr, branch);
+                                    for url in scheduler.reload_config(repos, new_min, new_max) {
+                                        in_flight.forget_repo(&url);
                                     }
                                     tracing::info!(count = scheduler.repo_count(), "scheduler reloaded from config");
                                 }
@@ -21062,12 +21062,6 @@ impl PollInFlight {
     fn forget_repo(&mut self, url: &str) {
         self.entries
             .remove(&nestweaver_engine::jobs::canonical_repo_id(url));
-        self.generation += 1;
-    }
-
-    /// Config reload: every running probe becomes stale.
-    fn reset(&mut self) {
-        self.entries.clear();
         self.generation += 1;
     }
 
@@ -30967,7 +30961,7 @@ repos = ["alpha"]
         let g = f.try_dispatch(b).unwrap();
         assert!(!f.finish(id(()), b, g, true));
         let g = f.try_dispatch(b).unwrap();
-        f.reset();
+        f.forget_repo(b);
         assert!(!f.finish(id(()), b, g, false));
 
         let old = f.try_dispatch(a).unwrap();
@@ -30983,6 +30977,35 @@ repos = ["alpha"]
         f.track(t, a, g);
         f.failed(t);
         assert!(f.try_dispatch(a).is_some());
+    }
+
+    #[tokio::test]
+    async fn scheduler_reload_discards_old_branch_probe_but_keeps_unaffected_repo() {
+        let mut scheduler = nestweaver_engine::scheduler::PollScheduler::with_defaults();
+        let a = "https://example.invalid/org/api";
+        let b = "https://example.invalid/other/api";
+        for url in [a, b] {
+            scheduler.add_repo("api".into(), url.into(), None, Some("main".into()));
+        }
+        let mut flight = PollInFlight::default();
+        let old_branch = flight.try_dispatch(a).unwrap();
+        let unaffected = flight.try_dispatch(b).unwrap();
+        for url in scheduler.reload_config(
+            vec![
+                ("api".into(), a.into(), None, Some("dev".into())),
+                ("api".into(), format!("{b}.git"), None, Some("main".into())),
+            ],
+            None,
+            None,
+        ) {
+            flight.forget_repo(&url);
+        }
+        let task = || tokio::spawn(async {}).id();
+        let current = flight.try_dispatch(a).unwrap();
+        assert_ne!(old_branch, current);
+        assert!(!flight.finish(task(), a, old_branch, false));
+        assert!(flight.finish(task(), b, unaffected, false));
+        assert!(flight.finish(task(), a, current, false));
     }
 
     /// nw-882: setting the shared cancel flag releases probes that are still
