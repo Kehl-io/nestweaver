@@ -729,7 +729,7 @@ mod tests {
     fn expired_impact_read_has_a_timeout_marker() {
         let store = nestweaver_store::GraphStore::in_memory().unwrap();
         let result = impact_read_boundary(&store, std::time::Instant::now(), || Ok(()));
-        let error = result.err().expect("expired impact read must fail");
+        let error = result.expect_err("expired impact read must fail");
         assert_eq!(error.status, axum::http::StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(error.body.unwrap()["error"], "impact_timeout");
     }

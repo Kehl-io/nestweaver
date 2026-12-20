@@ -570,7 +570,7 @@ impl BareCloneWorkspace {
     /// If the clone already exists and is valid, returns it immediately.
     /// Otherwise creates a new blobless bare clone.
     pub fn ensure_clone(&self, url: &str) -> Result<BareClone> {
-        let (dest, _migration_lock) = crate::pull::migrate_clone_path(&self.root, url, true)?;
+        let (dest, migration_lock) = crate::pull::migrate_clone_path(&self.root, url, true)?;
 
         if dest.exists() && BareClone::is_valid_at(&dest) {
             // Defense-in-depth: even with the URL-hashed dir name, confirm the
@@ -584,7 +584,7 @@ impl BareCloneWorkspace {
                     credential_method: self.credential_method.clone(),
                 });
             }
-            if _migration_lock.is_some() {
+            if migration_lock.is_some() {
                 anyhow::bail!(
                     "cannot verify migrated clone identity; inspect the workspace before retrying"
                 );
@@ -1709,7 +1709,7 @@ mod tests {
         );
         assert_eq!(ws.ensure_clone(url).unwrap().path, new);
         std::fs::create_dir(&old).unwrap();
-        let error = ws.ensure_clone(url).err().unwrap().to_string();
+        let error = ws.ensure_clone(url).unwrap_err().to_string();
         assert!(!error.contains("synthetic"), "{error}");
         assert!(old.exists() && new.exists());
         std::fs::remove_dir(&old).unwrap();

@@ -2072,9 +2072,7 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(30),
             || store.load_code_symbols_and_edges_hooked(|conn| conn.set_query_timeout(1)),
         );
-        let error = result
-            .err()
-            .expect("native deadline cannot yield a partial graph");
+        let error = result.expect_err("native deadline cannot yield a partial graph");
         assert!(error.to_string().contains("Interrupt"), "{error}");
     }
 
@@ -2098,8 +2096,7 @@ mod tests {
             assert!(
                 store
                     .load_code_symbols_and_edges()
-                    .err()
-                    .expect("deadline")
+                    .expect_err("deadline")
                     .is_cancelled()
             );
         });
