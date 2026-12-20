@@ -30719,6 +30719,26 @@ repos = ["alpha"]
         assert_ne!(work_b, parent.join("replica-work"));
     }
 
+    // Concurrent tests can be between fork and exec, temporarily retaining
+    // an open file description after its owner drops the CLOEXEC descriptor.
+    // Only retry the positive, post-release observation. Contention while
+    // the actual owner is alive must still refuse immediately.
+    fn expect_authority_released<T, E: std::fmt::Debug>(mut acquire: impl FnMut() -> Result<T, E>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match acquire() {
+                Ok(_) => return,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "authority not released: {error:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
     /// The instance lock is exclusive: while one holder keeps the pidfile flock,
     /// a second claim on the SAME pidfile is refused — this is what stops a
     /// duplicate same-`--db` replica from proceeding to materialize (and
@@ -30742,7 +30762,7 @@ repos = ["alpha"]
 
         // Release the first holder; the lock is now free to claim again.
         drop(first);
-        claim_pidfile_lock(&pid_path).expect("claim should succeed once the lock is released");
+        expect_authority_released(|| claim_pidfile_lock(&pid_path));
     }
 
     #[test]
@@ -30792,14 +30812,8 @@ repos = ["alpha"]
             alias_refused,
             "an alias writer must be refused while runtime drains"
         );
-        assert!(
-            claim_pidfile_lock(&path).is_ok(),
-            "successor should acquire authority after runtime drain"
-        );
-        assert!(
-            nestweaver_store::acquire_existing_db_write_lease(&alias).is_ok(),
-            "alias writer should acquire authority after runtime drain"
-        );
+        expect_authority_released(|| claim_pidfile_lock(&path));
+        expect_authority_released(|| nestweaver_store::acquire_existing_db_write_lease(&alias));
     }
 
     /// A reachable ref resolves to a 40-char SHA.
