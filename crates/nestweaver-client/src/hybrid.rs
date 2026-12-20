@@ -184,6 +184,18 @@ impl HybridClient {
             .transpose()
     }
 
+    /// Attach to a verified read-only replica on a file-less anchor.
+    pub async fn connect_existing_verified_replica(
+        db_path: &Path,
+        config_path: Option<&Path>,
+        start_dir: &Path,
+    ) -> Result<Option<Self>> {
+        DaemonClient::connect_existing_verified_replica(db_path, config_path)
+            .await?
+            .map(|local| Self::finish_connect(local, config_path, start_dir))
+            .transpose()
+    }
+
     /// Connect the way [`Self::connect`] does, but declare the CALLER as a
     /// long-running foreground session (`mcp`'s daemon-proxy stdio server) —
     /// see `DaemonClient::connect_long_running` for why this must be a

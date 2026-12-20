@@ -449,7 +449,7 @@ fn try_hybrid_json_rpc_checked_inner(
             .context("load explicit instance config or persisted intent before missing-DB upstream routing")?;
         let config = effective.as_path();
         if let Some(mut hybrid) = rt.block_on(
-            nestweaver_client::hybrid::HybridClient::connect_existing_verified_read(
+            nestweaver_client::hybrid::HybridClient::connect_existing_verified_replica(
                 db_path, config, &start_dir,
             ),
         )? {
@@ -1206,9 +1206,7 @@ pub(crate) fn process_hybrid_mcp_envelope(
 /// The verified-read client has no per-call deadline of its own and starts no
 /// idle-timeout-bearing process, so it suits a long-lived session.
 ///
-/// The endpoint is verified once, at attach. If the replica is lost, the
-/// client's channel re-dials the same socket path on the next call without
-/// re-verifying, so a later daemon on that path would be reached unverified.
+/// The channel is pinned to the admitted read-only connection.
 pub(crate) fn attach_stdio_to_verified_replica(
     rt: &tokio::runtime::Runtime,
     db_path: &Path,
@@ -1218,7 +1216,7 @@ pub(crate) fn attach_stdio_to_verified_replica(
     let effective = nestweaver_client::RestartConfig::for_automatic_cold_start(db_path, config)
         .context("load explicit instance config or persisted intent before replica attach")?;
     rt.block_on(
-        nestweaver_client::hybrid::HybridClient::connect_existing_verified_read(
+        nestweaver_client::hybrid::HybridClient::connect_existing_verified_replica(
             db_path,
             effective.as_path(),
             start_dir,
@@ -1231,7 +1229,8 @@ pub(crate) fn run_mcp_hybrid(
     rt: tokio::runtime::Runtime,
     lite: bool,
     track_interactions: bool,
-    _db_path: &Path,
+    db_path: &Path,
+    replica_attached: bool,
 ) -> anyhow::Result<()> {
     hybrid.set_delivery_profile(nestweaver_schema::ToolDeliveryProfile::BoundedMcp);
     nestweaver_mcp::tools::set_lite_mode(lite);
@@ -1274,28 +1273,63 @@ pub(crate) fn run_mcp_hybrid(
         .copied()
         .collect();
 
-    // nw-1013: the local daemon may be a read-only snapshot replica (the
-    // nw-1085 attach always is one). Ask it once and keep the mutating tools
-    // it would refuse out of the catalogue, as HTTP MCP does.
-    let read_only = nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt);
+    // The file-less attach has already proved read-only capability on the
+    // pinned channel. Its catalogue must remain read-only for its lifetime.
+    let read_only = replica_attached
+        || nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt);
     if read_only {
         tracing::info!("local daemon is a read-only snapshot replica; mutating tools are hidden");
     }
 
+    let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let monitor = if replica_attached {
+        let lost = lost.clone();
+        let mut client = hybrid.inner_mut().clone();
+        Some(rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let reply = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.health_check(nestweaver_proto::HealthCheckRequest {}),
+                )
+                .await;
+                if !matches!(reply, Ok(Ok(health)) if health.get_ref().serves_read_only_replica()) {
+                    lost.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut gate = nestweaver_mcp::session::InitGate::new();
-    nestweaver_mcp::session::run_stdio(|request, cancel| {
-        gate.run(request, || {
-            dispatch_hybrid_mcp_request(
-                &mut hybrid,
-                &rt,
-                lite,
-                read_only,
-                &write_tools,
-                request,
-                cancel,
-            )
-        })
-    })
+    let result = nestweaver_mcp::session::run_stdio_until(
+        |request, cancel| {
+            gate.run(request, || {
+                dispatch_hybrid_mcp_request(
+                    &mut hybrid,
+                    &rt,
+                    lite,
+                    read_only,
+                    &write_tools,
+                    request,
+                    cancel,
+                )
+            })
+        },
+        || lost.load(std::sync::atomic::Ordering::Acquire),
+    );
+    if let Some(monitor) = monitor {
+        monitor.abort();
+    }
+    if lost.load(std::sync::atomic::Ordering::Acquire) {
+        eprintln!(
+            "the read-only replica serving {} went away; restart the MCP session",
+            db_path.display()
+        );
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1502,6 +1536,7 @@ mod replica_existing_read_tests {
     #[derive(Clone)]
     struct ReadEndpoint {
         health: Arc<Mutex<nestweaver_proto::HealthCheckResponse>>,
+        health_delay_ms: Arc<std::sync::atomic::AtomicU64>,
         store: Arc<nestweaver_store::GraphStore>,
         requests: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
         query_error: Arc<Mutex<Option<tonic::Status>>>,
@@ -1529,6 +1564,12 @@ mod replica_existing_read_tests {
             Box::pin(async move {
                 match request.uri().path() {
                     "/nestweaver.daemon.v1.NestWeaverDaemon/HealthCheck" => {
+                        let delay = endpoint
+                            .health_delay_ms
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        if delay != 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
                         struct Health(ReadEndpoint);
                         impl tonic::server::UnaryService<nestweaver_proto::HealthCheckRequest> for Health {
                             type Response = nestweaver_proto::HealthCheckResponse;
@@ -1671,6 +1712,7 @@ mod replica_existing_read_tests {
         socket: std::path::PathBuf,
         owner: Option<std::fs::File>,
         health: Arc<Mutex<nestweaver_proto::HealthCheckResponse>>,
+        health_delay_ms: Arc<std::sync::atomic::AtomicU64>,
         requests: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
         query_error: Arc<Mutex<Option<tonic::Status>>>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1744,12 +1786,15 @@ mod replica_existing_read_tests {
                 db_path: anchor.display().to_string(),
                 pid: std::process::id(),
                 backing_file_valid: Some(true),
+                read_only: Some(true),
                 ..Default::default()
             }));
             let requests = Arc::new(Mutex::new(Vec::new()));
             let query_error = Arc::new(Mutex::new(None));
+            let health_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let endpoint = ReadEndpoint {
                 health: Arc::clone(&health),
+                health_delay_ms: Arc::clone(&health_delay_ms),
                 store,
                 requests: Arc::clone(&requests),
                 query_error: Arc::clone(&query_error),
@@ -1793,6 +1838,7 @@ mod replica_existing_read_tests {
                 socket,
                 owner: Some(owner),
                 health,
+                health_delay_ms,
                 requests,
                 query_error,
                 stop: Some(stop),
@@ -2505,6 +2551,85 @@ credential_method = "ssh"
                 );
             }
         }
+    }
+
+    #[test]
+    fn fileless_anchor_requires_read_only_replica() {
+        let replica = Replica::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (reported, admitted) in [(Some(false), false), (None, false), (Some(true), true)] {
+            replica.health.lock().unwrap().read_only = reported;
+            assert_eq!(
+                attach_stdio_to_verified_replica(&rt, &replica.anchor, None, replica.dir.path())
+                    .unwrap()
+                    .is_some(),
+                admitted
+            );
+            assert_eq!(
+                anchor_served_by_read_only_replica(&replica.anchor),
+                admitted
+            );
+            let read = try_hybrid_json_rpc_checked(
+                true,
+                &replica.anchor,
+                None,
+                "brain_status",
+                serde_json::json!({}),
+            );
+            if admitted {
+                assert_eq!(read.unwrap().unwrap()["replica_read"], true);
+            } else {
+                let error = format!("{:#}", read.unwrap_err());
+                assert!(
+                    error.to_ascii_lowercase().contains("database not found"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replica_attach_health_timeout_refuses_unknown_read_only_state() {
+        let replica = Replica::new();
+        replica
+            .health_delay_ms
+            .store(6000, std::sync::atomic::Ordering::Relaxed);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(
+            attach_stdio_to_verified_replica(&rt, &replica.anchor, None, replica.dir.path())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!replica.anchor.exists());
+    }
+
+    #[test]
+    fn verified_replica_channel_cannot_dial_a_replacement_endpoint() {
+        let mut replica = Replica::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut hybrid =
+            attach_stdio_to_verified_replica(&rt, &replica.anchor, None, replica.dir.path())
+                .unwrap()
+                .expect("verified read-only endpoint");
+        replica.stop();
+        std::fs::remove_file(&replica.socket).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&replica.socket).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        let result = rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                hybrid
+                    .inner_mut()
+                    .health_check(nestweaver_proto::HealthCheckRequest {}),
+            )
+            .await
+        });
+        assert!(!matches!(result, Ok(Ok(_))));
+        assert_eq!(
+            replacement.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a verified replica channel cannot reconnect to a replacement socket"
+        );
     }
 
     // nw-1085: an endpoint that fails verification is refused, not attached.

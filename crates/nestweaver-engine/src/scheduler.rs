@@ -43,7 +43,7 @@ pub enum SchedulerCommand {
         branch: Option<String>,
     },
     RemoveRepo {
-        repo_id: String,
+        repo_url: String,
     },
     ReloadConfig {
         repos: Vec<(String, String, Option<PollOverride>, Option<String>)>,
@@ -86,8 +86,8 @@ impl PollScheduler {
 
     /// Register a repo for polling.
     ///
-    /// Registering a repo that is already tracked (same `repo_id` AND the same
-    /// canonical URL) updates that entry in place and keeps its adaptive state,
+    /// Registering a repo that is already tracked (same canonical URL) updates
+    /// that entry in place and keeps its adaptive state,
     /// instead of stacking a second schedule row for it (nw-921: each duplicate
     /// admin add made every poll interval probe the remote once more). The
     /// `repo_id` alone is not an identity: it is the configured name or the URL
@@ -102,9 +102,11 @@ impl PollScheduler {
         branch: Option<String>,
     ) {
         let canonical = crate::jobs::canonical_repo_id(&repo_url);
-        if let Some(existing) = self.repos.iter_mut().find(|r| {
-            r.repo_id == repo_id && crate::jobs::canonical_repo_id(&r.repo_url) == canonical
-        }) {
+        if let Some(existing) = self
+            .repos
+            .iter_mut()
+            .find(|r| crate::jobs::canonical_repo_id(&r.repo_url) == canonical)
+        {
             let mut changed = false;
             if branch.is_some() && branch != existing.branch {
                 existing.branch = branch;
@@ -114,6 +116,7 @@ impl PollScheduler {
                 existing.poll_override = poll_override;
                 changed = true;
             }
+            existing.repo_id = repo_id;
             existing.repo_url = repo_url;
             if changed {
                 existing.next_poll_at = Instant::now();
@@ -166,15 +169,22 @@ impl PollScheduler {
     }
 
     /// Update last commit time for a repo (called after checking ls-remote).
-    pub fn update_commit_time(&mut self, repo_id: &str, time: Instant) {
-        if let Some(repo) = self.repos.iter_mut().find(|r| r.repo_id == repo_id) {
+    pub fn update_commit_time(&mut self, repo_url: &str, time: Instant) {
+        let canonical = crate::jobs::canonical_repo_id(repo_url);
+        if let Some(repo) = self
+            .repos
+            .iter_mut()
+            .find(|r| crate::jobs::canonical_repo_id(&r.repo_url) == canonical)
+        {
             repo.last_commit_time = Some(time);
         }
     }
 
     /// Remove a repo from the scheduler.
-    pub fn remove_repo(&mut self, repo_id: &str) {
-        self.repos.retain(|r| r.repo_id != repo_id);
+    pub fn remove_repo(&mut self, repo_url: &str) {
+        let canonical = crate::jobs::canonical_repo_id(repo_url);
+        self.repos
+            .retain(|r| crate::jobs::canonical_repo_id(&r.repo_url) != canonical);
     }
 
     /// Number of tracked repos.
@@ -364,7 +374,7 @@ mod tests {
 
         if let Some(ago) = last_commit_ago {
             let commit_time = Instant::now() - ago;
-            sched.update_commit_time("test-repo", commit_time);
+            sched.update_commit_time("https://github.com/org/test", commit_time);
         }
 
         sched
@@ -398,7 +408,7 @@ mod tests {
         let mut sched = PollScheduler::with_defaults();
         sched.add_repo("r".into(), "https://example.invalid/r".into(), None, None);
         let committed = Instant::now();
-        sched.update_commit_time("r", committed);
+        sched.update_commit_time("https://example.invalid/r", committed);
         for _ in 0..8 {
             sched.add_repo(
                 "r".into(),
@@ -598,8 +608,30 @@ mod tests {
         sched.add_repo("repo-a".into(), "https://a.com".into(), None, None);
         sched.add_repo("repo-b".into(), "https://b.com".into(), None, None);
         assert_eq!(sched.repo_count(), 2);
-        sched.remove_repo("repo-a");
+        sched.remove_repo("https://a.com");
         assert_eq!(sched.repo_count(), 1);
+    }
+
+    #[test]
+    fn duplicate_names_do_not_alias_scheduler_mutations() {
+        let mut sched = PollScheduler::with_defaults();
+        let a = "https://example.invalid/org/api";
+        let b = "https://example.invalid/other/api";
+        sched.add_repo("api".into(), a.into(), None, None);
+        sched.add_repo("api".into(), b.into(), None, None);
+        let now = Instant::now();
+        sched.update_commit_time(b, now);
+        let unaffected_interval = sched.next_interval(&sched.repos[1]);
+        assert_eq!(sched.repos[0].last_commit_time, None);
+        assert_eq!(sched.repos[1].last_commit_time, Some(now));
+        sched.add_repo("renamed".into(), format!("{b}.git"), None, None);
+        assert_eq!(sched.repo_count(), 2);
+        assert_eq!(sched.repos[1].last_commit_time, Some(now));
+        sched.remove_repo(&format!("{a}.git"));
+        assert_eq!(sched.repo_count(), 1);
+        assert_eq!(sched.repos[0].repo_id, "renamed");
+        assert_eq!(sched.repos[0].last_commit_time, Some(now));
+        assert_eq!(sched.next_interval(&sched.repos[0]), unaffected_interval);
     }
 
     // --- ReindexTracker tests ---

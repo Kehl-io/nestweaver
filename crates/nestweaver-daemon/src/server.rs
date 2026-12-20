@@ -6673,6 +6673,18 @@ impl DaemonService {
         let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, Status> {
             let _delivery = nestweaver_mcp::tools::scoped_tool_delivery(profile);
             crash_if_test_seam_names(&tool_name);
+            #[cfg(debug_assertions)]
+            if tool_name == "brain_search"
+                && let Some(marker) = std::env::var_os("NESTWEAVER_TEST_HOLD_BLOCKING_READ")
+            {
+                let marker = std::path::PathBuf::from(marker);
+                if std::fs::write(&marker, b"entered").is_ok() {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while marker.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
             nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
@@ -17501,11 +17513,29 @@ fn require_snapshot_replica_columns(
     Ok(())
 }
 
+/// Keep instance ownership until the daemon runtime has joined its blocking
+/// tasks. Graceful runtime cleanup must never unlink the lock inode earlier.
+#[derive(Default)]
+pub struct InstanceLifetime {
+    lock: Option<std::fs::File>,
+    clean_runtime: Option<(std::path::PathBuf, String)>,
+}
+
+impl Drop for InstanceLifetime {
+    fn drop(&mut self) {
+        if let Some((db_path, instance_id)) = self.clean_runtime.take() {
+            let _ = std::fs::remove_file(lifecycle::pidfile_path(&instance_id));
+            lifecycle::remove_instance_dirs_for_temp_db(&db_path, &instance_id);
+        }
+    }
+}
+
 pub async fn run_server(
     db_path: &Path,
     mut idle_timeout: Option<Duration>,
     config_path: Option<&Path>,
     server_opts: Option<ServerOpts>,
+    instance_lifetime: &mut InstanceLifetime,
 ) -> Result<(), anyhow::Error> {
     #[cfg(feature = "release-fixture-hooks")]
     nestweaver_engine::release_fixture::validate_daemon_start(
@@ -17643,7 +17673,7 @@ pub async fn run_server(
     // from truncating a live sibling's working copy. Held for the process
     // lifetime; released on drop. A daemonize child proves it inherited the
     // launcher's lock instead of trying to acquire a conflicting second flock.
-    let _pid_guard = claim_instance_lock(&instance_id)?;
+    instance_lifetime.lock = claim_instance_lock(&instance_id)?;
 
     // nw-616: record the database, config and idle timeout where `inspect-runtime`
     // and `daemon gc` can read them even when the log is empty. Written only
@@ -17718,6 +17748,13 @@ pub async fn run_server(
             }
         })
     };
+
+    #[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
+    if let Ok(delay) = std::env::var("NESTWEAVER_TEST_BOOT_DELAY_MS")
+        && let Ok(delay) = delay.parse::<u64>()
+    {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
 
     // The pidfile is not ownership proof. The write authority above already
     // took lbug's real whole-database POSIX lock class before the store open,
@@ -19819,7 +19856,7 @@ pub async fn run_server(
             // nw-882: probes run concurrently (bounded) and OFF this loop, so a
             // dead remote costs one permit for one git timeout instead of
             // stalling every other repo, the scheduler command channel, and
-            // shutdown. `in_flight` maps repo_id -> url for probes whose result
+            // shutdown. `in_flight` maps canonical repository URLs for probes whose result
             // is still wanted: RemoveRepo/Reload drop entries so a stale result
             // is discarded rather than enqueued for a repo no longer tracked.
             let permits = Arc::new(tokio::sync::Semaphore::new(POLL_PROBE_CONCURRENCY));
@@ -19841,9 +19878,9 @@ pub async fn run_server(
                                 nestweaver_engine::scheduler::SchedulerCommand::AddRepo { repo_id, repo_url, poll_override, branch } => {
                                     scheduler.add_repo(repo_id, repo_url, poll_override, branch);
                                 }
-                                nestweaver_engine::scheduler::SchedulerCommand::RemoveRepo { repo_id } => {
-                                    scheduler.remove_repo(&repo_id);
-                                    in_flight.forget_repo(&repo_id);
+                                nestweaver_engine::scheduler::SchedulerCommand::RemoveRepo { repo_url } => {
+                                    scheduler.remove_repo(&repo_url);
+                                    in_flight.forget_repo(&repo_url);
                                 }
                                 nestweaver_engine::scheduler::SchedulerCommand::ReloadConfig { repos, min_poll: new_min, max_poll: new_max } => {
                                     if let Some(m) = new_min { min_poll = m; }
@@ -19863,11 +19900,11 @@ pub async fn run_server(
                         if poll_drained.load(std::sync::atomic::Ordering::Relaxed) {
                             continue;
                         }
-                        for (repo_id, repo_url, branch) in scheduler.due_repos() {
+                        for (_repo_id, repo_url, branch) in scheduler.due_repos() {
                             // A probe for this repo is still running (a slow
                             // remote outlived its poll interval): don't stack
                             // another one behind it.
-                            let Some(generation) = in_flight.try_dispatch(&repo_id, &repo_url) else {
+                            let Some(generation) = in_flight.try_dispatch(&repo_url) else {
                                 continue;
                             };
                             // Determine which ref to check. A configured branch
@@ -19885,12 +19922,11 @@ pub async fn run_server(
                                 .unwrap_or_else(|| "HEAD".to_string());
                             let probe_url = repo_url.clone();
                             let probe_cred = poll_credential_method.clone();
-                            let task_repo = repo_id.clone();
+                            let task_repo = repo_url.clone();
                             let task = spawn_poll_probe(
                                 &mut probes,
                                 Arc::clone(&permits),
                                 Arc::clone(&cancel),
-                                repo_id,
                                 repo_url,
                                 branch,
                                 generation,
@@ -19920,7 +19956,7 @@ pub async fn run_server(
                                     )
                                 },
                             );
-                            in_flight.track(task, task_repo, generation);
+                            in_flight.track(task, &task_repo, generation);
                         }
                     }
                     Some(joined) = probes.join_next_with_id(), if !probes.is_empty() => {
@@ -19937,10 +19973,10 @@ pub async fn run_server(
                         // Discard results for repos removed/reloaded meanwhile
                         // (stale generation) and any that finish during a drain.
                         let drained = poll_drained.load(std::sync::atomic::Ordering::Relaxed);
-                        if !in_flight.finish(task, &outcome.repo_id, outcome.generation, drained) {
+                        if !in_flight.finish(task, &outcome.url, outcome.generation, drained) {
                             continue;
                         }
-                        let PollProbeOutcome { repo_id, url, branch, result, .. } = outcome;
+                        let PollProbeOutcome { url, branch, result, .. } = outcome;
                         // The status check inside `probe_remote_sha`
                         // distinguishes a genuine failure (Err → log+skip) from
                         // an unadvertised ref (Ok(None) → nothing to enqueue).
@@ -19982,7 +20018,7 @@ pub async fn run_server(
                             // calling this every poll would peg the interval
                             // at the min_poll floor.
                             scheduler.update_commit_time(
-                                &repo_id,
+                                &url,
                                 std::time::Instant::now(),
                             );
                         }
@@ -20283,12 +20319,8 @@ pub async fn run_server(
     // they are drained before the bound starts and stay counted until their
     // blocking thread ends.
     //
-    // KNOWN CONSEQUENCE (follow-up card): the instance lock is released when
-    // this function returns, before the runtime drop joins those lingering
-    // blocking reads and any derived-cache file writes they perform. A
-    // successor started in that window can fail once to open the database
-    // (the old process still holds its lock) and succeeds on retry. The exit
-    // path is deliberately not reordered here.
+    // The caller retains the instance lock and pidfile through runtime drop,
+    // including blocking reads and derived-cache file writes still alive.
     for (label, mut task) in network_tasks {
         tracing::info!(server = label, "draining public network server before exit");
         tokio::select! {
@@ -20436,26 +20468,9 @@ pub async fn run_server(
     // The RAII owner removes the live binding before the pidfile lock is
     // released. On earlier error returns its Drop provides the same cleanup.
     drop(_effective_config_binding_cleanup);
-    // Drop the instance lock's pidfile on clean shutdown (the flock itself is
-    // released when `_pid_guard` drops at end of scope).
-    let _ = std::fs::remove_file(lifecycle::pidfile_path(&instance_id));
-
-    // An ephemeral database's daemon leaves NOTHING behind: unlink its state,
-    // runtime, and socket-fallback dirs outright, so `daemon gc` is the
-    // backstop for crashed daemons rather than the only reclaim path. Ordered
-    // after the socket/pidfile unlinks above, while the instance flock is
-    // still held (released only when `_pid_guard` drops at scope end, or at
-    // process exit for an inherited daemonize lock). The spawnlock veto
-    // inside is a PROBE, not a hold: a client that takes the spawnlock in the
-    // probe→removal gap hands its child a locked inode whose path the removal
-    // then deletes, and the child aborts the restart ("inherited parent
-    // spawnlock cannot be matched") — the client-visible worst case, shrunk
-    // to a microseconds window. A successor that recreates the dir in that
-    // window can likewise lose its files — the same race the socket/pidfile
-    // unlinks above already have, accepted here for the temp-database scope
-    // (test daemons), where an unreachable-daemon recovery path exists. A
-    // real database's daemon keeps its logs and runtime records — the gate
-    // is inside.
+    // Defer pidfile and ephemeral runtime removal until the runtime has joined
+    // its lingering blocking tasks; until then successors must see our lock.
+    instance_lifetime.clean_runtime = Some((db_path.to_path_buf(), instance_id.clone()));
     // The clearing rule for the unclean-exit record: a daemon that got here
     // started and stopped without incident, so what it was warning about is
     // forgotten. An error return keeps the record (the guard's drop removes
@@ -20465,8 +20480,6 @@ pub async fn run_server(
     {
         armed.clean_shutdown();
     }
-    lifecycle::remove_instance_dirs_for_temp_db(&db_path, &instance_id);
-
     uds_result
 }
 
@@ -20969,7 +20982,6 @@ const POLL_PROBE_CONCURRENCY: usize = 8;
 
 /// A finished poll probe, handed back to the scheduler loop.
 struct PollProbeOutcome {
-    repo_id: String,
     url: String,
     branch: Option<String>,
     /// [`PollInFlight`] generation the probe was dispatched under.
@@ -20986,30 +20998,32 @@ struct PollProbeOutcome {
 #[derive(Default)]
 struct PollInFlight {
     generation: u64,
-    /// repo_id -> (generation at dispatch, url)
-    entries: std::collections::HashMap<String, (u64, String)>,
-    /// probe task -> repo_id, so a failed task can free its repo.
+    /// canonical repository URL -> generation at dispatch
+    entries: std::collections::HashMap<String, u64>,
+    /// probe task -> canonical URL, so a failed task can free its repo.
     tasks: std::collections::HashMap<tokio::task::Id, (String, u64)>,
 }
 
 impl PollInFlight {
-    /// Register a probe for `repo_id`; `None` if one is already running.
-    fn try_dispatch(&mut self, repo_id: &str, url: &str) -> Option<u64> {
-        if self.entries.contains_key(repo_id) {
+    /// Register at most one probe per canonical repository URL.
+    fn try_dispatch(&mut self, url: &str) -> Option<u64> {
+        let key = nestweaver_engine::jobs::canonical_repo_id(url);
+        if self.entries.contains_key(&key) {
             return None;
         }
-        self.entries
-            .insert(repo_id.to_string(), (self.generation, url.to_string()));
+        self.entries.insert(key, self.generation);
         Some(self.generation)
     }
 
-    fn track(&mut self, task: tokio::task::Id, repo_id: String, generation: u64) {
-        self.tasks.insert(task, (repo_id, generation));
+    fn track(&mut self, task: tokio::task::Id, url: &str, generation: u64) {
+        let key = nestweaver_engine::jobs::canonical_repo_id(url);
+        self.tasks.insert(task, (key, generation));
     }
 
     /// The repo was removed: drop its entry and invalidate its running probe.
-    fn forget_repo(&mut self, repo_id: &str) {
-        self.entries.remove(repo_id);
+    fn forget_repo(&mut self, url: &str) {
+        self.entries
+            .remove(&nestweaver_engine::jobs::canonical_repo_id(url));
         self.generation += 1;
     }
 
@@ -21020,17 +21034,12 @@ impl PollInFlight {
     }
 
     /// A probe finished. True when its result should be acted on.
-    fn finish(
-        &mut self,
-        task: tokio::task::Id,
-        repo_id: &str,
-        generation: u64,
-        drained: bool,
-    ) -> bool {
+    fn finish(&mut self, task: tokio::task::Id, url: &str, generation: u64, drained: bool) -> bool {
         self.tasks.remove(&task);
-        match self.entries.get(repo_id) {
-            Some((entry_generation, _)) if *entry_generation == generation => {
-                self.entries.remove(repo_id);
+        let key = nestweaver_engine::jobs::canonical_repo_id(url);
+        match self.entries.get(&key) {
+            Some(entry_generation) if *entry_generation == generation => {
+                self.entries.remove(&key);
                 !drained
             }
             _ => false,
@@ -21045,7 +21054,7 @@ impl PollInFlight {
             && self
                 .entries
                 .get(&repo_id)
-                .is_some_and(|(entry_generation, _)| *entry_generation == generation)
+                .is_some_and(|entry_generation| *entry_generation == generation)
         {
             self.entries.remove(&repo_id);
         }
@@ -21063,7 +21072,6 @@ fn spawn_poll_probe<F>(
     set: &mut tokio::task::JoinSet<PollProbeOutcome>,
     permits: Arc<tokio::sync::Semaphore>,
     cancel: Arc<AtomicBool>,
-    repo_id: String,
     url: String,
     branch: Option<String>,
     generation: u64,
@@ -21108,7 +21116,6 @@ where
             Err(e) => Err(anyhow::anyhow!("poll probe limiter closed: {e}")),
         };
         PollProbeOutcome {
-            repo_id,
             url,
             branch,
             generation,
@@ -21224,9 +21231,15 @@ credential_method = "gh"
         )
         .unwrap();
 
-        let error = run_server(&db_path, None, Some(&config_path), None)
-            .await
-            .expect_err("an asserted identity must never initialize a missing database");
+        let error = run_server(
+            &db_path,
+            None,
+            Some(&config_path),
+            None,
+            &mut InstanceLifetime::default(),
+        )
+        .await
+        .expect_err("an asserted identity must never initialize a missing database");
         assert!(
             error.to_string().contains("refusing to create"),
             "{error:#}"
@@ -30676,6 +30689,42 @@ repos = ["alpha"]
         claim_pidfile_lock(&pid_path).expect("claim should succeed once the lock is released");
     }
 
+    #[test]
+    fn instance_lifetime_outlives_runtime_blocking_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        let lifetime = InstanceLifetime {
+            lock: Some(claim_pidfile_lock(&path).unwrap()),
+            clean_runtime: None,
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            entered.send(()).unwrap();
+            wait_release.recv().unwrap();
+        });
+        wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (draining, wait_draining) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            draining.send(()).unwrap();
+            drop(runtime);
+            drop(lifetime);
+        });
+        wait_draining.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            claim_pidfile_lock(&path).is_err(),
+            "a successor must be refused while runtime drains"
+        );
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+        assert!(
+            claim_pidfile_lock(&path).is_ok(),
+            "successor should acquire authority after runtime drain"
+        );
+    }
+
     /// A reachable ref resolves to a 40-char SHA.
     #[test]
     fn probe_remote_sha_returns_sha_for_existing_ref() {
@@ -30811,7 +30860,6 @@ repos = ["alpha"]
                     &mut set,
                     permits.clone(),
                     cancel.clone(),
-                    format!("r{i}"),
                     format!("https://example.invalid/{i}"),
                     None,
                     0,
@@ -30842,60 +30890,45 @@ repos = ["alpha"]
     #[tokio::test]
     async fn poll_in_flight_dedups_and_discards_stale_results_nw_882() {
         let id = |_: ()| tokio::spawn(async {}).id();
+        let a = "https://x/a";
+        let b = "https://y/a";
         let mut f = PollInFlight::default();
-
-        // A second dispatch is skipped while the first runs.
-        let g = f.try_dispatch("a", "https://x/a").unwrap();
-        assert!(f.try_dispatch("a", "https://x/a").is_none());
+        let g = f.try_dispatch(a).unwrap();
+        assert!(f.try_dispatch("https://x/a.git").is_none());
+        let other = f.try_dispatch(b).unwrap();
         let t = id(());
-        f.track(t, "a".into(), g);
-        assert!(f.finish(t, "a", g, false), "fresh result accepted");
-        assert!(f.try_dispatch("a", "https://x/a").is_some(), "freed");
-
-        // A removed repo's result is discarded.
-        let mut f = PollInFlight::default();
-        let g = f.try_dispatch("a", "u").unwrap();
-        f.forget_repo("a");
-        assert!(!f.finish(id(()), "a", g, false));
-
-        // Drained: result discarded, entry still freed.
-        let g = f.try_dispatch("b", "u").unwrap();
-        assert!(!f.finish(id(()), "b", g, true));
-        assert!(f.try_dispatch("b", "u").is_some());
-
-        // Remove + re-add + redispatch: the old probe's result is stale and
-        // must not consume the new probe's entry.
-        let mut f = PollInFlight::default();
-        let old = f.try_dispatch("a", "old").unwrap();
-        f.forget_repo("a");
-        let new = f.try_dispatch("a", "new").unwrap();
+        f.track(t, a, g);
+        assert!(f.finish(t, a, g, false));
+        let old = f.try_dispatch(a).unwrap();
+        f.forget_repo(a);
+        let new = f.try_dispatch(a).unwrap();
         assert_ne!(old, new);
-        assert!(!f.finish(id(()), "a", old, false));
-        assert!(f.finish(id(()), "a", new, false));
+        assert!(!f.finish(id(()), a, old, false));
+        assert!(
+            f.finish(id(()), b, other, false),
+            "same basename remains valid"
+        );
+        assert!(f.finish(id(()), a, new, false));
 
-        // Reload invalidates everything.
-        let g = f.try_dispatch("c", "u").unwrap();
+        let g = f.try_dispatch(b).unwrap();
+        assert!(!f.finish(id(()), b, g, true));
+        let g = f.try_dispatch(b).unwrap();
         f.reset();
-        assert!(!f.finish(id(()), "c", g, false));
+        assert!(!f.finish(id(()), b, g, false));
 
-        // A dead probe task frees its repo.
-        let mut f = PollInFlight::default();
-        f.try_dispatch("d", "u").unwrap();
-        let t = id(());
-        f.track(t, "d".into(), 0);
-        f.failed(t);
-        assert!(f.try_dispatch("d", "u").is_some());
-
-        // A stale task failing must not free a newer entry for the same repo.
-        let mut f = PollInFlight::default();
-        let old = f.try_dispatch("e", "old").unwrap();
+        let old = f.try_dispatch(a).unwrap();
         let stale = id(());
-        f.track(stale, "e".into(), old);
-        f.forget_repo("e");
-        let new = f.try_dispatch("e", "new").unwrap();
+        f.track(stale, a, old);
+        f.forget_repo(a);
+        let new = f.try_dispatch(a).unwrap();
         f.failed(stale);
-        assert!(f.try_dispatch("e", "new").is_none(), "newer entry survives");
-        assert!(f.finish(id(()), "e", new, false));
+        assert!(f.try_dispatch(a).is_none());
+        assert!(f.finish(id(()), a, new, false));
+        let g = f.try_dispatch(a).unwrap();
+        let t = id(());
+        f.track(t, a, g);
+        f.failed(t);
+        assert!(f.try_dispatch(a).is_some());
     }
 
     /// nw-882: setting the shared cancel flag releases probes that are still
@@ -30910,7 +30943,6 @@ repos = ["alpha"]
                 &mut set,
                 permits.clone(),
                 cancel.clone(),
-                format!("r{i}"),
                 format!("https://example.invalid/{i}"),
                 None,
                 0,
@@ -30980,7 +31012,6 @@ repos = ["alpha"]
                         &mut probes,
                         thread_permits.clone(),
                         thread_cancel.clone(),
-                        format!("r{i}"),
                         format!("https://example.invalid/{i}"),
                         None,
                         0,
@@ -43565,8 +43596,16 @@ mod boot_reconciliation_tests {
         let (_dead_pid, canonical) = abandoned_publication_fixture(&db_path);
 
         let db_for_server = db_path.clone();
-        let server =
-            tokio::spawn(async move { run_server(&db_for_server, None, None, None).await });
+        let server = tokio::spawn(async move {
+            run_server(
+                &db_for_server,
+                None,
+                None,
+                None,
+                &mut InstanceLifetime::default(),
+            )
+            .await
+        });
 
         let instance_id = lifecycle::instance_id_from_db_path(&db_path);
         let sock = lifecycle::socket_path(&instance_id);
@@ -44259,8 +44298,16 @@ mod watcher_e2e_tests {
         std::fs::create_dir(&repo).unwrap();
 
         let db_for_server = db_path.clone();
-        let server =
-            tokio::spawn(async move { run_server(&db_for_server, None, None, None).await });
+        let server = tokio::spawn(async move {
+            run_server(
+                &db_for_server,
+                None,
+                None,
+                None,
+                &mut InstanceLifetime::default(),
+            )
+            .await
+        });
 
         let instance_id = lifecycle::instance_id_from_db_path(&db_path);
         let sock = lifecycle::socket_path(&instance_id);
@@ -44508,8 +44555,16 @@ mod watcher_e2e_tests {
         assert!(lifecycle::is_temp_db_path(&db_path));
 
         let db_for_server = db_path.clone();
-        let server =
-            tokio::spawn(async move { run_server(&db_for_server, None, None, None).await });
+        let server = tokio::spawn(async move {
+            run_server(
+                &db_for_server,
+                None,
+                None,
+                None,
+                &mut InstanceLifetime::default(),
+            )
+            .await
+        });
 
         let instance_id = lifecycle::instance_id_from_db_path(&db_path);
         let sock = lifecycle::socket_path(&instance_id);

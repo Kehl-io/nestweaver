@@ -784,33 +784,6 @@ async fn remove_repo_owned(
         .map_err(internal("repo cancellation task failed"))??;
     }
 
-    // Derive the scheduler name from the config BEFORE removing the config
-    // entry — remove_repo_from_config_file deletes the entry, so the name
-    // lookup would fail if done afterwards.
-    let sched_id = {
-        let url_derived = repo_url
-            .as_deref()
-            .map(nestweaver_engine::pull::repo_name_from_url)
-            .unwrap_or_else(|| repo_uid.clone());
-        if let Some(ref config_path) = state.config_path {
-            nestweaver_engine::InstanceConfig::from_file(config_path)
-                .ok()
-                .and_then(|cfg| {
-                    let canonical = repo_url
-                        .as_deref()
-                        .map(nestweaver_engine::jobs::canonical_repo_id)
-                        .unwrap_or_default();
-                    cfg.repos
-                        .iter()
-                        .find(|r| nestweaver_engine::jobs::canonical_repo_id(&r.url) == canonical)
-                        .and_then(|r| r.name.clone())
-                })
-                .unwrap_or(url_derived)
-        } else {
-            url_derived
-        }
-    };
-
     // Persist the removal before deleting graph data so a failed config write
     // cannot leave the next restart re-admitting the repo silently.
     if let (Some(config_path), Some(url)) = (state.config_path.clone(), repo_url.clone()) {
@@ -877,26 +850,13 @@ async fn remove_repo_owned(
         )
     })??;
 
-    // Remove from live scheduler (using the name derived before config removal).
+    // Remove by canonical repository URL, not its non-unique display name.
     if let Some(ref tx) = state.scheduler_tx {
         let _ = tx
             .send(nestweaver_engine::scheduler::SchedulerCommand::RemoveRepo {
-                repo_id: sched_id.clone(),
+                repo_url: target.url.clone(),
             })
             .await;
-        // Also try the URL-derived name in case the config name didn't match
-        // (e.g., repo already removed from config, or name was customized).
-        let url_fallback = repo_url
-            .as_deref()
-            .map(nestweaver_engine::pull::repo_name_from_url)
-            .unwrap_or_default();
-        if !url_fallback.is_empty() && url_fallback != sched_id {
-            let _ = tx
-                .send(nestweaver_engine::scheduler::SchedulerCommand::RemoveRepo {
-                    repo_id: url_fallback,
-                })
-                .await;
-        }
     }
 
     // Remove from webhook allowed repos.

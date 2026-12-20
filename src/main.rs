@@ -17130,9 +17130,7 @@ fn require_existing_db(db_path: &std::path::Path) -> anyhow::Result<()> {
 /// database, no daemon socket exists, or the endpoint fails verification or is
 /// not a read-only replica.
 fn anchor_served_by_read_only_replica(db_path: &Path) -> bool {
-    /// Bound on the attach. The attach's own first health check has no
-    /// timeout, and a daemon that holds the socket but never answers must not
-    /// turn an immediate `db_not_found` into an unbounded wait.
+    /// Bound the entire attach (connection, health check, and identity evidence).
     const ATTACH_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
     if !matches!(selected_existing_database(db_path), Ok(None)) || !daemon_socket_present(db_path) {
@@ -17152,7 +17150,7 @@ fn anchor_served_by_read_only_replica(db_path: &Path) -> bool {
     let attached = rt.block_on(async {
         tokio::time::timeout(
             ATTACH_BOUND,
-            nestweaver_client::hybrid::HybridClient::connect_existing_verified_read(
+            nestweaver_client::hybrid::HybridClient::connect_existing_verified_replica(
                 db_path,
                 effective.as_path(),
                 &cwd,
@@ -17160,12 +17158,7 @@ fn anchor_served_by_read_only_replica(db_path: &Path) -> bool {
         )
         .await
     });
-    match attached {
-        Ok(Ok(Some(mut hybrid))) => {
-            nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt)
-        }
-        _ => false,
-    }
+    matches!(attached, Ok(Ok(Some(_))))
 }
 
 /// The refusal for an anchor with no database file. When a verified read-only
@@ -18784,6 +18777,62 @@ fn macos_temp_daemon_command(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     command
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, PartialEq, Eq)]
+enum TempStartFailure {
+    Reaped,
+    LeftRunning,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn temp_start_failure_disposition(child_exited: bool, cleanup: impl FnOnce()) -> TempStartFailure {
+    if child_exited {
+        cleanup();
+        TempStartFailure::Reaped
+    } else {
+        TempStartFailure::LeftRunning
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn temp_start_boot_timeout(db_path: &Path) -> std::time::Duration {
+    nestweaver_client::autostart::daemon_boot_timeout_for(db_path)
+}
+
+#[cfg(test)]
+#[test]
+fn temp_start_failure_never_signals_a_live_child() {
+    let cleaned = std::cell::Cell::new(false);
+    assert_eq!(
+        temp_start_failure_disposition(false, || cleaned.set(true)),
+        TempStartFailure::LeftRunning
+    );
+    assert!(!cleaned.get(), "a live child retains runtime ownership");
+    assert_eq!(
+        temp_start_failure_disposition(true, || cleaned.set(true)),
+        TempStartFailure::Reaped
+    );
+    assert!(
+        cleaned.get(),
+        "an exited child permits unowned-runtime cleanup"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn temp_start_uses_the_size_scaled_boot_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.lbug");
+    std::fs::File::create(&db)
+        .unwrap()
+        .set_len(2 * 1024 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(
+        temp_start_boot_timeout(&db),
+        nestweaver_client::autostart::daemon_boot_timeout_for(&db)
+    );
 }
 
 /// Wait for a temporary macOS daemon without losing sight of its child.
@@ -26825,7 +26874,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 nestweaver_mcp::tools::set_allowed_tools(allowed.clone());
             }
             if let Some((hybrid, rt)) = replica_attach {
-                run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path)
+                run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path, true)
                     .context("mcp server (verified replica)")?;
                 return Ok((EXIT_SUCCESS, None));
             }
@@ -26862,7 +26911,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         upstreams = ?hybrid.upstream_info(),
                         "MCP daemon proxy with hybrid routing"
                     );
-                    run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path)
+                    run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path, false)
                         .context("mcp server (hybrid mode)")?;
                 } else {
                     let grpc_client = hybrid.inner().clone();
@@ -31103,7 +31152,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         eprintln!("  PID file:  {}", pidfile.display());
                         eprintln!("  Socket:    {}", socket.display());
 
-                        let boot_timeout = nestweaver_client::autostart::daemon_boot_timeout();
+                        let boot_timeout = temp_start_boot_timeout(&db_path_abs);
                         let boot_started = std::time::Instant::now();
                         match wait_for_macos_temp_daemon(
                             &mut child,
@@ -31123,17 +31172,22 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                         );
                                     }
                                 } else {
-                                    // A concurrent start won the pidfile race.
-                                    // Stop and reap this losing child if it has
-                                    // not observed the lock loss yet, then use
-                                    // the healthy daemon that owns the instance.
-                                    if child
+                                    // Let the losing child observe the instance-lock refusal.
+                                    let deadline = std::time::Instant::now()
+                                        + std::time::Duration::from_secs(5);
+                                    while child
                                         .try_wait()
                                         .context("inspect losing temporary daemon child")?
                                         .is_none()
                                     {
-                                        let _ = child.kill();
-                                        let _ = child.wait();
+                                        if std::time::Instant::now() >= deadline {
+                                            eprintln!(
+                                                "Losing temporary daemon child PID {} left running",
+                                                child.id()
+                                            );
+                                            break;
+                                        }
+                                        std::thread::sleep(std::time::Duration::from_millis(50));
                                     }
                                 }
                                 let remaining = boot_timeout
@@ -31161,20 +31215,27 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 Ok((EXIT_SUCCESS, None))
                             }
                             Err(error) => {
-                                if child
+                                let exited = child
                                     .try_wait()
                                     .context("inspect failed temporary daemon child")?
-                                    .is_none()
-                                {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
+                                    .is_some();
+                                let disposition = temp_start_failure_disposition(exited, || {
+                                    report_runtime_cleanup(&remove_unowned_daemon_runtime(
+                                        &db_path_abs,
+                                        &pidfile,
+                                        &socket,
+                                        &nestweaver_daemon::effective_config_binding_path(
+                                            &instance_id,
+                                        ),
+                                    ));
+                                });
+                                if disposition == TempStartFailure::LeftRunning {
+                                    eprintln!(
+                                        "temporary daemon PID {} left running; it may still be opening the database. Check 'nestweaver daemon --db {} status' and stop it explicitly if needed",
+                                        child.id(),
+                                        db_path_abs.display()
+                                    );
                                 }
-                                report_runtime_cleanup(&remove_unowned_daemon_runtime(
-                                    &db_path_abs,
-                                    &pidfile,
-                                    &socket,
-                                    &nestweaver_daemon::effective_config_binding_path(&instance_id),
-                                ));
                                 anyhow::bail!(
                                     "temporary daemon for {} did not become healthy: {error:#}",
                                     db_path_abs.display()
@@ -31364,19 +31425,21 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 let rt = tokio::runtime::Runtime::new()
                                     .expect("failed to create tokio runtime");
                                 let config_path = effective_config.clone();
-                                rt.block_on(async {
-                                    if let Err(e) = nestweaver_daemon::run_server(
-                                        &db_path,
-                                        idle,
-                                        config_path.as_deref(),
-                                        None,
-                                    )
-                                    .await
-                                    {
-                                        eprintln!("Daemon error: {e:#}");
-                                        std::process::exit(1);
-                                    }
-                                });
+                                let mut instance_lifetime =
+                                    nestweaver_daemon::InstanceLifetime::default();
+                                let result = rt.block_on(nestweaver_daemon::run_server(
+                                    &db_path,
+                                    idle,
+                                    config_path.as_deref(),
+                                    None,
+                                    &mut instance_lifetime,
+                                ));
+                                drop(rt);
+                                drop(instance_lifetime);
+                                if let Err(e) = result {
+                                    eprintln!("Daemon error: {e:#}");
+                                    std::process::exit(1);
+                                }
                             }
                             daemonize2::Outcome::Parent(Ok(parent)) => {
                                 // A3: `main` deliberately skipped installing a
@@ -31594,15 +31657,20 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             "honoring persisted startup intent (no --config supplied)"
                         );
                     }
-                    rt.block_on(async {
+                    let mut instance_lifetime = nestweaver_daemon::InstanceLifetime::default();
+                    let result = rt.block_on(async {
                         nestweaver_daemon::run_server(
                             &db_path,
                             idle,
                             effective_config.as_path(),
                             server_opts,
+                            &mut instance_lifetime,
                         )
                         .await
-                    })?;
+                    });
+                    drop(rt);
+                    drop(instance_lifetime);
+                    result?;
                     Ok((EXIT_SUCCESS, None))
                 }
 

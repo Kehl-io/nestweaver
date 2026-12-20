@@ -1395,6 +1395,136 @@ fn live_daemon_status_pipe_to_head_exits_quietly() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[cfg(debug_assertions)]
+#[test]
+fn daemon_pidfile_stays_owned_across_blocking_read_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shutdown-blocked.lbug");
+    let marker = dir.path().join("read-entered");
+    let _guard = DaemonGuard::new(&db);
+    let mut child = StdCommand::new(bin_path())
+        .args(["daemon", "--db"])
+        .arg(&db)
+        .arg("run")
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .env("NESTWEAVER_TEST_CONNECTION_GRACE_MS", "100")
+        .env("NESTWEAVER_TEST_HOLD_BLOCKING_READ", &marker)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let id = nestweaver_daemon::instance_id_from_db_path(&db);
+    let pidfile = nestweaver_daemon::pidfile_path(&id);
+    let socket = nestweaver_daemon::socket_path(&id);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(nestweaver_client::DaemonClient::wait_healthy(
+        &db,
+        Duration::from_secs(15),
+    ))
+    .unwrap();
+    let mut client = rt
+        .block_on(nestweaver_client::DaemonClient::connect_existing(&db))
+        .unwrap();
+    let read = rt.spawn(async move {
+        client
+            .inner_mut()
+            .search(nestweaver_proto::BrainSearchRequest {
+                query: "fixture".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    assert!(wait_until(Duration::from_secs(10), || marker.exists()));
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(wait_until(Duration::from_secs(10), || !socket.exists()));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "native read still retains runtime"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pidfile).unwrap().trim(),
+        child.id().to_string()
+    );
+    daemon_action_cmd(&db, "run")
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .failure()
+        .stderr(contains("already running"));
+    std::fs::remove_file(&marker).unwrap();
+    assert!(child.wait().unwrap().success());
+    read.abort();
+    assert!(!pidfile.exists());
+    daemon_action_cmd(&db, "start").assert().success();
+    daemon_action_cmd(&db, "stop").assert().success();
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
+#[test]
+fn explicit_start_waits_for_matching_booting_incumbent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("paired-start.lbug");
+    let config = dir.path().join("matching.toml");
+    let other_config = dir.path().join("different.toml");
+    let contents = format!(
+        r#"instance_id = "paired-start"
+[snapshot_storage]
+backend = "local"
+path = "{}"
+[workspace]
+backend = "local"
+path = "{}"
+[inference]
+endpoint = "http://127.0.0.1:9"
+embedding_model = "offline"
+summary_model = "offline"
+[git]
+credential_method = "ssh"
+"#,
+        dir.path().join("snapshots").display(),
+        dir.path().join("workspace").display()
+    );
+    std::fs::write(&config, &contents).unwrap();
+    std::fs::write(&other_config, &contents).unwrap();
+    let _guard = DaemonGuard::new(&db);
+    let child = StdCommand::new(bin_path())
+        .args(["daemon", "--db"])
+        .arg(&db)
+        .args(["run", "--config"])
+        .arg(&config)
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .env("NESTWEAVER_TEST_BOOT_DELAY_MS", "2500")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = child;
+    let id = nestweaver_daemon::instance_id_from_db_path(&db);
+    let pidfile = nestweaver_daemon::pidfile_path(&id);
+    assert!(wait_until(Duration::from_secs(5), || {
+        std::fs::read_to_string(&pidfile).is_ok_and(|pid| pid.trim() == child.id().to_string())
+    }));
+    assert!(std::os::unix::net::UnixStream::connect(nestweaver_daemon::socket_path(&id)).is_err());
+    daemon_action_cmd(&db, "start")
+        .arg("--config")
+        .arg(&config)
+        .timeout(Duration::from_secs(20))
+        .assert()
+        .success();
+    daemon_action_cmd(&db, "start")
+        .arg("--config")
+        .arg(&other_config)
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .failure()
+        .stderr(contains("does not match"));
+    daemon_action_cmd(&db, "stop").assert().success();
+    assert!(child.wait().unwrap().success());
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn daemon_normal_fork_start_hands_off_pidfile_lock_and_cleans_up() {
@@ -1562,6 +1692,49 @@ credential_method = "gh"
     assert!(!pidfile.exists(), "clean stop must retire the pidfile");
     assert!(!socket.exists(), "clean stop must retire the socket");
     assert!(!plist.exists(), "cleanup must leave no launch agent");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_temp_start_leaves_a_slow_booting_child_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("slow-boot.lbug");
+    let _guard = DaemonGuard::new(&db_path);
+    let started = std::time::Instant::now();
+    let mut command = daemon_action_cmd(&db_path, "start");
+    command
+        .env("NESTWEAVER_DAEMON_BOOT_TIMEOUT_SECS", "2")
+        .env("NESTWEAVER_TEST_BOOT_DELAY_MS", "8000")
+        .arg("--idle-timeout")
+        .arg("30");
+    let result = command.timeout(Duration::from_secs(12)).assert().failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(started.elapsed() < Duration::from_secs(7), "{stderr}");
+    assert!(stderr.contains("left running"), "{stderr}");
+    let instance_id = nestweaver_daemon::instance_id_from_db_path(&db_path);
+    let pid: i32 = std::fs::read_to_string(nestweaver_daemon::pidfile_path(&instance_id))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "owned child must still be alive"
+    );
+    assert!(stderr.contains(&format!("PID {pid}")), "{stderr}");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            let output = daemon_action_cmd(&db_path, "status")
+                .arg("--json")
+                .output()
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .is_ok_and(|status| status["state"] == "running")
+        }),
+        "slow child should become healthy"
+    );
+    daemon_action_cmd(&db_path, "stop").assert().success();
 }
 
 #[cfg(target_os = "macos")]
