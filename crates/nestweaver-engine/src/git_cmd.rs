@@ -359,42 +359,63 @@ pub fn shared_git_exclude_fingerprint(root: &Path) -> Result<Option<String>> {
         "info/exclude",
         std::time::Duration::from_millis(500),
     )?;
-    // This probe runs during the bounded daemon census. Use the existing
-    // default source-file limit and avoid blocking on a concurrently replaced
-    // FIFO. The scanner remains responsible for applying and disclosing the
-    // actual ignore file, including user-defined symlinks.
-    use std::os::unix::fs::OpenOptionsExt;
-    let limit = crate::index_limits::DEFAULT_MAX_SOURCE_FILE_BYTES;
-    let contents = match std::fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= limit => {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&path)?;
-            anyhow::ensure!(
-                file.metadata()?.is_file(),
-                "Git exclude was replaced by a non-regular file"
-            );
-            let mut bytes = Vec::new();
-            file.take(limit + 1).read_to_end(&mut bytes)?;
-            anyhow::ensure!(
-                bytes.len() as u64 <= limit,
-                "Git exclude exceeds the {limit}-byte policy probe limit"
-            );
-            Some(crate::hash::blake3_hex_bytes(&bytes))
-        }
-        Ok(metadata) if metadata.is_file() => {
-            anyhow::bail!("Git exclude exceeds the {limit}-byte policy probe limit")
-        }
-        Ok(_) => anyhow::bail!("Git exclude is not a regular file"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+    let contents = read_shared_git_exclude(&path)?
+        .as_deref()
+        .map(crate::hash::blake3_hex_bytes);
     let evidence = serde_json::to_vec(&(
         crate::hash::blake3_hex_bytes(path.as_os_str().as_encoded_bytes()),
         contents,
     ))?;
     Ok(Some(crate::hash::blake3_hex_bytes(&evidence)))
+}
+
+/// Read shared exclusion bytes without following a special-file replacement
+/// into a blocking open. NotFound is an observed missing policy; all other
+/// failures must reach the caller instead of masquerading as no exclusions.
+pub(crate) fn read_shared_git_exclude(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let limit = crate::index_limits::DEFAULT_MAX_SOURCE_FILE_BYTES;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect Git exclude {}", path.display()));
+        }
+    };
+    anyhow::ensure!(
+        metadata.is_file(),
+        "Git exclude {} is not a regular file",
+        path.display()
+    );
+    anyhow::ensure!(
+        metadata.len() <= limit,
+        "Git exclude {} exceeds the {limit}-byte policy input limit",
+        path.display()
+    );
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open Git exclude {}", path.display()));
+        }
+    };
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Git exclude {} was replaced by a non-regular file",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= limit,
+        "Git exclude {} exceeds the {limit}-byte policy input limit",
+        path.display()
+    );
+    Ok(Some(bytes))
 }
 
 /// An isolated `git` command for `repo` that also disables every program the

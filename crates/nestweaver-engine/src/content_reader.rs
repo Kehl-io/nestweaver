@@ -1498,10 +1498,22 @@ impl ContentReader for FilesystemReader {
             {
                 self.record_walk_rows(classify_walk_error(&error, &self.repo_path));
             }
-            if exclude.exists()
-                && let Some(error) = builder.add_ignore(&exclude)
-            {
-                self.record_walk_rows(classify_walk_error(&error, &self.repo_path));
+            if let Some(bytes) = crate::git_cmd::read_shared_git_exclude(&exclude)? {
+                // WalkBuilder::add_ignore opens its argument again. Feed it a
+                // private immutable copy of the verified bytes, so a rename
+                // to a FIFO at the original path cannot block enumeration.
+                // The builder anchors these explicit rules at current_dir,
+                // not the ignore file's temporary location.
+                let snapshot_dir = tempfile::tempdir().context("snapshot shared Git exclude")?;
+                let snapshot = snapshot_dir.path().join(".gitignore");
+                std::fs::write(&snapshot, bytes).context("write shared Git exclude snapshot")?;
+                if let Some(error) = builder.add_ignore(&snapshot) {
+                    let mut rows = classify_walk_error(&error, &self.repo_path);
+                    for row in &mut rows {
+                        row.path = walk_row_path(Some(&exclude), &self.repo_path);
+                    }
+                    self.record_walk_rows(rows);
+                }
             }
         }
         let walker = builder
@@ -2881,6 +2893,48 @@ mod tests {
             .set_len(crate::index_limits::DEFAULT_MAX_SOURCE_FILE_BYTES + 1)
             .unwrap();
         assert!(crate::git_cmd::shared_git_exclude_fingerprint(&first).is_err());
+        assert!(FilesystemReader::new(&first).list_files().is_err());
+
+        // A special-file replacement is neither an absent policy nor a
+        // reason to hang the scanner. Both foreground and delegated index
+        // refusals leave the last complete graph and policy evidence intact.
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::remove_file(&exclude).unwrap();
+        let fifo = std::ffi::CString::new(exclude.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let checkout = first.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(FilesystemReader::new(&checkout).list_files().is_err());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("shared Git exclude blocked on FIFO")
+        );
+        let previous_proof = store.get_repo_shared_git_exclude(&uid).unwrap();
+        let generation = store.graph_generation();
+        let opts = crate::index::IndexOptions::new("test", &url, sha)
+            .write_gate(crate::WriteGate::new(), "shared_exclude_fifo");
+        let failure =
+            crate::index::index_directory_in_background(&store, &first, &db, &opts, None, &|| {
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(failure.is::<crate::index::BackgroundIndexInputsChanged>());
+        assert!(
+            crate::index::index_directory_with_store(
+                &store, &first, &db, "test", &url, sha, false, None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            store.get_repo_shared_git_exclude(&uid).unwrap(),
+            previous_proof
+        );
+        assert_eq!(store.graph_generation(), generation);
+        assert_eq!(store.lookup_symbols_by_name("blocked").unwrap().len(), 1);
+        std::fs::remove_file(&exclude).unwrap();
+        assert_inventory(false);
     }
 
     #[test]

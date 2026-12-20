@@ -5773,15 +5773,20 @@ where
     // Capture the policy before inventory discovery. If the exclude changes
     // during a foreground scan, a later poll observes a different proof;
     // automatic preparation also fences the file through WorktreeObservation.
-    let shared_git_exclude = root_path.and_then(|root| {
-        match crate::git_cmd::shared_git_exclude_fingerprint(Path::new(root)) {
+    let shared_git_exclude = match root_path {
+        Some(root) => match crate::git_cmd::shared_git_exclude_fingerprint(Path::new(root)) {
             Ok(proof) => proof,
-            Err(error) => {
-                tracing::warn!(repo_uid = %r_uid, %error, "could not capture shared Git exclude proof; policy reconciliation remains pending");
-                None
+            Err(error) if background.is_some() => {
+                tracing::warn!(repo_uid = %r_uid, %error, "deferred automatic index until shared Git exclude is readable");
+                return Err(BackgroundIndexInputsChanged(
+                    "shared Git exclude could not be read safely",
+                )
+                .into());
             }
-        }
-    });
+            Err(error) => return Err(error).context("capture shared Git exclude proof"),
+        },
+        None => None,
+    };
     let discovered_files = reader
         .list_files()
         .context("ContentReader::list_files failed")?;
