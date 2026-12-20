@@ -3863,7 +3863,10 @@ mod stale_check_tests {
     /// nw-991: a file-backed store with one repo and the resolver-generation
     /// sidecar in the given state (`None` leaves the file absent), checked
     /// through the direct route so the sidecar logic is really exercised.
-    fn direct_stale_check_with_sidecar(sidecar: Option<String>) -> serde_json::Value {
+    fn direct_stale_check_with_sidecar(
+        sidecar: Option<String>,
+        completed: bool,
+    ) -> serde_json::Value {
         let dir = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().display().to_string();
@@ -3873,12 +3876,25 @@ mod stale_check_tests {
             .insert_repo(&repo(
                 "repo:one",
                 "https://example.test/one",
-                // An empty SHA keeps the row out of the git-derived
-                // `incomplete` state, so only the sidecar decides `status`.
+                // A non-Git directory can have an empty SHA even after a
+                // completed source publication.
                 "",
                 Some(&root_path),
             ))
             .unwrap();
+        if completed {
+            store
+                .insert_file(&nestweaver_schema::File {
+                    uid: "file:one:fixture".to_owned(),
+                    path: "fixture.js".to_owned(),
+                    repo_uid: "repo:one".to_owned(),
+                    content_hash: "fixture".to_owned(),
+                })
+                .unwrap();
+            store
+                .set_repo_index_policy("repo:one", "fixture-eligibility")
+                .unwrap();
+        }
         let sidecar_file = nestweaver_engine::sidecar_path(
             &db,
             nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
@@ -3899,32 +3915,74 @@ mod stale_check_tests {
         for row in rows {
             assert_eq!(row["status"], "outdated_resolver", "{document}");
             assert_eq!(row["needs_reindex"], true, "{document}");
+            assert_eq!(row["resolver_stale"], true, "{document}");
+            assert_eq!(row["index_incomplete"], false, "{document}");
         }
         assert_eq!(document["any_needs_reindex"], true, "{document}");
+        assert_eq!(document["incomplete_repos"], json!([]), "{document}");
+        assert_eq!(
+            document["resolver_stale_repos"],
+            json!(["https://example.test/one"]),
+            "{document}"
+        );
+        let warnings = stale_check_warnings(&normalize_stale_check(document));
+        assert!(
+            warnings
+                .iter()
+                .any(|note| note.contains("index --repo <path> --force")),
+            "{warnings:?}"
+        );
     }
 
     /// nw-991: a MISSING sidecar means every repo predates the record.
     #[test]
     fn direct_stale_check_reports_outdated_resolver_for_a_missing_sidecar() {
-        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(None));
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(None, true));
+        let unfinished = direct_stale_check_with_sidecar(None, false);
+        assert_eq!(
+            unfinished["repos"][0]["status"], "incomplete",
+            "{unfinished}"
+        );
+        assert_eq!(
+            unfinished["repos"][0]["index_incomplete"], true,
+            "{unfinished}"
+        );
+        assert_eq!(
+            unfinished["incomplete_repos"],
+            json!(["https://example.test/one"]),
+            "{unfinished}"
+        );
+        let warnings = stale_check_warnings(&normalize_stale_check(&unfinished));
+        assert!(
+            warnings
+                .iter()
+                .any(|note| note.contains("index --repo <path>` to complete it")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|note| !note.contains("--force")),
+            "{warnings:?}"
+        );
     }
 
     /// nw-991: an unparsable sidecar reads as an empty record, so every repo
     /// is stale rather than `ok`.
     #[test]
     fn direct_stale_check_reports_outdated_resolver_for_a_corrupt_sidecar() {
-        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(Some(
-            "{malformed".to_string(),
-        )));
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(
+            Some("{malformed".to_string()),
+            true,
+        ));
     }
 
     /// nw-991: a generation ABOVE the running resolver is not current either.
     #[test]
     fn direct_stale_check_reports_outdated_resolver_for_a_future_generation_sidecar() {
         let future = nestweaver_engine::resolver_generation::RESOLVER_GENERATION + 1;
-        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(Some(
-            json!({"repos": {"repo:one": future}}).to_string(),
-        )));
+        assert_every_repo_outdated_resolver(&direct_stale_check_with_sidecar(
+            Some(json!({"repos": {"repo:one": future}}).to_string()),
+            true,
+        ));
     }
 
     /// Counterweight for the three tests above: the current generation is not
@@ -3932,12 +3990,15 @@ mod stale_check_tests {
     #[test]
     fn direct_stale_check_does_not_flag_a_current_generation_sidecar() {
         let current = nestweaver_engine::resolver_generation::RESOLVER_GENERATION;
-        let document = direct_stale_check_with_sidecar(Some(
-            json!({"repos": {"repo:one": current}}).to_string(),
-        ));
+        let document = direct_stale_check_with_sidecar(
+            Some(json!({"repos": {"repo:one": current}}).to_string()),
+            true,
+        );
         let row = &document["repos"][0];
-        assert_ne!(row["status"], "outdated_resolver", "{document}");
+        assert_eq!(row["status"], "ok", "{document}");
         assert_eq!(row["resolver_stale"], false, "{document}");
+        assert_eq!(row["index_incomplete"], false, "{document}");
+        assert_eq!(document["any_needs_reindex"], false, "{document}");
     }
 
     /// The renderer's normaliser derives the URL lists from the rows, so a
@@ -3945,14 +4006,18 @@ mod stale_check_tests {
     #[test]
     fn normalized_stale_check_derives_lists_from_rows() {
         let payload = json!({
-            "repo_count": 2,
+            "repo_count": 3,
             "any_stale": true,
             "stale_repos": ["https://wrong.example/x"],
+            "incomplete_repos": ["https://wrong.example/y"],
             "repos": [
                 {"uid": "a", "url": "https://example.test/dup", "is_stale": true,
                  "needs_reindex": true, "resolver_stale": false, "status": "stale"},
                 {"uid": "b", "url": "https://example.test/dup", "is_stale": false,
                  "needs_reindex": true, "resolver_stale": true, "status": "missing"},
+                {"uid": "c", "url": "https://example.test/unfinished", "is_stale": false,
+                 "needs_reindex": true, "resolver_stale": false, "index_incomplete": true,
+                 "status": "incomplete"},
             ],
         });
         let normalized = normalize_stale_check(&payload);
@@ -3962,11 +4027,19 @@ mod stale_check_tests {
         );
         assert_eq!(
             normalized["needs_reindex_repos"],
-            json!(["https://example.test/dup", "https://example.test/dup"])
+            json!([
+                "https://example.test/dup",
+                "https://example.test/dup",
+                "https://example.test/unfinished"
+            ])
         );
         assert_eq!(
             normalized["resolver_stale_repos"],
             json!(["https://example.test/dup"])
+        );
+        assert_eq!(
+            normalized["incomplete_repos"],
+            json!(["https://example.test/unfinished"])
         );
         // Older daemons without `any_needs_reindex` fall back to `any_stale`.
         assert_eq!(normalized["any_needs_reindex"], json!(true));
@@ -4172,6 +4245,7 @@ mod stale_check_tests {
             "stale_repos",
             "needs_reindex_repos",
             "resolver_stale_repos",
+            "incomplete_repos",
             "repos",
         ];
         expected.sort_unstable();
@@ -4182,7 +4256,12 @@ mod stale_check_tests {
         assert_eq!(empty["repo_count"], json!(0));
         assert_eq!(empty["any_stale"], json!(false));
         assert_eq!(empty["any_needs_reindex"], json!(false));
-        for key in ["stale_repos", "needs_reindex_repos", "resolver_stale_repos"] {
+        for key in [
+            "stale_repos",
+            "needs_reindex_repos",
+            "resolver_stale_repos",
+            "incomplete_repos",
+        ] {
             assert_eq!(empty[key], json!([]), "{key}");
         }
         assert_eq!(empty["repos"], json!([]));

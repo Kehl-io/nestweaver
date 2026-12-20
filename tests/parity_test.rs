@@ -4314,87 +4314,108 @@ fn impact_applies_the_same_result_set_cap_on_both_routes() {
 fn stale_repos_is_the_same_list_on_every_route() {
     let fixture = setup_fixture();
     let db = &fixture.db_path;
+    let (mut expected_stale, mut expected_incomplete) = (Vec::new(), Vec::new());
     {
         let store = nestweaver_store::GraphStore::open_or_create(db).unwrap();
-        // REVERSE lexicographic insertion, so the graph's scan order is not
-        // sorted and the two producers are distinguishable with two repos.
-        for uid in ["repo:zeta", "repo:alpha"] {
+        let existing = store.list_repos(None).unwrap();
+        assert_eq!(
+            existing.len(),
+            1,
+            "fixture must have one actually indexed repo"
+        );
+        expected_stale.push(existing[0].uid.clone());
+        // Reverse lexicographic insertion for both populations. The two
+        // completed fixtures carry published source/eligibility evidence;
+        // the other two independently exercise first-index and publication
+        // debt, which must be excluded from stale_repos.
+        for (uid, completed, debt) in [
+            ("repo:zeta", true, false),
+            ("repo:alpha", true, false),
+            ("repo:unfinished-zeta", false, false),
+            ("repo:unfinished-alpha", true, true),
+        ] {
             store
                 .insert_repo(&nestweaver_schema::Repo {
                     uid: uid.to_string(),
                     url: format!("file:///tmp/{uid}"),
-                    indexed_sha: String::new(),
+                    indexed_sha: if completed {
+                        "local".into()
+                    } else {
+                        String::new()
+                    },
                     staleness_commits_behind: 0,
                     instance_id: "default".to_string(),
                     name: None,
                     root_path: None,
                 })
                 .unwrap();
+            if completed {
+                store
+                    .insert_file(&nestweaver_schema::File {
+                        uid: nestweaver_schema::file_uid(uid, "fixture.js"),
+                        path: "fixture.js".to_owned(),
+                        repo_uid: uid.to_owned(),
+                        content_hash: "fixture".to_owned(),
+                    })
+                    .unwrap();
+                store
+                    .set_repo_index_policy(uid, "fixture-eligibility")
+                    .unwrap();
+            }
+            if debt {
+                store
+                    .set_repo_publication_incomplete(uid, "fixture interrupted publication")
+                    .unwrap();
+            }
+            if completed && !debt {
+                expected_stale.push(uid.to_owned());
+            } else {
+                expected_incomplete.push(uid.to_owned());
+            }
         }
     }
-    // Drop the generation record. Every repo then reads generation 0 and is
-    // stale, so both routes select the same SET — and it is also what exposes
-    // the third divergence, because the sidecar route enumerates the
-    // SIDECAR's repos (now none) while the store route enumerates the GRAPH's.
-    std::fs::remove_file(nestweaver_engine::sidecar_path(
+    expected_stale.sort_unstable();
+    expected_incomplete.sort_unstable();
+    assert_eq!(expected_stale.len(), 3);
+    assert_eq!(expected_incomplete.len(), 2);
+    // Without the generation sidecar, completed repos read generation 0;
+    // the unfinished repos still carry their separate classification.
+    let sidecar = nestweaver_engine::sidecar_path(
         db,
         nestweaver_engine::resolver_generation::RESOLVER_GENERATION_SIDECAR,
-    ))
-    .ok();
-
-    let args = &["hubs", "--json", "--top", "3"];
-    let direct = parse_stdout("hubs (direct)", &run_direct(db, args));
-    let mcp = run_via_mcp(db, "hub_nodes", serde_json::json!({ "top_n": 3 }));
+    );
+    if sidecar.exists() {
+        std::fs::remove_file(&sidecar).unwrap();
+    }
+    assert!(!sidecar.exists());
+    let expected_stale = serde_json::json!(expected_stale);
+    let expected_incomplete = serde_json::json!(expected_incomplete);
+    let assert_rankings = |label: &str, payload: &serde_json::Value| {
+        assert_eq!(payload["rankings_stale"], true, "{label}: {payload}");
+        assert_eq!(payload["stale_repos"], expected_stale, "{label}: {payload}");
+        assert_eq!(
+            payload["incomplete_repos"], expected_incomplete,
+            "{label}: {payload}"
+        );
+    };
+    for (command, tool) in [("hubs", "hub_nodes"), ("bridges", "bridge_nodes")] {
+        let args = &[command, "--json", "--top", "3"];
+        let direct = parse_stdout(command, &run_direct(db, args));
+        assert_rankings(command, &direct);
+        let mcp = run_via_mcp(db, tool, serde_json::json!({ "top_n": 3 }));
+        assert_rankings(tool, &mcp);
+    }
+    // The daemon holds the graph's writer lease, so exercise the direct
+    // routes above before starting the daemon.
     let _guard = DaemonGuard::new(db);
     start_daemon(db);
-    let daemon = parse_stdout("hubs (daemon)", &run_via_daemon(db, args));
-
-    // The set must be non-empty on the route that can see it, or all three
-    // agree vacuously.
-    assert!(
-        direct["stale_repos"].as_array().unwrap().len() >= 3,
-        "no repo read as stale, so this proves nothing: {direct}"
-    );
-    assert_eq!(
-        direct["stale_repos"], daemon["stale_repos"],
-        "one command, two answers, selected by whether a daemon happens to be \
-         running\ndirect: {direct}\ndaemon: {daemon}"
-    );
-    assert_eq!(
-        direct["stale_repos"], mcp["stale_repos"],
-        "the agent-facing route disagrees with the CLI it is supposed to \
-         mirror\ncli: {direct}\nmcp: {mcp}"
-    );
-    assert_eq!(
-        direct["rankings_stale"], daemon["rankings_stale"],
-        "the boolean derived from the list must agree too\ndirect: {direct}\ndaemon: {daemon}"
-    );
-
-    // And it must be SORTED, so the answer is stable across databases and not
-    // merely across routes on this one. The repos above were inserted in
-    // reverse order, so scan order alone cannot satisfy this.
-    let listed: Vec<&str> = direct["stale_repos"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    let mut sorted = listed.clone();
-    sorted.sort_unstable();
-    assert_eq!(
-        listed, sorted,
-        "ordering must be a property of the SET, not of whichever container \
-         the caller happened to enumerate: {direct}"
-    );
-
-    // `bridges` is downstream of the same edges and the same two producers.
-    let bridge_args = &["bridges", "--json", "--top", "3"];
-    let bridges_direct = parse_stdout("bridges (direct)", &run_via_daemon(db, bridge_args));
-    assert_eq!(
-        bridges_direct["stale_repos"], direct["stale_repos"],
-        "`bridges` recomputes the same answer through the same pair of \
-         functions and must not be left behind: {bridges_direct}"
-    );
+    for (command, tool) in [("hubs", "hub_nodes"), ("bridges", "bridge_nodes")] {
+        let args = &[command, "--json", "--top", "3"];
+        let daemon = parse_stdout(command, &run_via_daemon(db, args));
+        assert_rankings(command, &daemon);
+        let mcp = run_via_mcp_daemon(db, tool, serde_json::json!({ "top_n": 3 }));
+        assert_rankings(tool, &mcp);
+    }
 }
 
 /// nw-475 (Task 5.2), owner decision Q7: a ranked read during a

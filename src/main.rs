@@ -17597,10 +17597,25 @@ mod repo_map_resolver_generation_tests {
                 root_path: Some(root.display().to_string()),
             })
             .unwrap();
-        let generation = store.graph_generation();
-        drop(store);
         let ahead = uid.to_string();
         let old = format!("{uid}-old");
+        // Both rows represent completed source publications, not Repo nodes
+        // left by interrupted indexing.
+        for repo_uid in [&ahead, &old] {
+            store
+                .insert_file(&nestweaver_schema::File {
+                    uid: nestweaver_schema::file_uid(repo_uid, "a.js"),
+                    path: "a.js".to_owned(),
+                    repo_uid: repo_uid.clone(),
+                    content_hash: "indexed".to_owned(),
+                })
+                .unwrap();
+            store
+                .set_repo_index_policy(repo_uid, "fixture-eligibility")
+                .unwrap();
+        }
+        let generation = store.graph_generation();
+        drop(store);
         nestweaver_engine::resolver_generation::record(&graph_path, &ahead).unwrap();
         nestweaver_engine::resolver_generation::record(&graph_path, &old).unwrap();
         let stamp_name = format!(
@@ -17715,6 +17730,10 @@ mod repo_map_resolver_generation_tests {
             current.stale_repos
         );
         assert!(
+            current.incomplete_repos.is_empty(),
+            "both fixtures were fully published"
+        );
+        assert!(
             resolver_ranking_note(&store).is_none(),
             "repo-map must not advise `index --force` for a Git SHA mismatch: {:?}",
             resolver_ranking_note(&store)
@@ -17740,6 +17759,7 @@ mod repo_map_resolver_generation_tests {
         let stale = ResolverStaleness::from_store(&store);
         assert!(stale.rankings_stale);
         assert_eq!(stale.stale_repos, vec![old.clone()]);
+        assert!(stale.incomplete_repos.is_empty());
         let note = resolver_ranking_note(&store).expect("an incompatible generation still warns");
         assert!(
             note.contains("1 of 2 repo(s) were incompatible with this resolver"),
