@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use nestweaver_parser::entry_points::language_has_entry_point_model;
 use nestweaver_parser::language::detect_language;
-use nestweaver_schema::SymbolKind;
+use nestweaver_schema::{Language, Symbol, SymbolKind};
 use nestweaver_store::GraphStore;
 use serde::Serialize;
 
@@ -1373,10 +1373,31 @@ fn detect_dead_code_inner(
     // `two_impl_blocks_for_one_type_do_not_cross_attribute_members` guards
     // against, discovered by that test going red against this mechanism
     // rather than against `extension_members`.
-    let mut reachable_twins: HashSet<(&str, &str, SymbolKind)> = HashSet::new();
+    // C and C++ values with the same name can belong to different scopes in
+    // one file (e.g. Config::Count and Other::Count). Their canonical IDs
+    // distinguish those scopes while retaining grouping for repeated variants
+    // of the same logical value.
+    fn twin_key(sym: &Symbol) -> (&str, &str, SymbolKind, Option<&str>) {
+        let canonical_id = if matches!(sym.kind, SymbolKind::Constant | SymbolKind::Variable)
+            && matches!(
+                detect_language(std::path::Path::new(&sym.file_path)),
+                Some(Language::C | Language::Cpp)
+            ) {
+            sym.canonical_id.as_deref()
+        } else {
+            None
+        };
+        (
+            sym.file_path.as_str(),
+            sym.name.as_str(),
+            sym.kind,
+            canonical_id,
+        )
+    }
+    let mut reachable_twins = HashSet::new();
     for sym in &all_symbols {
         if sym.kind != SymbolKind::Extension && strong_reachable.contains(&sym.uid) {
-            reachable_twins.insert((sym.file_path.as_str(), sym.name.as_str(), sym.kind));
+            reachable_twins.insert(twin_key(sym));
         }
     }
 
@@ -1385,9 +1406,7 @@ fn detect_dead_code_inner(
         if strong_reachable.contains(&sym.uid) {
             continue;
         }
-        if sym.kind != SymbolKind::Extension
-            && reachable_twins.contains(&(sym.file_path.as_str(), sym.name.as_str(), sym.kind))
-        {
+        if sym.kind != SymbolKind::Extension && reachable_twins.contains(&twin_key(sym)) {
             continue;
         }
         // Suppress methods of dead classes — the class itself is reported.
