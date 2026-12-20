@@ -869,15 +869,14 @@ fn acquire_db_write_lease_inner_with_hook(
                     .is_some_and(|anchor| anchor.is_current())
                 && db_file.metadata().is_ok_and(|metadata| metadata.len() == 0)
                 && crate::stable_anchor::descriptor_matches_path(&db_file, &db_path)
+                && let Err(error) = std::fs::remove_file(&db_path)
             {
-                if let Err(error) = std::fs::remove_file(&db_path) {
-                    tracing::warn!(
-                        path = %db_path.display(),
-                        %error,
-                        "failed acquisition could not remove the database inode it created; \
-                         an empty file may remain"
-                    );
-                }
+                tracing::warn!(
+                    path = %db_path.display(),
+                    %error,
+                    "failed acquisition could not remove the database inode it created; \
+                     an empty file may remain"
+                );
             }
             return Err(error);
         }
