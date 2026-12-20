@@ -2636,6 +2636,15 @@ const ENV_REGISTRY: &[EnvVar] = &[
         name: "NESTWEAVER_STOP_GRACE_SECS",
         role: EnvRole::Configures,
     },
+    // Test-only daemon lifecycle fixtures, gated by the test compile feature.
+    EnvVar {
+        name: "NESTWEAVER_TEST_BOOT_DELAY_MS",
+        role: EnvRole::Internal,
+    },
+    EnvVar {
+        name: "NESTWEAVER_TEST_HOLD_BLOCKING_READ",
+        role: EnvRole::Internal,
+    },
     // Test-only, debug builds: how long the daemon keeps waiting for client
     // connections to close after its drain, instead of ten seconds.
     EnvVar {
