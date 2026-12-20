@@ -1672,7 +1672,13 @@ mod tests {
         );
         // A directory-conditioned include can change origin only after the
         // move. The verified legacy clone must be restored on refusal.
-        let conditional = format!("includeIf.gitdir:{}.path", new.display());
+        // Git can report the canonical administrative directory on macOS
+        // (e.g. /private/var instead of /var). Match the destination name
+        // independently of that prefix, while excluding the legacy name.
+        let conditional = format!(
+            "includeIf.gitdir:**/{}.path",
+            new.file_name().unwrap().to_string_lossy()
+        );
         assert!(
             Command::new("git")
                 .arg("-C")
