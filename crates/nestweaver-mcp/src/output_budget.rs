@@ -687,8 +687,15 @@ fn refusal(result: Value) -> Value {
     if let Some(removed) = original.get("removed").and_then(Value::as_bool) {
         payload["removed"] = json!(removed);
     }
-    if let Some(committed) = original.get("committed").and_then(Value::as_bool) {
-        payload["committed"] = json!(committed);
+    // A null commit/partial value is explicit uncertainty from a daemon
+    // mutation status. Keep it alongside known boolean outcomes.
+    for key in ["committed", "partial", "mutation_failed"] {
+        if let Some(value) = original
+            .get(key)
+            .filter(|value| value.is_boolean() || value.is_null())
+        {
+            payload[key] = value.clone();
+        }
     }
     if let Some(partially_applied) = original.get("partially_applied").and_then(Value::as_bool) {
         payload["partially_applied"] = json!(partially_applied);
@@ -801,6 +808,26 @@ mod tests {
         assert_eq!(payload["removed"], true, "{payload}");
         assert_eq!(payload["committed"], true, "{payload}");
     }
+    #[test]
+    fn a_refused_partial_mutation_keeps_known_and_uncertain_outcomes() {
+        for committed in [json!(true), Value::Null] {
+            let result = finalize(json!({"content":[],"isError":true,"structuredContent":{
+                "uid": "U".repeat(200_000),
+                "committed": committed,
+                "partial": true,
+                "mutation_failed": true,
+            }}));
+            assert!(escaped_size(&result) <= RESULT_BYTES);
+            assert_eq!(result["isError"], true);
+            let payload = &result["structuredContent"];
+            assert_eq!(payload["status"], "refused", "{payload}");
+            assert!(payload.get("committed").is_some(), "{payload}");
+            assert_eq!(payload["committed"], committed, "{payload}");
+            assert_eq!(payload["partial"], true, "{payload}");
+            assert_eq!(payload["mutation_failed"], true, "{payload}");
+        }
+    }
+
     fn quality_wrapped(payload: Value) -> Value {
         let result = crate::tools::wrap_tool_result(payload);
         assert!(escaped_size(&result) <= RESULT_BYTES);
