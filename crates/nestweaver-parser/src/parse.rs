@@ -4875,7 +4875,6 @@ fn collect_constant_reads(
         }
         if current.kind() == "identifier"
             && let Ok(name) = current.utf8_text(source_bytes)
-            && !is_own_definition_name(current, rules.definition_sites)
         {
             let qualifier = if lang == Language::Cpp {
                 cpp_read_qualifier(current, source_bytes)
@@ -4889,10 +4888,11 @@ fn collect_constant_reads(
             {
                 continue;
             }
-            if qualifier.is_some()
+            if (qualifier.is_some()
                 || file_value.is_some()
                 || is_screaming_snake_case(name)
-                || package_names.is_some_and(|names| names.contains(name))
+                || package_names.is_some_and(|names| names.contains(name)))
+                && !is_own_definition_name(current, rules.definition_sites)
             {
                 if (qualifier.is_some() || file_value.is_some())
                     && is_own_definition_name(
