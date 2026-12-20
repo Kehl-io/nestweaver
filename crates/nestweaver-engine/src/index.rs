@@ -5770,6 +5770,18 @@ where
     let mut spec_files: Vec<PathBuf> = Vec::new();
 
     let repo_path = reader.root();
+    // Capture the policy before inventory discovery. If the exclude changes
+    // during a foreground scan, a later poll observes a different proof;
+    // automatic preparation also fences the file through WorktreeObservation.
+    let shared_git_exclude = root_path.and_then(|root| {
+        match crate::git_cmd::shared_git_exclude_fingerprint(Path::new(root)) {
+            Ok(proof) => proof,
+            Err(error) => {
+                tracing::warn!(repo_uid = %r_uid, %error, "could not capture shared Git exclude proof; policy reconciliation remains pending");
+                None
+            }
+        }
+    });
     let discovered_files = reader
         .list_files()
         .context("ContentReader::list_files failed")?;
@@ -7225,7 +7237,18 @@ where
                 }
             }
         }
-        if let Some(proof) = resolver_inputs {
+        let covered_shared_git_exclude = shared_git_exclude.as_deref().filter(|_| {
+            unreadable_dirs.is_empty() && !automatic_source_is_incomplete(reader, &skipped_files)
+        });
+        if let Some(proof) = covered_shared_git_exclude {
+            store
+                .finish_repo_source_publication_with_shared_git_exclude(
+                    &r_uid,
+                    resolver_inputs,
+                    Some(proof),
+                )
+                .context("complete source publication with shared Git exclude proof")?;
+        } else if let Some(proof) = resolver_inputs {
             store
                 .finish_repo_source_publication(&r_uid, proof)
                 .context("complete source publication with resolver inputs")?;

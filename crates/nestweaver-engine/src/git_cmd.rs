@@ -314,9 +314,17 @@ pub fn git_for_registered_checkout(root: &Path) -> Command {
 
 /// Read exactly one administrative path so newlines in the path remain data.
 pub(crate) fn registered_checkout_git_path(root: &Path, name: &str) -> Result<std::path::PathBuf> {
+    registered_checkout_git_path_with_timeout(root, name, git_net_timeout())
+}
+
+fn registered_checkout_git_path_with_timeout(
+    root: &Path,
+    name: &str,
+    timeout: std::time::Duration,
+) -> Result<std::path::PathBuf> {
     let mut cmd = git_for_registered_checkout(root);
     cmd.args(["rev-parse", "--path-format=absolute", "--git-path", name]);
-    let output = run_git_with_timeout(cmd, git_net_timeout())
+    let output = run_git_with_timeout(cmd, timeout)
         .with_context(|| format!("locate Git path {name} in {}", root.display()))?;
     anyhow::ensure!(output.status.success(), "could not locate Git path {name}");
     let path = output
@@ -330,6 +338,63 @@ pub(crate) fn registered_checkout_git_path(root: &Path, name: &str) -> Result<st
         "Git returned a relative path for {name}"
     );
     Ok(path)
+}
+
+/// A primary worktree with linked peers, a linked worktree, or a checkout
+/// with its Git administrative directory stored externally.
+pub(crate) fn uses_shared_git_excludes(root: &Path) -> bool {
+    let dot_git = root.join(".git");
+    dot_git.is_file() || dot_git.join("worktrees").is_dir()
+}
+
+/// Evidence for Git excludes shared with other worktrees or stored outside
+/// this checkout. Include the Git-resolved identity and contents; a missing
+/// file (including a missing parent) is a stable, distinct state.
+pub fn shared_git_exclude_fingerprint(root: &Path) -> Result<Option<String>> {
+    if !uses_shared_git_excludes(root) {
+        return Ok(None);
+    }
+    let path = registered_checkout_git_path_with_timeout(
+        root,
+        "info/exclude",
+        std::time::Duration::from_millis(500),
+    )?;
+    // This probe runs during the bounded daemon census. Use the existing
+    // default source-file limit and avoid blocking on a concurrently replaced
+    // FIFO. The scanner remains responsible for applying and disclosing the
+    // actual ignore file, including user-defined symlinks.
+    use std::os::unix::fs::OpenOptionsExt;
+    let limit = crate::index_limits::DEFAULT_MAX_SOURCE_FILE_BYTES;
+    let contents = match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= limit => {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)?;
+            anyhow::ensure!(
+                file.metadata()?.is_file(),
+                "Git exclude was replaced by a non-regular file"
+            );
+            let mut bytes = Vec::new();
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= limit,
+                "Git exclude exceeds the {limit}-byte policy probe limit"
+            );
+            Some(crate::hash::blake3_hex_bytes(&bytes))
+        }
+        Ok(metadata) if metadata.is_file() => {
+            anyhow::bail!("Git exclude exceeds the {limit}-byte policy probe limit")
+        }
+        Ok(_) => anyhow::bail!("Git exclude is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let evidence = serde_json::to_vec(&(
+        crate::hash::blake3_hex_bytes(path.as_os_str().as_encoded_bytes()),
+        contents,
+    ))?;
+    Ok(Some(crate::hash::blake3_hex_bytes(&evidence)))
 }
 
 /// An isolated `git` command for `repo` that also disables every program the

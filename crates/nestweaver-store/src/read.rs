@@ -5759,6 +5759,31 @@ impl GraphStore {
         rows.next().map(|row| extract_string(&row, 0)).transpose()
     }
 
+    /// Shared Git excludes covered by the last committed source inventory.
+    pub fn get_repo_shared_git_exclude(
+        &self,
+        repo_uid: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn()?;
+        let mut statement = conn
+            .prepare("MATCH (m:Meta {key: $k}) RETURN m.value")
+            .map_err(|error| {
+                StoreError::Query(format!("prepare shared Git exclude proof: {error}"))
+            })?;
+        let mut rows = conn
+            .execute(
+                &mut statement,
+                vec![(
+                    "k",
+                    Value::String(format!("repo-shared-git-exclude-v1:{repo_uid}")),
+                )],
+            )
+            .map_err(|error| {
+                StoreError::Query(format!("read shared Git exclude proof: {error}"))
+            })?;
+        rows.next().map(|row| extract_string(&row, 0)).transpose()
+    }
+
     /// Eligibility policy used by the last successfully published repository
     /// index. Missing metadata means an older index needs a full rebuild;
     /// query failures must never be interpreted as an unchanged policy.

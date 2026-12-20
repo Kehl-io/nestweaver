@@ -9705,6 +9705,28 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Record the shared Git exclusion policy covered by this publication.
+    fn set_repo_shared_git_exclude_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        proof: &str,
+    ) -> Result<(), StoreError> {
+        let key = format!("repo-shared-git-exclude-v1:{repo_uid}");
+        exec_params(
+            conn,
+            "MATCH (m:Meta {key: $k}) DETACH DELETE m",
+            vec![("k", lbug::Value::String(key.clone()))],
+        )?;
+        exec_params(
+            conn,
+            "CREATE (:Meta {key: $k, value: $v})",
+            vec![
+                ("k", lbug::Value::String(key)),
+                ("v", lbug::Value::String(proof.to_owned())),
+            ],
+        )
+    }
+
     /// Publish the resolver input proof with the edges it describes.
     pub fn set_repo_resolver_inputs_on(
         conn: &crate::db::StoreConnection<'_>,
@@ -9791,8 +9813,24 @@ impl GraphStore {
         repo_uid: &str,
         proof: &str,
     ) -> Result<(), StoreError> {
+        self.finish_repo_source_publication_with_shared_git_exclude(repo_uid, Some(proof), None)
+    }
+
+    /// Commit the evidence for the source inventory and resolver edges before
+    /// clearing debt, including full replacements and zero-file index runs.
+    pub fn finish_repo_source_publication_with_shared_git_exclude(
+        &self,
+        repo_uid: &str,
+        resolver_proof: Option<&str>,
+        shared_git_exclude: Option<&str>,
+    ) -> Result<(), StoreError> {
         let conn = self.begin_transaction()?;
-        Self::set_repo_resolver_inputs_on(&conn, repo_uid, proof)?;
+        if let Some(proof) = resolver_proof {
+            Self::set_repo_resolver_inputs_on(&conn, repo_uid, proof)?;
+        }
+        if let Some(proof) = shared_git_exclude {
+            Self::set_repo_shared_git_exclude_on(&conn, repo_uid, proof)?;
+        }
         Self::clear_repo_publication_incomplete_on(&conn, repo_uid)?;
         self.commit_transaction(&conn)
     }
