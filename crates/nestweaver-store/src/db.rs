@@ -11317,6 +11317,9 @@ mod wal_recovery_arm_tests {
                         .unwrap(),
                     "mid-log" => {
                         let mut bytes = std::fs::read(&log).unwrap();
+                        // Test corruption of the acknowledged prefix independently
+                        // of the torn tail; the prefix alone must still refuse.
+                        bytes.truncate(boundary as usize);
                         bytes[(boundary / 2) as usize] ^= 0xff;
                         std::fs::write(&log, bytes).unwrap();
                     }
