@@ -17530,15 +17530,21 @@ fn require_snapshot_replica_columns(
 }
 
 /// Keep instance ownership until the daemon runtime has joined its blocking
-/// tasks. Graceful runtime cleanup must never unlink the lock inode earlier.
+/// tasks. Both the instance lock and database writer authority must survive
+/// runtime drain, including when a blocking task outlives the server future.
 #[derive(Default)]
 pub struct InstanceLifetime {
     lock: Option<std::fs::File>,
+    store_authority: Option<Arc<lifecycle::DbWriteLease>>,
     clean_runtime: Option<(std::path::PathBuf, String)>,
 }
 
 impl Drop for InstanceLifetime {
     fn drop(&mut self) {
+        // The runtime has joined its blocking tasks before this guard drops.
+        // Release the database authority before a successor can claim a new
+        // pidfile inode.
+        drop(self.store_authority.take());
         if let Some((db_path, instance_id)) = self.clean_runtime.take() {
             let _ = std::fs::remove_file(lifecycle::pidfile_path(&instance_id));
             lifecycle::remove_instance_dirs_for_temp_db(&db_path, &instance_id);
@@ -17764,6 +17770,7 @@ pub async fn run_server(
             }
         })
     };
+    instance_lifetime.store_authority = write_authority.clone();
 
     #[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
     if let Ok(delay) = std::env::var("NESTWEAVER_TEST_BOOT_DELAY_MS")
@@ -17796,8 +17803,6 @@ pub async fn run_server(
         .and_then(|o| o.snapshot.as_ref())
         .is_some();
     let mut snapshot_receipt = None;
-    // Held for the daemon's whole life; see `claim_replica_working_copy`.
-    let mut replica_working_copy_lease = None;
     let db_path = if let Some(snapshot_dir) = server_opts.as_ref().and_then(|o| o.snapshot.clone())
     {
         let schema_hash = instance_cfg
@@ -17814,8 +17819,8 @@ pub async fn run_server(
         // including while it re-materialises over the copy an earlier run left
         // behind: that previous copy is claimed (or refused, when another
         // process holds it) before the snapshot is copied, and held until the
-        // swapped-in copy is claimed. The ordinary write lease, held until
-        // this function returns, makes a second daemon or a direct writable
+        // swapped-in copy is claimed. The ordinary write lease, held through
+        // runtime drain, makes a second daemon or a direct writable
         // open of `replica-work-*/graph.lbug` refuse. The store below is still
         // opened read-only.
         tracing::info!(snapshot = %snapshot_dir.display(), "booting as read-only snapshot replica");
@@ -17832,7 +17837,7 @@ pub async fn run_server(
                     format!("failed to materialize snapshot {}", snapshot_dir.display())
                 })
             })?;
-        replica_working_copy_lease = Some(working_copy_lease);
+        instance_lifetime.store_authority = Some(Arc::new(working_copy_lease));
         let path = receipt.db_path().to_path_buf();
         snapshot_receipt = Some(receipt);
         path
@@ -17941,7 +17946,7 @@ pub async fn run_server(
     // lock on it: the half of the lease a plain writable open in another
     // process checks. Re-arm it on the lease the replica holds, after the last
     // of them, so a direct writable open of the working copy is refused.
-    if let Some(lease) = replica_working_copy_lease.as_ref() {
+    if read_only && let Some(lease) = instance_lifetime.store_authority.as_deref() {
         match lease.rearm_legacy_writer_exclusion() {
             Ok(()) => {}
             Err(lifecycle::WriteLeaseError::Held) => anyhow::bail!(
@@ -30744,8 +30749,16 @@ repos = ["alpha"]
     fn instance_lifetime_outlives_runtime_blocking_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.pid");
+        let db = dir.path().join("brain.lbug");
+        let alias = dir.path().join("alias.lbug");
+        let store_authority = lifecycle::acquire_db_write_lease(&db).unwrap();
+        std::fs::hard_link(&db, &alias).unwrap();
+        // An ordinary backup opens and closes another descriptor, releasing
+        // the legacy process-wide POSIX lock. The inode lease must still hold.
+        drop(std::fs::File::open(&db).unwrap());
         let lifetime = InstanceLifetime {
             lock: Some(claim_pidfile_lock(&path).unwrap()),
+            store_authority: Some(Arc::new(store_authority)),
             clean_runtime: None,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -30764,15 +30777,28 @@ repos = ["alpha"]
             drop(lifetime);
         });
         wait_draining.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(
-            claim_pidfile_lock(&path).is_err(),
-            "a successor must be refused while runtime drains"
+        let successor_refused = claim_pidfile_lock(&path).is_err();
+        let alias_refused = matches!(
+            nestweaver_store::acquire_existing_db_write_lease(&alias),
+            Err(lifecycle::WriteLeaseError::Held)
         );
         release.send(()).unwrap();
         shutdown.join().unwrap();
         assert!(
+            successor_refused,
+            "a successor must be refused while runtime drains"
+        );
+        assert!(
+            alias_refused,
+            "an alias writer must be refused while runtime drains"
+        );
+        assert!(
             claim_pidfile_lock(&path).is_ok(),
             "successor should acquire authority after runtime drain"
+        );
+        assert!(
+            nestweaver_store::acquire_existing_db_write_lease(&alias).is_ok(),
+            "alias writer should acquire authority after runtime drain"
         );
     }
 

@@ -1394,6 +1394,32 @@ fn live_daemon_status_pipe_to_head_exits_quietly() {
     }
 }
 
+// daemon stop observes process existence through kill(pid, 0). A
+// foreground daemon remains a zombie until this test, its parent, reaps
+// it. The owned guard also reaps on assertion failure before DaemonGuard
+// checks the private instance.
+#[cfg(target_os = "linux")]
+#[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
+struct ForegroundChild(std::process::Child);
+
+#[cfg(target_os = "linux")]
+#[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
+impl Drop for ForegroundChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+            if !wait_until(Duration::from_secs(30), || {
+                self.0.try_wait().ok().flatten().is_some()
+            }) {
+                // Exclusively-owned disposable test process, after a
+                // failed graceful cleanup. Never used by production.
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[cfg(debug_assertions)]
 #[test]
@@ -1402,7 +1428,7 @@ fn daemon_pidfile_stays_owned_across_blocking_read_shutdown() {
     let db = dir.path().join("shutdown-blocked.lbug");
     let marker = dir.path().join("read-entered");
     let _guard = DaemonGuard::new(&db);
-    let mut child = StdCommand::new(bin_path())
+    let child = StdCommand::new(bin_path())
         .args(["daemon", "--db"])
         .arg(&db)
         .arg("run")
@@ -1414,6 +1440,7 @@ fn daemon_pidfile_stays_owned_across_blocking_read_shutdown() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let mut child = ForegroundChild(child);
     let id = nestweaver_daemon::instance_id_from_db_path(&db);
     let pidfile = nestweaver_daemon::pidfile_path(&id);
     let socket = nestweaver_daemon::socket_path(&id);
@@ -1423,6 +1450,20 @@ fn daemon_pidfile_stays_owned_across_blocking_read_shutdown() {
         Duration::from_secs(15),
     ))
     .unwrap();
+    let alias = dir.path().join("shutdown-alias.lbug");
+    std::fs::hard_link(&db, &alias).unwrap();
+    // The daemon-owned backup opens and closes another graph descriptor,
+    // which releases its legacy POSIX writer lock. The inode authority must
+    // remain held even after the server future returns.
+    daemon_cmd()
+        .args(["backup", "save"])
+        .arg(dir.path().join("baseline.nwsnap.zst"))
+        .arg("--db")
+        .arg(&db)
+        .timeout(Duration::from_secs(15))
+        .assert()
+        .success()
+        .stderr(contains("Backing up via the running daemon"));
     let mut client = rt
         .block_on(nestweaver_client::DaemonClient::connect_existing(&db))
         .unwrap();
@@ -1436,23 +1477,32 @@ fn daemon_pidfile_stays_owned_across_blocking_read_shutdown() {
             .await
     });
     assert!(wait_until(Duration::from_secs(10), || marker.exists()));
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
     assert!(wait_until(Duration::from_secs(10), || !socket.exists()));
     assert!(
-        child.try_wait().unwrap().is_none(),
+        child.0.try_wait().unwrap().is_none(),
         "native read still retains runtime"
     );
     assert_eq!(
         std::fs::read_to_string(&pidfile).unwrap().trim(),
-        child.id().to_string()
+        child.0.id().to_string()
     );
     daemon_action_cmd(&db, "run")
         .timeout(Duration::from_secs(5))
         .assert()
         .failure()
         .stderr(contains("already running"));
+    let alias_refused = matches!(
+        nestweaver_store::acquire_existing_db_write_lease(&alias),
+        Err(nestweaver_store::WriteLeaseError::Held)
+    );
     std::fs::remove_file(&marker).unwrap();
-    assert!(child.wait().unwrap().success());
+    assert!(child.0.wait().unwrap().success());
+    assert!(
+        alias_refused,
+        "an alias writer must be refused while the native read drains"
+    );
+    assert!(nestweaver_store::acquire_existing_db_write_lease(&alias).is_ok());
     read.abort();
     assert!(!pidfile.exists());
     daemon_action_cmd(&db, "start").assert().success();
@@ -1463,28 +1513,6 @@ fn daemon_pidfile_stays_owned_across_blocking_read_shutdown() {
 #[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
 #[test]
 fn explicit_start_waits_for_matching_booting_incumbent() {
-    // daemon stop observes process existence through kill(pid, 0). A
-    // foreground daemon remains a zombie until this test, its parent, reaps
-    // it. The owned guard also reaps on assertion failure before DaemonGuard
-    // checks the private instance.
-    struct ForegroundChild(std::process::Child);
-
-    impl Drop for ForegroundChild {
-        fn drop(&mut self) {
-            if matches!(self.0.try_wait(), Ok(None)) {
-                unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
-                if !wait_until(Duration::from_secs(30), || {
-                    self.0.try_wait().ok().flatten().is_some()
-                }) {
-                    // Exclusively-owned disposable test process, after a
-                    // failed graceful cleanup. Never used by production.
-                    let _ = self.0.kill();
-                    let _ = self.0.wait();
-                }
-            }
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("paired-start.lbug");
     let config = dir.path().join("matching.toml");
