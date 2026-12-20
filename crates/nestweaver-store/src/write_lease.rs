@@ -1026,6 +1026,19 @@ pub(crate) fn database_inode_writer_state(db_path: &Path) -> WriteLeaseState {
     }
 }
 
+/// Writable admission must allow a bounded fork-to-exec retirement window,
+/// like an actual lease acquisition. Diagnostics still probe immediately.
+pub(crate) fn wait_for_database_inode_writer_state(db_path: &Path) -> WriteLeaseState {
+    for attempt in 0..=100 {
+        let state = database_inode_writer_state(db_path);
+        if state != WriteLeaseState::Held || attempt == 100 {
+            return state;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    unreachable!("bounded inode authority probe always returns")
+}
+
 fn probe_flock_state(path: &Path) -> WriteLeaseState {
     use std::os::unix::io::AsRawFd;
 
@@ -2078,6 +2091,30 @@ mod tests {
             "a failed duplicate acquisition released the incumbent POSIX lock: {stdout}"
         );
         drop(authority);
+    }
+
+    #[test]
+    fn direct_reopen_waits_for_retiring_inode_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("brain.lbug");
+        let owner = acquire_db_write_lease(&db).unwrap();
+        let graph = crate::GraphStore::create_with_authority(&db, &owner).unwrap();
+        // A duplicate open description is the exact kernel ownership state
+        // left in another thread's forked child before CLOEXEC at exec.
+        let retiring = owner.inode_anchor.try_clone().unwrap();
+        drop(graph);
+        drop(owner);
+        assert!(!current_process_claims_write_lease(&db));
+        assert_eq!(database_inode_writer_state(&db), WriteLeaseState::Held);
+
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(retiring);
+            });
+            crate::GraphStore::open(&db)
+        });
+        assert!(outcome.is_ok(), "{:?}", outcome.err());
     }
 
     #[test]

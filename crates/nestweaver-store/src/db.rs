@@ -1890,7 +1890,7 @@ fn open_lbug_with_recovery(
     if read_write
         && recovery_authority.is_none()
         && !crate::write_lease::current_process_claims_write_lease(path)
-        && crate::write_lease::database_inode_writer_state(path)
+        && crate::write_lease::wait_for_database_inode_writer_state(path)
             == crate::write_lease::WriteLeaseState::Held
     {
         return Err(StoreError::Database(format!(
