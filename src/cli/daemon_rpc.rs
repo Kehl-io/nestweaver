@@ -1282,8 +1282,14 @@ pub(crate) fn run_mcp_hybrid(
     }
 
     let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The monitor can also wake a currently dispatched read (including
+    // one awaiting an upstream fallback) through its ordinary cancellation.
+    let active_cancel = std::sync::Arc::new(std::sync::Mutex::new(
+        None::<nestweaver_mcp::session::CancelFlag>,
+    ));
     let monitor = if replica_attached {
         let lost = lost.clone();
+        let active_cancel = active_cancel.clone();
         let mut client = hybrid.inner_mut().clone();
         Some(rt.spawn(async move {
             loop {
@@ -1295,6 +1301,13 @@ pub(crate) fn run_mcp_hybrid(
                 .await;
                 if !matches!(reply, Ok(Ok(health)) if health.get_ref().serves_read_only_replica()) {
                     lost.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(cancel) = active_cancel
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .as_ref()
+                    {
+                        cancel.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     break;
                 }
             }
@@ -1306,7 +1319,18 @@ pub(crate) fn run_mcp_hybrid(
     let mut gate = nestweaver_mcp::session::InitGate::new();
     let result = nestweaver_mcp::session::run_stdio_until(
         |request, cancel| {
-            gate.run(request, || {
+            if replica_attached {
+                *active_cancel
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(cancel.clone());
+                // Loss may have happened between the session's stop check
+                // and registering this dispatch.
+                if lost.load(std::sync::atomic::Ordering::Acquire) {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                    return serde_json::Value::Null;
+                }
+            }
+            let response = gate.run(request, || {
                 dispatch_hybrid_mcp_request(
                     &mut hybrid,
                     &rt,
@@ -1316,7 +1340,14 @@ pub(crate) fn run_mcp_hybrid(
                     request,
                     cancel,
                 )
-            })
+            });
+            if replica_attached {
+                let _ = active_cancel
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+            }
+            response
         },
         || lost.load(std::sync::atomic::Ordering::Acquire),
     );
