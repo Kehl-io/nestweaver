@@ -28044,7 +28044,23 @@ repos = ["alpha"]
         let outcome: serde_json::Value = serde_json::from_slice(error.details()).unwrap();
         assert_eq!(outcome["committed"], true);
         assert_eq!(outcome["partial"], true);
-        assert_eq!(outcome["removed_repos"].as_array().unwrap().len(), 1);
+        let removed = outcome["removed_repos"].as_array().unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(removed[0].as_str().unwrap().contains("first"), "{outcome}");
+        assert!(
+            state
+                .store
+                .lookup_repo("repo:test:first")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .store
+                .lookup_repo("repo:test:second")
+                .unwrap()
+                .is_some()
+        );
         assert!(error.message().contains("outcome:"));
         assert_eq!(calls, 2);
         assert_eq!(

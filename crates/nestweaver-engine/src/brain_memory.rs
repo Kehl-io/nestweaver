@@ -3542,6 +3542,78 @@ mod tests {
     }
 
     #[test]
+    fn consolidate_discloses_a_failed_second_journal_after_a_completed_move() {
+        let (_dir, root) = make_vault(&[
+            ("_logs/2025-01-01.md", "# First log\n"),
+            ("_logs/2025-01-02.md", "# Second log\n"),
+            (
+                "_ideas/idea-a.md",
+                "[[_logs/2025-01-01]] and [[_logs/2025-01-02]]\n",
+            ),
+            (
+                "_ideas/idea-b.md",
+                "[[_logs/2025-01-01]] and [[_logs/2025-01-02]]\n",
+            ),
+            (
+                "_ideas/idea-c.md",
+                "[[_logs/2025-01-01]] and [[_logs/2025-01-02]]\n",
+            ),
+        ]);
+        let (_res, store) = index_markdown_directory_in_memory(&root, "default", "v").unwrap();
+        let preview = memory_consolidate(&store, false, 4_000_000_000.0).unwrap();
+        assert_eq!(preview.proposals.len(), 2);
+        let notes = store.list_notes(None).unwrap();
+        let note_by_uid: HashMap<_, _> =
+            notes.iter().map(|note| (note.uid.as_str(), note)).collect();
+        let mut journals: Vec<_> = preview
+            .proposals
+            .iter()
+            .map(|proposal| {
+                let journal = prepare_consolidation_journal(
+                    proposal,
+                    note_by_uid[proposal.source_uid.as_str()],
+                    &root,
+                    &note_by_uid,
+                )
+                .unwrap();
+                let path = persist_test_journal(&root, &journal);
+                (path, journal)
+            })
+            .collect();
+        journals.sort_by(|left, right| left.0.cmp(&right.0));
+        let (_, failed) = &journals[1];
+        // The second journal is valid, but its prepared source bytes have changed.
+        // Application must report the first move and preserve the edited source.
+        fs::write(
+            root.join(&failed.source_path),
+            "# Source edited after prepare\n",
+        )
+        .unwrap();
+        let outcome = memory_consolidate(&store, true, 4_000_000_000.0).unwrap();
+        assert!(!outcome.applied);
+        assert!(outcome.apply_errors);
+        assert!(outcome.partially_applied, "{:?}", outcome.warnings);
+        let payload = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(payload["partially_applied"], true);
+        let (completed_path, completed) = &journals[0];
+        assert!(!root.join(&completed.source_path).exists());
+        assert!(root.join(&completed.destination_path).exists());
+        assert_eq!(
+            read_test_journal(completed_path).phase,
+            ConsolidationPhase::Complete
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(&failed.source_path)).unwrap(),
+            "# Source edited after prepare\n"
+        );
+        assert!(!root.join(&failed.destination_path).exists());
+        assert_eq!(
+            read_test_journal(&journals[1].0).phase,
+            ConsolidationPhase::Prepared
+        );
+    }
+
+    #[test]
     fn consolidate_apply_honours_the_limit_before_moving_anything() {
         let (_dir, root) = make_vault(&[
             ("_logs/2025-01-01.md", "# First log\n"),

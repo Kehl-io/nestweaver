@@ -204,7 +204,7 @@ mod tests {
             let lapsed = store.with_read_deadline(
                 std::time::Instant::now() + std::time::Duration::from_millis(200),
                 || {
-                    store.load_code_symbols_and_edges_hooked(|| {
+                    store.load_code_symbols_and_edges_hooked(|_| {
                         queries += 1;
                         if queries == lapse_at_query {
                             std::thread::sleep(std::time::Duration::from_millis(300));

@@ -150,7 +150,8 @@ pub fn default_authority_registry_root() -> std::io::Result<PathBuf> {
 
 /// Every domain an anchor is taken in. A new `StableAnchor::acquire` domain
 /// must be listed here so `daemon gc` protects it for live databases.
-pub const ANCHOR_DOMAINS: [&str; 3] = [
+pub const ANCHOR_DOMAINS: [&str; 4] = [
+    "database-inode",
     "database-namespace",
     "publication-root",
     "publication-operation-journal",
@@ -363,7 +364,42 @@ pub fn prune_authority_registry_in(
     Ok(report)
 }
 
+/// The path-shaped scope is an inode identity, so a hardlink or a rename
+/// cannot select a distinct writer lock. The entry is outside graph paths;
+/// sweeping an unlocked inode record is safe even if the inode still exists.
+fn database_inode_scope(metadata: &std::fs::Metadata) -> PathBuf {
+    PathBuf::from(format!(
+        "/.nestweaver-db-inode/{}-{}",
+        metadata.dev(),
+        metadata.ino()
+    ))
+}
+
+pub(crate) fn database_inode_anchor_path(
+    db_path: &Path,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<PathBuf> {
+    let root = authority_registry_root_for(db_path)?;
+    Ok(root.join(anchor_key(
+        "database-inode",
+        &database_inode_scope(metadata),
+    )))
+}
+
 impl StableAnchor {
+    pub(crate) fn acquire_database_inode(
+        db_path: &Path,
+        metadata: &std::fs::Metadata,
+    ) -> std::io::Result<Self> {
+        let root = authority_registry_root_for(db_path)?;
+        Self::acquire_in(
+            &root,
+            "database-inode",
+            &database_inode_scope(metadata),
+            true,
+        )
+    }
+
     pub fn acquire(domain: &str, canonical_path: &Path, exclusive: bool) -> std::io::Result<Self> {
         // A persistent account-bound path, never /tmp or (in release builds,
         // or for any scope outside the system temp dir) environment

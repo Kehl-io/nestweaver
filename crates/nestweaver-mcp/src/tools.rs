@@ -7998,10 +7998,11 @@ pub fn wrap_tool_result(value: Value) -> Value {
     // apply failed. Earlier moves may still have completed. A clean noop
     // stays a success; a rejection or apply failure is `isError: true`.
     let apply_failed = consolidate_apply_failed(&value);
+    let mutation_failed = value.get("mutation_failed").and_then(Value::as_bool) == Some(true);
     crate::output_budget::finalize(json!({
         "content": [],
         "structuredContent": value,
-        "isError": not_found || apply_failed,
+        "isError": not_found || apply_failed || mutation_failed,
     }))
 }
 
@@ -14130,18 +14131,26 @@ fn tool_brain_remove_source(store: &GraphStore, args: Value) -> Result<Value, an
             RemoveTarget::Repo(repo) => {
                 let repo_uid = repo.uid.clone();
                 let display = repo.name.clone().unwrap_or_else(|| repo.url.clone());
-                let resp = rt
-                    .block_on(client.remove_repo(nestweaver_proto::RemoveRepoRequest {
+                let response =
+                    rt.block_on(client.remove_repo(nestweaver_proto::RemoveRepoRequest {
                         repo_uid: repo_uid.clone(),
-                    }))
-                    .map_err(|e| anyhow!("remove_repo RPC failed: {e}"))?;
+                    }));
+                let resp = match response {
+                    Ok(response) => response,
+                    Err(status) => match mutation_failure_payload(&status) {
+                        Some(payload) => return Ok(payload),
+                        None => return Err(anyhow!("remove_repo RPC failed: {status}")),
+                    },
+                };
                 let inner = resp.into_inner();
                 Ok(json!({
                     "kind": "repo",
                     "name": display,
                     "uid": repo_uid,
                     "files_deleted": inner.files_deleted,
-                    "symbols_deleted": inner.symbols_deleted
+                    "symbols_deleted": inner.symbols_deleted,
+                    "committed": inner.committed,
+                    "reconciliation_warnings": reconciliation_warnings(&inner.reconciliation_failures),
                 }))
             }
             RemoveTarget::Vault(vault) => {
@@ -14169,6 +14178,23 @@ fn tool_brain_remove_source(store: &GraphStore, args: Value) -> Result<Value, an
     }
 }
 
+/// Preserve the daemon's structured partial or uncertain mutation outcome.
+/// Ordinary RPC failures have no such details and retain their error path.
+#[cfg(feature = "daemon")]
+fn mutation_failure_payload(status: &tonic::Status) -> Option<Value> {
+    if status.code() != tonic::Code::Internal {
+        return None;
+    }
+    let mut payload: Value = serde_json::from_slice(status.details()).ok()?;
+    let object = payload.as_object_mut()?;
+    if !object.contains_key("committed") || !object.contains_key("partial") {
+        return None;
+    }
+    object.insert("mutation_failed".into(), json!(true));
+    object.insert("error".into(), json!(status.message()));
+    Some(payload)
+}
+
 // ── 6c. prune_stale ─────────────────────────────────────────────────────────
 
 fn tool_schema_prune_stale() -> Value {
@@ -14194,9 +14220,13 @@ fn tool_prune_stale(store: &GraphStore) -> Result<Value, anyhow::Error> {
         let sock_path = inline_ensure_daemon(&db_path_buf)
             .map_err(|e| anyhow::anyhow!("failed to start daemon: {e}"))?;
         let mut client = rt.block_on(inline_connect_daemon(&sock_path, &db_path_buf))?;
-        let resp = rt
-            .block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {}))
-            .map_err(|e| anyhow!("prune_stale RPC failed: {e}"))?;
+        let resp = match rt.block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {})) {
+            Ok(response) => response,
+            Err(status) => match mutation_failure_payload(&status) {
+                Some(payload) => return Ok(payload),
+                None => return Err(anyhow!("prune_stale RPC failed: {status}")),
+            },
+        };
         let inner = resp.into_inner();
         Ok(nestweaver_proto::prune_stale_json(&inner))
     }
@@ -24527,11 +24557,19 @@ fn dispatch_via_daemon_inner(
         // short-circuits past a vault of the same name.
         let payload = match resolve_remove_target(&repos, &vaults, &target)? {
             RemoveTarget::Repo(repo) => {
-                let resp = rt
-                    .block_on(client.remove_repo(nestweaver_proto::RemoveRepoRequest {
+                let response =
+                    rt.block_on(client.remove_repo(nestweaver_proto::RemoveRepoRequest {
                         repo_uid: repo.uid.clone(),
-                    }))
-                    .map_err(|s| anyhow::anyhow!("remove_repo RPC failed: {}", s.message()))?;
+                    }));
+                let resp = match response {
+                    Ok(response) => response,
+                    Err(status) => match mutation_failure_payload(&status) {
+                        Some(payload) => return Ok(Unstamped::new(payload)),
+                        None => {
+                            return Err(anyhow!("remove_repo RPC failed: {}", status.message()));
+                        }
+                    },
+                };
                 let inner = resp.into_inner();
                 json!({
                     "kind": "repo",
@@ -24568,9 +24606,13 @@ fn dispatch_via_daemon_inner(
 
     // prune_stale uses a typed PruneStaleRequest RPC.
     if name == "prune_stale" {
-        let resp = rt
-            .block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {}))
-            .map_err(|e| anyhow::anyhow!("prune_stale RPC failed: {}", e.message()))?;
+        let resp = match rt.block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {})) {
+            Ok(response) => response,
+            Err(status) => match mutation_failure_payload(&status) {
+                Some(payload) => return Ok(Unstamped::new(payload)),
+                None => return Err(anyhow!("prune_stale RPC failed: {}", status.message())),
+            },
+        };
         let inner = resp.into_inner();
         return Ok(Unstamped::new(nestweaver_proto::prune_stale_json(&inner)));
     }
@@ -37010,6 +37052,46 @@ mod destructive_tool_contract_tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn partial_mutation_status_stays_structured_in_mcp() {
+        for committed in [json!(true), Value::Null] {
+            let payload =
+                json!({"committed": committed, "partial": true, "removed_repos": ["first"]});
+            let status = tonic::Status::with_details(
+                tonic::Code::Internal,
+                "second operation failed",
+                serde_json::to_vec(&payload).unwrap().into(),
+            );
+            let result = wrap_tool_result(mutation_failure_payload(&status).unwrap());
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["structuredContent"]["committed"], committed);
+            assert_eq!(result["structuredContent"]["partial"], true);
+            assert_eq!(
+                result["structuredContent"]["removed_repos"],
+                json!(["first"])
+            );
+        }
+        assert!(mutation_failure_payload(&tonic::Status::permission_denied("denied")).is_none());
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn prune_description_uses_the_actual_response_keys() {
+        let schema = tool_schema_prune_stale();
+        let description = schema["description"].as_str().unwrap();
+        let response =
+            nestweaver_proto::prune_stale_json(&nestweaver_proto::PruneStaleResponse::default());
+        for key in ["committed", "reconciliation_failures", "skipped_warnings"] {
+            assert!(description.contains(key), "missing documentation for {key}");
+            assert!(
+                response.get(key).is_some(),
+                "missing response property {key}"
+            );
+        }
+        assert!(!description.contains("reconciliation_warnings"));
     }
 }
 
