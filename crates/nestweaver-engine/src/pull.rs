@@ -218,6 +218,19 @@ pub(crate) fn migrate_clone_path(
         std::fs::rename(&legacy, &dest).map_err(|_| {
             anyhow::anyhow!("cannot migrate clone; inspect the workspace before retrying")
         })?;
+        // Git's effective origin may depend on the new directory (includeIf
+        // gitdir rules). Recheck after the atomic move before any clone code
+        // can use the destination, and restore the legacy path on refusal.
+        if verify(&dest, true).is_err() {
+            if !present(&legacy)? {
+                std::fs::rename(&dest, &legacy).map_err(|_| {
+                    anyhow::anyhow!("clone migration needs manual recovery; inspect the workspace")
+                })?;
+            }
+            anyhow::bail!(
+                "cannot verify clone identity after migration; inspect the workspace before retrying"
+            );
+        }
     } else if has_dest {
         verify(&dest, false)?;
     }

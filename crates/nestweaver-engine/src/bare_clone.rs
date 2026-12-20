@@ -584,6 +584,11 @@ impl BareCloneWorkspace {
                     credential_method: self.credential_method.clone(),
                 });
             }
+            if _migration_lock.is_some() {
+                anyhow::bail!(
+                    "cannot verify migrated clone identity; inspect the workspace before retrying"
+                );
+            }
         }
 
         // SSRF guard: validate the URL and resolve+pin the remote IP BEFORE any
@@ -1661,6 +1666,35 @@ mod tests {
                 .arg("-C")
                 .arg(&old)
                 .args(["config", "--local", "--unset-all", "include.path"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // A directory-conditioned include can change origin only after the
+        // move. The verified legacy clone must be restored on refusal.
+        let conditional = format!("includeIf.gitdir:{}.path", new.display());
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&old)
+                .args([
+                    "config",
+                    "--local",
+                    "--add",
+                    &conditional,
+                    "override-config"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(ws.migrate_existing_clone(url).is_err());
+        assert!(old.join("retained").exists() && !new.exists());
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&old)
+                .args(["config", "--local", "--unset-all", &conditional])
                 .status()
                 .unwrap()
                 .success()
