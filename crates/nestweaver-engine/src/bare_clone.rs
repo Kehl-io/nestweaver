@@ -1631,6 +1631,40 @@ mod tests {
         );
         let head = std::fs::read(old.join("HEAD")).unwrap();
         std::fs::write(old.join("retained"), "local metadata").unwrap();
+        // A config include can override an apparently matching local origin.
+        // Refuse before migrating; otherwise ensure_clone could delete the
+        // newly moved clone as an origin mismatch.
+        std::fs::write(
+            old.join("override-config"),
+            "[remote \"origin\"]\nurl = https://other.invalid/repo.git\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&old)
+                .args([
+                    "config",
+                    "--local",
+                    "--add",
+                    "include.path",
+                    "override-config"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(ws.migrate_existing_clone(url).is_err());
+        assert!(old.join("retained").exists() && !new.exists());
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&old)
+                .args(["config", "--local", "--unset-all", "include.path"])
+                .status()
+                .unwrap()
+                .success()
+        );
         ws.migrate_existing_clone(url).unwrap();
         assert!(!old.exists());
         assert_eq!(ws.ensure_clone(url).unwrap().path, new);

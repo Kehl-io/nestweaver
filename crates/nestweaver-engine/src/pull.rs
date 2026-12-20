@@ -186,7 +186,18 @@ pub(crate) fn migrate_clone_path(
                     output.status.success()
                         && output.stdout.strip_suffix(&[0]) == Some(url.as_bytes())
                 });
-        if !verified {
+        let mut effective = crate::git_cmd::git_for_registered_checkout(path);
+        effective.args(["config", "--null", "--get-all", "remote.origin.url"]);
+        let effective_verified =
+            crate::git_cmd::run_git_with_timeout(effective, crate::git_cmd::git_net_timeout())
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && output.stdout.strip_suffix(&[0]) == Some(url.as_bytes())
+                });
+        if !verified
+            || !effective_verified
+            || crate::bare_clone::read_origin_url(path).ok().as_deref() != Some(url)
+        {
             anyhow::bail!("cannot verify clone origin; inspect the workspace before retrying");
         }
         if legacy && bare {
