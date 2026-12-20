@@ -558,13 +558,19 @@ impl BareCloneWorkspace {
         self
     }
 
+    /// Migrate a known legacy location at startup without fetching or creating
+    /// missing clones. Conflict diagnostics contain no original URL or path.
+    pub fn migrate_existing_clone(&self, url: &str) -> Result<()> {
+        let _ = crate::pull::migrate_clone_path(&self.root, url, true)?;
+        Ok(())
+    }
+
     /// Get or create a bare clone for a repo URL.
     ///
     /// If the clone already exists and is valid, returns it immediately.
     /// Otherwise creates a new blobless bare clone.
     pub fn ensure_clone(&self, url: &str) -> Result<BareClone> {
-        let name = crate::pull::clone_dir_name_from_url(url);
-        let dest = self.root.join(format!("{}.git", name));
+        let (dest, _migration_lock) = crate::pull::migrate_clone_path(&self.root, url, true)?;
 
         if dest.exists() && BareClone::is_valid_at(&dest) {
             // Defense-in-depth: even with the URL-hashed dir name, confirm the
@@ -634,8 +640,7 @@ impl BareCloneWorkspace {
 
     /// Remove a bare clone for a repo URL.
     pub fn remove(&self, url: &str) -> Result<()> {
-        let name = crate::pull::clone_dir_name_from_url(url);
-        let dest = self.root.join(format!("{}.git", name));
+        let (dest, _migration_lock) = crate::pull::migrate_clone_path(&self.root, url, true)?;
         if dest.exists() {
             std::fs::remove_dir_all(&dest)
                 .with_context(|| format!("failed to remove bare clone at {}", dest.display()))?;
@@ -1597,6 +1602,55 @@ mod tests {
                 .unwrap()
                 .ends_with(".git")
         );
+    }
+
+    #[test]
+    fn legacy_clone_is_migrated_once_and_collision_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        create_source_repo(&src, &[("hello.txt", "world")]);
+        let ws = BareCloneWorkspace::new(&dir.path().join("workspace")).unwrap();
+        let clone = ws
+            .ensure_clone(&format!("file://{}", src.display()))
+            .unwrap();
+        let url = "https://fixture.invalid/o/r.git?fixture=synthetic";
+        let hash = crate::hash::blake3_hex(url);
+        let old = ws
+            .root
+            .join(format!("r.git?fixture=synthetic_{}.git", &hash[..8]));
+        let new = ws.root.join(format!("r_{}.git", &hash[..8]));
+        std::fs::rename(&clone.path, &old).unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&old)
+                .args(["config", "remote.origin.url", url])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let head = std::fs::read(old.join("HEAD")).unwrap();
+        std::fs::write(old.join("retained"), "local metadata").unwrap();
+        ws.migrate_existing_clone(url).unwrap();
+        assert!(!old.exists());
+        assert_eq!(ws.ensure_clone(url).unwrap().path, new);
+        assert_eq!(std::fs::read(new.join("HEAD")).unwrap(), head);
+        assert_eq!(
+            std::fs::read_to_string(new.join("retained")).unwrap(),
+            "local metadata"
+        );
+        assert_eq!(ws.ensure_clone(url).unwrap().path, new);
+        std::fs::create_dir(&old).unwrap();
+        let error = ws.ensure_clone(url).err().unwrap().to_string();
+        assert!(!error.contains("synthetic"), "{error}");
+        assert!(old.exists() && new.exists());
+        std::fs::remove_dir(&old).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&new, &old).unwrap();
+            assert!(ws.ensure_clone(url).is_err());
+            assert!(new.exists());
+        }
     }
 
     #[test]

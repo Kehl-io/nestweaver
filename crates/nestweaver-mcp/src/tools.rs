@@ -6016,7 +6016,20 @@ fn semantic_cache_salt(name: &str, embed_model: Option<&dyn EmbedQueryFn>) -> u6
         hasher.finish()
     });
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    "semantic-response-cache-v2".hash(&mut hasher);
+    "semantic-response-cache-v3".hash(&mut hasher);
+    // A successful config reload can change defaults while every explicit
+    // argument and graph generation remains the same. Keep partial overrides
+    // distinct as well by hashing the raw defaults alongside the argument key.
+    let weights = current_instance_config()
+        .map(|cfg| cfg.embedding.clone())
+        .unwrap_or_default();
+    for weight in [
+        weights.weight_ppr,
+        weights.weight_bm25,
+        weights.weight_semantic,
+    ] {
+        weight.to_bits().hash(&mut hasher);
+    }
     process_namespace.hash(&mut hasher);
     embed_model.is_some().hash(&mut hasher);
     if let Some(model) = embed_model {
@@ -8927,6 +8940,34 @@ fn is_tag_kind(kind: &str) -> bool {
     kind.eq_ignore_ascii_case("tag")
 }
 
+/// Validate the effective request weights before embedding admission or
+/// transport conversion. The engine applies normalization at fusion time.
+pub fn validate_effective_retrieval_weights(
+    args: &Value,
+    config: Option<&nestweaver_engine::InstanceConfig>,
+) -> Result<[f64; 3], ToolArgumentsInvalid> {
+    let defaults = config.map(|cfg| cfg.embedding.clone()).unwrap_or_default();
+    let weight = |key: &str, default: f64| -> Result<f64, ToolArgumentsInvalid> {
+        match args.get(key) {
+            None => Ok(default),
+            Some(value) => value.as_f64().ok_or_else(|| ToolArgumentsInvalid {
+                message: format!("{key} must be a number"),
+            }),
+        }
+    };
+    let weights = [
+        weight("weight_ppr", defaults.weight_ppr)?,
+        weight("weight_bm25", defaults.weight_bm25)?,
+        weight("weight_semantic", defaults.weight_semantic)?,
+    ];
+    nestweaver_engine::config::normalize_retrieval_weights(weights).map_err(|reason| {
+        ToolArgumentsInvalid {
+            message: reason.to_string(),
+        }
+    })?;
+    Ok(weights)
+}
+
 fn tool_brain_context(
     store: &GraphStore,
     tantivy: Option<&TantivyIndex>,
@@ -8937,6 +8978,8 @@ fn tool_brain_context(
     // restricted callers before this aggregate arm runs.
     visible: Option<&nestweaver_engine::authz::VisibleRepos>,
 ) -> Result<Value, anyhow::Error> {
+    let [weight_ppr, weight_bm25, weight_semantic] =
+        validate_effective_retrieval_weights(&args, current_instance_config().as_deref())?;
     require_verified_embedding_identity_for_rerank(store, &args)?;
     let seeds: Vec<String> = args
         .get("seeds")
@@ -9027,32 +9070,6 @@ fn tool_brain_context(
             None => HybridSearchConfig::default(),
         }
     };
-    let weight_ppr = args
-        .get("weight_ppr")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(defaults.weight_ppr)
-        .max(0.0);
-    let weight_bm25 = args
-        .get("weight_bm25")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(defaults.weight_bm25)
-        .max(0.0);
-    let weight_semantic = args
-        .get("weight_semantic")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(defaults.weight_semantic)
-        .max(0.0);
-    // If all weights are zero fall back to the defaults so PPR still fires.
-    let (weight_ppr, weight_bm25, weight_semantic) =
-        if weight_ppr == 0.0 && weight_bm25 == 0.0 && weight_semantic == 0.0 {
-            (
-                defaults.weight_ppr,
-                defaults.weight_bm25,
-                defaults.weight_semantic,
-            )
-        } else {
-            (weight_ppr, weight_bm25, weight_semantic)
-        };
     // Feature F7 (PRF half): opt in to pseudo-relevance-feedback query
     // expansion on the BM25 leg via `prf: true`. Off by default.
     let prf = args.get("prf").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -24578,6 +24595,11 @@ fn dispatch_via_daemon_inner(
                 Ok(serde_json::to_string(&value)?)
             }
             "brain_context" => {
+                for key in ["weight_ppr", "weight_bm25", "weight_semantic"] {
+                    if args.get(key).is_some_and(|value| !value.is_number()) {
+                        anyhow::bail!("{key} must be a number");
+                    }
+                }
                 use nestweaver_proto::BrainContextRequest;
                 let req = profiled_daemon_request(BrainContextRequest {
                     limit: args
@@ -27642,6 +27664,35 @@ mod project_context_bug12_tests {
         assert_eq!(
             with_model["_meta"]["answer_shaping"]["track_interactions"], true,
             "the [ranking] track_interactions input must be disclosed: {with_model}"
+        );
+    }
+
+    #[test]
+    fn brain_context_rejects_invalid_explicit_weights() {
+        set_current_instance_config(None);
+        let store = GraphStore::in_memory().unwrap();
+        for weights in [
+            json!({"weight_ppr": 0, "weight_bm25": 0, "weight_semantic": 0}),
+            json!({"weight_ppr": -1}),
+            json!({"weight_ppr": "bad"}),
+            json!({"weight_ppr": null}),
+            json!({"weight_ppr": 1e308, "weight_bm25": 1e308}),
+        ] {
+            let mut args = weights;
+            args["seeds"] = json!(["example"]);
+            let error = tool_brain_context(&store, None, args, None, None, None).unwrap_err();
+            assert!(
+                error.downcast_ref::<ToolArgumentsInvalid>().is_some(),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            validate_effective_retrieval_weights(&json!({}), None).unwrap(),
+            [0.4, 0.25, 0.35]
+        );
+        assert_eq!(
+            validate_effective_retrieval_weights(&json!({"weight_semantic": 0}), None).unwrap(),
+            [0.4, 0.25, 0.0]
         );
     }
 
@@ -32016,6 +32067,52 @@ exclude = ["excluded.js"]
             self.called.send(()).unwrap();
             Ok(self.vector.clone())
         }
+    }
+
+    #[test]
+    fn config_weight_reload_invalidates_warm_context_cache() {
+        reset_session();
+        let (_dir, db_path) = index_on_disk();
+        set_current_db_path(db_path.clone());
+        let store = GraphStore::open(&db_path).unwrap();
+        let args = json!({ "seeds": ["greet"], "token_budget": 2000 });
+        let mut cfg: nestweaver_engine::InstanceConfig = serde_json::from_value(json!({
+            "instance_id": "weight-reload",
+            "repos": [],
+            "snapshot_storage": { "backend": "local", "path": "/tmp" },
+            "workspace": { "backend": "local", "path": "/tmp" },
+            "inference": { "endpoint": "", "embedding_model": "", "summary_model": "" },
+            "git": { "credential_method": "ssh" }
+        }))
+        .unwrap();
+        cfg.embedding.weight_semantic = 0.0;
+        set_current_instance_config(Some(std::sync::Arc::new(cfg.clone())));
+        let _ = dispatch(&store, None, "brain_context", args.clone(), None).unwrap();
+        let _ = dispatch(&store, None, "brain_context", args.clone(), None).unwrap();
+        let hits = CACHE_HITS.with(|counter| counter.get());
+        assert!(hits > 0, "control must be a cache hit");
+        let key = response_cache_key(
+            "project_context",
+            &json!({"project": "test"}),
+            &db_path,
+            None,
+            None,
+        );
+        cfg.embedding.weight_bm25 = 0.0;
+        set_current_instance_config(Some(std::sync::Arc::new(cfg)));
+        let _ = dispatch(&store, None, "brain_context", args, None).unwrap();
+        assert_eq!(CACHE_HITS.with(|counter| counter.get()), hits);
+        assert_ne!(
+            key,
+            response_cache_key(
+                "project_context",
+                &json!({"project": "test"}),
+                &db_path,
+                None,
+                None
+            )
+        );
+        set_current_instance_config(None);
     }
 
     #[test]

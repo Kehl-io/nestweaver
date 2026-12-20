@@ -2546,26 +2546,10 @@ fn embedding_identity_operation(
             let defaults = instance_cfg
                 .map(|config| config.embedding.clone())
                 .unwrap_or_default();
-            let ppr = args
-                .get("weight_ppr")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(defaults.weight_ppr)
-                .max(0.0);
-            let bm25 = args
-                .get("weight_bm25")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(defaults.weight_bm25)
-                .max(0.0);
             let semantic = args
                 .get("weight_semantic")
                 .and_then(serde_json::Value::as_f64)
-                .unwrap_or(defaults.weight_semantic)
-                .max(0.0);
-            let semantic = if ppr == 0.0 && bm25 == 0.0 && semantic == 0.0 {
-                defaults.weight_semantic.max(0.0)
-            } else {
-                semantic
-            };
+                .unwrap_or(defaults.weight_semantic);
             (semantic > 0.0).then_some("semantic brain_context")
         }
         // Project context has no per-request semantic knob but does honor the
@@ -3479,6 +3463,7 @@ pub struct DaemonState {
     /// daemon start. Used by tool dispatch (e.g. F6 `[ranking]` priors in
     /// `brain_search`) via the `set_current_instance_config` thread-local.
     pub instance_cfg: Option<Arc<nestweaver_engine::InstanceConfig>>,
+    pub runtime_retrieval_weights: nestweaver_engine::config::RuntimeRetrievalWeights,
     /// Effective configuration used by this process. Configured paths are
     /// canonicalized at startup; `CompiledDefaults` represents the process's
     /// actual configless/default mode.
@@ -6408,7 +6393,11 @@ impl DaemonService {
 
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
-            nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
+            let instance_cfg = nestweaver_engine::config::retrieval_config_for_dispatch(
+                &state.instance_cfg,
+                &state.runtime_retrieval_weights,
+            );
+            nestweaver_mcp::tools::set_current_instance_config(instance_cfg.clone());
             nestweaver_mcp::tools::set_server_mode(state.server_mode);
 
             // In server mode, clamp depth and result limits per safeguard config
@@ -6464,8 +6453,15 @@ impl DaemonService {
             };
 
             let embed_ref = embed_arc.as_deref();
+            if tool_name == "brain_context" {
+                nestweaver_mcp::tools::validate_effective_retrieval_weights(
+                    &args,
+                    instance_cfg.as_deref(),
+                )
+                .map_err(|error| invalid_tool_arguments_status(error.to_string()))?;
+            }
             if let Some(operation) =
-                embedding_identity_operation(&tool_name, &args, state.instance_cfg.as_deref())
+                embedding_identity_operation(&tool_name, &args, instance_cfg.as_deref())
             {
                 require_verified_embedding_runtime_identity(
                     &state.store,
@@ -6687,12 +6683,23 @@ impl DaemonService {
             }
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
-            nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
+            let instance_cfg = nestweaver_engine::config::retrieval_config_for_dispatch(
+                &state.instance_cfg,
+                &state.runtime_retrieval_weights,
+            );
+            nestweaver_mcp::tools::set_current_instance_config(instance_cfg.clone());
             nestweaver_mcp::tools::set_server_mode(state.server_mode);
 
             let embed_ref = embed_arc.as_deref();
+            if tool_name == "brain_context" {
+                nestweaver_mcp::tools::validate_effective_retrieval_weights(
+                    &args,
+                    instance_cfg.as_deref(),
+                )
+                .map_err(|error| invalid_tool_arguments_status(error.to_string()))?;
+            }
             if let Some(operation) =
-                embedding_identity_operation(&tool_name, &args, state.instance_cfg.as_deref())
+                embedding_identity_operation(&tool_name, &args, instance_cfg.as_deref())
             {
                 require_verified_embedding_runtime_identity(
                     &state.store,
@@ -12165,6 +12172,15 @@ impl NestWeaverDaemon for DaemonService {
         //
         // Global context aggregates fail closed for repository-scoped callers.
         let (_, extensions, req) = r.into_parts();
+        if [req.weight_ppr, req.weight_bm25, req.weight_semantic]
+            .into_iter()
+            .flatten()
+            .any(|weight| !weight.is_finite() || weight < 0.0)
+        {
+            return Err(Status::invalid_argument(
+                "retrieval weights (weight_ppr, weight_bm25, weight_semantic) must be finite, non-negative numbers",
+            ));
+        }
         let args = brain_context_args_from_request(&req);
 
         let value = self
@@ -18114,6 +18130,23 @@ pub async fn run_server(
     }
 
     let is_server_mode = server_opts.is_some();
+    if is_server_mode && !read_only {
+        let root = bare_clone_root(
+            &db_path,
+            instance_cfg.as_ref().map(|cfg| cfg.workspace.path.as_str()),
+        );
+        let workspace = nestweaver_engine::bare_clone::BareCloneWorkspace::new(&root)?;
+        // Include indexed repositories even if their poll policy is manual or
+        // their declaration was removed. Legacy clone reads must work immediately.
+        if let Some(config) = instance_cfg.as_ref() {
+            for repo in &config.repos {
+                workspace.migrate_existing_clone(&repo.url)?;
+            }
+        }
+        for repo in store.list_repos(None)? {
+            workspace.migrate_existing_clone(&repo.url)?;
+        }
+    }
 
     // Build safeguards and rate limiters for server mode.
     let safeguards = if is_server_mode {
@@ -18288,6 +18321,7 @@ pub async fn run_server(
                 .as_nanos() as u64,
         ),
         instance_cfg,
+        runtime_retrieval_weights: Default::default(),
         effective_config,
         permission_source,
         embedding_runtime: Arc::new(EmbeddingRuntime::unavailable(embedding_status)),
@@ -18873,6 +18907,8 @@ pub async fn run_server(
             // A read-only replica must reject mutating MCP tools before dispatch,
             // just as the gRPC ReadOnlyGuard rejects mutating RPCs.
             s.read_only = read_only;
+            s.runtime_retrieval_weights = state.runtime_retrieval_weights.clone();
+            s.permission_source = state.permission_source.clone();
             s.brain_status_provider =
                 Some(DaemonService::http_brain_status_provider(state.clone()));
             // Build the daemon-side federation coordinator from the instance
@@ -19053,6 +19089,7 @@ pub async fn run_server(
             let admin_state = std::sync::Arc::new(nestweaver_web::state::AdminState {
                 runtime_repo_configs: runtime_repo_configs.clone(),
                 reload_enqueue_debt: Default::default(),
+                runtime_retrieval_weights: state.runtime_retrieval_weights.clone(),
                 startup_authz_rules: state
                     .instance_cfg
                     .as_ref()
@@ -19129,7 +19166,7 @@ pub async fn run_server(
         // Mount /metrics at the top level of the MCP HTTP router so Prometheus
         // scrapers can use the standard path without knowing the /admin/api
         // prefix. S.5: on the network-facing listener the endpoint is gated
-        // behind a bearer token (query or admin) — operational counters are a
+        // behind a bearer token (admin only when policy is enabled); operational counters are a
         // metadata leak on a non-loopback deployment. When no auth is
         // configured (loopback-only dev bind) it stays open for local scrape
         // convenience; validate_bind_security forces --auth-token for any
@@ -19137,6 +19174,7 @@ pub async fn run_server(
         let metrics_auth = nestweaver_web::routes::metrics::MetricsAuthState {
             auth_token: mcp_auth_token.clone(),
             admin_token: opts.admin_token.clone(),
+            permission_source: Arc::clone(&state.permission_source),
             auth_failure_limiter: Some(auth_failure_limiter.clone()),
         };
         let metrics_route = axum::Router::new()
@@ -31540,6 +31578,7 @@ repos = ["alpha"]
         let state = std::sync::Arc::new(nestweaver_web::state::AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            runtime_retrieval_weights: Default::default(),
             startup_authz_rules: Default::default(),
             startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
@@ -33121,6 +33160,7 @@ repos = ["alpha"]
             last_watcher_failure: std::sync::Mutex::new(None),
             next_watcher_id: std::sync::atomic::AtomicU64::new(0),
             instance_cfg: None,
+            runtime_retrieval_weights: Default::default(),
             effective_config: EffectiveConfigProvenance::CompiledDefaults,
             permission_source: build_daemon_permission_source(None),
             embedding_runtime: Arc::new(EmbeddingRuntime::unavailable(initial_embedding_status(
@@ -34483,6 +34523,7 @@ credential_method = "gh"
             last_watcher_failure: std::sync::Mutex::new(None),
             next_watcher_id: std::sync::atomic::AtomicU64::new(0),
             instance_cfg: None,
+            runtime_retrieval_weights: Default::default(),
             effective_config: EffectiveConfigProvenance::CompiledDefaults,
             permission_source,
             embedding_runtime: Arc::new(EmbeddingRuntime::unavailable(initial_embedding_status(

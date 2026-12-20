@@ -44,8 +44,8 @@ directly, so a path-deboosted test/mirror file is still pinned.
 
 ## Before you trust a ranking
 
-`RESOLVER_GENERATION` is 12. **Any graph whose recorded generation is not exactly 12
-is ranked over stale edges** until it is re-indexed
+**Any graph whose recorded generation differs from the running binary’s
+`RESOLVER_GENERATION` is ranked over stale edges** until it is re-indexed
 (`nestweaver index --repo <path> --force` — plain `index` is incremental and a
 no-op on a repo already at HEAD). `stale_check` reports it as
 `status: "outdated_resolver"` with `resolver_stale: true`. `hub_nodes`,

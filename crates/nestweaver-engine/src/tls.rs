@@ -1,7 +1,7 @@
 //! TLS certificate generation for NestWeaver server mode.
 //!
 //! Generates a self-signed CA certificate, a server certificate signed by
-//! that CA, and optionally a client certificate for mTLS. Uses the `rcgen`
+//! that CA, and optionally an optional client certificate. Uses the `rcgen`
 //! crate to produce PEM files compatible with `--tls-cert` / `--tls-key`.
 
 use std::fs::{self, File, OpenOptions};
@@ -33,7 +33,7 @@ pub struct TlsBundle {
 pub const MAX_VALIDITY_DAYS: u32 = 36500;
 
 /// Generate a complete TLS bundle: CA, server cert, and optionally a client
-/// cert for mTLS.
+/// cert (client certificate authentication is not enforced by the listener).
 ///
 /// `server_names` are Subject Alternative Names — hostnames and/or IP
 /// addresses. Defaults to `["localhost", "127.0.0.1"]` if empty.
@@ -750,7 +750,7 @@ mod tests {
             "server EKU must include serverAuth"
         );
 
-        // Client (mTLS): same strict-verifier extensions as the server cert —
+        // Client certificate: same strict-verifier extensions as the server cert —
         // AKI naming the CA's SKI, critical CA:FALSE basicConstraints, SKI,
         // digitalSignature key usage — plus clientAuth EKU.
         let client_pem_str = bundle.client_cert_pem.expect("client cert generated");

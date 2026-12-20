@@ -10514,7 +10514,7 @@ enum ServerAction {
         /// Certificate validity in days (1-36500)
         #[arg(long, default_value_t = DEFAULT_TLS_VALIDITY_DAYS, value_parser = clap::value_parser!(u32).range(1..=36500))]
         validity_days: u32,
-        /// Generate client certificate for mTLS
+        /// Generate an optional client certificate (does not enable mutual TLS)
         #[arg(long)]
         client: bool,
         /// Replace an existing CA, private key and signed bundle.
@@ -32481,8 +32481,10 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 println!("  server.pem       Server certificate");
                 println!("  server-key.pem   Server private key");
                 if client {
-                    println!("  client.pem       Client certificate (mTLS)");
-                    println!("  client-key.pem   Client private key (mTLS)");
+                    println!(
+                        "  client.pem       Client certificate (optional; mutual TLS is not enforced)"
+                    );
+                    println!("  client-key.pem   Client private key");
                 }
                 if !report.removed.is_empty() {
                     println!();

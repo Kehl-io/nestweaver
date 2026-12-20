@@ -1252,6 +1252,7 @@ async fn reload_config_owned(
     let job_queue = state.job_queue.clone();
     let runtime_repos = state.runtime_repo_configs.clone();
     let enqueue_debt = state.reload_enqueue_debt.clone();
+    let runtime_retrieval_weights = state.runtime_retrieval_weights.clone();
     let startup_authz_rules = state.startup_authz_rules.clone();
     let startup_authz_project_rules = state.startup_authz_project_rules.clone();
     let write_gate = state.write_gate.clone();
@@ -1509,6 +1510,11 @@ async fn reload_config_owned(
                         cancelled_jobs
                     ));
                 }
+                *runtime_retrieval_weights.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some([
+                    cfg.embedding.weight_ppr,
+                    cfg.embedding.weight_bm25,
+                    cfg.embedding.weight_semantic,
+                ]);
                 Ok((msg, cfg))
             }
             Err(e) => {
@@ -2411,6 +2417,7 @@ mod tests {
         Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            runtime_retrieval_weights: Default::default(),
             startup_authz_rules: Default::default(),
             startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
@@ -2829,6 +2836,7 @@ url = "https://github.com/example/existing"
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            runtime_retrieval_weights: Default::default(),
             startup_authz_rules: Default::default(),
             startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
@@ -3291,6 +3299,21 @@ url = "https://example.com/org/kept"
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(!body.contains("new repos queued"), "{body}");
         assert!(body.contains("1 repos could NOT be queued"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn reload_accepts_proportional_weights_and_retains_last_good_values() {
+        let (state, path) = state_with_config("");
+        std::fs::write(&path, format!("{CONFIG_HEAD}\n[embedding]\nweight_ppr = 0.8\nweight_bm25 = 0.5\nweight_semantic = 0.7\n")).unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let before = Some([0.8, 0.5, 0.7]);
+        assert_eq!(*state.runtime_retrieval_weights.read().unwrap(), before);
+        std::fs::write(&path, format!("{CONFIG_HEAD}\n[embedding]\nweight_ppr = 0.0\nweight_bm25 = 0.0\nweight_semantic = 0.0\n")).unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("positive sum"), "{body}");
+        assert_eq!(*state.runtime_retrieval_weights.read().unwrap(), before);
     }
 
     /// nw-838: the operator reload shares the daemon's validator. A config the
@@ -3784,6 +3807,7 @@ credential_method = "ssh"
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            runtime_retrieval_weights: Default::default(),
             startup_authz_rules: Default::default(),
             startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
@@ -3946,6 +3970,7 @@ credential_method = "ssh"
         let state = Arc::new(AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            runtime_retrieval_weights: Default::default(),
             startup_authz_rules: Default::default(),
             startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),

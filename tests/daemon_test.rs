@@ -1084,8 +1084,7 @@ fn daemon_start_stop() {
         .stdout(contains("not running"));
 }
 
-/// nw-1112: the two warn-only config problems (weights that do not sum to
-/// 1.0, a duplicate repository name) reach the terminal of whoever runs
+/// A duplicate repository name reaches the terminal of whoever runs
 /// `daemon start` or `daemon restart --config`, not only the daemon log.
 #[test]
 fn daemon_start_and_restart_show_soft_config_warnings() {
@@ -1148,7 +1147,7 @@ credential_method = "gh"
         .arg(&weights)
         .assert()
         .success()
-        .stderr(contains("must sum to 1.0"));
+        .stderr(predicates::str::contains("must sum to 1.0").not());
     daemon_action_cmd(&db_path, "stop").assert().success();
 
     let start = daemon_action_cmd(&db_path, "start")
@@ -1182,7 +1181,7 @@ credential_method = "gh"
     );
     daemon_action_cmd(&db_path, "stop").assert().success();
 
-    // A bare start reuses the persisted config; the warning still names it.
+    // A bare start reuses the persisted proportional-weight config without a warning.
     daemon_action_cmd(&db_path, "start")
         .arg("--config")
         .arg(&weights)
@@ -1192,8 +1191,8 @@ credential_method = "gh"
     let persisted = daemon_action_cmd(&db_path, "start").assert().success();
     let stderr = String::from_utf8_lossy(&persisted.get_output().stderr).into_owned();
     assert!(
-        stderr.contains("warning: config ") && stderr.contains("must sum to 1.0"),
-        "a persisted-config start prints the warning: {stderr}"
+        !stderr.contains("must sum to 1.0"),
+        "a persisted-config start accepts proportional weights: {stderr}"
     );
 
     let restart = daemon_action_cmd(&db_path, "restart")
@@ -1204,8 +1203,8 @@ credential_method = "gh"
     let stderr = String::from_utf8_lossy(&restart.get_output().stderr).into_owned();
     assert_eq!(
         stderr.matches("must sum to 1.0").count(),
-        1,
-        "restart prints the warning once: {stderr}"
+        0,
+        "restart accepts proportional weights: {stderr}"
     );
 }
 

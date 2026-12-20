@@ -2539,6 +2539,16 @@ pub(crate) fn run_brain(
                 return Ok((code, None));
             }
             let cfg = load_instance_config_opt(config_path.as_deref());
+            for weight in [weight_ppr, weight_bm25, weight_semantic]
+                .into_iter()
+                .flatten()
+            {
+                if !weight.is_finite() || weight < 0.0 {
+                    anyhow::bail!(
+                        "retrieval weights (weight_ppr, weight_bm25, weight_semantic) must be finite, non-negative numbers"
+                    );
+                }
+            }
             let limit = resolve_limit(limit, cfg.as_ref(), 30);
 
             // Parse the optional --intent override into a `QueryIntent`.
@@ -2588,6 +2598,11 @@ pub(crate) fn run_brain(
                         "recency_half_life_days": recency_half_life_days,
                 });
                 let mut context_params = context_params;
+                for (name, value) in [("weight_ppr", weight_ppr), ("weight_bm25", weight_bm25)] {
+                    if value.is_none() {
+                        context_params.as_object_mut().unwrap().remove(name);
+                    }
+                }
                 if !no_embed && weight_semantic.is_none() {
                     context_params
                         .as_object_mut()
@@ -2740,7 +2755,15 @@ pub(crate) fn run_brain(
             // shim for legacy `[ranking].test_path_patterns`) from the
             // instance config into the search config so user overrides reach
             // `search_symbols_by_name` at seed resolution.
-            let defaults = HybridSearchConfig::default();
+            let defaults = instance_cfg
+                .as_ref()
+                .map(|cfg| HybridSearchConfig {
+                    weight_ppr: cfg.embedding.weight_ppr,
+                    weight_bm25: cfg.embedding.weight_bm25,
+                    weight_semantic: cfg.embedding.weight_semantic,
+                    ..HybridSearchConfig::default()
+                })
+                .unwrap_or_default();
             let configured_seed_resolution =
                 instance_cfg.as_ref().map(|c| c.seed_resolution.clone());
             let config = HybridSearchConfig {

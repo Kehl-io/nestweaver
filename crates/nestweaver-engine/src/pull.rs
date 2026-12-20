@@ -52,8 +52,7 @@ pub fn repo_name_from_url(url: &str) -> String {
 }
 
 /// The basename derivation `repo_name_from_url` used before it dropped query,
-/// fragment and userinfo text. Clone directory names keep it byte for byte, so
-/// existing server clones neither move nor re-clone.
+/// fragment and userinfo text. Used only to locate a legacy clone for migration.
 fn legacy_clone_basename(url: &str) -> String {
     let raw = url
         .rsplit('/')
@@ -77,9 +76,141 @@ fn sanitize_basename(raw: &str) -> String {
 /// on-disk clone dir only; it is not a persisted identity key (that role
 /// belongs to `canonical_repo_id`).
 pub fn clone_dir_name_from_url(url: &str) -> String {
-    let sanitized = legacy_clone_basename(url);
+    let sanitized = repo_name_from_url(url);
     let hash = crate::hash::blake3_hex(url);
     format!("{sanitized}_{}", &hash[..8])
+}
+
+/// Resolve the new clone location and, when needed, atomically move an exact
+/// legacy clone to it. The lock stays held by the caller for its clone operation
+/// so competing callers cannot observe a partial migration or create both paths.
+pub(crate) fn migrate_clone_path(
+    root: &Path,
+    url: &str,
+    bare: bool,
+) -> anyhow::Result<(PathBuf, Option<std::fs::File>)> {
+    let suffix = if bare { ".git" } else { "" };
+    let dest = root.join(format!("{}{suffix}", clone_dir_name_from_url(url)));
+    let legacy = root.join(format!(
+        "{}_{}{suffix}",
+        legacy_clone_basename(url),
+        &crate::hash::blake3_hex(url)[..8]
+    ));
+    let present = |path: &Path| -> anyhow::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Ok(true),
+            Ok(_) => anyhow::bail!(
+                "clone path is not a directory; inspect the workspace before retrying"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => {
+                anyhow::bail!("cannot inspect clone path; inspect the workspace before retrying")
+            }
+        }
+    };
+    if legacy == dest {
+        present(&dest)?;
+        return Ok((dest, None));
+    }
+
+    // This file's name contains only the digest, never the original URL.
+    let lock_path = root.join(format!(".clone-migration-{}", crate::hash::blake3_hex(url)));
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
+        anyhow::bail!("clone migration lock is not a regular file");
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.lock()?;
+    let has_legacy = present(&legacy)?;
+    let has_dest = present(&dest)?;
+    if has_legacy && has_dest {
+        anyhow::bail!(
+            "legacy and current clone paths both exist; inspect the workspace before retrying"
+        );
+    }
+    let verify = |path: &Path, legacy: bool| -> anyhow::Result<()> {
+        let git_dir = if bare {
+            for (name, directory) in [("HEAD", false), ("objects", true)] {
+                match std::fs::symlink_metadata(path.join(name)) {
+                    Ok(metadata)
+                        if (directory && metadata.is_dir())
+                            || (!directory && metadata.is_file()) => {}
+                    Err(error) if !legacy && error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => anyhow::bail!(
+                        "cannot verify clone metadata; inspect the workspace before retrying"
+                    ),
+                }
+            }
+            if legacy && !crate::bare_clone::BareClone::is_valid_at(path) {
+                anyhow::bail!(
+                    "cannot verify clone identity; inspect the workspace before retrying"
+                );
+            }
+            path.to_path_buf()
+        } else {
+            let dot_git = path.join(".git");
+            if !std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_dir()) {
+                anyhow::bail!(
+                    "cannot verify clone metadata; inspect the workspace before retrying"
+                );
+            }
+            crate::bare_clone::ensure_own_git_metadata(path).map_err(|_| {
+                anyhow::anyhow!(
+                    "cannot verify clone metadata; inspect the workspace before retrying"
+                )
+            })?;
+            dot_git
+        };
+        let config = git_dir.join("config");
+        if !std::fs::symlink_metadata(&config).is_ok_and(|m| m.is_file()) {
+            anyhow::bail!("cannot verify clone origin; inspect the workspace before retrying");
+        }
+        // Read exactly the local configuration, without includes or ambient
+        // origin overrides. A duplicate origin is ambiguous even if one matches.
+        let mut command = crate::git_cmd::git_for_registered_checkout(path);
+        command
+            .args(["config", "--no-includes", "--file"])
+            .arg(
+                &config
+                    .canonicalize()
+                    .map_err(|_| anyhow::anyhow!("cannot verify clone configuration"))?,
+            )
+            .args(["--null", "--get-all", "remote.origin.url"]);
+        let verified =
+            crate::git_cmd::run_git_with_timeout(command, crate::git_cmd::git_net_timeout())
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && output.stdout.strip_suffix(&[0]) == Some(url.as_bytes())
+                });
+        if !verified {
+            anyhow::bail!("cannot verify clone origin; inspect the workspace before retrying");
+        }
+        if legacy && bare {
+            let mut command = crate::git_cmd::git_for_registered_checkout(path);
+            command.args(["rev-parse", "--is-bare-repository"]);
+            let is_bare =
+                crate::git_cmd::run_git_with_timeout(command, crate::git_cmd::git_net_timeout())
+                    .is_ok_and(|output| output.status.success() && output.stdout == b"true\n");
+            anyhow::ensure!(
+                is_bare,
+                "cannot verify bare clone identity; inspect the workspace before retrying"
+            );
+        }
+        Ok(())
+    };
+    if has_legacy {
+        verify(&legacy, true)?;
+        std::fs::rename(&legacy, &dest).map_err(|_| {
+            anyhow::anyhow!("cannot migrate clone; inspect the workspace before retrying")
+        })?;
+    } else if has_dest {
+        verify(&dest, false)?;
+    }
+    Ok((dest, Some(lock)))
 }
 
 fn validate_repo_dest(workspace_root: &Path, dest: &Path) -> Result<(), PullError> {
@@ -160,7 +291,7 @@ pub fn pull_repo_with_credentials(
             repo_name
         )));
     }
-    let dest = workspace_root.join(&repo_name);
+    let (dest, _migration_lock) = migrate_clone_path(workspace_root, repo_url, false)?;
     // The cleanup below may only ever wipe a dest this pull attempt created
     // (or an empty one) — never a pre-existing directory with contents.
     let dest_had_contents = dest
@@ -322,8 +453,10 @@ fn count_commits_between(repo_dir: &Path, old: &str, new: &str) -> Result<u32, a
 
 // Cleanup for ephemeral pulls
 pub fn cleanup_repo(workspace_root: &Path, repo_url: &str) -> Result<(), anyhow::Error> {
-    let name = clone_dir_name_from_url(repo_url);
-    let path = workspace_root.join(&name);
+    if !workspace_root.exists() {
+        return Ok(());
+    }
+    let (path, _migration_lock) = migrate_clone_path(workspace_root, repo_url, false)?;
     if path.exists() {
         std::fs::remove_dir_all(&path)?;
     }
@@ -443,16 +576,14 @@ mod tests {
     }
 
     #[test]
-    fn clone_dir_name_from_url_is_unchanged_by_the_display_hardening() {
-        // The clone directory keeps the pre-hardening basename (query text
-        // included) so existing server clones do not move; nw-y2rm tracks it.
+    fn clone_dir_name_from_url_strips_sensitive_components() {
         let url = "https://h/o/r.git?t=x";
         let name = clone_dir_name_from_url(url);
-        assert_eq!(
-            name,
-            format!("r.git?t=x_{}", &crate::hash::blake3_hex(url)[..8])
-        );
-        assert_eq!(name.len(), "r.git?t=x_".len() + 8);
+        assert_eq!(name, format!("r_{}", &crate::hash::blake3_hex(url)[..8]));
+        assert_eq!(name.len(), "r_".len() + 8);
+        for url in ["https://fixture:pass@h/o/r.git#fragment", "git@host:r.git"] {
+            assert!(clone_dir_name_from_url(url).starts_with("r_"));
+        }
         assert_eq!(
             clone_dir_name_from_url("https://github.com/acme/api.git"),
             format!(
@@ -460,6 +591,35 @@ mod tests {
                 &crate::hash::blake3_hex("https://github.com/acme/api.git")[..8]
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_migration_refuses_external_git_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let url = "https://fixture.invalid/o/r.git?fixture=synthetic";
+        let old = root.join(format!(
+            "{}_{}",
+            legacy_clone_basename(url),
+            &crate::hash::blake3_hex(url)[..8]
+        ));
+        std::fs::create_dir(&old).unwrap();
+        let foreign = dir.path().join("foreign-metadata");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(
+            foreign.join("config"),
+            format!("[remote \"origin\"]\nurl = {url}\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&foreign, old.join(".git")).unwrap();
+        let error = migrate_clone_path(&root, url, false)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("synthetic"));
+        assert!(old.exists() && foreign.exists());
+        assert!(!root.join(clone_dir_name_from_url(url)).exists());
     }
 
     #[test]
