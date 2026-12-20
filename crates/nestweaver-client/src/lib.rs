@@ -1838,17 +1838,13 @@ impl DaemonClient {
     }
 
     /// Connect to an existing socket without auto-start or version check.
-    #[allow(clippy::ptr_arg)]
-    async fn connect_to_socket(sock_path: &PathBuf) -> Result<Self> {
+    async fn connect_to_socket(sock_path: &Path) -> Result<Self> {
         Self::connect_to_socket_with_reconnect(sock_path, true).await
     }
 
-    async fn connect_to_socket_with_reconnect(
-        sock_path: &PathBuf,
-        reconnect: bool,
-    ) -> Result<Self> {
+    async fn connect_to_socket_with_reconnect(sock_path: &Path, reconnect: bool) -> Result<Self> {
         let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let path = sock_path.clone();
+        let path = sock_path.to_path_buf();
         let channel = Endpoint::try_from("http://[::]:50051")
             .context("failed to create endpoint")?
             // Bound connection establishment so a wedged/half-open socket can't hang the
