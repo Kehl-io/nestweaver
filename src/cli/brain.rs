@@ -3705,6 +3705,7 @@ fn normalize_stale_check(value: &serde_json::Value) -> serde_json::Value {
         // verdict rather than recomputed: the client refuses a
         // version-mismatched daemon, so the reply is this binary's own tool.
         "resolver_stale_repos": urls_where("resolver_stale"),
+        "incomplete_repos": urls_where("index_incomplete"),
         "repos": value.get("repos").cloned().unwrap_or_else(|| serde_json::json!([])),
     })
 }
@@ -3719,14 +3720,18 @@ fn stale_check_warnings(normalized: &serde_json::Value) -> Vec<String> {
     let rows = normalized["repos"].as_array().cloned().unwrap_or_default();
     let (mut unfinished, mut resolver) = (Vec::new(), Vec::new());
     for row in rows.iter().filter(|r| {
-        r["resolver_stale"].as_bool().unwrap_or(false)
+        (r["resolver_stale"].as_bool().unwrap_or(false)
+            || r["index_incomplete"].as_bool().unwrap_or(false)
+            || r["status"].as_str() == Some("incomplete"))
             && r["status"].as_str() != Some("unverifiable")
     }) {
         let Some(url) = row["url"].as_str().map(String::from) else {
             continue;
         };
-        let never_indexed = row["indexed_sha"].as_str().is_some_and(str::is_empty)
-            || row["status"].as_str() == Some("incomplete");
+        let never_indexed = row["index_incomplete"].as_bool().unwrap_or_else(|| {
+            row["indexed_sha"].as_str().is_some_and(str::is_empty)
+                || row["status"].as_str() == Some("incomplete")
+        });
         if never_indexed {
             unfinished.push(url);
         } else {

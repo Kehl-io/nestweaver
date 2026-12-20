@@ -6238,7 +6238,24 @@ fn maybe_cached(
     // Every salt this key carries lives in `response_cache_key`, which the
     // single-flight test also calls — see its doc for why that is not an
     // aesthetic preference.
-    let key = response_cache_key(name, &args, &db_path, embed_model, visible);
+    let mut key = response_cache_key(name, &args, &db_path, embed_model, visible);
+    if matches!(name, "hub_nodes" | "bridge_nodes")
+        || name == "get_summary" && args.get("level").and_then(Value::as_str) == Some("hub")
+    {
+        // Publication debt can be recorded independently of the graph
+        // generation. Bind rank response caching to its live disclosure.
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "ranking_index_completeness".hash(&mut hasher);
+        match ranking_staleness_note(store) {
+            Ok((_, stale, incomplete)) => {
+                stale.hash(&mut hasher);
+                incomplete.hash(&mut hasher);
+            }
+            Err(error) => format!("{error:#}").hash(&mut hasher),
+        }
+        key = mix_visibility_cache_key(key, hasher.finish());
+    }
     let generation = store.graph_generation();
     let scope_digest = whole_db_scope_digest(&db_path);
 
@@ -20172,12 +20189,22 @@ fn tool_stale_check(
     // predates the running binary. `RESOLVER_GENERATION` 3 → 4 in 9.0.0 makes
     // that the state of EVERY pre-existing database.
     //
-    // `ranking_stale_repos` is the same accessor `hub_nodes` / `bridge_nodes`
-    // use, over `ResolverGenerations::stale_repos` — the sole computation
-    // (nw-358). No second decider is introduced here; this reads the same
-    // answer and joins it to the rows by uid.
-    let resolver_stale: std::collections::HashSet<String> =
-        ranking_stale_repos(store).into_iter().collect();
+    // The generation record also distinguishes interrupted first indexes from
+    // old resolver graphs. Keep the raw generation verdict on stale-check rows
+    // and give their publication state precedence in the row classification.
+    let generation_path = generation_evidence_path(store).ok();
+    let generations = generation_path
+        .as_deref()
+        .map(nestweaver_engine::resolver_generation::load)
+        .unwrap_or_default();
+    let resolver_stale: std::collections::HashSet<String> = if generation_path.is_some() {
+        generations
+            .stale_repos(repos.iter().map(|repo| repo.uid.as_str()))
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
 
     let mut results = Vec::new();
     let mut any_stale = false;
@@ -20256,9 +20283,8 @@ fn tool_stale_check(
         //
         // nw-523: a finished index with zero eligible files records the
         // eligibility policy; that is `no_indexable_content`, not incomplete.
-        let content_missing = store
-            .repo_index_incomplete(repo)
-            .map_err(|e| anyhow!("repo_index_incomplete: {e}"))?;
+        let content_missing = generations.index_unfinished(store, repo)?;
+        let is_stale = is_stale && !content_missing;
         let empty_complete = store
             .repo_index_empty_complete(repo)
             .map_err(|e| anyhow!("repo_index_empty_complete: {e}"))?;
@@ -20325,6 +20351,7 @@ fn tool_stale_check(
             // one is INDEPENDENT of `is_stale` and stays readable even when the
             // `status` precedence above reports the git reason instead.
             "resolver_stale": repo_resolver_stale,
+            "index_incomplete": content_missing,
             "needs_reindex": needs_reindex,
             "staleness_commits_behind": commits_behind,
             "status": status,
@@ -20398,6 +20425,7 @@ fn tool_stale_check(
         // nw-370: the generation-stale subset, by URL so it lines up with the
         // other two lists rather than making a caller join uids to urls.
         "resolver_stale_repos": resolver_stale_repos,
+        "incomplete_repos": urls_where("index_incomplete"),
         "repos": results,
     }))
 }
@@ -25853,15 +25881,19 @@ mod investigate_body_complete_schema_tests {
 /// natural-language sentence because the model reads text.
 fn ranking_staleness_note(
     store: &GraphStore,
-) -> Result<(Option<String>, Vec<String>), anyhow::Error> {
+) -> Result<(Option<String>, Vec<String>, Vec<String>), anyhow::Error> {
     let db_path = generation_evidence_path(store)?;
     let repos = store.list_repos(None)?;
     let generations =
         nestweaver_engine::resolver_generation::load_strict(&db_path)?.unwrap_or_default();
-    let stale = generations.stale_repos(repos.iter().map(|repo| repo.uid.as_str()));
-    let note =
-        nestweaver_engine::resolver_generation::staleness_note_for(&stale, Some(repos.len()));
-    Ok((note, stale))
+    let (stale, incomplete) = generations.partition_ranking_staleness(store, &repos)?;
+    let total = Some(repos.len());
+    let notes = nestweaver_engine::resolver_generation::staleness_note_for(&stale, total)
+        .into_iter()
+        .chain(nestweaver_engine::resolver_generation::incomplete_index_note(&incomplete, total))
+        .collect::<Vec<_>>();
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
+    Ok((note, stale, incomplete))
 }
 
 /// The database whose resolver-generation sidecar is authoritative for `store`.
@@ -25877,31 +25909,6 @@ fn generation_evidence_path(store: &GraphStore) -> Result<std::path::PathBuf, an
     current_db_path(store)
 }
 
-/// WHICH repos are stale, not merely that some are.
-///
-/// nw-217a found this by comparing `hubs --json` against `hub_nodes` over MCP:
-/// the CLI emits `rankings_stale` UNCONDITIONALLY (nw-308) plus the list of
-/// stale repos, and these tools emitted `rankings_stale` only when it was TRUE
-/// and never named a repo. Two consequences, both the shape nw-315 closed for
-/// `stale_check`:
-///
-///  * an absent key cannot be read as `false`. "Not stale" and "this tool does
-///    not say" are the same observation to an agent, and only one of them is a
-///    reason to trust the numbers.
-///  * "N of M repos were indexed by an older resolver" tells a caller to go
-///    find out which. The human gets the list; the agent got a count.
-fn ranking_stale_repos(store: &GraphStore) -> Vec<String> {
-    let Ok(db_path) = generation_evidence_path(store) else {
-        return Vec::new();
-    };
-    let Ok(repos) = store.list_repos(None) else {
-        return Vec::new();
-    };
-    let uids: Vec<String> = repos.into_iter().map(|repo| repo.uid).collect();
-    nestweaver_engine::resolver_generation::load(&db_path)
-        .stale_repos(uids.iter().map(|uid| uid.as_str()))
-}
-
 /// Attach the ranking-staleness disclosure to a result, in the shape the CLI
 /// has emitted since nw-308: both keys, always.
 ///
@@ -25914,9 +25921,10 @@ fn ranking_stale_repos(store: &GraphStore) -> Vec<String> {
 /// second, drifting spelling of the same disclosure.
 pub fn attach_ranking_staleness(resp: &mut Value, store: &GraphStore) {
     match ranking_staleness_note(store) {
-        Ok((note, stale_repos)) => {
-            resp["rankings_stale"] = json!(!stale_repos.is_empty());
+        Ok((note, stale_repos, incomplete_repos)) => {
+            resp["rankings_stale"] = json!(!stale_repos.is_empty() || !incomplete_repos.is_empty());
             resp["stale_repos"] = json!(stale_repos);
+            resp["incomplete_repos"] = json!(incomplete_repos);
             if let Some(note) = note {
                 attach_note(resp, note);
             }
@@ -25927,6 +25935,7 @@ pub fn attach_ranking_staleness(resp: &mut Value, store: &GraphStore) {
             let error = format!("{error:#}");
             resp["rankings_stale"] = json!(true);
             resp["stale_repos"] = json!([]);
+            resp["incomplete_repos"] = json!([]);
             resp["resolver_generation_error"] = json!(error);
             attach_note(
                 resp,
@@ -25941,6 +25950,98 @@ pub fn attach_ranking_staleness(resp: &mut Value, store: &GraphStore) {
 #[cfg(test)]
 mod ranking_verification_error_tests {
     use super::*;
+
+    #[test]
+    fn rankings_and_stale_check_distinguish_unfinished_and_old_resolver() {
+        use nestweaver_engine::resolver_generation::{
+            self, RESOLVER_GENERATION, ResolverGenerations,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.lbug");
+        let store = GraphStore::open(&db).unwrap();
+        let mut generations = ResolverGenerations::default();
+        for (name, sha, generation, policy, debt) in [
+            ("first", "", None, false, false),
+            ("partial", "abc", Some(RESOLVER_GENERATION), false, true),
+            ("old", "abc", Some(RESOLVER_GENERATION - 1), true, false),
+            (
+                "finished-directory",
+                "",
+                Some(RESOLVER_GENERATION),
+                true,
+                false,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let uid = format!("repo:{name}");
+            store
+                .insert_repo(&nestweaver_schema::Repo {
+                    uid: uid.clone(),
+                    url: format!("file://{}", path.display()),
+                    indexed_sha: sha.into(),
+                    staleness_commits_behind: 0,
+                    instance_id: "test".into(),
+                    name: None,
+                    root_path: Some(path.to_string_lossy().into_owned()),
+                })
+                .unwrap();
+            if policy {
+                store.set_repo_index_policy(&uid, "test").unwrap();
+            }
+            if debt {
+                store
+                    .set_repo_publication_incomplete(&uid, "interrupted")
+                    .unwrap();
+            }
+            if name == "old" {
+                store
+                    .insert_file(&nestweaver_schema::File {
+                        uid: "file:old".into(),
+                        path: "src.js".into(),
+                        repo_uid: uid.clone(),
+                        content_hash: "h".into(),
+                    })
+                    .unwrap();
+            }
+            if let Some(generation) = generation {
+                generations.repos.insert(uid, generation);
+            }
+        }
+        let sidecar =
+            nestweaver_engine::sidecar_path(&db, resolver_generation::RESOLVER_GENERATION_SIDECAR);
+        std::fs::write(sidecar, serde_json::to_vec(&generations).unwrap()).unwrap();
+        let check = tool_stale_check(&store, None).unwrap();
+        let status = |name: &str| {
+            check["repos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["uid"] == format!("repo:{name}"))
+                .unwrap()["status"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(status("first"), "incomplete");
+        assert_eq!(status("partial"), "incomplete");
+        assert_eq!(status("old"), "outdated_resolver");
+        assert_eq!(status("finished-directory"), "ok");
+        for tool in ["hub_nodes", "bridge_nodes"] {
+            let rankings = dispatch(&store, None, tool, json!({}), None).unwrap();
+            assert_eq!(rankings["rankings_stale"], true);
+            assert_eq!(rankings["stale_repos"], json!(["repo:old"]));
+            assert_eq!(
+                rankings["incomplete_repos"],
+                json!(["repo:first", "repo:partial"])
+            );
+            let note = rankings["note"].as_str().unwrap();
+            assert!(
+                note.contains("index --repo <path> --force")
+                    && note.contains("index --repo <path>` to complete it"),
+                "{note}"
+            );
+        }
+    }
 
     #[test]
     fn malformed_ranking_generation_metadata_is_explicit_in_daemon_payloads() {
@@ -25985,12 +26086,6 @@ mod ranking_verification_error_tests {
 /// — the sole computation (nw-358) — and it is the one the CLI's DAEMON route
 /// reaches too, since that route calls this tool over RPC and prints the
 /// refusal it is sent rather than re-deriving one client-side.
-///
-/// It does NOT reuse `ranking_stale_repos`, and the difference is the whole
-/// point: that helper `.ok()`s its way out of an unset `CURRENT_DB_PATH` or a
-/// failing `list_repos` and returns an empty vec, which reads as "nothing is
-/// stale". For a disclosure that is a missing sentence. For a deletion list it
-/// IS the deletion list.
 ///
 /// THE THREAD-LOCAL IS A FALLBACK HERE, NOT THE SOURCE. `attach_ranking_staleness`
 /// resolves the db path through `CURRENT_DB_PATH` alone, which is why the

@@ -857,7 +857,7 @@ pub const IGNORE_FILE_ERROR_REASON: &str = "ignore file could not be applied";
 fn is_ignore_file(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name == ".gitignore" || name == ".ignore")
-        || path.ends_with(".git/info/exclude")
+        || path.ends_with("info/exclude")
 }
 
 /// Whether an error (below its path wrappers) came from parsing an ignore
@@ -1481,7 +1481,30 @@ impl ContentReader for FilesystemReader {
             observation.observe(&self.repo_path.join(".gitignore"), true);
             observation.observe(&self.repo_path.join(".ignore"), true);
         }
-        let walker = WalkBuilder::new(&self.repo_path)
+        let mut builder = WalkBuilder::new(&self.repo_path);
+        builder.current_dir(&self.repo_path);
+        // The walker's own Git admin-file parser cannot handle separate Git
+        // directories, relative links, or newlines. Let Git resolve the
+        // checkout-local path. Explicit ignores are lower priority than any
+        // nested .gitignore; register global rules first so the shared
+        // exclude retains its higher precedence within explicit rules.
+        let indirect_git_dir = self.repo_path.join(".git").is_file();
+        if indirect_git_dir {
+            let exclude =
+                crate::git_cmd::registered_checkout_git_path(&self.repo_path, "info/exclude")?;
+            if let Some(path) = ignore::gitignore::gitconfig_excludes_path()
+                && path.exists()
+                && let Some(error) = builder.add_ignore(&path)
+            {
+                self.record_walk_rows(classify_walk_error(&error, &self.repo_path));
+            }
+            if exclude.exists()
+                && let Some(error) = builder.add_ignore(&exclude)
+            {
+                self.record_walk_rows(classify_walk_error(&error, &self.repo_path));
+            }
+        }
+        let walker = builder
             // Git anchors global-excludes patterns at the worktree top; the
             // `ignore` crate anchors them at the process CWD unless told, so
             // `sub/deep/a.ts` in `~/.config/git/ignore` never matched.
@@ -1489,8 +1512,8 @@ impl ContentReader for FilesystemReader {
             .follow_links(false)
             .hidden(false)
             .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
+            .git_global(!indirect_git_dir)
+            .git_exclude(!indirect_git_dir)
             .filter_entry(move |e| {
                 if e.file_type().is_some_and(|ft| ft.is_dir()) {
                     // nw-325: every prune is RECORDED. Where the default is
@@ -2684,6 +2707,70 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(25));
         std::fs::write(root.join("visible/new.js"), "newFile()").unwrap();
         assert!(!source.is_current(root));
+    }
+
+    #[test]
+    fn shared_git_excludes_follow_linked_and_separate_admin_directories() {
+        let dir = TempDir::new().unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = crate::git_cmd::git_for_registered_checkout(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {:?}", output.stderr);
+        };
+        let admin = dir.path().join("admin\nmetadata");
+        git(
+            &main,
+            &["init", "--separate-git-dir", admin.to_str().unwrap()],
+        );
+        git(&main, &["config", "user.name", "Test"]);
+        git(&main, &["config", "user.email", "test@example.test"]);
+        std::fs::write(main.join("tracked.js"), "export function tracked() {}\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "base"]);
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        git(
+            &main,
+            &["worktree", "add", "-b", "first", first.to_str().unwrap()],
+        );
+        git(
+            &main,
+            &["worktree", "add", "-b", "second", second.to_str().unwrap()],
+        );
+        let exclude = admin.join("info/exclude");
+        for root in [&main, &first, &second] {
+            std::fs::create_dir(root.join("nested")).unwrap();
+            std::fs::write(root.join("blocked.js"), "export function blocked() {}\n").unwrap();
+            std::fs::write(root.join("nested/kept.js"), "export function kept() {}\n").unwrap();
+            std::fs::write(root.join("nested/.gitignore"), "!kept.js\n").unwrap();
+        }
+        let assert_inventory = |excluded: bool| {
+            for root in [&main, &first, &second] {
+                let reader = FilesystemReader::new(root);
+                let files = reader.list_files().unwrap();
+                assert_eq!(
+                    files.contains(&PathBuf::from("blocked.js")),
+                    !excluded,
+                    "{root:?} {files:?}"
+                );
+                assert!(
+                    files.contains(&PathBuf::from("nested/kept.js")),
+                    "{root:?} {files:?}"
+                );
+                assert!(files.contains(&PathBuf::from("tracked.js")));
+            }
+        };
+        assert_inventory(false);
+        std::fs::write(&exclude, "blocked.js\nkept.js\n").unwrap();
+        assert_inventory(true);
+        std::fs::remove_file(&exclude).unwrap();
+        assert_inventory(false);
+        std::fs::write(&exclude, "blocked.js\n").unwrap();
+        assert_inventory(true);
     }
 
     #[test]

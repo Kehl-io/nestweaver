@@ -878,6 +878,14 @@ impl CodeWatcher {
         // root watch never sees a source-free commit.
         let external_git_dirs = external_git_metadata_dirs(&self.repo_root);
         watch_external_git_metadata(&mut watcher, &external_git_dirs);
+        let git_exclude = self
+            .repo_root
+            .join(".git")
+            .exists()
+            .then(|| {
+                crate::git_cmd::registered_checkout_git_path(&self.repo_root, "info/exclude").ok()
+            })
+            .flatten();
         // nw-651 on Linux: an unreadable subdirectory must not stop the whole
         // subscription; it is skipped and disclosed instead (`watch_tree`).
         #[cfg(test)]
@@ -1163,13 +1171,22 @@ impl CodeWatcher {
             // re-evaluates which sources the walk hides.
             let source_events: Vec<PathBuf> = batch
                 .iter()
-                .filter(|path| {
-                    !is_dot_git_metadata(&self.repo_root, &external_git_dirs, path)
-                        || path
-                            .strip_prefix(&self.repo_root)
-                            .is_ok_and(|rel| rel == Path::new(".git/info/exclude"))
+                .filter_map(|path| {
+                    if git_exclude.as_ref().is_some_and(|exclude| {
+                        path == exclude || exclude.parent() == Some(path.as_path())
+                    }) || path
+                        .strip_prefix(&self.repo_root)
+                        .is_ok_and(|rel| rel == Path::new(".git/info/exclude"))
+                    {
+                        // External metadata paths cannot be walked as source.
+                        // Replay the existing whole-checkout ignore scope.
+                        Some(self.repo_root.join(".git/info/exclude"))
+                    } else if !is_dot_git_metadata(&self.repo_root, &external_git_dirs, path) {
+                        Some(path.clone())
+                    } else {
+                        None
+                    }
                 })
-                .cloned()
                 .collect();
             let possible_source_change = self.background_reindex.is_some()
                 && source_events
@@ -5976,6 +5993,25 @@ mod tests {
         assert_ne!(clean, base);
         wait_until("indexed_sha to follow the linked worktree commit", || {
             store.lookup_repo(&uid).unwrap().unwrap().indexed_sha == clean
+        });
+        let untracked = wt.join("src/untracked.js");
+        std::fs::write(&untracked, "export function untracked() {}\n").unwrap();
+        wait_until("untracked symbol to be indexed", || {
+            store.lookup_symbols_by_name("untracked").unwrap().len() == 1
+        });
+        let exclude = crate::git_cmd::registered_checkout_git_path(&wt, "info/exclude").unwrap();
+        let replacement = exclude.with_file_name("exclude.tmp");
+        std::fs::write(&replacement, "src/untracked.js\n").unwrap();
+        std::fs::rename(&replacement, &exclude).unwrap();
+        wait_until("shared exclude to remove the untracked symbol", || {
+            store
+                .lookup_symbols_by_name("untracked")
+                .unwrap()
+                .is_empty()
+        });
+        std::fs::remove_file(&exclude).unwrap();
+        wait_until("deleted shared exclude to restore the symbol", || {
+            store.lookup_symbols_by_name("untracked").unwrap().len() == 1
         });
         stop.stop();
         handle.join().unwrap().unwrap();

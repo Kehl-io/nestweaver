@@ -5178,6 +5178,63 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn watched_commit_refuses_root_replacement_after_planning() {
+        use std::sync::atomic::AtomicUsize;
+        let _guard = serial_watcher_test();
+        for replacement in ["missing", "directory", "symlink"] {
+            let (dir, root, _db_dir, db_path, store, v_uid, watcher) =
+                root_state_fixture(&[("a.md", "# A\n"), ("b.md", "# B\nSee [[a]]\n")]);
+            let before = store.note_wikilink_edges().unwrap();
+            assert_eq!(before.len(), 1);
+            let moved = dir.path().join("original");
+            let other = dir.path().join("other");
+            fs::create_dir(&other).unwrap();
+            fs::remove_file(root.join("a.md")).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let factory: WatchMutationLeaseFactory = Arc::new({
+                let (root, moved, other, calls) =
+                    (root.clone(), moved.clone(), other.clone(), calls.clone());
+                move |label| {
+                    // The first lease establishes the owned publication marker;
+                    // the second arrives only after refresh planning completed.
+                    if label == "watch_vault_batch" && calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                        fs::rename(&root, &moved).unwrap();
+                        match replacement {
+                            "directory" => fs::create_dir(&root).unwrap(),
+                            "symlink" => std::os::unix::fs::symlink(&other, &root).unwrap(),
+                            _ => {}
+                        }
+                    }
+                    Ok(Box::new(()))
+                }
+            });
+            let watcher = watcher.with_mutation_lease_factory(factory);
+            let error = watcher
+                .process_batch(&store, None, &v_uid, vec![root.join("a.md")], &None)
+                .unwrap_err();
+            assert!(error.downcast_ref::<VaultRootGone>().is_some(), "{error:#}");
+            assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 2);
+            assert_eq!(store.note_wikilink_edges().unwrap(), before);
+            assert!(!store.is_index_publication_dirty());
+            assert!(!crate::sidecar_path(&db_path, ".index-dirty").exists());
+            match replacement {
+                "directory" => fs::remove_dir(&root).unwrap(),
+                "symlink" => fs::remove_file(&root).unwrap(),
+                _ => {}
+            }
+            fs::rename(&moved, &root).unwrap();
+            watcher
+                .process_batch(&store, None, &v_uid, vec![root.join("a.md")], &None)
+                .unwrap();
+            assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 1);
+            assert!(store.note_wikilink_edges().unwrap().is_empty());
+            assert!(!store.is_index_publication_dirty());
+            assert!(!crate::sidecar_path(&db_path, ".index-dirty").exists());
+        }
+    }
+
     /// nw-0rmg counterweight: the watch route is exempt from nw-287's
     /// empty-scan guard so that a vault whose last note really is deleted
     /// goes to zero. The root check must not take that away.

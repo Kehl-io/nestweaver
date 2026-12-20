@@ -3849,11 +3849,15 @@ fn resolver_ranking_note(store: &nestweaver_store::GraphStore) -> Option<String>
         let repos = store.list_repos(None)?;
         let generations =
             nestweaver_engine::resolver_generation::load_strict(db_path)?.unwrap_or_default();
-        let stale = generations.stale_repos(repos.iter().map(|repo| repo.uid.as_str()));
-        Ok(nestweaver_engine::resolver_generation::staleness_note_for(
-            &stale,
-            Some(repos.len()),
-        ))
+        let (stale, incomplete) = generations.partition_ranking_staleness(store, &repos)?;
+        let total = Some(repos.len());
+        let notes = nestweaver_engine::resolver_generation::staleness_note_for(&stale, total)
+            .into_iter()
+            .chain(
+                nestweaver_engine::resolver_generation::incomplete_index_note(&incomplete, total),
+            )
+            .collect::<Vec<_>>();
+        Ok((!notes.is_empty()).then(|| notes.join(" ")))
     })();
     match note {
         Ok(note) => note,
@@ -3911,6 +3915,15 @@ fn warn_stale_resolver_rankings_no_store(staleness: &ResolverStaleness) {
     // `total: None` — see `staleness_note_for`. This route knows WHICH repos
     // are stale but not how many exist, so it prints a floor rather than a
     // denominator it cannot support.
+    if let Some(note) = nestweaver_engine::resolver_generation::incomplete_index_note(
+        &staleness.incomplete_repos,
+        None,
+    ) {
+        eprintln!("warning: {note}");
+        if staleness.stale_repos.is_empty() {
+            return;
+        }
+    }
     match nestweaver_engine::resolver_generation::staleness_note_for(&staleness.stale_repos, None) {
         Some(note) => eprintln!("warning: {note}"),
         // Stale with nothing nameable: the sidecar is absent entirely, so
@@ -3982,6 +3995,7 @@ struct ResolverStaleness {
     /// [`ResolverStaleness::from_sidecar`]. Population 1 of 4 — see the
     /// struct-level doc comment above.
     stale_repos: Vec<String>,
+    incomplete_repos: Vec<String>,
     /// Verification failed; an empty stale list does not establish freshness.
     verification_error: Option<String>,
 }
@@ -3997,24 +4011,26 @@ impl ResolverStaleness {
     /// mismatch on an otherwise current graph was reported as every repository
     /// being resolver-incompatible.
     fn from_store(store: &nestweaver_store::GraphStore) -> Self {
-        let verification = (|| -> anyhow::Result<Vec<String>> {
+        let verification = (|| -> anyhow::Result<(Vec<String>, Vec<String>)> {
             let Some(db_path) = store.db_path() else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             };
             let repos = store.list_repos(None)?;
             let generations =
                 nestweaver_engine::resolver_generation::load_strict(db_path)?.unwrap_or_default();
-            Ok(generations.stale_repos(repos.iter().map(|repo| repo.uid.as_str())))
+            generations.partition_ranking_staleness(store, &repos)
         })();
         match verification {
-            Ok(stale_repos) => Self {
-                rankings_stale: !stale_repos.is_empty(),
+            Ok((stale_repos, incomplete_repos)) => Self {
+                rankings_stale: !stale_repos.is_empty() || !incomplete_repos.is_empty(),
                 stale_repos,
+                incomplete_repos,
                 verification_error: None,
             },
             Err(error) => Self {
                 rankings_stale: true,
                 stale_repos: Vec::new(),
+                incomplete_repos: Vec::new(),
                 verification_error: Some(format!("{error:#}")),
             },
         }
@@ -4048,6 +4064,13 @@ impl ResolverStaleness {
                     .iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect(),
+                incomplete_repos: value
+                    .get("incomplete_repos")
+                    .and_then(|repos| repos.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|repo| repo.as_str().map(str::to_owned))
+                    .collect(),
                 verification_error: value
                     .get("resolver_generation_error")
                     .and_then(serde_json::Value::as_str)
@@ -4063,12 +4086,28 @@ impl ResolverStaleness {
                 .get("resolver_verification_error")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
+            let incomplete_repos: Vec<String> = compatibility
+                .get("incomplete_repos")
+                .and_then(|repos| repos.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|repo| {
+                    repo.get("repo_uid")
+                        .and_then(|uid| uid.as_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            let stale_repos: Vec<String> = repos
+                .iter()
+                .filter_map(|repo| repo.as_str().map(str::to_owned))
+                .filter(|uid| !incomplete_repos.contains(uid))
+                .collect();
             return Self {
-                rankings_stale: !repos.is_empty() || verification_error.is_some(),
-                stale_repos: repos
-                    .iter()
-                    .filter_map(|repo| repo.as_str().map(str::to_owned))
-                    .collect(),
+                rankings_stale: !stale_repos.is_empty()
+                    || !incomplete_repos.is_empty()
+                    || verification_error.is_some(),
+                stale_repos,
+                incomplete_repos,
                 verification_error,
             };
         }
@@ -4102,12 +4141,14 @@ impl ResolverStaleness {
                 Self {
                     rankings_stale: !sidecar.exists() || !stale_repos.is_empty(),
                     stale_repos,
+                    incomplete_repos: Vec::new(),
                     verification_error: None,
                 }
             }
             Err(error) => Self {
                 rankings_stale: true,
                 stale_repos: Vec::new(),
+                incomplete_repos: Vec::new(),
                 verification_error: Some(format!("{error:#}")),
             },
         }
@@ -4439,6 +4480,7 @@ fn ranking_json_payload<T: serde::Serialize>(
         key: rows,
         "rankings_stale": staleness.rankings_stale,
         "stale_repos": stale_repos,
+        "incomplete_repos": staleness.incomplete_repos,
         // The candidate population, and whether `--top` cut it. `total` is NOT
         // `len(list)`: it counts every symbol with at least one code edge, so
         // `returned < total` is a real completeness ratio rather than a
@@ -4533,6 +4575,7 @@ fn print_repo_map_json(
         // them is a reason to trust the ordering.
         "rankings_stale": staleness.rankings_stale,
         "stale_repos": staleness.stale_repos,
+        "incomplete_repos": staleness.incomplete_repos,
     });
     if let Some(error) = &staleness.verification_error {
         payload["resolver_generation_error"] = error.clone().into();
@@ -48591,6 +48634,7 @@ mod cli_honesty_sweep_tests {
         ResolverStaleness {
             rankings_stale: false,
             stale_repos: vec![],
+            incomplete_repos: vec![],
             verification_error: None,
         }
     }
@@ -48656,6 +48700,7 @@ mod cli_honesty_sweep_tests {
                 "repo:default:alpha".to_string(),
                 "repo:default:mike".to_string(),
             ],
+            incomplete_repos: vec![],
             verification_error: None,
         };
         let payload = ranking_json_payload(

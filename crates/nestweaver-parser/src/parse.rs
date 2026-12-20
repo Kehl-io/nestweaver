@@ -2912,6 +2912,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
             source_bytes,
             &rules,
             package_names.as_ref(),
+            lang,
             &mut references,
         );
     }
@@ -4859,8 +4860,14 @@ fn collect_constant_reads(
     source_bytes: &[u8],
     rules: &ConstantReadRules,
     package_names: Option<&std::collections::HashSet<String>>,
+    lang: Language,
     references: &mut Vec<RawReference>,
 ) {
+    let file_values = if matches!(lang, Language::C | Language::Cpp) {
+        c_file_scope_const_declarations(root, source_bytes)
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
         if rules.skip_subtrees.contains(&current.kind()) {
@@ -4868,25 +4875,163 @@ fn collect_constant_reads(
         }
         if current.kind() == "identifier"
             && let Ok(name) = current.utf8_text(source_bytes)
-            && (is_screaming_snake_case(name)
-                || package_names.is_some_and(|names| names.contains(name)))
             && !is_own_definition_name(current, rules.definition_sites)
         {
-            references.push(RawReference {
-                scope: None,
-                name: name.to_string(),
-                kind: ReferenceKind::ReadAccess,
-                start_line: current.start_position().row as u32 + 1,
-                start_byte: None,
-                context: String::new(),
-                receiver: None,
-            });
+            let qualifier = if lang == Language::Cpp {
+                cpp_read_qualifier(current, source_bytes)
+            } else {
+                None
+            };
+            let file_value = file_values.get(name);
+            if qualifier.is_none()
+                && file_value.is_some()
+                && c_read_is_shadowed(current, name, source_bytes)
+            {
+                continue;
+            }
+            if qualifier.is_some()
+                || file_value.is_some()
+                || is_screaming_snake_case(name)
+                || package_names.is_some_and(|names| names.contains(name))
+            {
+                if (qualifier.is_some() || file_value.is_some())
+                    && is_own_definition_name(
+                        current,
+                        &[
+                            ("function_declarator", "declarator"),
+                            ("parameter_declaration", "declarator"),
+                            ("call_expression", "function"),
+                        ],
+                    )
+                {
+                    continue;
+                }
+                let context = if qualifier.is_some() {
+                    "cpp_qualified_value_read".to_string()
+                } else if let Some(position) = file_value {
+                    format!("c_file_value_read:{position}")
+                } else {
+                    String::new()
+                };
+                references.push(RawReference {
+                    scope: None,
+                    name: name.to_string(),
+                    kind: ReferenceKind::ReadAccess,
+                    start_line: current.start_position().row as u32 + 1,
+                    start_byte: matches!(lang, Language::C | Language::Cpp)
+                        .then_some(current.start_byte()),
+                    context,
+                    receiver: qualifier,
+                });
+            }
         }
         let mut cursor = current.walk();
         for child in current.children(&mut cursor) {
             stack.push(child);
         }
     }
+}
+
+/// Only file-scope const declarations widen the name filter. Preserve their
+/// declaration byte so an identically named local or another file's symbol
+/// can never acquire the edge by name alone.
+fn c_file_scope_const_declarations(
+    root: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> std::collections::HashMap<String, usize> {
+    let mut names = std::collections::HashMap::new();
+    let mut cursor = root.walk();
+    for declaration in root.named_children(&mut cursor) {
+        if declaration.kind() != "declaration" {
+            continue;
+        }
+        let mut cursor = declaration.walk();
+        if !declaration.named_children(&mut cursor).any(|child| {
+            child.kind() == "type_qualifier" && child.utf8_text(source).ok() == Some("const")
+        }) {
+            continue;
+        }
+        let mut cursor = declaration.walk();
+        for declarator in declaration.children_by_field_name("declarator", &mut cursor) {
+            if declarator.kind() == "init_declarator"
+                && let Some(name) = declarator.child_by_field_name("declarator")
+                && name.kind() == "identifier"
+                && let Ok(text) = name.utf8_text(source)
+            {
+                names.insert(text.to_string(), declaration.start_byte());
+            }
+        }
+    }
+    names
+}
+
+fn c_read_is_shadowed(mut node: tree_sitter::Node<'_>, name: &str, source: &[u8]) -> bool {
+    fn declares(node: tree_sitter::Node<'_>, name: &str, source: &[u8]) -> bool {
+        let mut cursor = node.walk();
+        node.children_by_field_name("declarator", &mut cursor)
+            .any(|mut declarator| {
+                while let Some(nested) = declarator.child_by_field_name("declarator") {
+                    declarator = nested;
+                }
+                declarator.kind() == "identifier" && declarator.utf8_text(source).ok() == Some(name)
+            })
+    }
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "compound_statement" {
+            let mut cursor = parent.walk();
+            if parent
+                .named_children(&mut cursor)
+                .take_while(|child| child.start_byte() <= node.start_byte())
+                .any(|child| child.kind() == "declaration" && declares(child, name, source))
+            {
+                return true;
+            }
+        }
+        if parent.kind() == "for_statement"
+            && parent
+                .child_by_field_name("initializer")
+                .is_some_and(|initializer| {
+                    initializer.kind() == "declaration" && declares(initializer, name, source)
+                })
+        {
+            return true;
+        }
+        if parent.kind() == "function_definition"
+            && let Some(parameters) = parent
+                .child_by_field_name("declarator")
+                .and_then(|declarator| declarator.child_by_field_name("parameters"))
+        {
+            let mut cursor = parameters.walk();
+            if parameters
+                .named_children(&mut cursor)
+                .any(|parameter| declares(parameter, name, source))
+            {
+                return true;
+            }
+        }
+        node = parent;
+    }
+    false
+}
+
+fn cpp_read_qualifier(mut node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let mut qualifier = None;
+    while let Some(parent) = node.parent() {
+        if parent.kind() != "qualified_identifier"
+            || parent.child_by_field_name("name") != Some(node)
+        {
+            break;
+        }
+        if let Some(scope) = parent.child_by_field_name("scope") {
+            let text = scope.utf8_text(source).ok()?;
+            qualifier = Some(match qualifier {
+                Some(inner) => format!("{text}::{inner}"),
+                None => text.to_string(),
+            });
+        }
+        node = parent;
+    }
+    qualifier
 }
 
 fn go_package_scope_names(
@@ -17065,6 +17210,41 @@ mod reachability_recovery_tests {
 
     fn parse(name: &str, src: &str) -> ParsedFile {
         parse_source(Path::new(name), src).expect("parses")
+    }
+
+    #[test]
+    fn c_and_cpp_value_reads_preserve_declaration_and_qualifier() {
+        let c = parse(
+            "a.c",
+            "static const int kLimit = 1;\nstatic const int unused = 2;\nint main() { return kLimit; }\nint shadow(int kLimit) { return kLimit; }\nint shadow_local() { int kLimit = kLimit; return kLimit; }\nint shadow_loop() { for (int kLimit = 0; kLimit < 1; kLimit++) {} return 0; }\n",
+        );
+        assert_eq!(
+            c.references
+                .iter()
+                .filter(|reference| reference.kind == ReferenceKind::ReadAccess
+                    && reference.name == "kLimit")
+                .count(),
+            1
+        );
+        let cpp = parse(
+            "a.cpp",
+            "namespace Config { constexpr int Count = 2; }\nenum class Mode { Ready, Idle };\nint main() { return Config::Count + int(Mode::Ready); }\n",
+        );
+        for (name, qualifier) in [("Count", "Config"), ("Ready", "Mode")] {
+            assert!(
+                cpp.references
+                    .iter()
+                    .any(|reference| reference.kind == ReferenceKind::ReadAccess
+                        && reference.name == name
+                        && reference.receiver.as_deref() == Some(qualifier)),
+                "{name}"
+            );
+            assert!(
+                cpp.symbols.iter().any(|symbol| symbol.name == name
+                    && symbol.scope_chain.as_deref() == Some(qualifier)),
+                "{name}"
+            );
+        }
     }
 
     fn entry_points(parsed: &ParsedFile) -> Vec<&str> {

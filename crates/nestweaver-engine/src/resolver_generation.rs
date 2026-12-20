@@ -429,6 +429,36 @@ impl ResolverGenerations {
         self.repos.get(repo_uid).copied().unwrap_or(0)
     }
 
+    /// Distinguish unfinished publication from completed graphs whose resolver
+    /// version differs. An interrupted first run may have no SHA or generation;
+    /// a finished filesystem-only index can legitimately have an empty SHA.
+    pub fn index_unfinished(&self, store: &GraphStore, repo: &Repo) -> anyhow::Result<bool> {
+        Ok(store.repo_index_incomplete(repo)?
+            || (repo.indexed_sha.is_empty()
+                && !self.repos.contains_key(&repo.uid)
+                && !store.repo_has_content(repo)?
+                && store.get_repo_index_policy(&repo.uid)?.is_none()))
+    }
+
+    pub fn partition_ranking_staleness(
+        &self,
+        store: &GraphStore,
+        repos: &[Repo],
+    ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let mut stale = Vec::new();
+        let mut incomplete = Vec::new();
+        for repo in repos {
+            if self.index_unfinished(store, repo)? {
+                incomplete.push(repo.uid.clone());
+            } else if self.generation_for(&repo.uid) != RESOLVER_GENERATION {
+                stale.push(repo.uid.clone());
+            }
+        }
+        stale.sort_unstable();
+        incomplete.sort_unstable();
+        Ok((stale, incomplete))
+    }
+
     /// Repo uids whose edges were not produced by exactly
     /// [`RESOLVER_GENERATION`], SORTED.
     ///
