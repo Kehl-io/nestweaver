@@ -85,7 +85,9 @@ use serde::{Deserialize, Serialize};
 ///      macro aliases, and Go/C# explicit generic calls change parser facts.
 /// 23 — nw-809: destructured whole-module bindings and App/Main roots change
 ///      parser facts; discard earlier facts.
-const CACHE_VERSION: u32 = 23; // Whole-module destructured names and App/Main roots.
+/// 24 — nw-1054: C declaration-byte reads, C++ qualified constants and enum
+///      scopes change parser facts; discard earlier facts.
+const CACHE_VERSION: u32 = 24; // C and C++ exact value references.
 
 /// A log larger than this (and than the base) is folded into the base.
 const LOG_COMPACT_MIN_BYTES: u64 = 64 * 1024 * 1024;

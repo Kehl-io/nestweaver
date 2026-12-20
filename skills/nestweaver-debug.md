@@ -53,7 +53,8 @@ exiting 2. (It compared indexed SHA against git HEAD only through 8.x, which is
 what this section used to say.)
 
 `hub_nodes`, `bridge_nodes`, `repo_map`, `ranking rank` and hub-level
-`get_summary` disclose it via `rankings_stale` / `stale_repos`.
+`get_summary` disclose it via `rankings_stale` / `stale_repos`. A never-completed index
+appears in `incomplete_repos`; retry it with plain `index`.
 
 `blast_radius` and `pr-impact` do not stay silent. A generation-stale repo that
 owns a changed file, or is linked to one, degrades the run: `status` is at

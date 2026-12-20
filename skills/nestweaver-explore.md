@@ -50,7 +50,8 @@ directly, so a path-deboosted test/mirror file is still pinned.
 no-op on a repo already at HEAD). `stale_check` reports it as
 `status: "outdated_resolver"` with `resolver_stale: true`. `hub_nodes`,
 `bridge_nodes`, `repo_map`, `ranking rank` and `get_summary` at hub level
-disclose it via `rankings_stale` / `stale_repos`. `blast_radius` and
+disclose it via `rankings_stale` / `stale_repos`. A never-completed index
+appears in `incomplete_repos`; retry it with plain `index`. `blast_radius` and
 `pr-impact` degrade when a generation-stale repo owns a changed file or is
 linked to one (`resolver_stale_repos`, `status` at least `degraded`,
 `gate_state: degraded-unknown`). An unrelated stale repo is only a
