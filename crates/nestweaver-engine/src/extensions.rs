@@ -3138,11 +3138,6 @@ mod tests {
     use super::*;
     use tempfile::NamedTempFile;
 
-    /// nw-109: with every property in a real sidecar array-valued, exact-only
-    /// matching meant key+value mode returned 0 results for 100% of live data —
-    /// the obvious question ("which nodes carry alias Widget") had no
-    /// expressible form. Membership makes it answerable.
-
     /// Exercise the real directory fsync failure after rename using a child
     /// with a fault restricted to its disposable extension sidecar parent.
     #[cfg(target_os = "linux")]
@@ -3267,6 +3262,10 @@ mod tests {
         );
     }
 
+    /// nw-109: with every property in a real sidecar array-valued, exact-only
+    /// matching meant key+value mode returned 0 results for 100% of live data —
+    /// the obvious question ("which nodes carry alias Widget") had no
+    /// expressible form. Membership makes it answerable.
     #[test]
     fn scalar_query_matches_a_member_of_an_array_valued_property() {
         let mut store: ExtensionStore = Default::default();
