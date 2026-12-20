@@ -16656,6 +16656,18 @@ fn verify_explicit_config_before_start_success(
     ))
 }
 
+/// Only an incumbent can attest before we launch. A fresh launch must skip
+/// this bounded readiness wait and attest the newly started daemon below.
+#[cfg(any(target_os = "macos", test))]
+fn verify_existing_launchd_incumbent(
+    launchd_loaded: bool,
+    live_pidfile: bool,
+    accepting_socket: bool,
+    verify: impl FnOnce() -> anyhow::Result<()>,
+) -> Option<anyhow::Result<()>> {
+    (launchd_loaded || live_pidfile || accepting_socket).then(verify)
+}
+
 /// Whether an explicit `start --config` may displace the incumbent it found.
 /// The macOS launchd branch computes this from three raw signals so the
 /// decision itself is unit-testable off-platform; the wiring there only
@@ -30657,7 +30669,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             // no-op and must not erase configured intent.
                             let launchd_owned =
                                 nestweaver_daemon::launchd::is_running(&instance_id);
-                            let live_pidfile = pidfile_flock_held(&pidfile);
+                            // A launchd job may bind in the state directory
+                            // even when this client has a different XDG runtime.
+                            let live_pidfile =
+                                nestweaver_daemon::lifecycle::pidfile_candidates(&instance_id)
+                                    .iter()
+                                    .any(|candidate| pidfile_flock_held(candidate));
                             if config_abs.is_none() && (launchd_owned || live_pidfile) {
                                 let rt = tokio::runtime::Runtime::new()
                                     .context("failed to create tokio runtime")?;
@@ -30739,19 +30756,28 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             // mutate implicitly — but a dead launchd
                             // registration or an unowned pidfile is not an
                             // incumbent at all (see incumbent_displacement_verdict).
-                            if let Some(requested_config) = config_abs.as_deref() {
-                                // The held flock, not a numeric PID plus
-                                // kill(0), is the ownership proof. The latter
-                                // could identify an unrelated recycled PID.
-                                match verify_explicit_config_before_start_success(
-                                    &db_path_abs,
-                                    Some(requested_config),
-                                ) {
+                            if let Some(requested_config) = config_abs.as_deref()
+                                && let Some(verification) = verify_existing_launchd_incumbent(
+                                    launchd_owned,
+                                    live_pidfile,
+                                    nestweaver_daemon::lifecycle::accepting_daemon_socket(
+                                        &instance_id,
+                                    )
+                                    .is_some(),
+                                    || {
+                                        verify_explicit_config_before_start_success(
+                                            &db_path_abs,
+                                            Some(requested_config),
+                                        )
+                                    },
+                                )
+                            {
+                                match verification {
                                     Ok(()) => {
                                         eprintln!("Daemon already running with requested config.");
                                         return Ok((EXIT_SUCCESS, None));
                                     }
-                                    Err(error) if launchd_owned || live_pidfile => {
+                                    Err(error) => {
                                         // nw-729. A healthy job bound on the
                                         // state-dir socket is not this
                                         // process's to replace, even when it
@@ -30765,15 +30791,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                                 &instance_id,
                                             )
                                         {
-                                            eprintln!(
-                                                "Daemon already running under launchd (socket {}). \
-                                                 Not replacing a healthy job from a different runtime directory. \
-                                                 Stop it with `nestweaver daemon --db {} stop` before installing \
-                                                 a new agent.",
+                                            return Err(error).context(format!(
+                                                "cannot confirm explicit --config on the healthy launchd daemon (socket {}); \
+                                                 stop it with `nestweaver daemon --db {} stop` before installing a new agent",
                                                 socket.display(),
                                                 db_path.display()
-                                            );
-                                            return Ok((EXIT_SUCCESS, None));
+                                            ));
                                         }
                                         // Self-heal. An incumbent attesting
                                         // CompiledDefaults provenance IS the bad
@@ -30864,11 +30887,6 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                                 ));
                                             }
                                         }
-                                    }
-                                    Err(_) => {
-                                        // No live ownership evidence: this is
-                                        // a cold start; final attestation below
-                                        // still protects a concurrent winner.
                                     }
                                 }
                             }
@@ -31001,6 +31019,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             if let Some(socket) =
                                 nestweaver_daemon::launchd::hidden_healthy_socket(&instance_id)
                             {
+                                // The supervised listener may have appeared
+                                // after preflight. It still has to attest an
+                                // explicit requested config before success.
+                                verify_explicit_config_before_start_success(
+                                    &db_path_abs,
+                                    config_abs.as_deref(),
+                                )?;
                                 eprintln!(
                                     "Daemon already running under launchd (socket {}). \
                                      Not replacing a healthy job from a different runtime directory. \
@@ -39974,6 +39999,29 @@ mod incumbent_displacement_tests {
     fn configured() -> EffectiveConfigBindingSource {
         EffectiveConfigBindingSource::Configured {
             path: "/cfg/instance.toml".to_string(),
+        }
+    }
+
+    #[test]
+    fn cold_launchd_start_skips_incumbent_readiness_wait() {
+        let result = verify_existing_launchd_incumbent(false, false, false, || {
+            panic!("cold launch must happen before the readiness wait")
+        });
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn launchd_incumbent_evidence_requires_config_attestation() {
+        for (loaded, pidfile, socket) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let result = verify_existing_launchd_incumbent(loaded, pidfile, socket, || {
+                anyhow::bail!("configuration mismatch")
+            });
+            let error = result.expect("incumbent must attest").unwrap_err();
+            assert!(error.to_string().contains("configuration mismatch"));
         }
     }
 
