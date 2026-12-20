@@ -6248,9 +6248,9 @@ fn maybe_cached(
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         "ranking_index_completeness".hash(&mut hasher);
         match ranking_staleness_note(store) {
-            Ok((_, stale, incomplete)) => {
-                stale.hash(&mut hasher);
-                incomplete.hash(&mut hasher);
+            Ok(disclosure) => {
+                disclosure.stale_repos.hash(&mut hasher);
+                disclosure.incomplete_repos.hash(&mut hasher);
             }
             Err(error) => format!("{error:#}").hash(&mut hasher),
         }
@@ -25904,6 +25904,12 @@ mod investigate_body_complete_schema_tests {
     }
 }
 
+struct RankingStalenessDisclosure {
+    note: Option<String>,
+    stale_repos: Vec<String>,
+    incomplete_repos: Vec<String>,
+}
+
 /// The nw-103 resolver-staleness disclosure, for tools whose numbers it invalidates.
 ///
 /// The CLI has warned about this at four call sites since nw-103. The MCP
@@ -25921,9 +25927,7 @@ mod investigate_body_complete_schema_tests {
 /// and is typically hidden from the model, so a disclosure placed there would
 /// be invisible to precisely the reader that needs it. It is a
 /// natural-language sentence because the model reads text.
-fn ranking_staleness_note(
-    store: &GraphStore,
-) -> Result<(Option<String>, Vec<String>, Vec<String>), anyhow::Error> {
+fn ranking_staleness_note(store: &GraphStore) -> anyhow::Result<RankingStalenessDisclosure> {
     let db_path = generation_evidence_path(store)?;
     let repos = store.list_repos(None)?;
     let generations =
@@ -25935,7 +25939,11 @@ fn ranking_staleness_note(
         .chain(nestweaver_engine::resolver_generation::incomplete_index_note(&incomplete, total))
         .collect::<Vec<_>>();
     let note = (!notes.is_empty()).then(|| notes.join(" "));
-    Ok((note, stale, incomplete))
+    Ok(RankingStalenessDisclosure {
+        note,
+        stale_repos: stale,
+        incomplete_repos: incomplete,
+    })
 }
 
 /// The database whose resolver-generation sidecar is authoritative for `store`.
@@ -25963,7 +25971,11 @@ fn generation_evidence_path(store: &GraphStore) -> Result<std::path::PathBuf, an
 /// second, drifting spelling of the same disclosure.
 pub fn attach_ranking_staleness(resp: &mut Value, store: &GraphStore) {
     match ranking_staleness_note(store) {
-        Ok((note, stale_repos, incomplete_repos)) => {
+        Ok(RankingStalenessDisclosure {
+            note,
+            stale_repos,
+            incomplete_repos,
+        }) => {
             resp["rankings_stale"] = json!(!stale_repos.is_empty() || !incomplete_repos.is_empty());
             resp["stale_repos"] = json!(stale_repos);
             resp["incomplete_repos"] = json!(incomplete_repos);
