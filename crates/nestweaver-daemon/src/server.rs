@@ -19171,6 +19171,9 @@ pub async fn run_server(
         // configured (loopback-only dev bind) it stays open for local scrape
         // convenience; validate_bind_security forces --auth-token for any
         // non-loopback bind, so on the network this route is always gated.
+        // Instantiate all operational metric families before the first
+        // authenticated scrape, including when no standalone UI is mounted.
+        nestweaver_web::routes::metrics::init_metrics();
         let metrics_auth = nestweaver_web::routes::metrics::MetricsAuthState {
             auth_token: mcp_auth_token.clone(),
             admin_token: opts.admin_token.clone(),
