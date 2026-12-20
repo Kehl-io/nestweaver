@@ -39495,10 +39495,11 @@ mod repo_visibility_coverage_tests {
     /// an empty array on every run and CANNOT fail for this field. An in-memory
     /// fixture is not a weaker test of `stale_repos`; it is not a test of it.
     ///
-    /// On disk with no `.resolver_generation.json` sidecar, every repo reads as
-    /// generation 0 (`ResolverGenerations::generation_for`), which is below
-    /// `RESOLVER_GENERATION`, so `ranking_stale_repos` returns EVERY repo uid
-    /// in the brain — including the ones this caller may not see.
+    /// Both repos contain a published file and eligibility proof. Without a
+    /// `.resolver_generation.json` sidecar, their completed indexes read as
+    /// generation 0, below `RESOLVER_GENERATION`. The inventory therefore
+    /// includes both repositories, including the hidden one. A test can mark
+    /// the hidden publication incomplete to exercise that separate inventory.
     /// Restores `CURRENT_DB_PATH` when the fixture goes out of scope.
     ///
     /// The thread-local outlives the test; the `TempDir` does not. Leaving the
@@ -39537,6 +39538,17 @@ mod repo_visibility_coverage_tests {
                     root_path: None,
                 })
                 .unwrap();
+            store
+                .insert_file(&nestweaver_schema::File {
+                    uid: format!("file:{uid}"),
+                    path: "src/fixture.py".to_string(),
+                    repo_uid: uid.to_string(),
+                    content_hash: "fixture-content".to_string(),
+                })
+                .unwrap();
+            store
+                .set_repo_index_policy(uid, "fixture-eligibility")
+                .unwrap();
         }
         let guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
         set_current_db_path(db_path);
@@ -39557,22 +39569,32 @@ mod repo_visibility_coverage_tests {
     fn a_scoped_caller_cannot_enumerate_hidden_repos_through_stale_repos() {
         let (_dir, _db_path, store) = hidden_repo_store_on_disk();
         let visible = only_alpha();
-        for tool in ["hub_nodes", "bridge_nodes"] {
-            let error = dispatch_cancellable(
-                &store,
-                None,
-                tool,
-                json!({ "no_cache": true }),
-                None,
-                None,
-                Some(&visible),
-            )
-            .expect_err("whole-graph rankings must refuse repository-scoped callers");
-            assert!(
-                error.downcast_ref::<RepositoryScopeRefused>().is_some(),
-                "{tool}: {error:#}"
-            );
-            assert!(leaked(&error.to_string()).is_none(), "{tool}: {error:#}");
+        for hidden_incomplete in [false, true] {
+            if hidden_incomplete {
+                store
+                    .set_repo_publication_incomplete(
+                        "repo:hidden",
+                        "fixture interrupted publication",
+                    )
+                    .unwrap();
+            }
+            for tool in ["hub_nodes", "bridge_nodes"] {
+                let error = dispatch_cancellable(
+                    &store,
+                    None,
+                    tool,
+                    json!({ "no_cache": true }),
+                    None,
+                    None,
+                    Some(&visible),
+                )
+                .expect_err("whole-graph rankings must refuse repository-scoped callers");
+                assert!(
+                    error.downcast_ref::<RepositoryScopeRefused>().is_some(),
+                    "{tool}: {error:#}"
+                );
+                assert!(leaked(&error.to_string()).is_none(), "{tool}: {error:#}");
+            }
         }
     }
 
@@ -39586,23 +39608,35 @@ mod repo_visibility_coverage_tests {
     #[test]
     fn the_same_call_does_list_every_stale_repo_when_no_policy_is_configured() {
         let (_dir, _db_path, store) = hidden_repo_store_on_disk();
-        let value = dispatch_cancellable(
-            &store,
-            None,
-            "hub_nodes",
-            json!({ "no_cache": true }),
-            None,
-            None,
-            None,
-        )
-        .expect("hub_nodes");
-        assert_eq!(
-            stale_repos_from(&value),
-            vec!["repo:alpha".to_string(), "repo:hidden".to_string()],
-            "the fixture must actually populate stale_repos, or the scoped \
-             assertion cannot fail: {value}"
-        );
-        assert!(value.get("visibility").is_none(), "{value}");
+        for (hidden_incomplete, stale, incomplete) in [
+            (false, vec!["repo:alpha", "repo:hidden"], json!([])),
+            (true, vec!["repo:alpha"], json!(["repo:hidden"])),
+        ] {
+            if hidden_incomplete {
+                store
+                    .set_repo_publication_incomplete(
+                        "repo:hidden",
+                        "fixture interrupted publication",
+                    )
+                    .unwrap();
+            }
+            for tool in ["hub_nodes", "bridge_nodes"] {
+                let value = dispatch_cancellable(
+                    &store,
+                    None,
+                    tool,
+                    json!({ "no_cache": true }),
+                    None,
+                    None,
+                    None,
+                )
+                .expect(tool);
+                assert_eq!(stale_repos_from(&value), stale, "{tool}: {value}");
+                assert_eq!(value["incomplete_repos"], incomplete, "{tool}: {value}");
+                assert_eq!(value["rankings_stale"], true, "{tool}: {value}");
+                assert!(value.get("visibility").is_none(), "{tool}: {value}");
+            }
+        }
     }
 
     /// COUNTERWEIGHT: string filtering must not become string DELETION.
@@ -40338,7 +40372,8 @@ mod vault_visibility_coverage_tests {
     }
 
     /// FNV-1a 64 of every call's rendered output on the vault fixture, for a
-    /// caller with no scoping, captured on the tree BEFORE this change.
+    /// caller with no scoping. The three nw-5x66 entries reflect the explicit
+    /// incomplete-index disclosure added to stale-check and ranking payloads.
     const UNRESTRICTED_GOLDEN: &[(&str, &str)] = &[
         ("00:brain_context", "45101c18f5042c82"),
         ("01:brain_context", "220a93d72afa528d"),
@@ -40365,7 +40400,7 @@ mod vault_visibility_coverage_tests {
         ("22:clusters", "4a4ca1f79787af3e"),
         ("23:clusters", "a2606e9f6e90888b"),
         ("24:clusters", "6f2a67d0dff71f68"),
-        ("25:stale_check", "1339b5e5a2f13932"),
+        ("25:stale_check", "25b09f2341edf7bf"),
         ("26:stale_check", "bd727e0eab5cba9a"),
         ("27:set_extension", "c3039a7a21c8faf7"),
         ("28:unset_extension", "f3b20bc609b3dbd2"),
@@ -40374,8 +40409,8 @@ mod vault_visibility_coverage_tests {
         ("31:brain_diff", "a2606e9f6e90888b"),
         ("32:project_context", "9d93847b7555635b"),
         ("33:dead_code", "eecfb21ab2fa7ca8"),
-        ("34:hub_nodes", "db2bc0b2670c5b29"),
-        ("35:bridge_nodes", "cbfaa653dbe89ca8"),
+        ("34:hub_nodes", "522b3d7091d81769"),
+        ("35:bridge_nodes", "5f1aba92d777ce6c"),
         ("36:blast_radius", "eecfb21ab2fa7ca8"),
         ("37:get_summary", "dd01cdde236afd8b"),
         ("38:read_symbols", "69c6b02ce7f07b18"),
@@ -40410,6 +40445,22 @@ mod vault_visibility_coverage_tests {
             let none = call(&store, None, name, &args, None);
             let some_all = call(&store, None, name, &args, Some(&all));
             let key = format!("{index:02}:{name}");
+            if key == "25:stale_check" {
+                let payload: Value = serde_json::from_str(&none).expect("stale-check JSON");
+                assert_eq!(
+                    payload["incomplete_repos"],
+                    json!(["https://example.test/alpha"])
+                );
+                assert_eq!(payload["repos"][0]["status"], "incomplete");
+            } else if matches!(name, "hub_nodes" | "bridge_nodes") {
+                let payload: Value = serde_json::from_str(&none).expect("ranking JSON");
+                assert_eq!(payload["rankings_stale"], true);
+                assert_eq!(payload["incomplete_repos"], json!([]));
+                assert!(
+                    payload["resolver_generation_error"].is_string(),
+                    "{payload}"
+                );
+            }
             if normalise(none.clone()) != normalise(some_all.clone()) {
                 let at = none
                     .bytes()
