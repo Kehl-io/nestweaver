@@ -564,11 +564,6 @@ jobs:
           ./target/release/nestweaver config validate "$TARGET_CONFIG"
       - name: Cold Metal daemon inference
         shell: bash
-        env:
-          # Cold launchd on the hosted Apple Silicon runner can need more
-          # than the interactive 30s boot budget after the full test suite.
-          # Still require the same healthy identity/config and Metal checks.
-          NESTWEAVER_DAEMON_BOOT_TIMEOUT_SECS: "90"
         run: |
           set -euo pipefail
           unset NESTWEAVER_NO_DAEMON NESTWEAVER_ALLOW_NO_DAEMON
