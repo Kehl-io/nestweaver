@@ -11346,9 +11346,7 @@ mod wal_recovery_arm_tests {
                         "strict replay of the independently recorded prefix returned the sole acknowledged row"
                     );
                 } else {
-                    let error = replay
-                        .err()
-                        .expect("strict replay must refuse corrupted copy");
+                    let error = replay.expect_err("strict replay must refuse corrupted copy");
                     eprintln!("{variant} refused: {error}");
                 }
                 assert_eq!(
