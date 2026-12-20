@@ -3805,15 +3805,17 @@ impl GraphStore {
 
     /// Returns all Symbol nodes and code-level edges for clustering.
     pub fn load_code_symbols_and_edges(&self) -> Result<CodeGraph, StoreError> {
-        self.load_code_symbols_and_edges_hooked(|_| {})
+        self.load_code_symbols_and_edges_hooked(|_| {}, |_, _| {})
     }
 
     /// [`Self::load_code_symbols_and_edges`] with `after_query` called each
-    /// time a query returns and before its rows are walked. Production passes
-    /// a no-op; a test uses it to let a read deadline lapse mid-load.
+    /// time a query returns and before its rows are walked. Tests use
+    /// `after_query` to let a deadline lapse mid-load and
+    /// `before_relationship_query` to force a long native relationship read.
     pub(crate) fn load_code_symbols_and_edges_hooked(
         &self,
         mut after_query: impl FnMut(&crate::db::StoreConnection<'_>),
+        mut before_relationship_query: impl FnMut(&str, &mut String),
     ) -> Result<CodeGraph, StoreError> {
         Self::check_read_deadline()?;
         let conn = self.conn()?;
@@ -3850,8 +3852,9 @@ impl GraphStore {
             .collect();
         let mut edges: Vec<(String, String, f64)> = Vec::new();
         for et in &edge_types {
-            let q =
+            let mut q =
                 format!("MATCH (a:Symbol)-[r:{et}]->(b:Symbol) RETURN a.uid, b.uid, r.confidence");
+            before_relationship_query(et, &mut q);
             GraphStore::check_read_deadline()?;
             let result = match conn.query(&q) {
                 Ok(r) => r,

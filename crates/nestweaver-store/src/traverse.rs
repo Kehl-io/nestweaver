@@ -2060,20 +2060,40 @@ mod tests {
         for uid in ["src", "dst"] {
             store.insert_symbol(&make_symbol(uid, uid)).unwrap();
         }
-        store
-            .conn()
-            .unwrap()
-            .query(
+        {
+            let conn = store.conn().unwrap();
+            conn.query(
                 "MATCH (a:Symbol {uid: 'src'}), (b:Symbol {uid: 'dst'}) \
-             UNWIND range(1, 200000) AS n CREATE (a)-[:CALLS {confidence: 0.8}]->(b)",
+                 CREATE (a)-[:CALLS {confidence: 0.8}]->(b)",
             )
             .unwrap();
-        let result = store.with_read_deadline(
-            std::time::Instant::now() + std::time::Duration::from_secs(30),
-            || store.load_code_symbols_and_edges_hooked(|conn| conn.set_query_timeout(1)),
-        );
+            conn.query("CREATE NODE TABLE DeadlineProbe(id INT64, PRIMARY KEY(id))")
+                .unwrap();
+            conn.query("UNWIND range(1, 500) AS n CREATE (:DeadlineProbe {id: n})")
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let result = store.with_read_deadline(deadline, || {
+            store.load_code_symbols_and_edges_hooked(
+                |conn| conn.set_query_timeout(250),
+                |table, query| {
+                    if table == "CALLS" {
+                        // A real relationship query with work that cannot
+                        // finish before the native timeout, even in release.
+                        // Use aggregation to avoid allocating a huge result.
+                        *query = "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol), \
+                                  (p:DeadlineProbe), (q:DeadlineProbe), \
+                                  (t:DeadlineProbe), (u:DeadlineProbe) \
+                                  RETURN a.uid, b.uid, sum((p.id * q.id + t.id * u.id) % 7)"
+                            .to_owned();
+                    }
+                },
+            )
+        });
         let error = result.expect_err("native deadline cannot yield a partial graph");
         assert!(error.to_string().contains("Interrupt"), "{error}");
+        assert!(std::time::Instant::now() < deadline);
+        assert_eq!(store.count_symbols().unwrap(), 2);
     }
 
     #[test]
