@@ -11339,7 +11339,8 @@ mod wal_recovery_arm_tests {
                     let rows: Vec<_> = connection
                         .query("MATCH (t:T) RETURN t.k")
                         .unwrap()
-                        .collect();
+                        .collect::<Result<_, _>>()
+                        .unwrap();
                     assert_eq!(rows, vec![vec![lbug::Value::String("acknowledged".into())]]);
                     eprintln!(
                         "strict replay of the independently recorded prefix returned the sole acknowledged row"
