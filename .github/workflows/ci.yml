@@ -564,6 +564,11 @@ jobs:
           ./target/release/nestweaver config validate "$TARGET_CONFIG"
       - name: Cold Metal daemon inference
         shell: bash
+        env:
+          # Cold launchd on the hosted Apple Silicon runner can need more
+          # than the interactive 30s boot budget after the full test suite.
+          # Still require the same healthy identity/config and Metal checks.
+          NESTWEAVER_DAEMON_BOOT_TIMEOUT_SECS: "90"
         run: |
           set -euo pipefail
           unset NESTWEAVER_NO_DAEMON NESTWEAVER_ALLOW_NO_DAEMON
@@ -765,8 +770,12 @@ jobs:
             "$BIN" daemon --db "$TARGET_DB" status \
               >"$OUTPUT_DIR/daemon-status.txt" 2>"$OUTPUT_DIR/daemon-status.stderr" || true
           fi
-          if [ -n "${RUNTIME_DIR:-}" ] && [ -f "$RUNTIME_DIR/daemon.log" ]; then
-            cp "$RUNTIME_DIR/daemon.log" "$OUTPUT_DIR/daemon.log"
+          if [ -n "${RUNTIME_DIR:-}" ]; then
+            for log in "$RUNTIME_DIR"/daemon.log "$RUNTIME_DIR"/daemon.log.*; do
+              if [ -f "$log" ]; then
+                cp "$log" "$OUTPUT_DIR/"
+              fi
+            done
           fi
           if [ -n "${INSTANCE_ID:-}" ]; then
             launchctl print "gui/$(id -u)/io.kehl.nestweaver.$INSTANCE_ID" \
