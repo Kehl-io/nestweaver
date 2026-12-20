@@ -2636,7 +2636,7 @@ const ENV_REGISTRY: &[EnvVar] = &[
         name: "NESTWEAVER_STOP_GRACE_SECS",
         role: EnvRole::Configures,
     },
-    // Test-only daemon lifecycle fixtures, gated by the test compile feature.
+    // Test-only daemon lifecycle fixtures in debug or CI test builds.
     EnvVar {
         name: "NESTWEAVER_TEST_BOOT_DELAY_MS",
         role: EnvRole::Internal,

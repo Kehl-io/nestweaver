@@ -1463,6 +1463,28 @@ fn daemon_pidfile_stays_owned_across_blocking_read_shutdown() {
 #[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
 #[test]
 fn explicit_start_waits_for_matching_booting_incumbent() {
+    // daemon stop observes process existence through kill(pid, 0). A
+    // foreground daemon remains a zombie until this test, its parent, reaps
+    // it. The owned guard also reaps on assertion failure before DaemonGuard
+    // checks the private instance.
+    struct ForegroundChild(std::process::Child);
+
+    impl Drop for ForegroundChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+                if !wait_until(Duration::from_secs(30), || {
+                    self.0.try_wait().ok().flatten().is_some()
+                }) {
+                    // Exclusively-owned disposable test process, after a
+                    // failed graceful cleanup. Never used by production.
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("paired-start.lbug");
     let config = dir.path().join("matching.toml");
@@ -1500,11 +1522,11 @@ credential_method = "ssh"
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut child = child;
+    let mut child = ForegroundChild(child);
     let id = nestweaver_daemon::instance_id_from_db_path(&db);
     let pidfile = nestweaver_daemon::pidfile_path(&id);
     assert!(wait_until(Duration::from_secs(5), || {
-        std::fs::read_to_string(&pidfile).is_ok_and(|pid| pid.trim() == child.id().to_string())
+        std::fs::read_to_string(&pidfile).is_ok_and(|pid| pid.trim() == child.0.id().to_string())
     }));
     assert!(std::os::unix::net::UnixStream::connect(nestweaver_daemon::socket_path(&id)).is_err());
     daemon_action_cmd(&db, "start")
@@ -1520,8 +1542,27 @@ credential_method = "ssh"
         .assert()
         .failure()
         .stderr(contains("does not match"));
-    daemon_action_cmd(&db, "stop").assert().success();
-    assert!(child.wait().unwrap().success());
+    // Reap concurrently with the CLI stop. Waiting for stop before wait()
+    // is a deadlock: the CLI cannot distinguish a zombie from a live PID.
+    std::thread::scope(|scope| {
+        let reaper = scope.spawn(|| {
+            let mut exit = None;
+            assert!(
+                wait_until(Duration::from_secs(30), || {
+                    exit = child.0.try_wait().unwrap();
+                    exit.is_some()
+                }),
+                "foreground daemon did not exit"
+            );
+            exit.unwrap()
+        });
+        daemon_action_cmd(&db, "stop")
+            .env("NESTWEAVER_STOP_GRACE_SECS", "30")
+            .timeout(Duration::from_secs(35))
+            .assert()
+            .success();
+        assert!(reaper.join().unwrap().success());
+    });
 }
 
 #[cfg(not(target_os = "macos"))]
