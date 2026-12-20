@@ -1266,7 +1266,7 @@ pub async fn verify_running_daemon_config(db_path: &Path, requested_path: &Path)
 /// Connect to a replacement and require current-version runtime identity,
 /// pidfile ownership, and exact effective-config agreement before accepting it.
 pub async fn connect_verified_replacement(
-    sock_path: &PathBuf,
+    sock_path: &Path,
     db_path: &Path,
     expected_config: &RestartConfig,
 ) -> Result<DaemonClient> {
