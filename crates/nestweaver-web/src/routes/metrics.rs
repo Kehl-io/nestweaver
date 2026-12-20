@@ -432,6 +432,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn metrics_consults_the_effective_permission_source_for_each_request() {
+        use nestweaver_engine::authz::{Identity, PermissionSource, VisibleRepos};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct TogglePolicy(AtomicBool);
+        impl PermissionSource for TogglePolicy {
+            fn visible_repos(&self, _: &Identity, _: &[nestweaver_schema::Repo]) -> VisibleRepos {
+                if self.is_enabled() {
+                    VisibleRepos::Only(Default::default())
+                } else {
+                    VisibleRepos::All
+                }
+            }
+            fn is_enabled(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let source = std::sync::Arc::new(TogglePolicy(AtomicBool::new(false)));
+        let app = policy_app(Some("query-tok"), Some("admin-tok"), source.clone());
+        assert_eq!(
+            get_metrics(app.clone(), Some("query-tok")).await,
+            StatusCode::OK
+        );
+        source.0.store(true, Ordering::Release);
+        let request = |token| {
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let denied = app.clone().oneshot(request("query-tok")).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let denied_body = axum::body::to_bytes(denied.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&denied_body).contains("nestweaver_"));
+        let admin = app.clone().oneshot(request("admin-tok")).await.unwrap();
+        assert_eq!(admin.status(), StatusCode::OK);
+        let admin_body = axum::body::to_bytes(admin.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&admin_body).contains("nestweaver_"));
+        source.0.store(false, Ordering::Release);
+        assert_eq!(get_metrics(app, Some("query-tok")).await, StatusCode::OK);
+    }
+
     /// nw-oy9s: wrong bearers count against the shared failed-authentication
     /// budget. The 31st from one peer is answered 429 with `Retry-After`; a
     /// valid admin token from the same peer still answers 200.
