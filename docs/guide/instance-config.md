@@ -1079,7 +1079,7 @@ setting, not a performance one**.
 | --- | --- | --- |
 | `NESTWEAVER_LBUG_MAX_THREADS` | `1` | Engine thread-pool size (`0` = library auto). |
 | `NESTWEAVER_LBUG_BUFFER_POOL_BYTES` | auto | Buffer pool size in bytes. A larger pool avoids eviction when the working set fits. |
-| `NESTWEAVER_LBUG_AUTO_CHECKPOINT` | on | Set `0`/`false`/`off` to defer automatic checkpoints. |
+| `NESTWEAVER_LBUG_AUTO_CHECKPOINT` | on | Set `0`/`false`/`off` to defer WAL-size-triggered checkpoints. Bulk COPY commits still checkpoint because those rows need the checkpoint to survive restart. |
 
 > **Raising `NESTWEAVER_LBUG_MAX_THREADS` re-opens a known crash window.**
 > The storage engine's optimistic page read has no reader pinning on native
