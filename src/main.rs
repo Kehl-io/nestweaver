@@ -13347,71 +13347,41 @@ fn rpc_max_note_bytes(
 /// `watch`, so no path silently stamps symbols under the literal `"default"`
 /// when a `--config` names an instance.
 /// Existing vault registrations whose root path equals `root`, as
-/// `(instance_id, vault_uid)`.
-///
-/// Read through the same daemon-or-direct path `brain status` uses. A DB that
-/// does not exist yet yields an empty list rather than an error: the first
-/// refresh of a brand-new database is a legitimate create.
+/// `(instance_id, vault_uid)`. This is local mutation admission, so only
+/// the selected local graph can supply a registration. No full status read
+/// (or upstream inventory) is needed to find the vault identity.
 fn vault_registrations_for_root(
     use_daemon: bool,
     db_path: &Path,
     config: Option<&Path>,
     root: &Path,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    // This is a CREATE preflight, not a read query: an uncreated local DB
-    // cannot contain registrations. Do not dial or discover remote vaults.
-    if !db_path.exists() {
+    // A genuinely uncreated local DB cannot contain registrations. Do not
+    // dial or discover remote vaults before the first refresh creates it.
+    let Some(selected) = selected_existing_database(db_path)? else {
         return Ok(Vec::new());
-    }
-    let root_str = root.to_string_lossy().to_string();
-    let matches_root = |candidate: &str| candidate == root_str;
+    };
+    let root_str = root.to_string_lossy();
 
-    if let Some(value) = try_hybrid_json_rpc_checked(
-        use_daemon,
-        db_path,
-        config,
-        "brain_status",
-        serde_json::json!({}),
-    )? {
-        return Ok(value
-            .get("vaults")
-            .and_then(|v| v.as_array())
-            .map(|vaults| {
-                vaults
-                    .iter()
-                    .filter(|v| {
-                        v.get("root_path")
-                            .and_then(|p| p.as_str())
-                            .is_some_and(matches_root)
-                    })
-                    .filter_map(|v| {
-                        Some((
-                            v.get("instance_id")?.as_str()?.to_string(),
-                            v.get("uid")?.as_str()?.to_string(),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default());
-    }
-
-    // Explicit CI direct branch only; normal RPC failures already returned.
-    Ok(match open_store(Some(db_path)) {
-        Ok(store) => store
-            .list_vaults(None)
-            .map(|vaults| {
-                vaults
-                    .into_iter()
-                    .filter(|v| matches_root(&v.root_path))
-                    .map(|v| (v.instance_id, v.uid))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Err(error) => {
-            tracing::debug!("vault_registrations_for_root: store read skipped: {error}");
-            Vec::new()
+    let vaults: Vec<nestweaver_schema::Vault> = if use_daemon
+        && let Some(value) =
+            try_local_daemon_json_rpc(db_path, config, "list_vaults", serde_json::json!({}))?
+    {
+        serde_json::from_value(unwrap_hybrid_payload(value))
+            .context("decode local vault registrations before refresh")?
+    } else {
+        // The explicit CI direct route remains supported. A daemon query may
+        // never silently fall back to a direct store (even with config).
+        if use_daemon {
+            ensure_direct_store_fallback_allowed(db_path, config)?;
         }
-    })
+        open_store(Some(&selected))?.list_vaults(None)?
+    };
+    Ok(vaults
+        .into_iter()
+        .filter(|vault| vault.root_path == root_str)
+        .map(|vault| (vault.instance_id, vault.uid))
+        .collect())
 }
 
 /// The instance the caller EXPLICITLY asked for, if any.

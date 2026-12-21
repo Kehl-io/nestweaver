@@ -30,13 +30,30 @@ struct Entry {
     key: Key,
     observation: Option<Observation>,
     reserved: bool,
+    // Only a stale or missing observation actually requested by a caller
+    // (or the initial prewarm) deserves a refresh pass.
+    refresh_requested: bool,
+}
+
+#[derive(Default)]
+struct RefreshTask {
+    // A pass may already have retired its claim on demand while its task
+    // still exists. A successor retains and joins that task before new work.
+    accepting: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+struct RetirementGate {
+    retired: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[derive(Default)]
 pub(super) struct StatusSnapshots {
     entries: std::sync::Mutex<Vec<Entry>>,
     changed: tokio::sync::Notify,
-    refresh: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    refresh: std::sync::Mutex<RefreshTask>,
     /// Test seam: count refresh dispatches and optionally fail them.
     #[cfg(test)]
     dispatch_attempts: std::sync::atomic::AtomicUsize,
@@ -45,6 +62,9 @@ pub(super) struct StatusSnapshots {
     /// Test seam: delay each refresh dispatch by this many milliseconds.
     #[cfg(test)]
     dispatch_delay_ms: std::sync::atomic::AtomicU64,
+    /// Pause a test pass after atomic retirement but before its task exits.
+    #[cfg(test)]
+    retirement_gate: std::sync::Mutex<Option<RetirementGate>>,
 }
 
 #[cfg(test)]
@@ -247,6 +267,7 @@ impl DaemonService {
         current_only: bool,
     ) -> Result<serde_json::Value, Status> {
         let key = key(&self.state, extensions, args)?;
+        tracing::debug!(profile = ?key.profile, "status snapshot requested");
         let wait = self.state.status_snapshots.changed.notified();
         tokio::pin!(wait);
         wait.as_mut().enable();
@@ -273,6 +294,7 @@ impl DaemonService {
                     key: key.clone(),
                     observation: None,
                     reserved: false,
+                    refresh_requested: false,
                 });
                 None
             }
@@ -282,7 +304,7 @@ impl DaemonService {
         // graph reads behind a native transaction.
         // True once a pass that began after this key was registered has been
         // started; if such a pass ends without filling the key, stop waiting.
-        let mut own_pass_started = self.kick_status_refresh();
+        let mut own_pass_started = self.kick_status_refresh(&key);
         let observation = match observation {
             Some(value) => value,
             None if capture_blocked(&self.state) => {
@@ -336,7 +358,7 @@ impl DaemonService {
                                 "brain status observation is being refreshed; retry shortly",
                             ));
                         }
-                        own_pass_started = self.kick_status_refresh();
+                        own_pass_started = self.kick_status_refresh(&key);
                     }
                     wait.set(self.state.status_snapshots.changed.notified());
                     wait.as_mut().enable();
@@ -408,38 +430,56 @@ impl DaemonService {
         Ok(value)
     }
 
-    /// Returns true when this call started a new refresh pass.
-    fn kick_status_refresh(&self) -> bool {
-        if self.state.shutdown_started.load(Ordering::Acquire) || capture_blocked(&self.state) {
-            return false;
-        }
-        let mut task = self
+    /// Returns true when this call started a new refresh pass. Mark demand
+    /// and test retirement under the same lock the worker uses to stop
+    /// accepting work. A stale-returning caller cannot strand its request in
+    /// the last few instructions of a retiring task.
+    fn kick_status_refresh(&self, key: &Key) -> bool {
+        let mut refresh = self
             .state
             .status_snapshots
             .refresh
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if task.as_ref().is_some_and(|task| !task.is_finished()) {
+        if self.state.shutdown_started.load(Ordering::Acquire) || capture_blocked(&self.state) {
             return false;
         }
-        if !self
-            .state
-            .status_snapshots
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|entry| {
-                entry
-                    .observation
-                    .as_ref()
-                    .is_none_or(|observation| needs_refresh(&self.state, observation))
-            })
+        {
+            let mut entries = self
+                .state
+                .status_snapshots
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = entries.iter_mut().find(|entry| &entry.key == key) else {
+                return false;
+            };
+            if entry
+                .observation
+                .as_ref()
+                .is_some_and(|o| !needs_refresh(&self.state, o))
+            {
+                return false;
+            }
+            entry.refresh_requested = true;
+        }
+        if refresh.accepting
+            && refresh
+                .task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
         {
             return false;
         }
+        let previous = refresh.task.take();
+        refresh.accepting = true;
         let state = self.state.clone();
-        *task = Some(tokio::spawn(async move {
+        refresh.task = Some(tokio::spawn(async move {
+            if let Some(previous) = previous
+                && let Err(error) = previous.await
+            {
+                tracing::error!(%error, "previous status refresh task failed");
+            }
             DaemonService::new(state)
                 .refresh_status_observations()
                 .await;
@@ -448,48 +488,69 @@ impl DaemonService {
     }
 
     fn refresh_running(&self) -> bool {
-        self.state
+        let refresh = self
+            .state
             .status_snapshots
             .refresh
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
+            .unwrap_or_else(|e| e.into_inner());
+        refresh.accepting
+            && refresh
+                .task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
     }
 
-    /// The next key this pass should read: a key with no observation first (a
-    /// caller is waiting for it), then stale keys in insertion order. Chosen
-    /// anew after every read, so a key registered during the pass is reached
-    /// after at most one in-flight read instead of behind every stale key
-    /// (nw-zfz0). Keys in `attempted` were already tried by this pass, so a
-    /// failed or fenced read is not retried back to back.
-    fn next_refresh_key(&self, attempted: &[Key]) -> Option<Key> {
-        let entries = self
+    /// Claim the next requested key, giving missing observations priority
+    /// over stale ones. The lock order is refresh then entries, as in
+    /// kick_status_refresh. An empty or blocked pass atomically retires its
+    /// acceptance of new demand before releasing either lock.
+    fn next_refresh_key(&self) -> Option<Key> {
+        let mut refresh = self
+            .state
+            .status_snapshots
+            .refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut entries = self
             .state
             .status_snapshots
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let candidates = || entries.iter().filter(|e| !attempted.contains(&e.key));
-        candidates()
-            .find(|e| e.observation.is_none())
+        if self.state.shutdown_started.load(Ordering::Acquire) || capture_blocked(&self.state) {
+            // Callers receive stale observations or a quick busy response
+            // while publishing. A future request can retry after the write.
+            for entry in entries.iter_mut() {
+                entry.refresh_requested = false;
+            }
+            refresh.accepting = false;
+            return None;
+        }
+        let index = entries
+            .iter()
+            .position(|e| e.refresh_requested && e.observation.is_none())
             .or_else(|| {
-                candidates().find(|e| {
-                    e.observation
-                        .as_ref()
-                        .is_some_and(|o| needs_refresh(&self.state, o))
+                entries.iter().position(|e| {
+                    e.refresh_requested
+                        && e.observation
+                            .as_ref()
+                            .is_some_and(|o| needs_refresh(&self.state, o))
                 })
-            })
-            .map(|e| e.key.clone())
+            });
+        let Some(index) = index else {
+            refresh.accepting = false;
+            return None;
+        };
+        let entry = &mut entries[index];
+        // A request is consumed on attempt, including a failed/fenced read.
+        entry.refresh_requested = false;
+        Some(entry.key.clone())
     }
 
     async fn refresh_status_observations(&self) {
-        let mut attempted: Vec<Key> = Vec::new();
-        while let Some(key) = self.next_refresh_key(&attempted) {
-            attempted.push(key.clone());
-            if self.state.shutdown_started.load(Ordering::Acquire) || capture_blocked(&self.state) {
-                break;
-            }
+        while let Some(key) = self.next_refresh_key() {
+            tracing::debug!(profile = ?key.profile, "status snapshot build started");
             let before = fence(&self.state);
             let args = match serde_json::from_str(&key.args) {
                 Ok(args) => args,
@@ -533,32 +594,52 @@ impl DaemonService {
                 )
                 .await
             };
-            if let Ok(value) = result {
-                if capture_blocked(&self.state) || fence(&self.state) != before {
-                    continue;
+            let observation = match result {
+                Ok(value) if !capture_blocked(&self.state) && fence(&self.state) == before => {
+                    Some(Observation {
+                        value,
+                        generation: before.0,
+                        publication: before.1,
+                        captured: std::time::Instant::now(),
+                        captured_unix_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis(),
+                    })
                 }
-                let observation = Observation {
-                    value,
-                    generation: before.0,
-                    publication: before.1,
-                    captured: std::time::Instant::now(),
-                    captured_unix_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis(),
-                };
-                if let Some(entry) = self
-                    .state
-                    .status_snapshots
-                    .entries
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter_mut()
-                    .find(|e| e.key == key)
-                {
+                _ => None,
+            };
+            if let Some(entry) = self
+                .state
+                .status_snapshots
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|e| e.key == key)
+            {
+                // Any demand for this key while the attempt was in flight is
+                // covered by that attempt, even if it failed or was fenced.
+                // A later request can explicitly retry.
+                entry.refresh_requested = false;
+                if let Some(observation) = observation {
                     entry.observation = Some(observation);
+                    self.state.status_snapshots.changed.notify_waiters();
                 }
-                self.state.status_snapshots.changed.notify_waiters();
+            }
+        }
+        #[cfg(test)]
+        {
+            let gate = self
+                .state
+                .status_snapshots
+                .retirement_gate
+                .lock()
+                .unwrap()
+                .take();
+            if let Some(gate) = gate {
+                let _ = gate.retired.send(());
+                let _ = gate.release.await;
             }
         }
     }
@@ -587,11 +668,25 @@ impl DaemonService {
                             key,
                             observation: None,
                             reserved: true,
+                            refresh_requested: true,
                         });
                 }
             }
         }
         self.refresh_status_observations().await;
+        // An interrupted startup prewarm is not demand from a future caller.
+        for entry in self
+            .state
+            .status_snapshots
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            if entry.reserved {
+                entry.refresh_requested = false;
+            }
+        }
     }
 }
 
@@ -602,6 +697,7 @@ pub(super) async fn drain_status_refresh(state: &DaemonState) {
         .refresh
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .task
         .take();
     if let Some(task) = task
         && let Err(error) = task.await
@@ -645,13 +741,16 @@ mod tests {
     async fn a_new_key_waits_for_its_own_observation_when_another_key_completes_first() {
         let state = super::super::startup_helper_tests::test_state_with_writer();
         // Park the refresh slot so only this test fills entries.
-        *state.status_snapshots.refresh.lock().unwrap() =
-            Some(tokio::spawn(std::future::pending()));
+        *state.status_snapshots.refresh.lock().unwrap() = RefreshTask {
+            accepting: true,
+            task: Some(tokio::spawn(std::future::pending())),
+        };
         let key_b = token_key(&state, "other");
         state.status_snapshots.entries.lock().unwrap().push(Entry {
             key: key_b.clone(),
             observation: None,
             reserved: false,
+            refresh_requested: false,
         });
         let key_a = token_key(&state, "first");
         let request_state = state.clone();
@@ -696,6 +795,7 @@ mod tests {
             .refresh
             .lock()
             .unwrap()
+            .task
             .take()
             .unwrap();
         pending.abort();
@@ -708,9 +808,12 @@ mod tests {
         let state = super::super::startup_helper_tests::test_state_with_writer();
         // A refresh already running when the key is added: it ends without
         // filling the new key, so the caller must trigger another pass.
-        *state.status_snapshots.refresh.lock().unwrap() = Some(tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }));
+        *state.status_snapshots.refresh.lock().unwrap() = RefreshTask {
+            accepting: true,
+            task: Some(tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            })),
+        };
         let response = DaemonService::new(state.clone())
             .brain_status_json(token_request("late"))
             .await;
@@ -719,8 +822,8 @@ mod tests {
         response.expect("a key added mid-refresh gets its first observation");
     }
 
-    /// nw-zfz0: a waiting caller's key is read before stale prewarmed keys.
-    /// Four reserved keys are stale and each read takes 1 s; the new key was
+    /// nw-zfz0: a waiting caller's key is read before stale requested keys.
+    /// Four reserved keys are stale and pending, and each read takes 1 s; the new key was
     /// fifth in insertion order (about 5 s, past the 3 s wait) before the
     /// next key was chosen anew after each read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -737,6 +840,7 @@ mod tests {
                 key: token_key(&state, name),
                 observation: Some(stale_observation.clone()),
                 reserved: true,
+                refresh_requested: true,
             });
         }
         state
@@ -752,6 +856,156 @@ mod tests {
         drain_status_refresh(&state).await;
         response.expect("the new key is read first, within the 3 s wait");
         assert!(elapsed < OBSERVATION_WAIT, "took {elapsed:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_status_refresh_only_builds_the_requested_profile() {
+        let state = super::super::startup_helper_tests::test_state_with_writer();
+        let service = DaemonService::new(state.clone());
+        service.prewarm_status_observations().await;
+        let startup_attempts = state
+            .status_snapshots
+            .dispatch_attempts
+            .load(Ordering::Acquire);
+        assert_eq!(
+            startup_attempts, 4,
+            "startup still warms both principals and profiles"
+        );
+        let request = |profile| {
+            let mut request = Request::new(JsonRequest {
+                args_json: "{}".into(),
+            });
+            request.extensions_mut().insert(profile);
+            request
+        };
+        // Fresh hits must not leave latent demand that later expires.
+        let fresh = service
+            .brain_status_json(request(nestweaver_schema::ToolDeliveryProfile::FullCli))
+            .await
+            .unwrap();
+        assert!(
+            fresh
+                .into_inner()
+                .result_json
+                .contains("status_observation")
+        );
+        let requested = key(
+            &state,
+            request(nestweaver_schema::ToolDeliveryProfile::BoundedMcp).extensions(),
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let age = std::time::Instant::now() - MAX_AGE - Duration::from_secs(1);
+        {
+            let mut entries = state.status_snapshots.entries.lock().unwrap();
+            for entry in entries.iter_mut() {
+                assert!(!entry.refresh_requested);
+                entry.observation.as_mut().unwrap().captured = age;
+            }
+        }
+        let stale_reply = service
+            .brain_status_json(request(nestweaver_schema::ToolDeliveryProfile::BoundedMcp))
+            .await
+            .unwrap()
+            .into_inner();
+        let value: serde_json::Value = serde_json::from_str(&stale_reply.result_json).unwrap();
+        assert_eq!(value["status_observation"]["stale"], true, "{value}");
+        drain_status_refresh(&state).await;
+        assert_eq!(
+            state
+                .status_snapshots
+                .dispatch_attempts
+                .load(Ordering::Acquire),
+            startup_attempts + 1
+        );
+        let entries = state.status_snapshots.entries.lock().unwrap();
+        for entry in entries.iter() {
+            let captured = entry.observation.as_ref().unwrap().captured;
+            assert!(!entry.refresh_requested);
+            if entry.key == requested {
+                assert!(captured > age);
+            } else {
+                assert_eq!(captured, age, "unrequested observation was rebuilt");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_request_during_pass_retirement_starts_a_successor() {
+        use nestweaver_schema::ToolDeliveryProfile;
+        let state = super::super::startup_helper_tests::test_state_with_writer();
+        let service = DaemonService::new(state.clone());
+        service.prewarm_status_observations().await;
+        let startup_attempts = state
+            .status_snapshots
+            .dispatch_attempts
+            .load(Ordering::Acquire);
+        let age = std::time::Instant::now() - MAX_AGE - Duration::from_secs(1);
+        for entry in state.status_snapshots.entries.lock().unwrap().iter_mut() {
+            entry.observation.as_mut().unwrap().captured = age;
+        }
+        let (retired, wait_retired) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = tokio::sync::oneshot::channel();
+        *state.status_snapshots.retirement_gate.lock().unwrap() = Some(RetirementGate {
+            retired,
+            release: wait_release,
+        });
+        let request = |profile| {
+            let mut request = Request::new(JsonRequest {
+                args_json: "{}".into(),
+            });
+            request.extensions_mut().insert(profile);
+            request
+        };
+        service
+            .brain_status_json(request(ToolDeliveryProfile::FullCli))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), wait_retired)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let refresh = state.status_snapshots.refresh.lock().unwrap();
+            assert!(!refresh.accepting);
+            assert!(!refresh.task.as_ref().unwrap().is_finished());
+        }
+        // This stale reply returns immediately, while the previous task has
+        // retired yet is deliberately held before exit. No third RPC may be
+        // needed to service this second profile's demand.
+        service
+            .brain_status_json(request(ToolDeliveryProfile::BoundedMcp))
+            .await
+            .unwrap();
+        assert!(state.status_snapshots.refresh.lock().unwrap().accepting);
+        release.send(()).unwrap();
+        drain_status_refresh(&state).await;
+        assert_eq!(
+            state
+                .status_snapshots
+                .dispatch_attempts
+                .load(Ordering::Acquire),
+            startup_attempts + 2
+        );
+        let requested = key(
+            &state,
+            request(ToolDeliveryProfile::BoundedMcp).extensions(),
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let entries = state.status_snapshots.entries.lock().unwrap();
+        let captured = entries
+            .iter()
+            .find(|entry| entry.key == requested)
+            .unwrap()
+            .observation
+            .as_ref()
+            .unwrap()
+            .captured;
+        assert!(
+            captured > age,
+            "the successor never captured the second request"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -838,8 +1092,10 @@ mod tests {
         // Occupy only the refresh lifecycle slot with a store-free pending
         // task, so an unobserved principal must await its observation. The
         // actual request wrapper must impose its configured server deadline.
-        *state.status_snapshots.refresh.lock().unwrap() =
-            Some(tokio::spawn(std::future::pending()));
+        *state.status_snapshots.refresh.lock().unwrap() = RefreshTask {
+            accepting: true,
+            task: Some(tokio::spawn(std::future::pending())),
+        };
         let request_state = state.clone();
         let request = tokio::spawn(async move {
             let mut request = Request::new(JsonRequest {
@@ -866,6 +1122,7 @@ mod tests {
             .refresh
             .lock()
             .unwrap()
+            .task
             .take()
             .unwrap();
         pending.abort();

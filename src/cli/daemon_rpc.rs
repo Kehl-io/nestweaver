@@ -574,8 +574,9 @@ fn try_hybrid_json_rpc_checked_inner(
 /// federation matrix, so a Merge tool's params reach every configured
 /// upstream, and with no daemon it queries the upstreams alone. A request
 /// carrying the caller's own data (`generate-guide --config/--rules-from`)
-/// takes this route instead. `Ok(None)` only on the CI direct route; with the
-/// daemon unreachable it refuses, naming why no upstream was asked.
+/// or establishing a local mutation's identity uses this route instead.
+/// `Ok(None)` only on the CI direct route; with the daemon unreachable it
+/// refuses, naming why no upstream was asked.
 pub(crate) fn try_local_daemon_json_rpc(
     db_path: &std::path::Path,
     config: Option<&std::path::Path>,
@@ -586,10 +587,7 @@ pub(crate) fn try_local_daemon_json_rpc(
     // Selection supplies error identity only; preserve the caller's routing anchor.
     let selected = selected_existing_database(db_path)?;
     let local_only_reason = || {
-        format!(
-            "{rpc_name} with a caller's config or rules is served by the local daemon only and \
-             is never sent to an upstream"
-        )
+        format!("{rpc_name} is served by the local daemon only and is never sent to an upstream")
     };
     let rt = tokio::runtime::Runtime::new()
         .with_context(|| format!("create runtime for local daemon query {rpc_name}"))?;

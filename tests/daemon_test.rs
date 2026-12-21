@@ -5975,6 +5975,106 @@ fn daemon_extension_arg_errors_use_tool_failed_format() {
     });
 }
 
+#[test]
+fn brain_refresh_preflight_reads_local_registrations_without_status_warming() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let db = dir.path().join("refresh-registration.lbug");
+    let vault = dir.path().join("vault");
+    write_test_vault(&vault);
+    let _guard = IsolatedDaemonGuard::new(&db, &home);
+    let command = || {
+        let mut cmd = daemon_cmd();
+        isolate_nestweaver_cmd(&mut cmd, &home);
+        cmd.timeout(Duration::from_secs(60));
+        cmd
+    };
+    command()
+        .args(["daemon", "--db"])
+        .arg(&db)
+        .args(["start", "--idle-timeout", "0"])
+        .env("RUST_LOG", "nestweaver_daemon=debug,nestweaver_mcp=debug")
+        .assert()
+        .success();
+    command()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .args(["--instance", "registered", "--name", "stored-vault", "--db"])
+        .arg(&db)
+        .assert()
+        .success();
+
+    // The write invalidates the startup status snapshots. A refresh with a
+    // foreign explicit instance must still refuse, and an unspecified one
+    // must adopt the registered identity without asking for full status.
+    command()
+        .args(["brain", "refresh"])
+        .arg(&vault)
+        .args(["--instance", "foreign", "--db"])
+        .arg(&db)
+        .assert()
+        .failure()
+        .stderr(contains("already registered under instance 'registered'"));
+    command()
+        .args(["brain", "refresh"])
+        .arg(&vault)
+        .args(["--db"])
+        .arg(&db)
+        .arg("--json")
+        .assert()
+        .success()
+        .stdout(contains("stored-vault"));
+    let list = command()
+        .args(["brain", "list", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["instance_id"], "registered");
+    assert_eq!(rows[0]["name"], "stored-vault");
+
+    let logs_dir = home
+        .join("state/nestweaver")
+        .join(nestweaver_daemon::instance_id_from_db_path(&db));
+    let logs = || -> String {
+        std::fs::read_dir(&logs_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("daemon.log.")
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        wait_until(Duration::from_secs(5), || logs()
+            .matches("vault registration inventory read")
+            .count()
+            >= 2),
+        "{}",
+        logs()
+    );
+    let trace = logs();
+    assert_eq!(
+        trace.matches("status snapshot requested").count(),
+        0,
+        "{trace}"
+    );
+    assert_eq!(
+        trace.matches("status snapshot build started").count(),
+        4,
+        "only startup prewarm should build status: {trace}"
+    );
+}
+
 /// Final-hunt Z-2 (item 2): a vault added via the CLI and via MCP
 /// brain_add_source must land under the SAME instance id. Before the fix the
 /// MCP daemon path sent an empty instance_id, which a config-less daemon

@@ -13035,11 +13035,17 @@ pub fn brain_status_json(
     // (`--no-daemon`) path forwards the SAME array instead of re-deriving a
     // subset locally.
     let warnings = brain_status_warnings_for(store, store.db_path(), publication_status.as_ref());
-    let eligibility_config = current_instance_config();
+    let eligibility_config = STATUS_REPO_ELIGIBILITY
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(current_instance_config);
     let roots: Vec<_> = repos
         .iter()
         .map(|repo| nestweaver_engine::repo_head::registered_root_in_store(store, repo))
         .collect();
+    tracing::debug!(
+        repo_count = roots.len(),
+        "status repository provenance collected"
+    );
     let repos_json =
         brain_status_repo_inventory_with_roots(&repos, eligibility_config.as_deref(), &roots);
 
@@ -23735,6 +23741,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static CURRENT_INSTANCE_CONFIG: std::cell::RefCell<Option<std::sync::Arc<nestweaver_engine::InstanceConfig>>> =
         const { std::cell::RefCell::new(None) };
+    // `Some(None)` explicitly selects compiled-default eligibility, while
+    // `None` uses the ordinary dispatch configuration.
+    static STATUS_REPO_ELIGIBILITY: std::cell::RefCell<Option<StatusEligibilityConfig>> =
+        const { std::cell::RefCell::new(None) };
     static ALLOW_ADD_SOURCES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static LITE_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ALLOWED_TOOLS: std::cell::RefCell<Option<Vec<String>>> =
@@ -23796,6 +23806,25 @@ pub fn set_current_instance_config(cfg: Option<std::sync::Arc<nestweaver_engine:
     // the resolver-generation gate, which the engine reads on this thread.
     nestweaver_engine::resolver_generation::set_declared_link_config(cfg.clone());
     CURRENT_INSTANCE_CONFIG.with(|c| *c.borrow_mut() = cfg);
+}
+
+type StatusEligibilityConfig = Option<std::sync::Arc<nestweaver_engine::InstanceConfig>>;
+
+/// Supply the daemon's validated live repository eligibility for a single
+/// status dispatch. The ordinary dispatch config remains intact for all other
+/// fields and tools, and the override is restored even if dispatch panics.
+pub fn with_brain_status_repo_eligibility<T>(
+    config: Option<std::sync::Arc<nestweaver_engine::InstanceConfig>>,
+    dispatch: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<StatusEligibilityConfig>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STATUS_REPO_ELIGIBILITY.with(|cell| cell.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(STATUS_REPO_ELIGIBILITY.with(|cell| cell.replace(Some(config))));
+    dispatch()
 }
 
 /// Retrieve the parsed `InstanceConfig` installed for this dispatch, if any.
@@ -31905,8 +31934,27 @@ exclude = ["excluded.js"]
         ))
         .unwrap();
         let store = GraphStore::in_memory().unwrap();
-        let rows = brain_status_repo_inventory(&store, &[repo], Some(&config));
+        let rows = brain_status_repo_inventory(&store, std::slice::from_ref(&repo), Some(&config));
         assert_eq!(rows[0]["exclusion_inventory"]["tracked_files"], 1);
+        store.insert_repo(&repo).unwrap();
+        let previous = current_instance_config();
+        set_current_instance_config(None);
+        let startup = brain_status_json(&store, None).unwrap();
+        let live = with_brain_status_repo_eligibility(Some(std::sync::Arc::new(config)), || {
+            brain_status_json(&store, None).unwrap()
+        });
+        let after = brain_status_json(&store, None).unwrap();
+        set_current_instance_config(previous);
+        assert_eq!(live["repos"], json!(rows));
+        assert_eq!(live["staleness_warnings"], startup["staleness_warnings"]);
+        assert_ne!(
+            live["repos"], startup["repos"],
+            "live exclusion differs from startup policy"
+        );
+        assert_eq!(
+            after["repos"], startup["repos"],
+            "eligibility override leaked after dispatch"
+        );
     }
 
     /// The shared builder serves ONE top-level schema on every path: the

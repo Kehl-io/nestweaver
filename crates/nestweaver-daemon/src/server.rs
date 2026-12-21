@@ -3183,14 +3183,30 @@ fn eligibility_config_cached(
     into_result(verdict)
 }
 
-/// The daemon's additions to a dispatched `brain_status` (both JSON routes).
-///
-/// Status is what a user runs to see what the daemon is doing, so nothing
-/// here may fail it: an eligibility reload that fails (an unreadable or
-/// invalid config file) keeps the shared builder's rows and is disclosed as a
-/// warning instead of turning the whole answer into an error.
-fn annotate_brain_status(state: &DaemonState, value: &mut serde_json::Value) {
-    if let Err(error) = refresh_status_eligibility(state, value) {
+/// Build status with the live repo eligibility policy in the shared inventory
+/// builder, before it resolves checkout provenance. An unreadable config
+/// retains the startup policy and discloses the failed reload. The rest of
+/// the dispatch still uses the daemon's startup settings.
+fn dispatch_with_status_eligibility(
+    state: &DaemonState,
+    tool_name: &str,
+    dispatch: impl FnOnce() -> anyhow::Result<serde_json::Value>,
+) -> anyhow::Result<serde_json::Value> {
+    if tool_name != "brain_status" {
+        return dispatch();
+    }
+    let (mut value, error) = match current_repo_eligibility_config(state) {
+        Ok(config) => (
+            nestweaver_mcp::tools::with_brain_status_repo_eligibility(config, dispatch)?,
+            None,
+        ),
+        Err(error) => (dispatch()?, Some(error)),
+    };
+    let error = error.or_else(|| {
+        (!value.get("repos").is_some_and(serde_json::Value::is_array))
+            .then(|| anyhow::anyhow!("brain_status response has no repository inventory"))
+    });
+    if let Some(error) = error {
         let message = format!("{error:#}");
         tracing::warn!(error = %message, "brain_status: repository eligibility not refreshed");
         if let Some(object) = value.as_object_mut() {
@@ -3207,29 +3223,8 @@ fn annotate_brain_status(state: &DaemonState, value: &mut serde_json::Value) {
             }
         }
     }
-    vault_derivation::status_overlay(state, value);
-}
-
-/// Refresh only eligibility disclosure after tool dispatch (including any
-/// cache hit). All other status fields retain the daemon's startup settings.
-fn refresh_status_eligibility(
-    state: &DaemonState,
-    value: &mut serde_json::Value,
-) -> anyhow::Result<()> {
-    let config = current_repo_eligibility_config(state)?;
-    let rows = value
-        .get_mut("repos")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| anyhow::anyhow!("brain_status response has no repository inventory"))?;
-    // Preserve the shared builder's explicit partial-count response when it
-    // could not enumerate any repositories; there is no inventory to overlay.
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let repos = state.store.list_repos(None)?;
-    *rows =
-        nestweaver_mcp::tools::brain_status_repo_inventory(&state.store, &repos, config.as_deref());
-    Ok(())
+    vault_derivation::status_overlay(state, &mut value);
+    Ok(value)
 }
 
 fn live_binding_source(
@@ -6507,20 +6502,19 @@ impl DaemonService {
             // only inside the exact blocking worker that owns both daemon write
             // admission and the write gate; wrapping the future outside this
             // closure would bless the wrong thread and release too early.
-            let mut value = if has_authoritative_writer {
-                nestweaver_mcp::tools::with_authoritative_writer_ownership(dispatch)
-            } else {
-                dispatch()
-            }
+            let mut value = dispatch_with_status_eligibility(&state, &tool_name, || {
+                if has_authoritative_writer {
+                    nestweaver_mcp::tools::with_authoritative_writer_ownership(dispatch)
+                } else {
+                    dispatch()
+                }
+            })
             .map_err(|e| dispatch_err_to_status(&tool_name, e))?;
             annotate_lexical_identity_degradation(
                 &tool_name,
                 identity_error.as_deref(),
                 &mut value,
             );
-            if tool_name == "brain_status" {
-                annotate_brain_status(&state, &mut value);
-            }
             tracing::debug!(
                 tool = %tool_name,
                 elapsed_ms = t_dispatch.elapsed().as_millis(),
@@ -6722,27 +6716,26 @@ impl DaemonService {
 
             let t_dispatch = std::time::Instant::now();
             let dispatch_tantivy = state.tantivy();
-            let mut value = nestweaver_mcp::tools::dispatch_cancellable(
-                &state.store,
-                dispatch_tantivy.as_deref(),
-                &tool_name,
-                args,
-                embed_ref,
-                Some(&cancel),
-                // Scope or fail closed according to the canonical tool
-                // visibility registry. With no `[authz]` config this is
-                // `VisibleRepos::All` and preserves single-domain behavior.
-                Some(&visible),
-            )
+            let mut value = dispatch_with_status_eligibility(&state, &tool_name, || {
+                nestweaver_mcp::tools::dispatch_cancellable(
+                    &state.store,
+                    dispatch_tantivy.as_deref(),
+                    &tool_name,
+                    args,
+                    embed_ref,
+                    Some(&cancel),
+                    // Scope or fail closed according to the canonical tool
+                    // visibility registry. With no `[authz]` config this is
+                    // `VisibleRepos::All` and preserves single-domain behavior.
+                    Some(&visible),
+                )
+            })
             .map_err(|e| dispatch_err_to_status(&tool_name, e))?;
             annotate_lexical_identity_degradation(
                 &tool_name,
                 identity_error.as_deref(),
                 &mut value,
             );
-            if tool_name == "brain_status" {
-                annotate_brain_status(&state, &mut value);
-            }
             tracing::debug!(
                 tool = %tool_name,
                 elapsed_ms = t_dispatch.elapsed().as_millis(),
@@ -13258,6 +13251,10 @@ impl NestWeaverDaemon for DaemonService {
                 .store
                 .list_vaults(instance)
                 .map_err(|e| Status::internal(format!("list_vaults failed: {e:#}")))?;
+            tracing::debug!(
+                vault_count = vaults.len(),
+                "vault registration inventory read"
+            );
             serde_json::to_string(&vaults)
                 .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))
         })
@@ -15365,11 +15362,13 @@ fn refuse_vault_blind_caller(
     extensions: &tonic::Extensions,
     method: &str,
 ) -> Result<(), Status> {
+    use nestweaver_engine::authz::{Identity, VisibleRepos};
     if state.permission_source.is_enabled()
-        && !matches!(
-            extensions.get::<nestweaver_engine::authz::Identity>(),
-            Some(nestweaver_engine::authz::Identity::Admin)
-        )
+        && (!matches!(extensions.get::<Identity>(), Some(Identity::Admin))
+            || !matches!(
+                state.permission_source.visible_repos(&Identity::Admin, &[]),
+                VisibleRepos::All
+            ))
     {
         return Err(vault_scope_refusal(method));
     }
@@ -24863,8 +24862,10 @@ repos = ["alpha"]
         let dir = tempfile::tempdir().unwrap();
         state.effective_config =
             EffectiveConfigProvenance::Configured(dir.path().join("gone.toml"));
-        let mut value = serde_json::json!({ "repos": [ { "uid": "repo:x" } ] });
-        annotate_brain_status(&state, &mut value);
+        let value = dispatch_with_status_eligibility(&state, "brain_status", || {
+            Ok(serde_json::json!({ "repos": [ { "uid": "repo:x" } ] }))
+        })
+        .unwrap();
         assert_eq!(value["repos"][0]["uid"], "repo:x", "{value}");
         let warnings = value["warnings"].as_array().expect("a warning");
         assert!(
@@ -42607,6 +42608,45 @@ external_model = "unavailable-test-model"
         assert_eq!(
             passed, expected,
             "the set of RPCs a restricted identity can still call changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_inventory_refuses_a_custom_repo_restricted_admin() {
+        use nestweaver_engine::authz::{Identity, PermissionSource, VisibleRepos};
+        struct RestrictedAdmin;
+        impl PermissionSource for RestrictedAdmin {
+            fn visible_repos(&self, _: &Identity, _: &[nestweaver_schema::Repo]) -> VisibleRepos {
+                VisibleRepos::Only(Default::default())
+            }
+        }
+        let service = DaemonService::new(test_state_with_authz(
+            Arc::new(GraphStore::in_memory().unwrap()),
+            Arc::new(RestrictedAdmin),
+        ));
+        let request = || {
+            nw415_request(
+                JsonRequest {
+                    args_json: "{}".into(),
+                },
+                Identity::Admin,
+            )
+        };
+        assert_eq!(
+            service
+                .list_vaults_json(request())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .brain_status_json(request())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
         );
     }
 
