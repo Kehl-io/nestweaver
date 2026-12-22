@@ -4,6 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Exclude the duplicate ../Cargo.toml alias created by the Cargo updater.
+    # GitHub drops literal parent-path patterns; remove after the upstream fix:
+    # https://github.com/dependabot/dependabot-core/issues/17352
+    exclude-paths:
+      - ".?/Cargo.toml"
     groups:
       rust-dependencies:
         patterns:
