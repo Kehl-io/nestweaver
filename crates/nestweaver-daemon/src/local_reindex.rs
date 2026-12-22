@@ -245,13 +245,28 @@ impl LocalHeadPoll {
             let Some(head) = checkout_head(root, &state.shutdown_started) else {
                 continue;
             };
-            if head == repo.indexed_sha {
+            // Shared Git excludes can change source coverage without moving
+            // HEAD. Every registered affected checkout participates in this
+            // bounded census, including peers without the interactive watcher.
+            let exclude_proof = match nestweaver_engine::git_cmd::shared_git_exclude_fingerprint(
+                root,
+            ) {
+                Ok(proof) => proof,
+                Err(error) => {
+                    tracing::debug!(repo_uid = %repo.uid, %error, "deferred shared Git exclude probe");
+                    None
+                }
+            };
+            let exclude_changed =
+                shared_git_exclude_changed(&state.store, &repo.uid, exclude_proof.as_deref())?;
+            if head == repo.indexed_sha && !exclude_changed {
                 if watched {
                     self.watched_head = None;
                 }
                 continue;
             }
-            if watched
+            if !exclude_changed
+                && watched
                 && let Some(watch) = &watch
                 && !self.watched_head_due(watch.id, &head, Instant::now())
             {
@@ -267,7 +282,17 @@ impl LocalHeadPoll {
             let Some(current) = state.store.lookup_repo(&repo.uid)? else {
                 continue;
             };
-            if registered_git_root(&current) != Some(root) || current.indexed_sha == head {
+            if registered_git_root(&current) != Some(root) {
+                continue;
+            }
+            if current.indexed_sha == head
+                && (!exclude_changed
+                    || !shared_git_exclude_changed(
+                        &state.store,
+                        &current.uid,
+                        exclude_proof.as_deref(),
+                    )?)
+            {
                 continue;
             }
             let Ok(queue) = queue.try_lock() else {
@@ -275,7 +300,7 @@ impl LocalHeadPoll {
             };
             if !queue.has_pending(&repo.uid)? {
                 queue.enqueue(&repo.uid, &repo.instance_id, root)?;
-                tracing::info!(repo_uid = %repo.uid, %head, "queued automatic index after detecting local Git HEAD change");
+                tracing::info!(repo_uid = %repo.uid, %head, exclude_changed, "queued automatic index after detecting local Git input change");
             }
         }
         Ok(())
@@ -291,6 +316,17 @@ impl LocalHeadPoll {
                 false
             }
         }
+    }
+}
+
+fn shared_git_exclude_changed(
+    store: &GraphStore,
+    repo_uid: &str,
+    observed: Option<&str>,
+) -> anyhow::Result<bool> {
+    match observed {
+        Some(proof) => Ok(store.get_repo_shared_git_exclude(repo_uid)?.as_deref() != Some(proof)),
+        None => Ok(false),
     }
 }
 
@@ -780,6 +816,25 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn shared_git_exclude_poll_checks_each_published_repo_independently() {
+        let store = GraphStore::in_memory().unwrap();
+        for repo in ["repo:first", "repo:second"] {
+            store
+                .finish_repo_source_publication_with_shared_git_exclude(repo, None, Some("old"))
+                .unwrap();
+        }
+        assert!(shared_git_exclude_changed(&store, "repo:first", Some("new")).unwrap());
+        assert!(shared_git_exclude_changed(&store, "repo:second", Some("new")).unwrap());
+        assert!(!shared_git_exclude_changed(&store, "repo:unrelated", None).unwrap());
+        assert!(shared_git_exclude_changed(&store, "repo:legacy", Some("new")).unwrap());
+        store
+            .finish_repo_source_publication_with_shared_git_exclude("repo:first", None, Some("new"))
+            .unwrap();
+        assert!(!shared_git_exclude_changed(&store, "repo:first", Some("new")).unwrap());
+        assert!(shared_git_exclude_changed(&store, "repo:second", Some("new")).unwrap());
     }
 
     #[test]

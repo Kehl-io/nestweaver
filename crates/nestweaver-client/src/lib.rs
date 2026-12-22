@@ -1250,7 +1250,9 @@ fn verify_requested_config_with_health(
 pub async fn verify_running_daemon_config(db_path: &Path, requested_path: &Path) -> Result<()> {
     let requested = RestartConfig::for_cold_start(Some(requested_path))?;
     let remedy = restart_with_requested_config_remedy(db_path, &requested);
-    let mut client = DaemonClient::connect_existing(db_path)
+    // The incumbent may have claimed its pidfile before binding the socket.
+    // Use the same bounded readiness budget as a newly launched daemon.
+    let health = DaemonClient::wait_healthy(db_path, autostart::daemon_boot_timeout_for(db_path))
         .await
         .with_context(|| {
             format!(
@@ -1258,19 +1260,13 @@ pub async fn verify_running_daemon_config(db_path: &Path, requested_path: &Path)
                 requested.as_path().unwrap().display()
             )
         })?;
-    let health = client.health_check().await.with_context(|| {
-        format!(
-            "cannot verify HealthCheck for explicit --config {}; effective config is unknown. {remedy}",
-            requested.as_path().unwrap().display()
-        )
-    })?;
     verify_requested_config_with_health(db_path, &health, requested_path)
 }
 
 /// Connect to a replacement and require current-version runtime identity,
 /// pidfile ownership, and exact effective-config agreement before accepting it.
 pub async fn connect_verified_replacement(
-    sock_path: &PathBuf,
+    sock_path: &Path,
     db_path: &Path,
     expected_config: &RestartConfig,
 ) -> Result<DaemonClient> {
@@ -1745,6 +1741,23 @@ impl DaemonClient {
         db_path: &Path,
         config_path: Option<&Path>,
     ) -> Result<Option<Self>> {
+        Self::connect_existing_verified_read_impl(db_path, config_path, false).await
+    }
+
+    /// A file-less anchor must be served by a verified read-only replica.
+    /// Pin its channel to the original connection for the entire attachment.
+    pub async fn connect_existing_verified_replica(
+        db_path: &Path,
+        config_path: Option<&Path>,
+    ) -> Result<Option<Self>> {
+        Self::connect_existing_verified_read_impl(db_path, config_path, true).await
+    }
+
+    async fn connect_existing_verified_read_impl(
+        db_path: &Path,
+        config_path: Option<&Path>,
+        replica_only: bool,
+    ) -> Result<Option<Self>> {
         // Parse caller intent even when no socket exists. A bad explicit or
         // persisted config must not be mistaken for an absent local endpoint.
         let effective = RestartConfig::for_automatic_cold_start(db_path, config_path)?;
@@ -1755,7 +1768,7 @@ impl DaemonClient {
         {
             return Ok(None);
         }
-        let mut client = match Self::connect_existing(db_path).await {
+        let mut client = match Self::connect_existing_with_reconnect(db_path, !replica_only).await {
             Ok(client) => client,
             // Stale socket files are still no live local endpoint. Preserve
             // missing-DB upstream-only routing without spawning anything.
@@ -1773,7 +1786,16 @@ impl DaemonClient {
             }
             Err(error) => return Err(error),
         };
-        let health = client.health_check().await?;
+        let health = if replica_only {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.health_check())
+                .await
+            {
+                Ok(Ok(health)) if health.serves_read_only_replica() => health,
+                _ => return Ok(None),
+            }
+        } else {
+            client.health_check().await?
+        };
         verify_existing_read_health(db_path, &health)?;
         let _identity = verified_incumbent_identity(db_path, &instance_id, &health)?;
         if let Some(config) = effective.as_path() {
@@ -1785,6 +1807,10 @@ impl DaemonClient {
     /// Connect to an already-running daemon for this database without
     /// auto-starting a new process.
     pub async fn connect_existing(db_path: &Path) -> Result<Self> {
+        Self::connect_existing_with_reconnect(db_path, true).await
+    }
+
+    async fn connect_existing_with_reconnect(db_path: &Path, reconnect: bool) -> Result<Self> {
         let canonical_db = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
         let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(&canonical_db);
         // Attempt each candidate asynchronously. A synchronous acceptance
@@ -1797,7 +1823,7 @@ impl DaemonClient {
                 continue;
             }
             nestweaver_daemon::lifecycle::watch_daemon_exit_as_client(db_path);
-            match Self::connect_to_socket(sock_path).await {
+            match Self::connect_to_socket_with_reconnect(sock_path, reconnect).await {
                 Ok(client) => return Ok(client),
                 Err(error) => last_error = Some(error),
             }
@@ -1812,9 +1838,13 @@ impl DaemonClient {
     }
 
     /// Connect to an existing socket without auto-start or version check.
-    #[allow(clippy::ptr_arg)]
-    async fn connect_to_socket(sock_path: &PathBuf) -> Result<Self> {
-        let path = sock_path.clone();
+    async fn connect_to_socket(sock_path: &Path) -> Result<Self> {
+        Self::connect_to_socket_with_reconnect(sock_path, true).await
+    }
+
+    async fn connect_to_socket_with_reconnect(sock_path: &Path, reconnect: bool) -> Result<Self> {
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let path = sock_path.to_path_buf();
         let channel = Endpoint::try_from("http://[::]:50051")
             .context("failed to create endpoint")?
             // Bound connection establishment so a wedged/half-open socket can't hang the
@@ -1823,7 +1853,14 @@ impl DaemonClient {
             .connect_timeout(std::time::Duration::from_secs(5))
             .connect_with_connector(service_fn(move |_: Uri| {
                 let path = path.clone();
+                let connected = connected.clone();
                 async move {
+                    if !reconnect && connected.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "verified replica connection was lost",
+                        ));
+                    }
                     let stream = tokio::net::UnixStream::connect(path).await?;
                     Ok::<_, std::io::Error>(TokioIo::new(stream))
                 }
@@ -1959,28 +1996,24 @@ impl DaemonClient {
             // remaining budget so the loop never overshoots `timeout` by up
             // to 10s.
             let remaining = timeout.saturating_sub(start.elapsed());
-            match Self::connect_existing(db_path).await {
-                Ok(mut client) => {
-                    match tokio::time::timeout(remaining, client.health_check()).await {
-                        Ok(Ok(resp)) => {
-                            anyhow::ensure!(
-                                resp.backing_file_valid != Some(false),
-                                "daemon is responsive but its database backing file is unhealthy: {}",
-                                resp.backing_file_error
-                            );
-                            return Ok(resp);
-                        }
-                        Ok(Err(e)) => {
-                            tracing::debug!("wait_healthy: health check not yet passing: {e:#}")
-                        }
-                        Err(_) => {
-                            tracing::debug!(
-                                "wait_healthy: health check exceeded the remaining budget"
-                            )
-                        }
-                    }
+            match tokio::time::timeout(remaining, async {
+                let mut client = Self::connect_existing(db_path).await?;
+                client.health_check().await
+            })
+            .await
+            {
+                Ok(Ok(resp)) => {
+                    anyhow::ensure!(
+                        resp.backing_file_valid != Some(false),
+                        "daemon is responsive but its database backing file is unhealthy: {}",
+                        resp.backing_file_error
+                    );
+                    return Ok(resp);
                 }
-                Err(e) => tracing::debug!("wait_healthy: daemon not yet connectable: {e:#}"),
+                Ok(Err(error)) => {
+                    tracing::debug!("wait_healthy: daemon not yet healthy: {error:#}")
+                }
+                Err(_) => tracing::debug!("wait_healthy: attempt exceeded the remaining budget"),
             }
             if start.elapsed() >= timeout {
                 anyhow::bail!(
@@ -1989,7 +2022,7 @@ impl DaemonClient {
                     timeout.as_secs_f64()
                 );
             }
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(delay.min(timeout.saturating_sub(start.elapsed()))).await;
             delay = (delay * 2).min(max_delay);
         }
     }

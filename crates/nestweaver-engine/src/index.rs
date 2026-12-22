@@ -5027,15 +5027,31 @@ fn prepare_index_resolution(
         .union(removed_files)
         .cloned()
         .collect();
-    // A root Cargo library alias can change without touching any source.
-    // Watcher batches expand config events before arriving here. A warm full
-    // scan must seed the affected context itself, even with a cold parse cache.
-    let cargo_context_changed = extra_dependents.is_none()
-        && file_languages.contains_key("src/main.rs")
-        && (changed_or_removed.contains("src/lib.rs")
-            || include_rust && resolver_inputs.as_deref() != prior_resolver_inputs);
+    // Resolver configuration can change without touching any source. A watcher
+    // may transfer this work to the ordinary background index path. Resolve
+    // every eligible source against the new context before publishing its
+    // proof, even when the filemeta cache reports everything unchanged.
+    let workspace_sources = include_rust
+        || file_languages
+            .values()
+            .copied()
+            .any(language_uses_workspace_context);
+    let whole_index_scan = extra_dependents.is_none() && reader.version_id() == "local";
+    let rust_library_changed =
+        file_languages.contains_key("src/main.rs") && changed_or_removed.contains("src/lib.rs");
+    let resolver_context_changed = whole_index_scan
+        && (rust_library_changed
+            || workspace_sources && resolver_inputs.as_deref() != prior_resolver_inputs);
+    if background_timings && whole_index_scan && workspace_sources {
+        anyhow::ensure!(
+            resolver_inputs.is_some(),
+            "resolver configuration inputs are unavailable for index replay"
+        );
+    }
+    let resolve_all = resolve_all
+        || resolver_context_changed && (resolver_inputs.is_some() || !workspace_sources);
     let skip_resolution = !resolve_all
-        && !cargo_context_changed
+        && !resolver_context_changed
         && changed_or_removed.is_empty()
         && resolution_deps.is_some_and(|rd| !rd.is_empty_for_repo(r_uid));
 
@@ -5061,18 +5077,17 @@ fn prepare_index_resolution(
             "could not hydrate every eligible file for watcher debt repair"
         );
         None
-    } else if cargo_context_changed && files_unchanged > 0 {
-        // Re-resolve the full view so simultaneous source changes still
-        // refresh dependents outside the Cargo workspace languages.
+    } else if resolver_context_changed && files_unchanged > 0 {
+        // An explicit local scan can still publish its degraded resolver view
+        // without claiming a configuration proof, as it did before.
         let affected = file_languages.keys().cloned().collect();
-        let included = include_missing_seeded_importer_parses(
+        Some(include_missing_seeded_importer_parses(
             reader,
             parsed_files_for_resolver,
             &mut type_envs,
             file_languages,
             &affected,
-        );
-        Some(included)
+        ))
     } else if !skip_resolution
         && !changed_or_removed.is_empty()
         && files_unchanged > 0
@@ -5755,6 +5770,23 @@ where
     let mut spec_files: Vec<PathBuf> = Vec::new();
 
     let repo_path = reader.root();
+    // Capture the policy before inventory discovery. If the exclude changes
+    // during a foreground scan, a later poll observes a different proof;
+    // automatic preparation also fences the file through WorktreeObservation.
+    let shared_git_exclude = match root_path {
+        Some(root) => match crate::git_cmd::shared_git_exclude_fingerprint(Path::new(root)) {
+            Ok(proof) => proof,
+            Err(error) if background.is_some() => {
+                tracing::warn!(repo_uid = %r_uid, %error, "deferred automatic index until shared Git exclude is readable");
+                return Err(BackgroundIndexInputsChanged(
+                    "shared Git exclude could not be read safely",
+                )
+                .into());
+            }
+            Err(error) => return Err(error).context("capture shared Git exclude proof"),
+        },
+        None => None,
+    };
     let discovered_files = reader
         .list_files()
         .context("ContentReader::list_files failed")?;
@@ -6834,7 +6866,12 @@ where
                 },
                 type_envs,
             )?;
-            (paths, resolution, HashSet::new())
+            let previous_services = if incremental_replacement {
+                store.repo_service_uids(&r_uid)?
+            } else {
+                HashSet::new()
+            };
+            (paths, resolution, previous_services)
         };
         let vanished_files = paths.vanished;
         let publication_edges = resolution.all_edges();
@@ -6939,11 +6976,6 @@ where
                         GraphStore::delete_file_node_on(&txn, file_uid)?;
                     }
                 }
-                // Contract reconciliation has its own post-commit outcome.
-                // Service nodes, however, use COPY with deterministic IDs.
-                if background.is_none() {
-                    GraphStore::clear_repo_services_on(&txn, &r_uid)?;
-                }
                 files_deleted += vanished_files.len();
                 files_removed = vanished_files.len();
                 #[cfg(test)]
@@ -6963,7 +6995,7 @@ where
             .context("bulk_index_write")?;
             let file_write_ms = bulk_started.elapsed().as_millis();
             let mut edge_write_ms = 0;
-            if background.is_some() {
+            if incremental_replacement {
                 let touched_services: HashSet<_> = reindex_deleted_files
                     .iter()
                     .filter_map(|path| path.rsplit_once('/'))
@@ -7210,7 +7242,18 @@ where
                 }
             }
         }
-        if let Some(proof) = resolver_inputs {
+        let covered_shared_git_exclude = shared_git_exclude.as_deref().filter(|_| {
+            unreadable_dirs.is_empty() && !automatic_source_is_incomplete(reader, &skipped_files)
+        });
+        if let Some(proof) = covered_shared_git_exclude {
+            store
+                .finish_repo_source_publication_with_shared_git_exclude(
+                    &r_uid,
+                    resolver_inputs,
+                    Some(proof),
+                )
+                .context("complete source publication with shared Git exclude proof")?;
+        } else if let Some(proof) = resolver_inputs {
             store
                 .finish_repo_source_publication(&r_uid, proof)
                 .context("complete source publication with resolver inputs")?;
@@ -26518,6 +26561,85 @@ module.exports = { check, plain };\n";
     }
 
     #[test]
+    fn foreground_service_membership_matches_forced_index_after_relocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let db = dir.path().join("graph.lbug");
+        for part in ["root/nested", "untouched", "moved"] {
+            fs::create_dir_all(repo.join(part)).unwrap();
+        }
+        fs::write(
+            repo.join("root/provider.js"),
+            "export function provider() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("root/nested/helper.js"),
+            "export function helper() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("untouched/keep.js"),
+            "export function keep() {}\n",
+        )
+        .unwrap();
+        let url = "https://example.test/services";
+        let uid = repo_uid("test", url);
+        let services = |store: &GraphStore| {
+            let mut rows = store
+                .list_services(None)
+                .unwrap()
+                .into_iter()
+                .filter(|service| service.repo_uid == uid)
+                .map(|service| {
+                    let mut symbols = store
+                        .symbols_in_service(&service.uid)
+                        .unwrap()
+                        .into_iter()
+                        .map(|symbol| symbol.uid)
+                        .collect::<Vec<_>>();
+                    symbols.sort();
+                    (service.uid, symbols)
+                })
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        index_directory(&repo, &db, "test", url, "base").unwrap();
+        for operation in 0..4 {
+            match operation {
+                0 => {
+                    fs::write(repo.join("root/package.json"), r#"{"name":"package-root"}"#)
+                        .unwrap();
+                }
+                1 => {
+                    fs::rename(
+                        repo.join("root/provider.js"),
+                        repo.join("moved/provider.js"),
+                    )
+                    .unwrap();
+                    fs::rename(
+                        repo.join("root/package.json"),
+                        repo.join("moved/package.json"),
+                    )
+                    .unwrap();
+                }
+                2 => {
+                    fs::remove_file(repo.join("root/nested/helper.js")).unwrap();
+                }
+                _ => {
+                    fs::remove_file(repo.join("moved/package.json")).unwrap();
+                }
+            }
+            let result = index_directory(&repo, &db, "test", url, "after").unwrap();
+            assert!(result.files_unchanged > 0);
+            let actual = services(&GraphStore::open_or_create(&db).unwrap());
+            let (_, oracle) = index_directory_in_memory(&repo, "test", url, "after").unwrap();
+            assert_eq!(actual, services(&oracle), "operation {operation}");
+        }
+    }
+
+    #[test]
     fn failed_index_delta_preserves_previous_files_edges_and_revision() {
         assert_index_delta_rollback(false);
     }
@@ -26682,7 +26804,7 @@ module.exports = { check, plain };\n";
                 .iter()
                 .any(|s| s.name == "replacementProvider")
         );
-        if background {
+        {
             let service_names: HashSet<_> = store
                 .list_services(None)
                 .unwrap()
@@ -27145,6 +27267,168 @@ impl Counter {
         assert!(store.load_typed_edges().unwrap().iter().any(
             |(source, target, kind, _, _)| source == &test && target == &get && kind == "CALLS"
         ));
+    }
+
+    #[test]
+    fn c_cpp_go_value_reads_and_dead_code_survive_ordinary_and_forced_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let c = "#define MAXN 3\nenum Size { E_ONE = 1 };\nstatic const int kLimit = 2;\nstatic const int unusedStatic = 4;\nint main() { return MAXN + E_ONE + kLimit; }\n";
+        let cpp = "#define CPP_LIMIT 3\nnamespace Config { constexpr int Count = 1; }\nnamespace Other { constexpr int Count = 2; }\nenum class Mode { Ready, Idle };\nenum class OtherMode { Ready, NeverUsed };\nint main() { return Config::Count + int(Mode::Ready) + CPP_LIMIT; }\n";
+        let go = "package main\nconst Limit = 1\nvar counter = 2\nvar shadowed = 3\nconst Unused = 4\nfunc main() { shadowed := 5; println(Limit + counter + shadowed) }\n";
+        for (file, source) in [("a.c", c), ("b.cpp", cpp), ("c.go", go)] {
+            fs::write(repo.join(file), source).unwrap();
+        }
+        let url = "https://example.test/value-reads";
+        let uid = repo_uid("test", url);
+        let db = dir.path().join("graph.lbug");
+        index_directory(&repo, &db, "test", url, "initial").unwrap();
+        let inspect = |store: &GraphStore| {
+            let edges = store.load_typed_edges().unwrap();
+            let report = crate::dead_code::detect_dead_code(store).unwrap();
+            let mut reads = Vec::new();
+            let mut candidates = Vec::new();
+            for (file, live_lines, dead_lines) in [
+                (
+                    "a.c",
+                    vec![("MAXN", 1), ("E_ONE", 2), ("kLimit", 3)],
+                    vec![("unusedStatic", 4)],
+                ),
+                (
+                    "b.cpp",
+                    vec![("CPP_LIMIT", 1), ("Count", 2), ("Ready", 4)],
+                    vec![("Count", 3), ("Ready", 5), ("Idle", 4), ("NeverUsed", 5)],
+                ),
+                (
+                    "c.go",
+                    vec![("Limit", 2), ("counter", 3)],
+                    vec![("shadowed", 4), ("Unused", 5)],
+                ),
+            ] {
+                let symbols = store.symbols_in_file_in_repo(file, &uid).unwrap();
+                let main = symbols.iter().find(|symbol| symbol.name == "main").unwrap();
+                for (name, line) in live_lines {
+                    let symbol = symbols
+                        .iter()
+                        .find(|symbol| symbol.name == name && symbol.start_line == line)
+                        .unwrap();
+                    assert!(
+                        edges.iter().any(|edge| edge.0 == main.uid
+                            && edge.1 == symbol.uid
+                            && edge.2 == "ACCESSES"),
+                        "{file}:{name}"
+                    );
+                    assert!(
+                        !report
+                            .unreachable_symbols
+                            .iter()
+                            .any(|dead| dead.uid == symbol.uid),
+                        "{file}:{name}"
+                    );
+                    reads.push(symbol.uid.clone());
+                }
+                for (name, line) in dead_lines {
+                    let symbol = symbols
+                        .iter()
+                        .find(|symbol| symbol.name == name && symbol.start_line == line)
+                        .unwrap();
+                    assert!(
+                        !edges.iter().any(|edge| edge.0 == main.uid
+                            && edge.1 == symbol.uid
+                            && edge.2 == "ACCESSES"),
+                        "false read: {file}:{name}:{line}"
+                    );
+                    assert!(
+                        report
+                            .unreachable_symbols
+                            .iter()
+                            .any(|dead| dead.uid == symbol.uid),
+                        "missing control: {file}:{name}:{line}"
+                    );
+                    candidates.push(symbol.uid.clone());
+                }
+            }
+            (reads, candidates)
+        };
+        let before = inspect(&GraphStore::open_or_create(&db).unwrap());
+        fs::write(repo.join("a.c"), format!("{c}\n// ordinary change\n")).unwrap();
+        let delta = index_directory(&repo, &db, "test", url, "changed").unwrap();
+        assert_eq!(delta.files_unchanged, 2);
+        assert_eq!(inspect(&GraphStore::open_or_create(&db).unwrap()), before);
+        index_directory_with_options(&repo, &db, "test", url, "changed", true, None).unwrap();
+        assert_eq!(inspect(&GraphStore::open_or_create(&db).unwrap()), before);
+    }
+
+    #[test]
+    fn delegated_index_replays_resolver_config_only_changes() {
+        for git_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            let db = dir.path().join("graph.lbug");
+            for part in ["a", "b", "src"] {
+                fs::create_dir_all(repo.join(part)).unwrap();
+            }
+            for part in ["a", "b"] {
+                fs::write(
+                    repo.join(part).join("target.ts"),
+                    "export function selected() {}\n",
+                )
+                .unwrap();
+            }
+            fs::write(repo.join("src/caller.ts"), "import { selected } from '@choice/target';\nexport function caller() { return selected(); }\n").unwrap();
+            let config = repo.join("tsconfig.json");
+            let write_config = |target: &str| {
+                fs::write(
+                    &config,
+                    format!(r#"{{"compilerOptions":{{"paths":{{"@choice/*":["{target}/*"]}}}}}}"#),
+                )
+                .unwrap()
+            };
+            write_config("a");
+            let sha = if git_backed {
+                commit_all_in(&repo, "base")(&["rev-parse", "HEAD"])
+            } else {
+                String::new()
+            };
+            let url = format!("file://{}", repo.display());
+            let uid = repo_uid("test", &url);
+            index_directory(&repo, &db, "test", &url, &sha).unwrap();
+            let store = GraphStore::open_or_create(&db).unwrap();
+            let caller = store.lookup_symbols_by_name("caller").unwrap()[0]
+                .uid
+                .clone();
+            let target = || {
+                store
+                    .callees_of(&caller)
+                    .unwrap()
+                    .into_iter()
+                    .map(|symbol| symbol.file_path)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(target(), ["a/target.ts"]);
+            let previous = store.get_repo_resolver_inputs(&uid).unwrap().unwrap();
+            write_config("b");
+            let opts = IndexOptions::new("test", &url, &sha)
+                .write_gate(crate::WriteGate::new(), "config_replay");
+            let result =
+                index_directory_in_background(&store, &repo, &db, &opts, None, &|| Ok(())).unwrap();
+            assert_eq!(result.files_unchanged, 3);
+            assert_eq!(result.files_count, 0);
+            assert_eq!(target(), ["b/target.ts"]);
+            let current = store.get_repo_resolver_inputs(&uid).unwrap().unwrap();
+            assert_ne!(current, previous);
+            let (_, oracle) = index_directory_in_memory(&repo, "test", &url, &sha).unwrap();
+            assert_eq!(
+                oracle.callees_of(&caller).unwrap()[0].file_path,
+                "b/target.ts"
+            );
+            assert_eq!(
+                oracle.get_repo_resolver_inputs(&uid).unwrap().as_deref(),
+                Some(current.as_str())
+            );
+            assert!(!store.repo_publication_incomplete(&uid).unwrap());
+        }
     }
 
     #[test]

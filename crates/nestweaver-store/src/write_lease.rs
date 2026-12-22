@@ -300,6 +300,9 @@ pub struct DbWriteLease {
     _namespace_file: Option<std::fs::File>,
     _namespace_anchor: Option<crate::stable_anchor::StableAnchor>,
     _db_file: std::fs::File,
+    // Held after the graph descriptor closes: ordinary descriptor closes and
+    // checkpoints can release POSIX locks even though this writer is alive.
+    inode_anchor: crate::stable_anchor::StableAnchor,
     _lease_file: std::fs::File,
     /// Records that this process owns the sidecar flock. This is diagnostic,
     /// not an additional authority: it prevents the corruption classifier's
@@ -362,6 +365,7 @@ impl DbWriteLease {
         self._namespace_anchor
             .as_ref()
             .is_none_or(|anchor| anchor.is_current())
+            && self.inode_anchor.is_current()
             && self.db_path == canonical_db_path(db_path)
     }
 
@@ -488,6 +492,19 @@ pub fn acquire_db_namespace_lease(data_dir: &Path) -> Result<DbNamespaceLease, W
         _file: file,
         anchor,
         data_dir,
+    })
+}
+
+fn acquire_inode_anchor(
+    db_path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<crate::stable_anchor::StableAnchor, WriteLeaseError> {
+    crate::stable_anchor::StableAnchor::acquire_database_inode(db_path, metadata).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            WriteLeaseError::Held
+        } else {
+            WriteLeaseError::Unavailable(error)
+        }
     })
 }
 
@@ -685,6 +702,17 @@ fn acquire_db_write_lease_inner_with_hook(
     {
         std::fs::create_dir_all(parent).map_err(WriteLeaseError::Unavailable)?;
     }
+    // Take the inode authority before opening a graph descriptor. Even a
+    // failed same-process attempt through a hardlink would otherwise close a
+    // second descriptor and drop the incumbent's POSIX compatibility lock.
+    let existing_inode = match std::fs::metadata(&db_path) {
+        Ok(metadata) => {
+            let anchor = acquire_inode_anchor(&db_path, &metadata)?;
+            Some((metadata, anchor))
+        }
+        Err(error) if allow_creation && error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(WriteLeaseError::Unavailable(error)),
+    };
     // The database descriptor is part of the authority, not merely a probe.
     // Open it first so every cooperating contender has the same lock order.
     // Atomic create-new preserves provenance for staged publication creation;
@@ -724,13 +752,31 @@ fn acquire_db_write_lease_inner_with_hook(
     // `open_or_create` see a corrupt-looking database rather than an absent
     // one -- the nw-126 shape, where a zero-length artifact made a live
     // database look unopenable. A database we did NOT create is never removed.
+    let mut held_inode = None;
+    let mut legacy_lock_held = false;
     let remaining = (|| {
+        use std::os::unix::fs::MetadataExt;
+        let opened = db_file.metadata().map_err(WriteLeaseError::Unavailable)?;
+        held_inode = Some(match existing_inode {
+            Some((expected, anchor))
+                if (expected.dev(), expected.ino()) == (opened.dev(), opened.ino()) =>
+            {
+                anchor
+            }
+            Some(_) => {
+                return Err(WriteLeaseError::Unavailable(std::io::Error::other(
+                    "database inode changed while acquiring writer authority",
+                )));
+            }
+            None => acquire_inode_anchor(&db_path, &opened)?,
+        });
         // Take the same whole-file POSIX record-lock class used by lbug itself.
         // This is the compatibility bridge for a live pre-upgrade writer that
         // knows nothing about the sidecar: successful authority acquisition
         // must exclude it, not merely exclude other upgraded NestWeaver
         // processes.
         lock_posix_write_nonblocking(&db_file)?;
+        legacy_lock_held = true;
         // Never flock this same inode as well. Linux keeps the two lock
         // families independent, while macOS makes them cooperate and a second
         // interface can contend with this process's own record lock. The
@@ -813,18 +859,24 @@ fn acquire_db_write_lease_inner_with_hook(
     let (lease_file, created_write_lock) = match remaining {
         Ok(held) => held,
         Err(error) => {
-            if created_db_file {
-                // Close our descriptor first so the unlink cannot race this
-                // process's own record lock on the inode being removed.
-                drop(db_file);
-                if let Err(error) = std::fs::remove_file(&db_path) {
-                    tracing::warn!(
-                        path = %db_path.display(),
-                        %error,
-                        "failed acquisition could not remove the database inode it created; \
-                         an empty file may remain"
-                    );
-                }
+            // If a contender won the new inode's authority, or the path was
+            // replaced, it is not safe to unlink its file. Remove only our
+            // still-empty inode, while both independent writer locks are held.
+            if created_db_file
+                && legacy_lock_held
+                && held_inode
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.is_current())
+                && db_file.metadata().is_ok_and(|metadata| metadata.len() == 0)
+                && crate::stable_anchor::descriptor_matches_path(&db_file, &db_path)
+                && let Err(error) = std::fs::remove_file(&db_path)
+            {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    %error,
+                    "failed acquisition could not remove the database inode it created; \
+                     an empty file may remain"
+                );
             }
             return Err(error);
         }
@@ -837,6 +889,7 @@ fn acquire_db_write_lease_inner_with_hook(
         _namespace_file: namespace_file,
         _namespace_anchor: namespace_anchor,
         _db_file: db_file,
+        inode_anchor: held_inode.expect("successful writer acquisition holds inode authority"),
         _lease_file: lease_file,
         _self_latch: self_latch,
         db_path,
@@ -934,12 +987,21 @@ pub fn write_lease_state(db_path: &Path) -> WriteLeaseState {
     if sidecar_state == WriteLeaseState::Held {
         return WriteLeaseState::Held;
     }
+    // Unlike a path sidecar, this authority is shared by every hardlink.
+    let inode_state = database_inode_writer_state(&db_path);
+    if inode_state == WriteLeaseState::Held {
+        return WriteLeaseState::Held;
+    }
     // The database inode belongs exclusively to the POSIX compatibility
     // protocol. Probing it with flock as well is harmless on Linux, where the
     // lock families are independent, but on macOS that flock can conflict with
     // a POSIX lock held by this very process and falsely report an external
     // writer. Upgraded writers are already visible through the stable sidecar.
-    let states = [sidecar_state, probe_posix_write_lock_state(&db_path)];
+    let states = [
+        sidecar_state,
+        inode_state,
+        probe_posix_write_lock_state(&db_path),
+    ];
     if states.contains(&WriteLeaseState::Held) {
         WriteLeaseState::Held
     } else if states.contains(&WriteLeaseState::Unknown) {
@@ -947,6 +1009,34 @@ pub fn write_lease_state(db_path: &Path) -> WriteLeaseState {
     } else {
         WriteLeaseState::Free
     }
+}
+
+/// Probe an existing cooperating inode authority without opening the graph.
+pub(crate) fn database_inode_writer_state(db_path: &Path) -> WriteLeaseState {
+    let db_path = canonical_db_path(db_path);
+    match std::fs::metadata(&db_path) {
+        Ok(metadata) => {
+            match crate::stable_anchor::database_inode_anchor_path(&db_path, &metadata) {
+                Ok(path) => probe_flock_state(&path),
+                Err(_) => WriteLeaseState::Unknown,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => WriteLeaseState::Free,
+        Err(_) => WriteLeaseState::Unknown,
+    }
+}
+
+/// Writable admission must allow a bounded fork-to-exec retirement window,
+/// like an actual lease acquisition. Diagnostics still probe immediately.
+pub(crate) fn wait_for_database_inode_writer_state(db_path: &Path) -> WriteLeaseState {
+    for attempt in 0..=100 {
+        let state = database_inode_writer_state(db_path);
+        if state != WriteLeaseState::Held || attempt == 100 {
+            return state;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    unreachable!("bounded inode authority probe always returns")
 }
 
 fn probe_flock_state(path: &Path) -> WriteLeaseState {
@@ -2001,6 +2091,97 @@ mod tests {
             "a failed duplicate acquisition released the incumbent POSIX lock: {stdout}"
         );
         drop(authority);
+    }
+
+    #[test]
+    fn direct_reopen_waits_for_retiring_inode_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("brain.lbug");
+        let owner = acquire_db_write_lease(&db).unwrap();
+        let graph = crate::GraphStore::create_with_authority(&db, &owner).unwrap();
+        // A duplicate open description is the exact kernel ownership state
+        // left in another thread's forked child before CLOEXEC at exec.
+        let retiring = owner.inode_anchor.try_clone().unwrap();
+        drop(graph);
+        drop(owner);
+        assert!(!current_process_claims_write_lease(&db));
+        assert_eq!(database_inode_writer_state(&db), WriteLeaseState::Held);
+
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(retiring);
+            });
+            crate::GraphStore::open(&db)
+        });
+        assert!(outcome.is_ok(), "{:?}", outcome.err());
+    }
+
+    #[test]
+    fn hardlink_cannot_mint_a_writer_after_owner_closes_another_descriptor() {
+        const CHILD: &str = "NW_TEST_HARDLINK_WRITER_CHILD";
+        if let Some(alias) = std::env::var_os(CHILD) {
+            let alias = PathBuf::from(alias);
+            assert_eq!(write_lease_state(&alias), WriteLeaseState::Held);
+            assert!(matches!(
+                acquire_existing_db_write_lease(&alias),
+                Err(WriteLeaseError::Held)
+            ));
+            let refusal = crate::GraphStore::open(&alias)
+                .err()
+                .expect("direct writable alias must refuse");
+            assert!(
+                refusal.to_string().contains("writer authority"),
+                "{refusal}"
+            );
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("brain.lbug");
+        let alias = directory.path().join("other.lbug");
+        let owner = acquire_db_write_lease(&db).unwrap();
+        let graph = crate::GraphStore::create_with_authority(&db, &owner).unwrap();
+        graph
+            .insert_repo(&nestweaver_schema::Repo {
+                uid: "repo:retained".into(),
+                url: "https://fixture.invalid/retained".into(),
+                indexed_sha: String::new(),
+                staleness_commits_behind: 0,
+                instance_id: "fixture".into(),
+                name: None,
+                root_path: None,
+            })
+            .unwrap();
+        std::fs::hard_link(&db, &alias).unwrap();
+        // Simulates the owner's ordinary backup opening and closing a graph
+        // descriptor, which releases the process-wide POSIX record lock.
+        drop(std::fs::File::open(&db).unwrap());
+        assert_eq!(write_lease_state(&alias), WriteLeaseState::Held);
+        assert!(matches!(
+            acquire_existing_db_write_lease(&alias),
+            Err(WriteLeaseError::Held)
+        ));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "write_lease::tests::hardlink_cannot_mint_a_writer_after_owner_closes_another_descriptor", "--nocapture"])
+            .env(CHILD, &alias).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(graph.lookup_repo("repo:retained").unwrap().is_some());
+        drop(graph);
+        drop(owner);
+        assert!(acquire_existing_db_write_lease(&alias).is_ok());
+        assert!(
+            crate::GraphStore::open(&db)
+                .unwrap()
+                .lookup_repo("repo:retained")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[cfg(unix)]

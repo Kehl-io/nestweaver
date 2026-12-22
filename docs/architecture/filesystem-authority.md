@@ -66,6 +66,15 @@ cooperating clients during normal operation; replacement resistance requires
 upgraded clients. Descriptor locks are CLOEXEC with bounded fork-before-exec
 retries, matching the existing protocol on Linux and macOS.
 
+An ordinary database writer also holds a registry anchor keyed by its graph's
+device and inode. Canonical paths and symlinks continue to share the path lease;
+hardlinks share the inode anchor even when their path-local locks differ. A
+backup or checkpoint can release process-wide POSIX record locks when an
+ancillary graph descriptor closes. The inode anchor survives such closes until
+the writer releases its lease, while the POSIX compatibility lock remains for
+older writers. Full-registry gc may reclaim an unlocked inode entry because
+future acquisitions revalidate the registry lock and graph identity.
+
 Fresh staged creation checks the held database descriptor's device/inode against
 the current non-symlink path. A path plus a zero length is insufficient proof.
 For resumable Planned creation, a private random seed inode is created and

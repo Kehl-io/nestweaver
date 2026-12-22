@@ -2546,26 +2546,10 @@ fn embedding_identity_operation(
             let defaults = instance_cfg
                 .map(|config| config.embedding.clone())
                 .unwrap_or_default();
-            let ppr = args
-                .get("weight_ppr")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(defaults.weight_ppr)
-                .max(0.0);
-            let bm25 = args
-                .get("weight_bm25")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(defaults.weight_bm25)
-                .max(0.0);
             let semantic = args
                 .get("weight_semantic")
                 .and_then(serde_json::Value::as_f64)
-                .unwrap_or(defaults.weight_semantic)
-                .max(0.0);
-            let semantic = if ppr == 0.0 && bm25 == 0.0 && semantic == 0.0 {
-                defaults.weight_semantic.max(0.0)
-            } else {
-                semantic
-            };
+                .unwrap_or(defaults.weight_semantic);
             (semantic > 0.0).then_some("semantic brain_context")
         }
         // Project context has no per-request semantic knob but does honor the
@@ -3199,14 +3183,30 @@ fn eligibility_config_cached(
     into_result(verdict)
 }
 
-/// The daemon's additions to a dispatched `brain_status` (both JSON routes).
-///
-/// Status is what a user runs to see what the daemon is doing, so nothing
-/// here may fail it: an eligibility reload that fails (an unreadable or
-/// invalid config file) keeps the shared builder's rows and is disclosed as a
-/// warning instead of turning the whole answer into an error.
-fn annotate_brain_status(state: &DaemonState, value: &mut serde_json::Value) {
-    if let Err(error) = refresh_status_eligibility(state, value) {
+/// Build status with the live repo eligibility policy in the shared inventory
+/// builder, before it resolves checkout provenance. An unreadable config
+/// retains the startup policy and discloses the failed reload. The rest of
+/// the dispatch still uses the daemon's startup settings.
+fn dispatch_with_status_eligibility(
+    state: &DaemonState,
+    tool_name: &str,
+    dispatch: impl FnOnce() -> anyhow::Result<serde_json::Value>,
+) -> anyhow::Result<serde_json::Value> {
+    if tool_name != "brain_status" {
+        return dispatch();
+    }
+    let (mut value, error) = match current_repo_eligibility_config(state) {
+        Ok(config) => (
+            nestweaver_mcp::tools::with_brain_status_repo_eligibility(config, dispatch)?,
+            None,
+        ),
+        Err(error) => (dispatch()?, Some(error)),
+    };
+    let error = error.or_else(|| {
+        (!value.get("repos").is_some_and(serde_json::Value::is_array))
+            .then(|| anyhow::anyhow!("brain_status response has no repository inventory"))
+    });
+    if let Some(error) = error {
         let message = format!("{error:#}");
         tracing::warn!(error = %message, "brain_status: repository eligibility not refreshed");
         if let Some(object) = value.as_object_mut() {
@@ -3223,29 +3223,8 @@ fn annotate_brain_status(state: &DaemonState, value: &mut serde_json::Value) {
             }
         }
     }
-    vault_derivation::status_overlay(state, value);
-}
-
-/// Refresh only eligibility disclosure after tool dispatch (including any
-/// cache hit). All other status fields retain the daemon's startup settings.
-fn refresh_status_eligibility(
-    state: &DaemonState,
-    value: &mut serde_json::Value,
-) -> anyhow::Result<()> {
-    let config = current_repo_eligibility_config(state)?;
-    let rows = value
-        .get_mut("repos")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| anyhow::anyhow!("brain_status response has no repository inventory"))?;
-    // Preserve the shared builder's explicit partial-count response when it
-    // could not enumerate any repositories; there is no inventory to overlay.
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let repos = state.store.list_repos(None)?;
-    *rows =
-        nestweaver_mcp::tools::brain_status_repo_inventory(&state.store, &repos, config.as_deref());
-    Ok(())
+    vault_derivation::status_overlay(state, &mut value);
+    Ok(value)
 }
 
 fn live_binding_source(
@@ -3479,6 +3458,7 @@ pub struct DaemonState {
     /// daemon start. Used by tool dispatch (e.g. F6 `[ranking]` priors in
     /// `brain_search`) via the `set_current_instance_config` thread-local.
     pub instance_cfg: Option<Arc<nestweaver_engine::InstanceConfig>>,
+    pub runtime_retrieval_weights: nestweaver_engine::config::RuntimeRetrievalWeights,
     /// Effective configuration used by this process. Configured paths are
     /// canonicalized at startup; `CompiledDefaults` represents the process's
     /// actual configless/default mode.
@@ -6408,7 +6388,11 @@ impl DaemonService {
 
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
-            nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
+            let instance_cfg = nestweaver_engine::config::retrieval_config_for_dispatch(
+                &state.instance_cfg,
+                &state.runtime_retrieval_weights,
+            );
+            nestweaver_mcp::tools::set_current_instance_config(instance_cfg.clone());
             nestweaver_mcp::tools::set_server_mode(state.server_mode);
 
             // In server mode, clamp depth and result limits per safeguard config
@@ -6464,8 +6448,15 @@ impl DaemonService {
             };
 
             let embed_ref = embed_arc.as_deref();
+            if tool_name == "brain_context" {
+                nestweaver_mcp::tools::validate_effective_retrieval_weights(
+                    &args,
+                    instance_cfg.as_deref(),
+                )
+                .map_err(|error| invalid_tool_arguments_status(error.to_string()))?;
+            }
             if let Some(operation) =
-                embedding_identity_operation(&tool_name, &args, state.instance_cfg.as_deref())
+                embedding_identity_operation(&tool_name, &args, instance_cfg.as_deref())
             {
                 require_verified_embedding_runtime_identity(
                     &state.store,
@@ -6511,20 +6502,19 @@ impl DaemonService {
             // only inside the exact blocking worker that owns both daemon write
             // admission and the write gate; wrapping the future outside this
             // closure would bless the wrong thread and release too early.
-            let mut value = if has_authoritative_writer {
-                nestweaver_mcp::tools::with_authoritative_writer_ownership(dispatch)
-            } else {
-                dispatch()
-            }
+            let mut value = dispatch_with_status_eligibility(&state, &tool_name, || {
+                if has_authoritative_writer {
+                    nestweaver_mcp::tools::with_authoritative_writer_ownership(dispatch)
+                } else {
+                    dispatch()
+                }
+            })
             .map_err(|e| dispatch_err_to_status(&tool_name, e))?;
             annotate_lexical_identity_degradation(
                 &tool_name,
                 identity_error.as_deref(),
                 &mut value,
             );
-            if tool_name == "brain_status" {
-                annotate_brain_status(&state, &mut value);
-            }
             tracing::debug!(
                 tool = %tool_name,
                 elapsed_ms = t_dispatch.elapsed().as_millis(),
@@ -6673,14 +6663,37 @@ impl DaemonService {
         let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, Status> {
             let _delivery = nestweaver_mcp::tools::scoped_tool_delivery(profile);
             crash_if_test_seam_names(&tool_name);
+            #[cfg(debug_assertions)]
+            if tool_name == "brain_search"
+                && let Some(marker) = std::env::var_os("NESTWEAVER_TEST_HOLD_BLOCKING_READ")
+            {
+                let marker = std::path::PathBuf::from(marker);
+                if std::fs::write(&marker, b"entered").is_ok() {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while marker.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
             nestweaver_mcp::tools::set_current_db_path(state.db_path.clone());
             nestweaver_mcp::tools::set_lite_mode(false);
-            nestweaver_mcp::tools::set_current_instance_config(state.instance_cfg.clone());
+            let instance_cfg = nestweaver_engine::config::retrieval_config_for_dispatch(
+                &state.instance_cfg,
+                &state.runtime_retrieval_weights,
+            );
+            nestweaver_mcp::tools::set_current_instance_config(instance_cfg.clone());
             nestweaver_mcp::tools::set_server_mode(state.server_mode);
 
             let embed_ref = embed_arc.as_deref();
+            if tool_name == "brain_context" {
+                nestweaver_mcp::tools::validate_effective_retrieval_weights(
+                    &args,
+                    instance_cfg.as_deref(),
+                )
+                .map_err(|error| invalid_tool_arguments_status(error.to_string()))?;
+            }
             if let Some(operation) =
-                embedding_identity_operation(&tool_name, &args, state.instance_cfg.as_deref())
+                embedding_identity_operation(&tool_name, &args, instance_cfg.as_deref())
             {
                 require_verified_embedding_runtime_identity(
                     &state.store,
@@ -6703,27 +6716,26 @@ impl DaemonService {
 
             let t_dispatch = std::time::Instant::now();
             let dispatch_tantivy = state.tantivy();
-            let mut value = nestweaver_mcp::tools::dispatch_cancellable(
-                &state.store,
-                dispatch_tantivy.as_deref(),
-                &tool_name,
-                args,
-                embed_ref,
-                Some(&cancel),
-                // Scope or fail closed according to the canonical tool
-                // visibility registry. With no `[authz]` config this is
-                // `VisibleRepos::All` and preserves single-domain behavior.
-                Some(&visible),
-            )
+            let mut value = dispatch_with_status_eligibility(&state, &tool_name, || {
+                nestweaver_mcp::tools::dispatch_cancellable(
+                    &state.store,
+                    dispatch_tantivy.as_deref(),
+                    &tool_name,
+                    args,
+                    embed_ref,
+                    Some(&cancel),
+                    // Scope or fail closed according to the canonical tool
+                    // visibility registry. With no `[authz]` config this is
+                    // `VisibleRepos::All` and preserves single-domain behavior.
+                    Some(&visible),
+                )
+            })
             .map_err(|e| dispatch_err_to_status(&tool_name, e))?;
             annotate_lexical_identity_degradation(
                 &tool_name,
                 identity_error.as_deref(),
                 &mut value,
             );
-            if tool_name == "brain_status" {
-                annotate_brain_status(&state, &mut value);
-            }
             tracing::debug!(
                 tool = %tool_name,
                 elapsed_ms = t_dispatch.elapsed().as_millis(),
@@ -12153,6 +12165,15 @@ impl NestWeaverDaemon for DaemonService {
         //
         // Global context aggregates fail closed for repository-scoped callers.
         let (_, extensions, req) = r.into_parts();
+        if [req.weight_ppr, req.weight_bm25, req.weight_semantic]
+            .into_iter()
+            .flatten()
+            .any(|weight| !weight.is_finite() || weight < 0.0)
+        {
+            return Err(Status::invalid_argument(
+                "retrieval weights (weight_ppr, weight_bm25, weight_semantic) must be finite, non-negative numbers",
+            ));
+        }
         let args = brain_context_args_from_request(&req);
 
         let value = self
@@ -13230,6 +13251,10 @@ impl NestWeaverDaemon for DaemonService {
                 .store
                 .list_vaults(instance)
                 .map_err(|e| Status::internal(format!("list_vaults failed: {e:#}")))?;
+            tracing::debug!(
+                vault_count = vaults.len(),
+                "vault registration inventory read"
+            );
             serde_json::to_string(&vaults)
                 .map_err(|e| Status::internal(format!("serialization failed: {e:#}")))
         })
@@ -15337,11 +15362,13 @@ fn refuse_vault_blind_caller(
     extensions: &tonic::Extensions,
     method: &str,
 ) -> Result<(), Status> {
+    use nestweaver_engine::authz::{Identity, VisibleRepos};
     if state.permission_source.is_enabled()
-        && !matches!(
-            extensions.get::<nestweaver_engine::authz::Identity>(),
-            Some(nestweaver_engine::authz::Identity::Admin)
-        )
+        && (!matches!(extensions.get::<Identity>(), Some(Identity::Admin))
+            || !matches!(
+                state.permission_source.visible_repos(&Identity::Admin, &[]),
+                VisibleRepos::All
+            ))
     {
         return Err(vault_scope_refusal(method));
     }
@@ -17501,11 +17528,35 @@ fn require_snapshot_replica_columns(
     Ok(())
 }
 
+/// Keep instance ownership until the daemon runtime has joined its blocking
+/// tasks. Both the instance lock and database writer authority must survive
+/// runtime drain, including when a blocking task outlives the server future.
+#[derive(Default)]
+pub struct InstanceLifetime {
+    lock: Option<std::fs::File>,
+    store_authority: Option<Arc<lifecycle::DbWriteLease>>,
+    clean_runtime: Option<(std::path::PathBuf, String)>,
+}
+
+impl Drop for InstanceLifetime {
+    fn drop(&mut self) {
+        // The runtime has joined its blocking tasks before this guard drops.
+        // Release the database authority before a successor can claim a new
+        // pidfile inode.
+        drop(self.store_authority.take());
+        if let Some((db_path, instance_id)) = self.clean_runtime.take() {
+            let _ = std::fs::remove_file(lifecycle::pidfile_path(&instance_id));
+            lifecycle::remove_instance_dirs_for_temp_db(&db_path, &instance_id);
+        }
+    }
+}
+
 pub async fn run_server(
     db_path: &Path,
     mut idle_timeout: Option<Duration>,
     config_path: Option<&Path>,
     server_opts: Option<ServerOpts>,
+    instance_lifetime: &mut InstanceLifetime,
 ) -> Result<(), anyhow::Error> {
     #[cfg(feature = "release-fixture-hooks")]
     nestweaver_engine::release_fixture::validate_daemon_start(
@@ -17643,7 +17694,7 @@ pub async fn run_server(
     // from truncating a live sibling's working copy. Held for the process
     // lifetime; released on drop. A daemonize child proves it inherited the
     // launcher's lock instead of trying to acquire a conflicting second flock.
-    let _pid_guard = claim_instance_lock(&instance_id)?;
+    instance_lifetime.lock = claim_instance_lock(&instance_id)?;
 
     // nw-616: record the database, config and idle timeout where `inspect-runtime`
     // and `daemon gc` can read them even when the log is empty. Written only
@@ -17718,6 +17769,14 @@ pub async fn run_server(
             }
         })
     };
+    instance_lifetime.store_authority = write_authority.clone();
+
+    #[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
+    if let Ok(delay) = std::env::var("NESTWEAVER_TEST_BOOT_DELAY_MS")
+        && let Ok(delay) = delay.parse::<u64>()
+    {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
 
     // The pidfile is not ownership proof. The write authority above already
     // took lbug's real whole-database POSIX lock class before the store open,
@@ -17743,8 +17802,6 @@ pub async fn run_server(
         .and_then(|o| o.snapshot.as_ref())
         .is_some();
     let mut snapshot_receipt = None;
-    // Held for the daemon's whole life; see `claim_replica_working_copy`.
-    let mut replica_working_copy_lease = None;
     let db_path = if let Some(snapshot_dir) = server_opts.as_ref().and_then(|o| o.snapshot.clone())
     {
         let schema_hash = instance_cfg
@@ -17761,8 +17818,8 @@ pub async fn run_server(
         // including while it re-materialises over the copy an earlier run left
         // behind: that previous copy is claimed (or refused, when another
         // process holds it) before the snapshot is copied, and held until the
-        // swapped-in copy is claimed. The ordinary write lease, held until
-        // this function returns, makes a second daemon or a direct writable
+        // swapped-in copy is claimed. The ordinary write lease, held through
+        // runtime drain, makes a second daemon or a direct writable
         // open of `replica-work-*/graph.lbug` refuse. The store below is still
         // opened read-only.
         tracing::info!(snapshot = %snapshot_dir.display(), "booting as read-only snapshot replica");
@@ -17779,7 +17836,7 @@ pub async fn run_server(
                     format!("failed to materialize snapshot {}", snapshot_dir.display())
                 })
             })?;
-        replica_working_copy_lease = Some(working_copy_lease);
+        instance_lifetime.store_authority = Some(Arc::new(working_copy_lease));
         let path = receipt.db_path().to_path_buf();
         snapshot_receipt = Some(receipt);
         path
@@ -17888,7 +17945,7 @@ pub async fn run_server(
     // lock on it: the half of the lease a plain writable open in another
     // process checks. Re-arm it on the lease the replica holds, after the last
     // of them, so a direct writable open of the working copy is refused.
-    if let Some(lease) = replica_working_copy_lease.as_ref() {
+    if read_only && let Some(lease) = instance_lifetime.store_authority.as_deref() {
         match lease.rearm_legacy_writer_exclusion() {
             Ok(()) => {}
             Err(lifecycle::WriteLeaseError::Held) => anyhow::bail!(
@@ -18077,6 +18134,23 @@ pub async fn run_server(
     }
 
     let is_server_mode = server_opts.is_some();
+    if is_server_mode && !read_only {
+        let root = bare_clone_root(
+            &db_path,
+            instance_cfg.as_ref().map(|cfg| cfg.workspace.path.as_str()),
+        );
+        let workspace = nestweaver_engine::bare_clone::BareCloneWorkspace::new(&root)?;
+        // Include indexed repositories even if their poll policy is manual or
+        // their declaration was removed. Legacy clone reads must work immediately.
+        if let Some(config) = instance_cfg.as_ref() {
+            for repo in &config.repos {
+                workspace.migrate_existing_clone(&repo.url)?;
+            }
+        }
+        for repo in store.list_repos(None)? {
+            workspace.migrate_existing_clone(&repo.url)?;
+        }
+    }
 
     // Build safeguards and rate limiters for server mode.
     let safeguards = if is_server_mode {
@@ -18251,6 +18325,7 @@ pub async fn run_server(
                 .as_nanos() as u64,
         ),
         instance_cfg,
+        runtime_retrieval_weights: Default::default(),
         effective_config,
         permission_source,
         embedding_runtime: Arc::new(EmbeddingRuntime::unavailable(embedding_status)),
@@ -18836,6 +18911,8 @@ pub async fn run_server(
             // A read-only replica must reject mutating MCP tools before dispatch,
             // just as the gRPC ReadOnlyGuard rejects mutating RPCs.
             s.read_only = read_only;
+            s.runtime_retrieval_weights = state.runtime_retrieval_weights.clone();
+            s.permission_source = state.permission_source.clone();
             s.brain_status_provider =
                 Some(DaemonService::http_brain_status_provider(state.clone()));
             // Build the daemon-side federation coordinator from the instance
@@ -19016,6 +19093,7 @@ pub async fn run_server(
             let admin_state = std::sync::Arc::new(nestweaver_web::state::AdminState {
                 runtime_repo_configs: runtime_repo_configs.clone(),
                 reload_enqueue_debt: Default::default(),
+                runtime_retrieval_weights: state.runtime_retrieval_weights.clone(),
                 startup_authz_rules: state
                     .instance_cfg
                     .as_ref()
@@ -19092,14 +19170,18 @@ pub async fn run_server(
         // Mount /metrics at the top level of the MCP HTTP router so Prometheus
         // scrapers can use the standard path without knowing the /admin/api
         // prefix. S.5: on the network-facing listener the endpoint is gated
-        // behind a bearer token (query or admin) — operational counters are a
+        // behind a bearer token (admin only when policy is enabled); operational counters are a
         // metadata leak on a non-loopback deployment. When no auth is
         // configured (loopback-only dev bind) it stays open for local scrape
         // convenience; validate_bind_security forces --auth-token for any
         // non-loopback bind, so on the network this route is always gated.
+        // Instantiate all operational metric families before the first
+        // authenticated scrape, including when no standalone UI is mounted.
+        nestweaver_web::routes::metrics::init_metrics();
         let metrics_auth = nestweaver_web::routes::metrics::MetricsAuthState {
             auth_token: mcp_auth_token.clone(),
             admin_token: opts.admin_token.clone(),
+            permission_source: Arc::clone(&state.permission_source),
             auth_failure_limiter: Some(auth_failure_limiter.clone()),
         };
         let metrics_route = axum::Router::new()
@@ -19770,10 +19852,10 @@ pub async fn run_server(
             use nestweaver_engine::scheduler::PollScheduler;
             use std::time::Duration;
             let indexing_cfg = poll_cfg.as_ref().map(|c| &c.server.indexing);
-            let mut min_poll = indexing_cfg
+            let min_poll = indexing_cfg
                 .and_then(|c| nestweaver_engine::config::parse_duration(&c.min_poll))
                 .unwrap_or(Duration::from_secs(45));
-            let mut max_poll = indexing_cfg
+            let max_poll = indexing_cfg
                 .and_then(|c| nestweaver_engine::config::parse_duration(&c.max_poll))
                 .unwrap_or(Duration::from_secs(8 * 3600));
             let mut scheduler = PollScheduler::new(min_poll, max_poll);
@@ -19797,7 +19879,7 @@ pub async fn run_server(
                         poll_override,
                         repo_cfg.branch.clone(),
                     );
-                    seeded_urls.insert(repo_cfg.url.clone());
+                    seeded_urls.insert(nestweaver_engine::jobs::canonical_repo_id(&repo_cfg.url));
                 }
             }
 
@@ -19805,7 +19887,8 @@ pub async fn run_server(
             if let Ok(repos) = poll_store.list_repos(Some(&poll_state.effective_data_instance_id()))
             {
                 for repo in repos {
-                    if seeded_urls.contains(&repo.url) {
+                    if seeded_urls.contains(&nestweaver_engine::jobs::canonical_repo_id(&repo.url))
+                    {
                         continue;
                     }
                     let repo_name = repo
@@ -19819,7 +19902,7 @@ pub async fn run_server(
             // nw-882: probes run concurrently (bounded) and OFF this loop, so a
             // dead remote costs one permit for one git timeout instead of
             // stalling every other repo, the scheduler command channel, and
-            // shutdown. `in_flight` maps repo_id -> url for probes whose result
+            // shutdown. `in_flight` maps canonical repository URLs for probes whose result
             // is still wanted: RemoveRepo/Reload drop entries so a stale result
             // is discarded rather than enqueued for a repo no longer tracked.
             let permits = Arc::new(tokio::sync::Semaphore::new(POLL_PROBE_CONCURRENCY));
@@ -19839,19 +19922,18 @@ pub async fn run_server(
                         if let Some(cmd) = cmd {
                             match cmd {
                                 nestweaver_engine::scheduler::SchedulerCommand::AddRepo { repo_id, repo_url, poll_override, branch } => {
-                                    scheduler.add_repo(repo_id, repo_url, poll_override, branch);
+                                    let canonical = nestweaver_engine::jobs::canonical_repo_id(&repo_url);
+                                    if scheduler.add_repo(repo_id, repo_url, poll_override, branch) {
+                                        in_flight.forget_repo(&canonical);
+                                    }
                                 }
-                                nestweaver_engine::scheduler::SchedulerCommand::RemoveRepo { repo_id } => {
-                                    scheduler.remove_repo(&repo_id);
-                                    in_flight.forget_repo(&repo_id);
+                                nestweaver_engine::scheduler::SchedulerCommand::RemoveRepo { repo_url } => {
+                                    scheduler.remove_repo(&repo_url);
+                                    in_flight.forget_repo(&repo_url);
                                 }
                                 nestweaver_engine::scheduler::SchedulerCommand::ReloadConfig { repos, min_poll: new_min, max_poll: new_max } => {
-                                    if let Some(m) = new_min { min_poll = m; }
-                                    if let Some(m) = new_max { max_poll = m; }
-                                    scheduler = PollScheduler::new(min_poll, max_poll);
-                                    in_flight.reset();
-                                    for (id, url, ovr, branch) in repos {
-                                        scheduler.add_repo(id, url, ovr, branch);
+                                    for url in scheduler.reload_config(repos, new_min, new_max) {
+                                        in_flight.forget_repo(&url);
                                     }
                                     tracing::info!(count = scheduler.repo_count(), "scheduler reloaded from config");
                                 }
@@ -19863,11 +19945,11 @@ pub async fn run_server(
                         if poll_drained.load(std::sync::atomic::Ordering::Relaxed) {
                             continue;
                         }
-                        for (repo_id, repo_url, branch) in scheduler.due_repos() {
+                        for (_repo_id, repo_url, branch) in scheduler.due_repos() {
                             // A probe for this repo is still running (a slow
                             // remote outlived its poll interval): don't stack
                             // another one behind it.
-                            let Some(generation) = in_flight.try_dispatch(&repo_id, &repo_url) else {
+                            let Some(generation) = in_flight.try_dispatch(&repo_url) else {
                                 continue;
                             };
                             // Determine which ref to check. A configured branch
@@ -19885,12 +19967,11 @@ pub async fn run_server(
                                 .unwrap_or_else(|| "HEAD".to_string());
                             let probe_url = repo_url.clone();
                             let probe_cred = poll_credential_method.clone();
-                            let task_repo = repo_id.clone();
+                            let task_repo = repo_url.clone();
                             let task = spawn_poll_probe(
                                 &mut probes,
                                 Arc::clone(&permits),
                                 Arc::clone(&cancel),
-                                repo_id,
                                 repo_url,
                                 branch,
                                 generation,
@@ -19920,7 +20001,7 @@ pub async fn run_server(
                                     )
                                 },
                             );
-                            in_flight.track(task, task_repo, generation);
+                            in_flight.track(task, &task_repo, generation);
                         }
                     }
                     Some(joined) = probes.join_next_with_id(), if !probes.is_empty() => {
@@ -19937,10 +20018,10 @@ pub async fn run_server(
                         // Discard results for repos removed/reloaded meanwhile
                         // (stale generation) and any that finish during a drain.
                         let drained = poll_drained.load(std::sync::atomic::Ordering::Relaxed);
-                        if !in_flight.finish(task, &outcome.repo_id, outcome.generation, drained) {
+                        if !in_flight.finish(task, &outcome.url, outcome.generation, drained) {
                             continue;
                         }
-                        let PollProbeOutcome { repo_id, url, branch, result, .. } = outcome;
+                        let PollProbeOutcome { url, branch, result, .. } = outcome;
                         // The status check inside `probe_remote_sha`
                         // distinguishes a genuine failure (Err → log+skip) from
                         // an unadvertised ref (Ok(None) → nothing to enqueue).
@@ -19982,7 +20063,7 @@ pub async fn run_server(
                             // calling this every poll would peg the interval
                             // at the min_poll floor.
                             scheduler.update_commit_time(
-                                &repo_id,
+                                &url,
                                 std::time::Instant::now(),
                             );
                         }
@@ -20283,12 +20364,8 @@ pub async fn run_server(
     // they are drained before the bound starts and stay counted until their
     // blocking thread ends.
     //
-    // KNOWN CONSEQUENCE (follow-up card): the instance lock is released when
-    // this function returns, before the runtime drop joins those lingering
-    // blocking reads and any derived-cache file writes they perform. A
-    // successor started in that window can fail once to open the database
-    // (the old process still holds its lock) and succeeds on retry. The exit
-    // path is deliberately not reordered here.
+    // The caller retains the instance lock and pidfile through runtime drop,
+    // including blocking reads and derived-cache file writes still alive.
     for (label, mut task) in network_tasks {
         tracing::info!(server = label, "draining public network server before exit");
         tokio::select! {
@@ -20436,26 +20513,9 @@ pub async fn run_server(
     // The RAII owner removes the live binding before the pidfile lock is
     // released. On earlier error returns its Drop provides the same cleanup.
     drop(_effective_config_binding_cleanup);
-    // Drop the instance lock's pidfile on clean shutdown (the flock itself is
-    // released when `_pid_guard` drops at end of scope).
-    let _ = std::fs::remove_file(lifecycle::pidfile_path(&instance_id));
-
-    // An ephemeral database's daemon leaves NOTHING behind: unlink its state,
-    // runtime, and socket-fallback dirs outright, so `daemon gc` is the
-    // backstop for crashed daemons rather than the only reclaim path. Ordered
-    // after the socket/pidfile unlinks above, while the instance flock is
-    // still held (released only when `_pid_guard` drops at scope end, or at
-    // process exit for an inherited daemonize lock). The spawnlock veto
-    // inside is a PROBE, not a hold: a client that takes the spawnlock in the
-    // probe→removal gap hands its child a locked inode whose path the removal
-    // then deletes, and the child aborts the restart ("inherited parent
-    // spawnlock cannot be matched") — the client-visible worst case, shrunk
-    // to a microseconds window. A successor that recreates the dir in that
-    // window can likewise lose its files — the same race the socket/pidfile
-    // unlinks above already have, accepted here for the temp-database scope
-    // (test daemons), where an unreachable-daemon recovery path exists. A
-    // real database's daemon keeps its logs and runtime records — the gate
-    // is inside.
+    // Defer pidfile and ephemeral runtime removal until the runtime has joined
+    // its lingering blocking tasks; until then successors must see our lock.
+    instance_lifetime.clean_runtime = Some((db_path.to_path_buf(), instance_id.clone()));
     // The clearing rule for the unclean-exit record: a daemon that got here
     // started and stopped without incident, so what it was warning about is
     // forgotten. An error return keeps the record (the guard's drop removes
@@ -20465,8 +20525,6 @@ pub async fn run_server(
     {
         armed.clean_shutdown();
     }
-    lifecycle::remove_instance_dirs_for_temp_db(&db_path, &instance_id);
-
     uds_result
 }
 
@@ -20969,7 +21027,6 @@ const POLL_PROBE_CONCURRENCY: usize = 8;
 
 /// A finished poll probe, handed back to the scheduler loop.
 struct PollProbeOutcome {
-    repo_id: String,
     url: String,
     branch: Option<String>,
     /// [`PollInFlight`] generation the probe was dispatched under.
@@ -20986,51 +21043,42 @@ struct PollProbeOutcome {
 #[derive(Default)]
 struct PollInFlight {
     generation: u64,
-    /// repo_id -> (generation at dispatch, url)
-    entries: std::collections::HashMap<String, (u64, String)>,
-    /// probe task -> repo_id, so a failed task can free its repo.
+    /// canonical repository URL -> generation at dispatch
+    entries: std::collections::HashMap<String, u64>,
+    /// probe task -> canonical URL, so a failed task can free its repo.
     tasks: std::collections::HashMap<tokio::task::Id, (String, u64)>,
 }
 
 impl PollInFlight {
-    /// Register a probe for `repo_id`; `None` if one is already running.
-    fn try_dispatch(&mut self, repo_id: &str, url: &str) -> Option<u64> {
-        if self.entries.contains_key(repo_id) {
+    /// Register at most one probe per canonical repository URL.
+    fn try_dispatch(&mut self, url: &str) -> Option<u64> {
+        let key = nestweaver_engine::jobs::canonical_repo_id(url);
+        if self.entries.contains_key(&key) {
             return None;
         }
-        self.entries
-            .insert(repo_id.to_string(), (self.generation, url.to_string()));
+        self.entries.insert(key, self.generation);
         Some(self.generation)
     }
 
-    fn track(&mut self, task: tokio::task::Id, repo_id: String, generation: u64) {
-        self.tasks.insert(task, (repo_id, generation));
+    fn track(&mut self, task: tokio::task::Id, url: &str, generation: u64) {
+        let key = nestweaver_engine::jobs::canonical_repo_id(url);
+        self.tasks.insert(task, (key, generation));
     }
 
     /// The repo was removed: drop its entry and invalidate its running probe.
-    fn forget_repo(&mut self, repo_id: &str) {
-        self.entries.remove(repo_id);
-        self.generation += 1;
-    }
-
-    /// Config reload: every running probe becomes stale.
-    fn reset(&mut self) {
-        self.entries.clear();
+    fn forget_repo(&mut self, url: &str) {
+        self.entries
+            .remove(&nestweaver_engine::jobs::canonical_repo_id(url));
         self.generation += 1;
     }
 
     /// A probe finished. True when its result should be acted on.
-    fn finish(
-        &mut self,
-        task: tokio::task::Id,
-        repo_id: &str,
-        generation: u64,
-        drained: bool,
-    ) -> bool {
+    fn finish(&mut self, task: tokio::task::Id, url: &str, generation: u64, drained: bool) -> bool {
         self.tasks.remove(&task);
-        match self.entries.get(repo_id) {
-            Some((entry_generation, _)) if *entry_generation == generation => {
-                self.entries.remove(repo_id);
+        let key = nestweaver_engine::jobs::canonical_repo_id(url);
+        match self.entries.get(&key) {
+            Some(entry_generation) if *entry_generation == generation => {
+                self.entries.remove(&key);
                 !drained
             }
             _ => false,
@@ -21045,7 +21093,7 @@ impl PollInFlight {
             && self
                 .entries
                 .get(&repo_id)
-                .is_some_and(|(entry_generation, _)| *entry_generation == generation)
+                .is_some_and(|entry_generation| *entry_generation == generation)
         {
             self.entries.remove(&repo_id);
         }
@@ -21063,7 +21111,6 @@ fn spawn_poll_probe<F>(
     set: &mut tokio::task::JoinSet<PollProbeOutcome>,
     permits: Arc<tokio::sync::Semaphore>,
     cancel: Arc<AtomicBool>,
-    repo_id: String,
     url: String,
     branch: Option<String>,
     generation: u64,
@@ -21108,7 +21155,6 @@ where
             Err(e) => Err(anyhow::anyhow!("poll probe limiter closed: {e}")),
         };
         PollProbeOutcome {
-            repo_id,
             url,
             branch,
             generation,
@@ -21224,9 +21270,15 @@ credential_method = "gh"
         )
         .unwrap();
 
-        let error = run_server(&db_path, None, Some(&config_path), None)
-            .await
-            .expect_err("an asserted identity must never initialize a missing database");
+        let error = run_server(
+            &db_path,
+            None,
+            Some(&config_path),
+            None,
+            &mut InstanceLifetime::default(),
+        )
+        .await
+        .expect_err("an asserted identity must never initialize a missing database");
         assert!(
             error.to_string().contains("refusing to create"),
             "{error:#}"
@@ -24810,8 +24862,10 @@ repos = ["alpha"]
         let dir = tempfile::tempdir().unwrap();
         state.effective_config =
             EffectiveConfigProvenance::Configured(dir.path().join("gone.toml"));
-        let mut value = serde_json::json!({ "repos": [ { "uid": "repo:x" } ] });
-        annotate_brain_status(&state, &mut value);
+        let value = dispatch_with_status_eligibility(&state, "brain_status", || {
+            Ok(serde_json::json!({ "repos": [ { "uid": "repo:x" } ] }))
+        })
+        .unwrap();
         assert_eq!(value["repos"][0]["uid"], "repo:x", "{value}");
         let warnings = value["warnings"].as_array().expect("a warning");
         assert!(
@@ -27993,7 +28047,23 @@ repos = ["alpha"]
         let outcome: serde_json::Value = serde_json::from_slice(error.details()).unwrap();
         assert_eq!(outcome["committed"], true);
         assert_eq!(outcome["partial"], true);
-        assert_eq!(outcome["removed_repos"].as_array().unwrap().len(), 1);
+        let removed = outcome["removed_repos"].as_array().unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(removed[0].as_str().unwrap().contains("first"), "{outcome}");
+        assert!(
+            state
+                .store
+                .lookup_repo("repo:test:first")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .store
+                .lookup_repo("repo:test:second")
+                .unwrap()
+                .is_some()
+        );
         assert!(error.message().contains("outcome:"));
         assert_eq!(calls, 2);
         assert_eq!(
@@ -30650,6 +30720,26 @@ repos = ["alpha"]
         assert_ne!(work_b, parent.join("replica-work"));
     }
 
+    // Concurrent tests can be between fork and exec, temporarily retaining
+    // an open file description after its owner drops the CLOEXEC descriptor.
+    // Only retry the positive, post-release observation. Contention while
+    // the actual owner is alive must still refuse immediately.
+    fn expect_authority_released<T, E: std::fmt::Debug>(mut acquire: impl FnMut() -> Result<T, E>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match acquire() {
+                Ok(_) => return,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "authority not released: {error:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
     /// The instance lock is exclusive: while one holder keeps the pidfile flock,
     /// a second claim on the SAME pidfile is refused — this is what stops a
     /// duplicate same-`--db` replica from proceeding to materialize (and
@@ -30673,7 +30763,58 @@ repos = ["alpha"]
 
         // Release the first holder; the lock is now free to claim again.
         drop(first);
-        claim_pidfile_lock(&pid_path).expect("claim should succeed once the lock is released");
+        expect_authority_released(|| claim_pidfile_lock(&pid_path));
+    }
+
+    #[test]
+    fn instance_lifetime_outlives_runtime_blocking_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        let db = dir.path().join("brain.lbug");
+        let alias = dir.path().join("alias.lbug");
+        let store_authority = lifecycle::acquire_db_write_lease(&db).unwrap();
+        std::fs::hard_link(&db, &alias).unwrap();
+        // An ordinary backup opens and closes another descriptor, releasing
+        // the legacy process-wide POSIX lock. The inode lease must still hold.
+        drop(std::fs::File::open(&db).unwrap());
+        let lifetime = InstanceLifetime {
+            lock: Some(claim_pidfile_lock(&path).unwrap()),
+            store_authority: Some(Arc::new(store_authority)),
+            clean_runtime: None,
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            entered.send(()).unwrap();
+            wait_release.recv().unwrap();
+        });
+        wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (draining, wait_draining) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            draining.send(()).unwrap();
+            drop(runtime);
+            drop(lifetime);
+        });
+        wait_draining.recv_timeout(Duration::from_secs(5)).unwrap();
+        let successor_refused = claim_pidfile_lock(&path).is_err();
+        let alias_refused = matches!(
+            nestweaver_store::acquire_existing_db_write_lease(&alias),
+            Err(lifecycle::WriteLeaseError::Held)
+        );
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+        assert!(
+            successor_refused,
+            "a successor must be refused while runtime drains"
+        );
+        assert!(
+            alias_refused,
+            "an alias writer must be refused while runtime drains"
+        );
+        expect_authority_released(|| claim_pidfile_lock(&path));
+        expect_authority_released(|| nestweaver_store::acquire_existing_db_write_lease(&alias));
     }
 
     /// A reachable ref resolves to a 40-char SHA.
@@ -30811,7 +30952,6 @@ repos = ["alpha"]
                     &mut set,
                     permits.clone(),
                     cancel.clone(),
-                    format!("r{i}"),
                     format!("https://example.invalid/{i}"),
                     None,
                     0,
@@ -30842,60 +30982,74 @@ repos = ["alpha"]
     #[tokio::test]
     async fn poll_in_flight_dedups_and_discards_stale_results_nw_882() {
         let id = |_: ()| tokio::spawn(async {}).id();
+        let a = "https://x/a";
+        let b = "https://y/a";
         let mut f = PollInFlight::default();
-
-        // A second dispatch is skipped while the first runs.
-        let g = f.try_dispatch("a", "https://x/a").unwrap();
-        assert!(f.try_dispatch("a", "https://x/a").is_none());
+        let g = f.try_dispatch(a).unwrap();
+        assert!(f.try_dispatch("https://x/a.git").is_none());
+        let other = f.try_dispatch(b).unwrap();
         let t = id(());
-        f.track(t, "a".into(), g);
-        assert!(f.finish(t, "a", g, false), "fresh result accepted");
-        assert!(f.try_dispatch("a", "https://x/a").is_some(), "freed");
-
-        // A removed repo's result is discarded.
-        let mut f = PollInFlight::default();
-        let g = f.try_dispatch("a", "u").unwrap();
-        f.forget_repo("a");
-        assert!(!f.finish(id(()), "a", g, false));
-
-        // Drained: result discarded, entry still freed.
-        let g = f.try_dispatch("b", "u").unwrap();
-        assert!(!f.finish(id(()), "b", g, true));
-        assert!(f.try_dispatch("b", "u").is_some());
-
-        // Remove + re-add + redispatch: the old probe's result is stale and
-        // must not consume the new probe's entry.
-        let mut f = PollInFlight::default();
-        let old = f.try_dispatch("a", "old").unwrap();
-        f.forget_repo("a");
-        let new = f.try_dispatch("a", "new").unwrap();
+        f.track(t, a, g);
+        assert!(f.finish(t, a, g, false));
+        let old = f.try_dispatch(a).unwrap();
+        f.forget_repo(a);
+        let new = f.try_dispatch(a).unwrap();
         assert_ne!(old, new);
-        assert!(!f.finish(id(()), "a", old, false));
-        assert!(f.finish(id(()), "a", new, false));
+        assert!(!f.finish(id(()), a, old, false));
+        assert!(
+            f.finish(id(()), b, other, false),
+            "same basename remains valid"
+        );
+        assert!(f.finish(id(()), a, new, false));
 
-        // Reload invalidates everything.
-        let g = f.try_dispatch("c", "u").unwrap();
-        f.reset();
-        assert!(!f.finish(id(()), "c", g, false));
+        let g = f.try_dispatch(b).unwrap();
+        assert!(!f.finish(id(()), b, g, true));
+        let g = f.try_dispatch(b).unwrap();
+        f.forget_repo(b);
+        assert!(!f.finish(id(()), b, g, false));
 
-        // A dead probe task frees its repo.
-        let mut f = PollInFlight::default();
-        f.try_dispatch("d", "u").unwrap();
-        let t = id(());
-        f.track(t, "d".into(), 0);
-        f.failed(t);
-        assert!(f.try_dispatch("d", "u").is_some());
-
-        // A stale task failing must not free a newer entry for the same repo.
-        let mut f = PollInFlight::default();
-        let old = f.try_dispatch("e", "old").unwrap();
+        let old = f.try_dispatch(a).unwrap();
         let stale = id(());
-        f.track(stale, "e".into(), old);
-        f.forget_repo("e");
-        let new = f.try_dispatch("e", "new").unwrap();
+        f.track(stale, a, old);
+        f.forget_repo(a);
+        let new = f.try_dispatch(a).unwrap();
         f.failed(stale);
-        assert!(f.try_dispatch("e", "new").is_none(), "newer entry survives");
-        assert!(f.finish(id(()), "e", new, false));
+        assert!(f.try_dispatch(a).is_none());
+        assert!(f.finish(id(()), a, new, false));
+        let g = f.try_dispatch(a).unwrap();
+        let t = id(());
+        f.track(t, a, g);
+        f.failed(t);
+        assert!(f.try_dispatch(a).is_some());
+    }
+
+    #[tokio::test]
+    async fn scheduler_reload_discards_old_branch_probe_but_keeps_unaffected_repo() {
+        let mut scheduler = nestweaver_engine::scheduler::PollScheduler::with_defaults();
+        let a = "https://example.invalid/org/api";
+        let b = "https://example.invalid/other/api";
+        for url in [a, b] {
+            scheduler.add_repo("api".into(), url.into(), None, Some("main".into()));
+        }
+        let mut flight = PollInFlight::default();
+        let old_branch = flight.try_dispatch(a).unwrap();
+        let unaffected = flight.try_dispatch(b).unwrap();
+        for url in scheduler.reload_config(
+            vec![
+                ("api".into(), a.into(), None, Some("dev".into())),
+                ("api".into(), format!("{b}.git"), None, Some("main".into())),
+            ],
+            None,
+            None,
+        ) {
+            flight.forget_repo(&url);
+        }
+        let task = || tokio::spawn(async {}).id();
+        let current = flight.try_dispatch(a).unwrap();
+        assert_ne!(old_branch, current);
+        assert!(!flight.finish(task(), a, old_branch, false));
+        assert!(flight.finish(task(), b, unaffected, false));
+        assert!(flight.finish(task(), a, current, false));
     }
 
     /// nw-882: setting the shared cancel flag releases probes that are still
@@ -30910,7 +31064,6 @@ repos = ["alpha"]
                 &mut set,
                 permits.clone(),
                 cancel.clone(),
-                format!("r{i}"),
                 format!("https://example.invalid/{i}"),
                 None,
                 0,
@@ -30980,7 +31133,6 @@ repos = ["alpha"]
                         &mut probes,
                         thread_permits.clone(),
                         thread_cancel.clone(),
-                        format!("r{i}"),
                         format!("https://example.invalid/{i}"),
                         None,
                         0,
@@ -31509,6 +31661,7 @@ repos = ["alpha"]
         let state = std::sync::Arc::new(nestweaver_web::state::AdminState {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
+            runtime_retrieval_weights: Default::default(),
             startup_authz_rules: Default::default(),
             startup_authz_project_rules: Default::default(),
             admin_token: "test-admin-token".to_string(),
@@ -33090,6 +33243,7 @@ repos = ["alpha"]
             last_watcher_failure: std::sync::Mutex::new(None),
             next_watcher_id: std::sync::atomic::AtomicU64::new(0),
             instance_cfg: None,
+            runtime_retrieval_weights: Default::default(),
             effective_config: EffectiveConfigProvenance::CompiledDefaults,
             permission_source: build_daemon_permission_source(None),
             embedding_runtime: Arc::new(EmbeddingRuntime::unavailable(initial_embedding_status(
@@ -34452,6 +34606,7 @@ credential_method = "gh"
             last_watcher_failure: std::sync::Mutex::new(None),
             next_watcher_id: std::sync::atomic::AtomicU64::new(0),
             instance_cfg: None,
+            runtime_retrieval_weights: Default::default(),
             effective_config: EffectiveConfigProvenance::CompiledDefaults,
             permission_source,
             embedding_runtime: Arc::new(EmbeddingRuntime::unavailable(initial_embedding_status(
@@ -42456,6 +42611,45 @@ external_model = "unavailable-test-model"
         );
     }
 
+    #[tokio::test]
+    async fn vault_inventory_refuses_a_custom_repo_restricted_admin() {
+        use nestweaver_engine::authz::{Identity, PermissionSource, VisibleRepos};
+        struct RestrictedAdmin;
+        impl PermissionSource for RestrictedAdmin {
+            fn visible_repos(&self, _: &Identity, _: &[nestweaver_schema::Repo]) -> VisibleRepos {
+                VisibleRepos::Only(Default::default())
+            }
+        }
+        let service = DaemonService::new(test_state_with_authz(
+            Arc::new(GraphStore::in_memory().unwrap()),
+            Arc::new(RestrictedAdmin),
+        ));
+        let request = || {
+            nw415_request(
+                JsonRequest {
+                    args_json: "{}".into(),
+                },
+                Identity::Admin,
+            )
+        };
+        assert_eq!(
+            service
+                .list_vaults_json(request())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .brain_status_json(request())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
     /// Hidden equals absent over gRPC: the refusal for a vault RPC is the same
     /// status and message whether the server has a vault or none.
     #[tokio::test]
@@ -43565,8 +43759,16 @@ mod boot_reconciliation_tests {
         let (_dead_pid, canonical) = abandoned_publication_fixture(&db_path);
 
         let db_for_server = db_path.clone();
-        let server =
-            tokio::spawn(async move { run_server(&db_for_server, None, None, None).await });
+        let server = tokio::spawn(async move {
+            run_server(
+                &db_for_server,
+                None,
+                None,
+                None,
+                &mut InstanceLifetime::default(),
+            )
+            .await
+        });
 
         let instance_id = lifecycle::instance_id_from_db_path(&db_path);
         let sock = lifecycle::socket_path(&instance_id);
@@ -44259,8 +44461,16 @@ mod watcher_e2e_tests {
         std::fs::create_dir(&repo).unwrap();
 
         let db_for_server = db_path.clone();
-        let server =
-            tokio::spawn(async move { run_server(&db_for_server, None, None, None).await });
+        let server = tokio::spawn(async move {
+            run_server(
+                &db_for_server,
+                None,
+                None,
+                None,
+                &mut InstanceLifetime::default(),
+            )
+            .await
+        });
 
         let instance_id = lifecycle::instance_id_from_db_path(&db_path);
         let sock = lifecycle::socket_path(&instance_id);
@@ -44508,8 +44718,16 @@ mod watcher_e2e_tests {
         assert!(lifecycle::is_temp_db_path(&db_path));
 
         let db_for_server = db_path.clone();
-        let server =
-            tokio::spawn(async move { run_server(&db_for_server, None, None, None).await });
+        let server = tokio::spawn(async move {
+            run_server(
+                &db_for_server,
+                None,
+                None,
+                None,
+                &mut InstanceLifetime::default(),
+            )
+            .await
+        });
 
         let instance_id = lifecycle::instance_id_from_db_path(&db_path);
         let sock = lifecycle::socket_path(&instance_id);

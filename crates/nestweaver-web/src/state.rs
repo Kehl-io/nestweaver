@@ -433,6 +433,7 @@ pub struct AdminState {
     /// require restart just like repository rules.
     pub startup_authz_project_rules: std::collections::HashMap<String, Vec<String>>,
     pub runtime_repo_configs: nestweaver_engine::worker::RuntimeRepoConfigs,
+    pub runtime_retrieval_weights: nestweaver_engine::config::RuntimeRetrievalWeights,
     /// nw-932: canonical ids of repos whose settings-only reload enqueue
     /// failed. The runtime settings are swapped before reconciliation, so a
     /// second identical reload sees no change; this set carries the retry.

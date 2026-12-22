@@ -43,7 +43,7 @@ was **0/15**, and it remains poor on C++.
 
 ## Before you trust a ranking
 
-`RESOLVER_GENERATION` is 12. A repo is stale when its recorded generation is not exactly 12.
+A repo is resolver-stale when its recorded generation differs from the running binary’s `RESOLVER_GENERATION`.
 Re-index with `nestweaver index --repo <path> --force` — plain `index` is incremental and
 does nothing on a repo already at HEAD.
 
@@ -53,7 +53,8 @@ exiting 2. (It compared indexed SHA against git HEAD only through 8.x, which is
 what this section used to say.)
 
 `hub_nodes`, `bridge_nodes`, `repo_map`, `ranking rank` and hub-level
-`get_summary` disclose it via `rankings_stale` / `stale_repos`.
+`get_summary` disclose it via `rankings_stale` / `stale_repos`. A never-completed index
+appears in `incomplete_repos`; retry it with plain `index`.
 
 `blast_radius` and `pr-impact` do not stay silent. A generation-stale repo that
 owns a changed file, or is linked to one, degrades the run: `status` is at
@@ -61,7 +62,7 @@ least `degraded`, `gate_state` is `degraded-unknown`, and `resolver_stale_repos`
 lists those repos. An unrelated stale repo is a
 `resolver-generation-stale-unrelated` warning and does not degrade the answer.
 `affected-tests` refuses instead of returning a selection when the indexed repo
-for the diff is generation-stale (`refused: true`, exit 2). When the analysis
+for the diff is generation-stale. The command returns exit 2 and `refused: true`. When the analysis
 does run, the same relevant-versus-unrelated split is on the result.
 `clusters`, PPR-backed context, and the web UI still do not disclose resolver
 staleness, so a missing field there is not evidence of freshness.

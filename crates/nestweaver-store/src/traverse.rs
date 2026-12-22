@@ -419,7 +419,7 @@ impl ImpactSnapshot {
             min_score,
             allowed_symbols,
             cancel,
-            |uid, min_confidence, edges| self.direct_callers(uid, min_confidence, edges),
+            |uid, min_confidence, edges| Ok(self.direct_callers(uid, min_confidence, edges)),
         )
     }
 
@@ -486,7 +486,7 @@ fn run_impact_walk(
     min_score: f64,
     allowed_symbols: Option<&HashSet<String>>,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    mut direct_callers: impl FnMut(&str, f32, &[EdgeType]) -> Vec<CallerRow>,
+    mut direct_callers: impl FnMut(&str, f32, &[EdgeType]) -> Result<Vec<CallerRow>, StoreError>,
 ) -> Result<ImpactResult, StoreError> {
     let mut scores: HashMap<String, f64> = HashMap::new();
     scores.insert(target_uid.to_string(), 1.0);
@@ -512,7 +512,7 @@ fn run_impact_walk(
         }
 
         let parent_score = scores.get(&current_uid).copied().unwrap_or(0.0);
-        let callers = direct_callers(&current_uid, min_confidence, plan.edges_at_depth(depth));
+        let callers = direct_callers(&current_uid, min_confidence, plan.edges_at_depth(depth))?;
         for row in callers {
             if row.uid == target_uid {
                 continue;
@@ -597,10 +597,12 @@ impl GraphStore {
         &self,
         cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<ImpactSnapshot, StoreError> {
+        Self::check_read_deadline()?;
         let conn = self.conn()?;
         let mut snapshot_edges = Vec::new();
         let mut required_uids = HashSet::new();
         for edge_type in IMPACT_EDGE_TYPES.iter().chain(IMPACT_DATA_EDGE_TYPES) {
+            Self::check_read_deadline()?;
             if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(StoreError::Cancelled(crate::error::CancelReason::Timeout));
             }
@@ -610,11 +612,15 @@ impl GraphStore {
                  RETURN source.uid, target.uid, edge.confidence"
             );
             let rows = conn.query(&query).map_err(|error| {
+                if let Err(cancelled) = Self::check_read_deadline() {
+                    return cancelled;
+                }
                 StoreError::Query(format!(
                     "impact snapshot failed to load {edge_label} edges: {error}"
                 ))
             })?;
             for row in rows {
+                Self::check_read_deadline()?;
                 if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
                     return Err(StoreError::Cancelled(crate::error::CancelReason::Timeout));
                 }
@@ -1102,8 +1108,9 @@ impl GraphStore {
         // traversal cost. Prepare the union of structural+data edges; the
         // per-depth edge slice still selects which are actually followed.
         let plan = ImpactEdgePlan::new(structural, data, data_max_depth);
+        Self::check_read_deadline()?;
         let conn = self.conn()?;
-        let mut stmts = Self::prepare_caller_stmts(&conn, plan.prepare_set());
+        let mut stmts = Self::prepare_caller_stmts(&conn, plan.prepare_set())?;
         let mut result = run_impact_walk(
             target_uid,
             max_depth,
@@ -1173,7 +1180,7 @@ impl GraphStore {
         uid: &str,
         min_confidence: f32,
         edges: &[EdgeType],
-    ) -> Vec<CallerRow> {
+    ) -> Result<Vec<CallerRow>, StoreError> {
         let min_conf = min_confidence as f64;
         let mut rows: Vec<CallerRow> = Vec::new();
         for (edge_label, stmt) in stmts.iter_mut() {
@@ -1184,6 +1191,7 @@ impl GraphStore {
             {
                 continue;
             }
+            Self::check_read_deadline()?;
             let result = match conn.execute(
                 stmt,
                 vec![
@@ -1193,11 +1201,11 @@ impl GraphStore {
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::trace!("impact: edge type {edge_label} query failed: {e}");
-                    continue;
+                    return Err(crate::read::classify_relationship_read_failure(e));
                 }
             };
             for row in result {
+                Self::check_read_deadline()?;
                 use lbug::Value;
                 let caller_uid = match &row[0] {
                     // caller_uid is a scan-projected string and can be garbled
@@ -1238,7 +1246,8 @@ impl GraphStore {
                 });
             }
         }
-        rows
+        Self::check_read_deadline()?;
+        Ok(rows)
     }
 
     /// Prepare one caller-lookup statement per edge type, for reuse across a
@@ -1247,7 +1256,7 @@ impl GraphStore {
     fn prepare_caller_stmts<'c>(
         conn: &'c crate::db::StoreConnection<'_>,
         edges: &[EdgeType],
-    ) -> Vec<(String, crate::db::StoreStatement<'c>)> {
+    ) -> Result<Vec<(String, crate::db::StoreStatement<'c>)>, StoreError> {
         let mut out = Vec::new();
         for edge_type in edges.iter().map(|e| e.rel_table_name()) {
             let q = format!(
@@ -1256,16 +1265,18 @@ impl GraphStore {
                  RETURN s.uid, s.name, s.file_path, s.start_line, r.confidence",
                 et = edge_type,
             );
+            Self::check_read_deadline()?;
             match conn.prepare(&q) {
                 Ok(stmt) => out.push((edge_type.to_string(), stmt)),
-                Err(e) => {
+                Err(e) if crate::read::is_missing_relationship(&e, edge_type) => {
                     tracing::trace!(
                         "impact: edge type {edge_type} skipped (table may not exist): {e}"
                     );
                 }
+                Err(e) => return Err(crate::read::classify_relationship_read_failure(e)),
             }
         }
-        out
+        Ok(out)
     }
 
     pub fn outgoing_impact_edges(
@@ -1273,6 +1284,7 @@ impl GraphStore {
         source_uid: &str,
         min_confidence: f32,
     ) -> Result<Vec<ImpactEdge>, StoreError> {
+        Self::check_read_deadline()?;
         let conn = self.conn()?;
         let min_conf = min_confidence as f64;
         let mut edges = Vec::new();
@@ -1287,14 +1299,11 @@ impl GraphStore {
                  RETURN t.uid, r.confidence",
                 et = edge_type,
             );
+            Self::check_read_deadline()?;
             let mut stmt = match conn.prepare(&q) {
                 Ok(s) => s,
-                Err(e) => {
-                    tracing::trace!(
-                        "outgoing_impact_edges: edge type {edge_type} skipped (table may not exist): {e}"
-                    );
-                    continue;
-                }
+                Err(e) if crate::read::is_missing_relationship(&e, edge_type) => continue,
+                Err(e) => return Err(crate::read::classify_relationship_read_failure(e)),
             };
             let result = match conn.execute(
                 &mut stmt,
@@ -1305,14 +1314,12 @@ impl GraphStore {
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::trace!(
-                        "outgoing_impact_edges: edge type {edge_type} query failed: {e}"
-                    );
-                    continue;
+                    return Err(crate::read::classify_relationship_read_failure(e));
                 }
             };
 
             for row in result {
+                Self::check_read_deadline()?;
                 use lbug::Value;
                 let target_uid = match &row[0] {
                     Value::String(s) => s.clone(),
@@ -1332,6 +1339,7 @@ impl GraphStore {
             }
         }
 
+        Self::check_read_deadline()?;
         Ok(edges)
     }
 
@@ -1348,7 +1356,10 @@ impl GraphStore {
         if uids.is_empty() {
             return Ok(out);
         }
+        Self::check_read_deadline()?;
         let conn = self.conn()?;
+        let mut seen = HashSet::new();
+        let uids: Vec<_> = uids.iter().filter(|uid| seen.insert(*uid)).collect();
         let min_conf = min_confidence as f64;
 
         for edge_type in IMPACT_EDGE_TYPES
@@ -1362,19 +1373,16 @@ impl GraphStore {
                  RETURN s.uid, t.uid, r.confidence",
                 et = edge_type,
             );
+            Self::check_read_deadline()?;
             let mut stmt = match conn.prepare(&q) {
                 Ok(s) => s,
-                Err(e) => {
-                    tracing::trace!(
-                        "impact_edges_among: edge type {edge_type} skipped (table may not exist): {e}"
-                    );
-                    continue;
-                }
+                Err(e) if crate::read::is_missing_relationship(&e, edge_type) => continue,
+                Err(e) => return Err(crate::read::classify_relationship_read_failure(e)),
             };
             let list = lbug::Value::List(
                 lbug::LogicalType::String,
                 uids.iter()
-                    .map(|uid| lbug::Value::String(uid.clone()))
+                    .map(|uid| lbug::Value::String((*uid).clone()))
                     .collect(),
             );
             let result = match conn.execute(
@@ -1383,11 +1391,11 @@ impl GraphStore {
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::trace!("impact_edges_among: edge type {edge_type} query failed: {e}");
-                    continue;
+                    return Err(crate::read::classify_relationship_read_failure(e));
                 }
             };
             for row in result {
+                Self::check_read_deadline()?;
                 use lbug::Value;
                 let (Value::String(source_uid), Value::String(target_uid)) = (&row[0], &row[1])
                 else {
@@ -1409,6 +1417,7 @@ impl GraphStore {
             }
         }
 
+        Self::check_read_deadline()?;
         Ok(out)
     }
 
@@ -2013,7 +2022,104 @@ mod tests {
             3,
             "edge to the outside node must be dropped: {all:?}"
         );
+        let mut repeated = set.clone();
+        repeated.push(set[0].clone());
+        assert_eq!(store.impact_edges_among(&repeated, 0.0).unwrap().len(), 3);
         assert!(store.impact_edges_among(&[], 0.0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn relationship_reads_distinguish_missing_tables_and_query_errors() {
+        let store = GraphStore::in_memory().unwrap();
+        store
+            .insert_symbol(&make_symbol("target", "target"))
+            .unwrap();
+        let uids = vec!["target".to_string()];
+        store.conn().unwrap().query("DROP TABLE CALLS").unwrap();
+        assert!(store.impact_edges_among(&uids, 0.0).is_ok());
+        assert!(store.outgoing_impact_edges("target", 0.0).is_ok());
+        assert!(store.impact("target", 1, 0.0).is_ok());
+        assert!(store.load_code_symbols_and_edges().is_ok());
+
+        // The relation exists but the query cannot bind its confidence column.
+        // This must not be treated as schema compatibility or an empty edge set.
+        store
+            .conn()
+            .unwrap()
+            .query("CREATE REL TABLE CALLS(FROM Symbol TO Symbol)")
+            .unwrap();
+        assert!(store.impact_edges_among(&uids, 0.0).is_err());
+        assert!(store.outgoing_impact_edges("target", 0.0).is_err());
+        assert!(store.impact("target", 1, 0.0).is_err());
+        assert!(store.load_code_symbols_and_edges().is_err());
+    }
+
+    #[test]
+    fn relationship_load_propagates_a_shorter_native_timeout() {
+        let store = GraphStore::in_memory().unwrap();
+        for uid in ["src", "dst"] {
+            store.insert_symbol(&make_symbol(uid, uid)).unwrap();
+        }
+        {
+            let conn = store.conn().unwrap();
+            conn.query(
+                "MATCH (a:Symbol {uid: 'src'}), (b:Symbol {uid: 'dst'}) \
+                 CREATE (a)-[:CALLS {confidence: 0.8}]->(b)",
+            )
+            .unwrap();
+            conn.query("CREATE NODE TABLE DeadlineProbe(id INT64, PRIMARY KEY(id))")
+                .unwrap();
+            conn.query("UNWIND range(1, 500) AS n CREATE (:DeadlineProbe {id: n})")
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let result = store.with_read_deadline(deadline, || {
+            store.load_code_symbols_and_edges_hooked(
+                |conn| conn.set_query_timeout(250),
+                |table, query| {
+                    if table == "CALLS" {
+                        // A real relationship query with work that cannot
+                        // finish before the native timeout, even in release.
+                        // Use aggregation to avoid allocating a huge result.
+                        *query = "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol), \
+                                  (p:DeadlineProbe), (q:DeadlineProbe), \
+                                  (t:DeadlineProbe), (u:DeadlineProbe) \
+                                  RETURN a.uid, b.uid, sum((p.id * q.id + t.id * u.id) % 7)"
+                            .to_owned();
+                    }
+                },
+            )
+        });
+        let error = result.expect_err("native deadline cannot yield a partial graph");
+        assert!(error.to_string().contains("Interrupt"), "{error}");
+        assert!(std::time::Instant::now() < deadline);
+        assert_eq!(store.count_symbols().unwrap(), 2);
+    }
+
+    #[test]
+    fn relationship_reads_fail_when_the_deadline_expires() {
+        let store = GraphStore::in_memory().unwrap();
+        let uids = vec!["target".to_string()];
+        store.with_read_deadline(std::time::Instant::now(), || {
+            assert!(
+                store
+                    .impact_edges_among(&uids, 0.0)
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+            assert!(
+                store
+                    .outgoing_impact_edges("target", 0.0)
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+            assert!(
+                store
+                    .load_code_symbols_and_edges()
+                    .expect_err("deadline")
+                    .is_cancelled()
+            );
+        });
     }
 
     /// A pre-tripped cancel flag must make the impact BFS return `Cancelled`
@@ -3578,6 +3684,113 @@ mod tests {
         assert!(
             store.impact_snapshot_cache.lock().unwrap().is_none(),
             "a failed snapshot must not be published"
+        );
+    }
+
+    #[test]
+    fn pk_display_repair_ab_after_delete_checkpoint_cycles() {
+        use nestweaver_schema::{EdgeType, ResolvedEdge};
+        let directory = tempfile::tempdir().unwrap();
+        let store = GraphStore::create(&directory.path().join("display.lbug")).unwrap();
+        store
+            .insert_symbol(&make_symbol("target", "target"))
+            .unwrap();
+        let caller_count = 64;
+        let mut scan_mismatches = 0;
+        let mut observed = 0;
+        for round in 0..6 {
+            if round > 0 {
+                store
+                    .conn()
+                    .unwrap()
+                    .query("MATCH (s:Symbol) WHERE s.uid STARTS WITH 'caller-' DETACH DELETE s")
+                    .unwrap();
+                store.checkpoint().unwrap();
+            }
+            let symbols: Vec<_> = (0..caller_count)
+                .map(|index| {
+                    let uid = format!("caller-{index}");
+                    let name = format!(
+                        "caller_round_{round}_index_{index}_{}",
+                        "long_name_".repeat(8)
+                    );
+                    let mut symbol = make_symbol(&uid, &name);
+                    symbol.file_path = format!("src/{round}/{index}/{}.rs", "segment_".repeat(14));
+                    symbol.start_line = index + 1;
+                    symbol.end_line = index + 10;
+                    symbol
+                })
+                .collect();
+            store.batch_insert_symbols(&symbols).unwrap();
+            let edges: Vec<_> = symbols
+                .iter()
+                .map(|symbol| ResolvedEdge {
+                    source_uid: symbol.uid.clone(),
+                    target_uid: "target".into(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.9,
+                    link_type: None,
+                    evidence: Vec::new(),
+                })
+                .collect();
+            store.batch_insert_edges(&edges).unwrap();
+            store.checkpoint().unwrap();
+
+            // A: the raw pattern scan used by the live traversal with repair
+            // disabled. B: the same nodes through the production PK hydration.
+            let conn = store.conn().unwrap();
+            let mut statements =
+                GraphStore::prepare_caller_stmts(&conn, &[EdgeType::Calls]).unwrap();
+            let rows = GraphStore::direct_callers_prepared(
+                &conn,
+                &mut statements,
+                "target",
+                0.0,
+                &[EdgeType::Calls],
+            )
+            .unwrap();
+            assert_eq!(rows.len(), symbols.len());
+            let mut nodes: Vec<_> = rows
+                .into_iter()
+                .map(|row| ImpactNode {
+                    uid: row.uid,
+                    name: row.name,
+                    file_path: row.file_path,
+                    start_line: row.start_line,
+                    edge_type: row.edge_type,
+                    confidence: row.confidence,
+                    depth: 1,
+                    impact_score: 1.0,
+                })
+                .collect();
+            drop(statements);
+            drop(conn);
+            for node in &nodes {
+                let expected = symbols
+                    .iter()
+                    .find(|symbol| symbol.uid == node.uid)
+                    .unwrap();
+                if (&node.name, &node.file_path, node.start_line)
+                    != (&expected.name, &expected.file_path, expected.start_line)
+                {
+                    scan_mismatches += 1;
+                }
+                observed += 1;
+            }
+            store.hydrate_live_impact_nodes(&mut nodes).unwrap();
+            for node in &nodes {
+                let expected = symbols
+                    .iter()
+                    .find(|symbol| symbol.uid == node.uid)
+                    .unwrap();
+                assert_eq!(
+                    (&node.name, &node.file_path, node.start_line),
+                    (&expected.name, &expected.file_path, expected.start_line)
+                );
+            }
+        }
+        eprintln!(
+            "lbug 0.23.1: {observed} pattern-scan display rows across six checkpoint cycles, {scan_mismatches} unhydrated mismatches, 0 after PK repair"
         );
     }
 

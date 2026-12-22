@@ -188,6 +188,7 @@ fn scope_types_for_language(lang: &str) -> &'static [&'static str] {
         "cpp" | "c++" => &[
             "class_specifier",
             "struct_specifier",
+            "enum_specifier",
             "namespace_definition",
             "template_declaration",
         ],

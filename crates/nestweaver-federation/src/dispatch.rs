@@ -389,6 +389,11 @@ async fn dispatch_typed_brain_context(
     auth_token: Option<&str>,
     profile: nestweaver_schema::ToolDeliveryProfile,
 ) -> Result<Value> {
+    for key in ["weight_ppr", "weight_bm25", "weight_semantic"] {
+        if params.get(key).is_some_and(|value| !value.is_number()) {
+            anyhow::bail!("{key} must be a number");
+        }
+    }
     let req = brain_context_request(params);
     let mut request = profiled_request(req, profile);
     inject_bearer_token(&mut request, auth_token);

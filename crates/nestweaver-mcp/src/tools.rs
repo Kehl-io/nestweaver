@@ -6016,7 +6016,20 @@ fn semantic_cache_salt(name: &str, embed_model: Option<&dyn EmbedQueryFn>) -> u6
         hasher.finish()
     });
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    "semantic-response-cache-v2".hash(&mut hasher);
+    "semantic-response-cache-v3".hash(&mut hasher);
+    // A successful config reload can change defaults while every explicit
+    // argument and graph generation remains the same. Keep partial overrides
+    // distinct as well by hashing the raw defaults alongside the argument key.
+    let weights = current_instance_config()
+        .map(|cfg| cfg.embedding.clone())
+        .unwrap_or_default();
+    for weight in [
+        weights.weight_ppr,
+        weights.weight_bm25,
+        weights.weight_semantic,
+    ] {
+        weight.to_bits().hash(&mut hasher);
+    }
     process_namespace.hash(&mut hasher);
     embed_model.is_some().hash(&mut hasher);
     if let Some(model) = embed_model {
@@ -6225,7 +6238,24 @@ fn maybe_cached(
     // Every salt this key carries lives in `response_cache_key`, which the
     // single-flight test also calls — see its doc for why that is not an
     // aesthetic preference.
-    let key = response_cache_key(name, &args, &db_path, embed_model, visible);
+    let mut key = response_cache_key(name, &args, &db_path, embed_model, visible);
+    if matches!(name, "hub_nodes" | "bridge_nodes")
+        || name == "get_summary" && args.get("level").and_then(Value::as_str) == Some("hub")
+    {
+        // Publication debt can be recorded independently of the graph
+        // generation. Bind rank response caching to its live disclosure.
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "ranking_index_completeness".hash(&mut hasher);
+        match ranking_staleness_note(store) {
+            Ok(disclosure) => {
+                disclosure.stale_repos.hash(&mut hasher);
+                disclosure.incomplete_repos.hash(&mut hasher);
+            }
+            Err(error) => format!("{error:#}").hash(&mut hasher),
+        }
+        key = mix_visibility_cache_key(key, hasher.finish());
+    }
     let generation = store.graph_generation();
     let scope_digest = whole_db_scope_digest(&db_path);
 
@@ -7968,10 +7998,11 @@ pub fn wrap_tool_result(value: Value) -> Value {
     // apply failed. Earlier moves may still have completed. A clean noop
     // stays a success; a rejection or apply failure is `isError: true`.
     let apply_failed = consolidate_apply_failed(&value);
+    let mutation_failed = value.get("mutation_failed").and_then(Value::as_bool) == Some(true);
     crate::output_budget::finalize(json!({
         "content": [],
         "structuredContent": value,
-        "isError": not_found || apply_failed,
+        "isError": not_found || apply_failed || mutation_failed,
     }))
 }
 
@@ -8927,6 +8958,34 @@ fn is_tag_kind(kind: &str) -> bool {
     kind.eq_ignore_ascii_case("tag")
 }
 
+/// Validate the effective request weights before embedding admission or
+/// transport conversion. The engine applies normalization at fusion time.
+pub fn validate_effective_retrieval_weights(
+    args: &Value,
+    config: Option<&nestweaver_engine::InstanceConfig>,
+) -> Result<[f64; 3], ToolArgumentsInvalid> {
+    let defaults = config.map(|cfg| cfg.embedding.clone()).unwrap_or_default();
+    let weight = |key: &str, default: f64| -> Result<f64, ToolArgumentsInvalid> {
+        match args.get(key) {
+            None => Ok(default),
+            Some(value) => value.as_f64().ok_or_else(|| ToolArgumentsInvalid {
+                message: format!("{key} must be a number"),
+            }),
+        }
+    };
+    let weights = [
+        weight("weight_ppr", defaults.weight_ppr)?,
+        weight("weight_bm25", defaults.weight_bm25)?,
+        weight("weight_semantic", defaults.weight_semantic)?,
+    ];
+    nestweaver_engine::config::normalize_retrieval_weights(weights).map_err(|reason| {
+        ToolArgumentsInvalid {
+            message: reason.to_string(),
+        }
+    })?;
+    Ok(weights)
+}
+
 fn tool_brain_context(
     store: &GraphStore,
     tantivy: Option<&TantivyIndex>,
@@ -8937,6 +8996,8 @@ fn tool_brain_context(
     // restricted callers before this aggregate arm runs.
     visible: Option<&nestweaver_engine::authz::VisibleRepos>,
 ) -> Result<Value, anyhow::Error> {
+    let [weight_ppr, weight_bm25, weight_semantic] =
+        validate_effective_retrieval_weights(&args, current_instance_config().as_deref())?;
     require_verified_embedding_identity_for_rerank(store, &args)?;
     let seeds: Vec<String> = args
         .get("seeds")
@@ -9027,32 +9088,6 @@ fn tool_brain_context(
             None => HybridSearchConfig::default(),
         }
     };
-    let weight_ppr = args
-        .get("weight_ppr")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(defaults.weight_ppr)
-        .max(0.0);
-    let weight_bm25 = args
-        .get("weight_bm25")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(defaults.weight_bm25)
-        .max(0.0);
-    let weight_semantic = args
-        .get("weight_semantic")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(defaults.weight_semantic)
-        .max(0.0);
-    // If all weights are zero fall back to the defaults so PPR still fires.
-    let (weight_ppr, weight_bm25, weight_semantic) =
-        if weight_ppr == 0.0 && weight_bm25 == 0.0 && weight_semantic == 0.0 {
-            (
-                defaults.weight_ppr,
-                defaults.weight_bm25,
-                defaults.weight_semantic,
-            )
-        } else {
-            (weight_ppr, weight_bm25, weight_semantic)
-        };
     // Feature F7 (PRF half): opt in to pseudo-relevance-feedback query
     // expansion on the BM25 leg via `prf: true`. Off by default.
     let prf = args.get("prf").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -13000,11 +13035,17 @@ pub fn brain_status_json(
     // (`--no-daemon`) path forwards the SAME array instead of re-deriving a
     // subset locally.
     let warnings = brain_status_warnings_for(store, store.db_path(), publication_status.as_ref());
-    let eligibility_config = current_instance_config();
+    let eligibility_config = STATUS_REPO_ELIGIBILITY
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(current_instance_config);
     let roots: Vec<_> = repos
         .iter()
         .map(|repo| nestweaver_engine::repo_head::registered_root_in_store(store, repo))
         .collect();
+    tracing::debug!(
+        repo_count = roots.len(),
+        "status repository provenance collected"
+    );
     let repos_json =
         brain_status_repo_inventory_with_roots(&repos, eligibility_config.as_deref(), &roots);
 
@@ -14096,18 +14137,26 @@ fn tool_brain_remove_source(store: &GraphStore, args: Value) -> Result<Value, an
             RemoveTarget::Repo(repo) => {
                 let repo_uid = repo.uid.clone();
                 let display = repo.name.clone().unwrap_or_else(|| repo.url.clone());
-                let resp = rt
-                    .block_on(client.remove_repo(nestweaver_proto::RemoveRepoRequest {
+                let response =
+                    rt.block_on(client.remove_repo(nestweaver_proto::RemoveRepoRequest {
                         repo_uid: repo_uid.clone(),
-                    }))
-                    .map_err(|e| anyhow!("remove_repo RPC failed: {e}"))?;
+                    }));
+                let resp = match response {
+                    Ok(response) => response,
+                    Err(status) => match mutation_failure_payload(&status) {
+                        Some(payload) => return Ok(payload),
+                        None => return Err(anyhow!("remove_repo RPC failed: {status}")),
+                    },
+                };
                 let inner = resp.into_inner();
                 Ok(json!({
                     "kind": "repo",
                     "name": display,
                     "uid": repo_uid,
                     "files_deleted": inner.files_deleted,
-                    "symbols_deleted": inner.symbols_deleted
+                    "symbols_deleted": inner.symbols_deleted,
+                    "committed": inner.committed,
+                    "reconciliation_warnings": reconciliation_warnings(&inner.reconciliation_failures),
                 }))
             }
             RemoveTarget::Vault(vault) => {
@@ -14135,6 +14184,23 @@ fn tool_brain_remove_source(store: &GraphStore, args: Value) -> Result<Value, an
     }
 }
 
+/// Preserve the daemon's structured partial or uncertain mutation outcome.
+/// Ordinary RPC failures have no such details and retain their error path.
+#[cfg(feature = "daemon")]
+fn mutation_failure_payload(status: &tonic::Status) -> Option<Value> {
+    if status.code() != tonic::Code::Internal {
+        return None;
+    }
+    let mut payload: Value = serde_json::from_slice(status.details()).ok()?;
+    let object = payload.as_object_mut()?;
+    if !object.contains_key("committed") || !object.contains_key("partial") {
+        return None;
+    }
+    object.insert("mutation_failed".into(), json!(true));
+    object.insert("error".into(), json!(status.message()));
+    Some(payload)
+}
+
 // ── 6c. prune_stale ─────────────────────────────────────────────────────────
 
 fn tool_schema_prune_stale() -> Value {
@@ -14160,9 +14226,13 @@ fn tool_prune_stale(store: &GraphStore) -> Result<Value, anyhow::Error> {
         let sock_path = inline_ensure_daemon(&db_path_buf)
             .map_err(|e| anyhow::anyhow!("failed to start daemon: {e}"))?;
         let mut client = rt.block_on(inline_connect_daemon(&sock_path, &db_path_buf))?;
-        let resp = rt
-            .block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {}))
-            .map_err(|e| anyhow!("prune_stale RPC failed: {e}"))?;
+        let resp = match rt.block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {})) {
+            Ok(response) => response,
+            Err(status) => match mutation_failure_payload(&status) {
+                Some(payload) => return Ok(payload),
+                None => return Err(anyhow!("prune_stale RPC failed: {status}")),
+            },
+        };
         let inner = resp.into_inner();
         Ok(nestweaver_proto::prune_stale_json(&inner))
     }
@@ -20155,12 +20225,22 @@ fn tool_stale_check(
     // predates the running binary. `RESOLVER_GENERATION` 3 → 4 in 9.0.0 makes
     // that the state of EVERY pre-existing database.
     //
-    // `ranking_stale_repos` is the same accessor `hub_nodes` / `bridge_nodes`
-    // use, over `ResolverGenerations::stale_repos` — the sole computation
-    // (nw-358). No second decider is introduced here; this reads the same
-    // answer and joins it to the rows by uid.
-    let resolver_stale: std::collections::HashSet<String> =
-        ranking_stale_repos(store).into_iter().collect();
+    // The generation record also distinguishes interrupted first indexes from
+    // old resolver graphs. Keep the raw generation verdict on stale-check rows
+    // and give their publication state precedence in the row classification.
+    let generation_path = generation_evidence_path(store).ok();
+    let generations = generation_path
+        .as_deref()
+        .map(nestweaver_engine::resolver_generation::load)
+        .unwrap_or_default();
+    let resolver_stale: std::collections::HashSet<String> = if generation_path.is_some() {
+        generations
+            .stale_repos(repos.iter().map(|repo| repo.uid.as_str()))
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
 
     let mut results = Vec::new();
     let mut any_stale = false;
@@ -20239,9 +20319,8 @@ fn tool_stale_check(
         //
         // nw-523: a finished index with zero eligible files records the
         // eligibility policy; that is `no_indexable_content`, not incomplete.
-        let content_missing = store
-            .repo_index_incomplete(repo)
-            .map_err(|e| anyhow!("repo_index_incomplete: {e}"))?;
+        let content_missing = generations.index_unfinished(store, repo)?;
+        let is_stale = is_stale && !content_missing;
         let empty_complete = store
             .repo_index_empty_complete(repo)
             .map_err(|e| anyhow!("repo_index_empty_complete: {e}"))?;
@@ -20308,6 +20387,7 @@ fn tool_stale_check(
             // one is INDEPENDENT of `is_stale` and stays readable even when the
             // `status` precedence above reports the git reason instead.
             "resolver_stale": repo_resolver_stale,
+            "index_incomplete": content_missing,
             "needs_reindex": needs_reindex,
             "staleness_commits_behind": commits_behind,
             "status": status,
@@ -20381,6 +20461,7 @@ fn tool_stale_check(
         // nw-370: the generation-stale subset, by URL so it lines up with the
         // other two lists rather than making a caller join uids to urls.
         "resolver_stale_repos": resolver_stale_repos,
+        "incomplete_repos": urls_where("index_incomplete"),
         "repos": results,
     }))
 }
@@ -22303,7 +22384,7 @@ fn tool_dead_code(
 fn tool_schema_hub_nodes() -> Value {
     json!({
         "name": "hub_nodes",
-        "description": "Identify the most connected symbols in the codebase ranked by total degree (incoming + outgoing edges). These are the architectural core.\n\nGuidelines:\n- Use for quick orientation on which abstractions are most central\n- Includes optional cluster membership when clustering sidecar exists\n- For chokepoints between communities use bridge_nodes instead\n\nLimitations:\n- Degree centrality only — does not account for path importance (use bridge_nodes for betweenness)\n- For specific symbol dependencies use brain_impact or flow_trace\n- Module/TypeAlias/Constant/Property/Variable symbols are NEVER scored, however connected: these kinds are not callable, and edges into them are typically the resolver crediting a receiver rather than the method actually invoked (nw-308). A genuinely central config constant or shared registry property will not appear here no matter how many places reference it\n- If `rankings_stale` is true, some repos were indexed before the nw-103 import-fan-out fix and these scores are computed over unrepaired edges — read `note` and re-index before trusting them\n- `stale_repos` here is the GENERATION-mismatch population (repo UIDs, e.g. `repo:kory-brain:<hash>`) explaining `rankings_stale` — NOT the same population as `stale_check`'s `stale_repos` (git URLs, behind-HEAD) or `blast_radius`'s `_meta.stale_repos` (federation lag). Same key name, three different meanings across this API — read the one attached to the tool you called (nw-371)",
+        "description": "Identify the most connected symbols in the codebase ranked by total degree (incoming + outgoing edges). These are the architectural core.\n\nGuidelines:\n- Use for quick orientation on which abstractions are most central\n- Includes optional cluster membership when clustering sidecar exists\n- For chokepoints between communities use bridge_nodes instead\n\nLimitations:\n- Degree centrality only — does not account for path importance (use bridge_nodes for betweenness)\n- For specific symbol dependencies use brain_impact or flow_trace\n- Module/TypeAlias/Constant/Property/Variable symbols are NEVER scored, however connected: these kinds are not callable, and edges into them are typically the resolver crediting a receiver rather than the method actually invoked (nw-308). A genuinely central config constant or shared registry property will not appear here no matter how many places reference it\n- If `rankings_stale` is true, check `stale_repos` for resolver mismatches (force-index) and `incomplete_repos` for unfinished initial indexes (retry plain index); read `note` before trusting scores\n- `stale_repos` here is the GENERATION-mismatch population (repo UIDs, e.g. `repo:kory-brain:<hash>`) explaining `rankings_stale` together with `incomplete_repos` — NOT the same population as `stale_check`'s `stale_repos` (git URLs, behind-HEAD) or `blast_radius`'s `_meta.stale_repos` (federation lag). Same key name, three different meanings across this API — read the one attached to the tool you called (nw-371)",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -22470,7 +22551,7 @@ fn attach_cluster_staleness(
 fn tool_schema_bridge_nodes() -> Value {
     json!({
         "name": "bridge_nodes",
-        "description": "Find architectural chokepoints — symbols with high betweenness centrality that sit on many shortest paths between other nodes.\n\nGuidelines:\n- Use to identify symbols with outsized blast radius if changed\n- Returns betweenness score plus which community clusters each bridge connects\n- For most-connected nodes (degree centrality) use hub_nodes instead\n\nLimitations:\n- Betweenness computed via Brandes' algorithm with sampling — approximate for large graphs\n- For single-symbol impact analysis use brain_impact\n- Module/TypeAlias/Constant/Property/Variable symbols are NEVER scored, however connected: these kinds are not callable, and edges into them are typically the resolver crediting a receiver rather than the method actually invoked (nw-308). A genuinely central config constant or shared registry property will not appear here no matter how many places reference it\n- If `rankings_stale` is true, some repos were indexed before the nw-103 import-fan-out fix and these scores are computed over unrepaired edges — read `note` and re-index before trusting them\n- `stale_repos` here is the GENERATION-mismatch population (repo UIDs, e.g. `repo:kory-brain:<hash>`) explaining `rankings_stale` — NOT the same population as `stale_check`'s `stale_repos` (git URLs, behind-HEAD) or `blast_radius`'s `_meta.stale_repos` (federation lag). Same key name, three different meanings across this API — read the one attached to the tool you called (nw-371)",
+        "description": "Find architectural chokepoints — symbols with high betweenness centrality that sit on many shortest paths between other nodes.\n\nGuidelines:\n- Use to identify symbols with outsized blast radius if changed\n- Returns betweenness score plus which community clusters each bridge connects\n- For most-connected nodes (degree centrality) use hub_nodes instead\n\nLimitations:\n- Betweenness computed via Brandes' algorithm with sampling — approximate for large graphs\n- For single-symbol impact analysis use brain_impact\n- Module/TypeAlias/Constant/Property/Variable symbols are NEVER scored, however connected: these kinds are not callable, and edges into them are typically the resolver crediting a receiver rather than the method actually invoked (nw-308). A genuinely central config constant or shared registry property will not appear here no matter how many places reference it\n- If `rankings_stale` is true, check `stale_repos` for resolver mismatches (force-index) and `incomplete_repos` for unfinished initial indexes (retry plain index); read `note` before trusting scores\n- `stale_repos` here is the GENERATION-mismatch population (repo UIDs, e.g. `repo:kory-brain:<hash>`) explaining `rankings_stale` together with `incomplete_repos` — NOT the same population as `stale_check`'s `stale_repos` (git URLs, behind-HEAD) or `blast_radius`'s `_meta.stale_repos` (federation lag). Same key name, three different meanings across this API — read the one attached to the tool you called (nw-371)",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -23660,6 +23741,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static CURRENT_INSTANCE_CONFIG: std::cell::RefCell<Option<std::sync::Arc<nestweaver_engine::InstanceConfig>>> =
         const { std::cell::RefCell::new(None) };
+    // `Some(None)` explicitly selects compiled-default eligibility, while
+    // `None` uses the ordinary dispatch configuration.
+    static STATUS_REPO_ELIGIBILITY: std::cell::RefCell<Option<StatusEligibilityConfig>> =
+        const { std::cell::RefCell::new(None) };
     static ALLOW_ADD_SOURCES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static LITE_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ALLOWED_TOOLS: std::cell::RefCell<Option<Vec<String>>> =
@@ -23721,6 +23806,25 @@ pub fn set_current_instance_config(cfg: Option<std::sync::Arc<nestweaver_engine:
     // the resolver-generation gate, which the engine reads on this thread.
     nestweaver_engine::resolver_generation::set_declared_link_config(cfg.clone());
     CURRENT_INSTANCE_CONFIG.with(|c| *c.borrow_mut() = cfg);
+}
+
+type StatusEligibilityConfig = Option<std::sync::Arc<nestweaver_engine::InstanceConfig>>;
+
+/// Supply the daemon's validated live repository eligibility for a single
+/// status dispatch. The ordinary dispatch config remains intact for all other
+/// fields and tools, and the override is restored even if dispatch panics.
+pub fn with_brain_status_repo_eligibility<T>(
+    config: Option<std::sync::Arc<nestweaver_engine::InstanceConfig>>,
+    dispatch: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<StatusEligibilityConfig>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STATUS_REPO_ELIGIBILITY.with(|cell| cell.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(STATUS_REPO_ELIGIBILITY.with(|cell| cell.replace(Some(config))));
+    dispatch()
 }
 
 /// Retrieve the parsed `InstanceConfig` installed for this dispatch, if any.
@@ -24482,11 +24586,19 @@ fn dispatch_via_daemon_inner(
         // short-circuits past a vault of the same name.
         let payload = match resolve_remove_target(&repos, &vaults, &target)? {
             RemoveTarget::Repo(repo) => {
-                let resp = rt
-                    .block_on(client.remove_repo(nestweaver_proto::RemoveRepoRequest {
+                let response =
+                    rt.block_on(client.remove_repo(nestweaver_proto::RemoveRepoRequest {
                         repo_uid: repo.uid.clone(),
-                    }))
-                    .map_err(|s| anyhow::anyhow!("remove_repo RPC failed: {}", s.message()))?;
+                    }));
+                let resp = match response {
+                    Ok(response) => response,
+                    Err(status) => match mutation_failure_payload(&status) {
+                        Some(payload) => return Ok(Unstamped::new(payload)),
+                        None => {
+                            return Err(anyhow!("remove_repo RPC failed: {}", status.message()));
+                        }
+                    },
+                };
                 let inner = resp.into_inner();
                 json!({
                     "kind": "repo",
@@ -24523,9 +24635,13 @@ fn dispatch_via_daemon_inner(
 
     // prune_stale uses a typed PruneStaleRequest RPC.
     if name == "prune_stale" {
-        let resp = rt
-            .block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {}))
-            .map_err(|e| anyhow::anyhow!("prune_stale RPC failed: {}", e.message()))?;
+        let resp = match rt.block_on(client.prune_stale(nestweaver_proto::PruneStaleRequest {})) {
+            Ok(response) => response,
+            Err(status) => match mutation_failure_payload(&status) {
+                Some(payload) => return Ok(Unstamped::new(payload)),
+                None => return Err(anyhow!("prune_stale RPC failed: {}", status.message())),
+            },
+        };
         let inner = resp.into_inner();
         return Ok(Unstamped::new(nestweaver_proto::prune_stale_json(&inner)));
     }
@@ -24578,6 +24694,11 @@ fn dispatch_via_daemon_inner(
                 Ok(serde_json::to_string(&value)?)
             }
             "brain_context" => {
+                for key in ["weight_ppr", "weight_bm25", "weight_semantic"] {
+                    if args.get(key).is_some_and(|value| !value.is_number()) {
+                        anyhow::bail!("{key} must be a number");
+                    }
+                }
                 use nestweaver_proto::BrainContextRequest;
                 let req = profiled_daemon_request(BrainContextRequest {
                     limit: args
@@ -25812,6 +25933,12 @@ mod investigate_body_complete_schema_tests {
     }
 }
 
+struct RankingStalenessDisclosure {
+    note: Option<String>,
+    stale_repos: Vec<String>,
+    incomplete_repos: Vec<String>,
+}
+
 /// The nw-103 resolver-staleness disclosure, for tools whose numbers it invalidates.
 ///
 /// The CLI has warned about this at four call sites since nw-103. The MCP
@@ -25829,17 +25956,23 @@ mod investigate_body_complete_schema_tests {
 /// and is typically hidden from the model, so a disclosure placed there would
 /// be invisible to precisely the reader that needs it. It is a
 /// natural-language sentence because the model reads text.
-fn ranking_staleness_note(
-    store: &GraphStore,
-) -> Result<(Option<String>, Vec<String>), anyhow::Error> {
+fn ranking_staleness_note(store: &GraphStore) -> anyhow::Result<RankingStalenessDisclosure> {
     let db_path = generation_evidence_path(store)?;
     let repos = store.list_repos(None)?;
     let generations =
         nestweaver_engine::resolver_generation::load_strict(&db_path)?.unwrap_or_default();
-    let stale = generations.stale_repos(repos.iter().map(|repo| repo.uid.as_str()));
-    let note =
-        nestweaver_engine::resolver_generation::staleness_note_for(&stale, Some(repos.len()));
-    Ok((note, stale))
+    let (stale, incomplete) = generations.partition_ranking_staleness(store, &repos)?;
+    let total = Some(repos.len());
+    let notes = nestweaver_engine::resolver_generation::staleness_note_for(&stale, total)
+        .into_iter()
+        .chain(nestweaver_engine::resolver_generation::incomplete_index_note(&incomplete, total))
+        .collect::<Vec<_>>();
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
+    Ok(RankingStalenessDisclosure {
+        note,
+        stale_repos: stale,
+        incomplete_repos: incomplete,
+    })
 }
 
 /// The database whose resolver-generation sidecar is authoritative for `store`.
@@ -25855,31 +25988,6 @@ fn generation_evidence_path(store: &GraphStore) -> Result<std::path::PathBuf, an
     current_db_path(store)
 }
 
-/// WHICH repos are stale, not merely that some are.
-///
-/// nw-217a found this by comparing `hubs --json` against `hub_nodes` over MCP:
-/// the CLI emits `rankings_stale` UNCONDITIONALLY (nw-308) plus the list of
-/// stale repos, and these tools emitted `rankings_stale` only when it was TRUE
-/// and never named a repo. Two consequences, both the shape nw-315 closed for
-/// `stale_check`:
-///
-///  * an absent key cannot be read as `false`. "Not stale" and "this tool does
-///    not say" are the same observation to an agent, and only one of them is a
-///    reason to trust the numbers.
-///  * "N of M repos were indexed by an older resolver" tells a caller to go
-///    find out which. The human gets the list; the agent got a count.
-fn ranking_stale_repos(store: &GraphStore) -> Vec<String> {
-    let Ok(db_path) = generation_evidence_path(store) else {
-        return Vec::new();
-    };
-    let Ok(repos) = store.list_repos(None) else {
-        return Vec::new();
-    };
-    let uids: Vec<String> = repos.into_iter().map(|repo| repo.uid).collect();
-    nestweaver_engine::resolver_generation::load(&db_path)
-        .stale_repos(uids.iter().map(|uid| uid.as_str()))
-}
-
 /// Attach the ranking-staleness disclosure to a result, in the shape the CLI
 /// has emitted since nw-308: both keys, always.
 ///
@@ -25892,9 +26000,14 @@ fn ranking_stale_repos(store: &GraphStore) -> Vec<String> {
 /// second, drifting spelling of the same disclosure.
 pub fn attach_ranking_staleness(resp: &mut Value, store: &GraphStore) {
     match ranking_staleness_note(store) {
-        Ok((note, stale_repos)) => {
-            resp["rankings_stale"] = json!(!stale_repos.is_empty());
+        Ok(RankingStalenessDisclosure {
+            note,
+            stale_repos,
+            incomplete_repos,
+        }) => {
+            resp["rankings_stale"] = json!(!stale_repos.is_empty() || !incomplete_repos.is_empty());
             resp["stale_repos"] = json!(stale_repos);
+            resp["incomplete_repos"] = json!(incomplete_repos);
             if let Some(note) = note {
                 attach_note(resp, note);
             }
@@ -25905,6 +26018,7 @@ pub fn attach_ranking_staleness(resp: &mut Value, store: &GraphStore) {
             let error = format!("{error:#}");
             resp["rankings_stale"] = json!(true);
             resp["stale_repos"] = json!([]);
+            resp["incomplete_repos"] = json!([]);
             resp["resolver_generation_error"] = json!(error);
             attach_note(
                 resp,
@@ -25919,6 +26033,98 @@ pub fn attach_ranking_staleness(resp: &mut Value, store: &GraphStore) {
 #[cfg(test)]
 mod ranking_verification_error_tests {
     use super::*;
+
+    #[test]
+    fn rankings_and_stale_check_distinguish_unfinished_and_old_resolver() {
+        use nestweaver_engine::resolver_generation::{
+            self, RESOLVER_GENERATION, ResolverGenerations,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.lbug");
+        let store = GraphStore::open(&db).unwrap();
+        let mut generations = ResolverGenerations::default();
+        for (name, sha, generation, policy, debt) in [
+            ("first", "", None, false, false),
+            ("partial", "abc", Some(RESOLVER_GENERATION), false, true),
+            ("old", "abc", Some(RESOLVER_GENERATION - 1), true, false),
+            (
+                "finished-directory",
+                "",
+                Some(RESOLVER_GENERATION),
+                true,
+                false,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let uid = format!("repo:{name}");
+            store
+                .insert_repo(&nestweaver_schema::Repo {
+                    uid: uid.clone(),
+                    url: format!("file://{}", path.display()),
+                    indexed_sha: sha.into(),
+                    staleness_commits_behind: 0,
+                    instance_id: "test".into(),
+                    name: None,
+                    root_path: Some(path.to_string_lossy().into_owned()),
+                })
+                .unwrap();
+            if policy {
+                store.set_repo_index_policy(&uid, "test").unwrap();
+            }
+            if debt {
+                store
+                    .set_repo_publication_incomplete(&uid, "interrupted")
+                    .unwrap();
+            }
+            if name == "old" {
+                store
+                    .insert_file(&nestweaver_schema::File {
+                        uid: "file:old".into(),
+                        path: "src.js".into(),
+                        repo_uid: uid.clone(),
+                        content_hash: "h".into(),
+                    })
+                    .unwrap();
+            }
+            if let Some(generation) = generation {
+                generations.repos.insert(uid, generation);
+            }
+        }
+        let sidecar =
+            nestweaver_engine::sidecar_path(&db, resolver_generation::RESOLVER_GENERATION_SIDECAR);
+        std::fs::write(sidecar, serde_json::to_vec(&generations).unwrap()).unwrap();
+        let check = tool_stale_check(&store, None).unwrap();
+        let status = |name: &str| {
+            check["repos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["uid"] == format!("repo:{name}"))
+                .unwrap()["status"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(status("first"), "incomplete");
+        assert_eq!(status("partial"), "incomplete");
+        assert_eq!(status("old"), "outdated_resolver");
+        assert_eq!(status("finished-directory"), "ok");
+        for tool in ["hub_nodes", "bridge_nodes"] {
+            let rankings = dispatch(&store, None, tool, json!({}), None).unwrap();
+            assert_eq!(rankings["rankings_stale"], true);
+            assert_eq!(rankings["stale_repos"], json!(["repo:old"]));
+            assert_eq!(
+                rankings["incomplete_repos"],
+                json!(["repo:first", "repo:partial"])
+            );
+            let note = rankings["note"].as_str().unwrap();
+            assert!(
+                note.contains("index --repo <path> --force")
+                    && note.contains("index --repo <path>` to complete it"),
+                "{note}"
+            );
+        }
+    }
 
     #[test]
     fn malformed_ranking_generation_metadata_is_explicit_in_daemon_payloads() {
@@ -25963,12 +26169,6 @@ mod ranking_verification_error_tests {
 /// — the sole computation (nw-358) — and it is the one the CLI's DAEMON route
 /// reaches too, since that route calls this tool over RPC and prints the
 /// refusal it is sent rather than re-deriving one client-side.
-///
-/// It does NOT reuse `ranking_stale_repos`, and the difference is the whole
-/// point: that helper `.ok()`s its way out of an unset `CURRENT_DB_PATH` or a
-/// failing `list_repos` and returns an empty vec, which reads as "nothing is
-/// stale". For a disclosure that is a missing sentence. For a deletion list it
-/// IS the deletion list.
 ///
 /// THE THREAD-LOCAL IS A FALLBACK HERE, NOT THE SOURCE. `attach_ranking_staleness`
 /// resolves the db path through `CURRENT_DB_PATH` alone, which is why the
@@ -27642,6 +27842,35 @@ mod project_context_bug12_tests {
         assert_eq!(
             with_model["_meta"]["answer_shaping"]["track_interactions"], true,
             "the [ranking] track_interactions input must be disclosed: {with_model}"
+        );
+    }
+
+    #[test]
+    fn brain_context_rejects_invalid_explicit_weights() {
+        set_current_instance_config(None);
+        let store = GraphStore::in_memory().unwrap();
+        for weights in [
+            json!({"weight_ppr": 0, "weight_bm25": 0, "weight_semantic": 0}),
+            json!({"weight_ppr": -1}),
+            json!({"weight_ppr": "bad"}),
+            json!({"weight_ppr": null}),
+            json!({"weight_ppr": 1e308, "weight_bm25": 1e308}),
+        ] {
+            let mut args = weights;
+            args["seeds"] = json!(["example"]);
+            let error = tool_brain_context(&store, None, args, None, None, None).unwrap_err();
+            assert!(
+                error.downcast_ref::<ToolArgumentsInvalid>().is_some(),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            validate_effective_retrieval_weights(&json!({}), None).unwrap(),
+            [0.4, 0.25, 0.35]
+        );
+        assert_eq!(
+            validate_effective_retrieval_weights(&json!({"weight_semantic": 0}), None).unwrap(),
+            [0.4, 0.25, 0.0]
         );
     }
 
@@ -31705,8 +31934,27 @@ exclude = ["excluded.js"]
         ))
         .unwrap();
         let store = GraphStore::in_memory().unwrap();
-        let rows = brain_status_repo_inventory(&store, &[repo], Some(&config));
+        let rows = brain_status_repo_inventory(&store, std::slice::from_ref(&repo), Some(&config));
         assert_eq!(rows[0]["exclusion_inventory"]["tracked_files"], 1);
+        store.insert_repo(&repo).unwrap();
+        let previous = current_instance_config();
+        set_current_instance_config(None);
+        let startup = brain_status_json(&store, None).unwrap();
+        let live = with_brain_status_repo_eligibility(Some(std::sync::Arc::new(config)), || {
+            brain_status_json(&store, None).unwrap()
+        });
+        let after = brain_status_json(&store, None).unwrap();
+        set_current_instance_config(previous);
+        assert_eq!(live["repos"], json!(rows));
+        assert_eq!(live["staleness_warnings"], startup["staleness_warnings"]);
+        assert_ne!(
+            live["repos"], startup["repos"],
+            "live exclusion differs from startup policy"
+        );
+        assert_eq!(
+            after["repos"], startup["repos"],
+            "eligibility override leaked after dispatch"
+        );
     }
 
     /// The shared builder serves ONE top-level schema on every path: the
@@ -32016,6 +32264,52 @@ exclude = ["excluded.js"]
             self.called.send(()).unwrap();
             Ok(self.vector.clone())
         }
+    }
+
+    #[test]
+    fn config_weight_reload_invalidates_warm_context_cache() {
+        reset_session();
+        let (_dir, db_path) = index_on_disk();
+        set_current_db_path(db_path.clone());
+        let store = GraphStore::open(&db_path).unwrap();
+        let args = json!({ "seeds": ["greet"], "token_budget": 2000 });
+        let mut cfg: nestweaver_engine::InstanceConfig = serde_json::from_value(json!({
+            "instance_id": "weight-reload",
+            "repos": [],
+            "snapshot_storage": { "backend": "local", "path": "/tmp" },
+            "workspace": { "backend": "local", "path": "/tmp" },
+            "inference": { "endpoint": "", "embedding_model": "", "summary_model": "" },
+            "git": { "credential_method": "ssh" }
+        }))
+        .unwrap();
+        cfg.embedding.weight_semantic = 0.0;
+        set_current_instance_config(Some(std::sync::Arc::new(cfg.clone())));
+        let _ = dispatch(&store, None, "brain_context", args.clone(), None).unwrap();
+        let _ = dispatch(&store, None, "brain_context", args.clone(), None).unwrap();
+        let hits = CACHE_HITS.with(|counter| counter.get());
+        assert!(hits > 0, "control must be a cache hit");
+        let key = response_cache_key(
+            "project_context",
+            &json!({"project": "test"}),
+            &db_path,
+            None,
+            None,
+        );
+        cfg.embedding.weight_bm25 = 0.0;
+        set_current_instance_config(Some(std::sync::Arc::new(cfg)));
+        let _ = dispatch(&store, None, "brain_context", args, None).unwrap();
+        assert_eq!(CACHE_HITS.with(|counter| counter.get()), hits);
+        assert_ne!(
+            key,
+            response_cache_key(
+                "project_context",
+                &json!({"project": "test"}),
+                &db_path,
+                None,
+                None
+            )
+        );
+        set_current_instance_config(None);
     }
 
     #[test]
@@ -36819,6 +37113,46 @@ mod destructive_tool_contract_tests {
             }
         }
     }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn partial_mutation_status_stays_structured_in_mcp() {
+        for committed in [json!(true), Value::Null] {
+            let payload =
+                json!({"committed": committed, "partial": true, "removed_repos": ["first"]});
+            let status = tonic::Status::with_details(
+                tonic::Code::Internal,
+                "second operation failed",
+                serde_json::to_vec(&payload).unwrap().into(),
+            );
+            let result = wrap_tool_result(mutation_failure_payload(&status).unwrap());
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["structuredContent"]["committed"], committed);
+            assert_eq!(result["structuredContent"]["partial"], true);
+            assert_eq!(
+                result["structuredContent"]["removed_repos"],
+                json!(["first"])
+            );
+        }
+        assert!(mutation_failure_payload(&tonic::Status::permission_denied("denied")).is_none());
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn prune_description_uses_the_actual_response_keys() {
+        let schema = tool_schema_prune_stale();
+        let description = schema["description"].as_str().unwrap();
+        let response =
+            nestweaver_proto::prune_stale_json(&nestweaver_proto::PruneStaleResponse::default());
+        for key in ["committed", "reconciliation_failures", "skipped_warnings"] {
+            assert!(description.contains(key), "missing documentation for {key}");
+            assert!(
+                response.get(key).is_some(),
+                "missing response property {key}"
+            );
+        }
+        assert!(!description.contains("reconciliation_warnings"));
+    }
 }
 
 /// The END-TO-END half of the `cross_repo_links` regression.
@@ -39209,10 +39543,11 @@ mod repo_visibility_coverage_tests {
     /// an empty array on every run and CANNOT fail for this field. An in-memory
     /// fixture is not a weaker test of `stale_repos`; it is not a test of it.
     ///
-    /// On disk with no `.resolver_generation.json` sidecar, every repo reads as
-    /// generation 0 (`ResolverGenerations::generation_for`), which is below
-    /// `RESOLVER_GENERATION`, so `ranking_stale_repos` returns EVERY repo uid
-    /// in the brain — including the ones this caller may not see.
+    /// Both repos contain a published file and eligibility proof. Without a
+    /// `.resolver_generation.json` sidecar, their completed indexes read as
+    /// generation 0, below `RESOLVER_GENERATION`. The inventory therefore
+    /// includes both repositories, including the hidden one. A test can mark
+    /// the hidden publication incomplete to exercise that separate inventory.
     /// Restores `CURRENT_DB_PATH` when the fixture goes out of scope.
     ///
     /// The thread-local outlives the test; the `TempDir` does not. Leaving the
@@ -39251,6 +39586,17 @@ mod repo_visibility_coverage_tests {
                     root_path: None,
                 })
                 .unwrap();
+            store
+                .insert_file(&nestweaver_schema::File {
+                    uid: format!("file:{uid}"),
+                    path: "src/fixture.py".to_string(),
+                    repo_uid: uid.to_string(),
+                    content_hash: "fixture-content".to_string(),
+                })
+                .unwrap();
+            store
+                .set_repo_index_policy(uid, "fixture-eligibility")
+                .unwrap();
         }
         let guard = DbPathGuard(CURRENT_DB_PATH.with(|cell| cell.borrow().clone()));
         set_current_db_path(db_path);
@@ -39271,22 +39617,32 @@ mod repo_visibility_coverage_tests {
     fn a_scoped_caller_cannot_enumerate_hidden_repos_through_stale_repos() {
         let (_dir, _db_path, store) = hidden_repo_store_on_disk();
         let visible = only_alpha();
-        for tool in ["hub_nodes", "bridge_nodes"] {
-            let error = dispatch_cancellable(
-                &store,
-                None,
-                tool,
-                json!({ "no_cache": true }),
-                None,
-                None,
-                Some(&visible),
-            )
-            .expect_err("whole-graph rankings must refuse repository-scoped callers");
-            assert!(
-                error.downcast_ref::<RepositoryScopeRefused>().is_some(),
-                "{tool}: {error:#}"
-            );
-            assert!(leaked(&error.to_string()).is_none(), "{tool}: {error:#}");
+        for hidden_incomplete in [false, true] {
+            if hidden_incomplete {
+                store
+                    .set_repo_publication_incomplete(
+                        "repo:hidden",
+                        "fixture interrupted publication",
+                    )
+                    .unwrap();
+            }
+            for tool in ["hub_nodes", "bridge_nodes"] {
+                let error = dispatch_cancellable(
+                    &store,
+                    None,
+                    tool,
+                    json!({ "no_cache": true }),
+                    None,
+                    None,
+                    Some(&visible),
+                )
+                .expect_err("whole-graph rankings must refuse repository-scoped callers");
+                assert!(
+                    error.downcast_ref::<RepositoryScopeRefused>().is_some(),
+                    "{tool}: {error:#}"
+                );
+                assert!(leaked(&error.to_string()).is_none(), "{tool}: {error:#}");
+            }
         }
     }
 
@@ -39300,23 +39656,35 @@ mod repo_visibility_coverage_tests {
     #[test]
     fn the_same_call_does_list_every_stale_repo_when_no_policy_is_configured() {
         let (_dir, _db_path, store) = hidden_repo_store_on_disk();
-        let value = dispatch_cancellable(
-            &store,
-            None,
-            "hub_nodes",
-            json!({ "no_cache": true }),
-            None,
-            None,
-            None,
-        )
-        .expect("hub_nodes");
-        assert_eq!(
-            stale_repos_from(&value),
-            vec!["repo:alpha".to_string(), "repo:hidden".to_string()],
-            "the fixture must actually populate stale_repos, or the scoped \
-             assertion cannot fail: {value}"
-        );
-        assert!(value.get("visibility").is_none(), "{value}");
+        for (hidden_incomplete, stale, incomplete) in [
+            (false, vec!["repo:alpha", "repo:hidden"], json!([])),
+            (true, vec!["repo:alpha"], json!(["repo:hidden"])),
+        ] {
+            if hidden_incomplete {
+                store
+                    .set_repo_publication_incomplete(
+                        "repo:hidden",
+                        "fixture interrupted publication",
+                    )
+                    .unwrap();
+            }
+            for tool in ["hub_nodes", "bridge_nodes"] {
+                let value = dispatch_cancellable(
+                    &store,
+                    None,
+                    tool,
+                    json!({ "no_cache": true }),
+                    None,
+                    None,
+                    None,
+                )
+                .expect(tool);
+                assert_eq!(stale_repos_from(&value), stale, "{tool}: {value}");
+                assert_eq!(value["incomplete_repos"], incomplete, "{tool}: {value}");
+                assert_eq!(value["rankings_stale"], true, "{tool}: {value}");
+                assert!(value.get("visibility").is_none(), "{tool}: {value}");
+            }
+        }
     }
 
     /// COUNTERWEIGHT: string filtering must not become string DELETION.
@@ -40052,7 +40420,8 @@ mod vault_visibility_coverage_tests {
     }
 
     /// FNV-1a 64 of every call's rendered output on the vault fixture, for a
-    /// caller with no scoping, captured on the tree BEFORE this change.
+    /// caller with no scoping. The three nw-5x66 entries reflect the explicit
+    /// incomplete-index disclosure added to stale-check and ranking payloads.
     const UNRESTRICTED_GOLDEN: &[(&str, &str)] = &[
         ("00:brain_context", "45101c18f5042c82"),
         ("01:brain_context", "220a93d72afa528d"),
@@ -40079,7 +40448,7 @@ mod vault_visibility_coverage_tests {
         ("22:clusters", "4a4ca1f79787af3e"),
         ("23:clusters", "a2606e9f6e90888b"),
         ("24:clusters", "6f2a67d0dff71f68"),
-        ("25:stale_check", "1339b5e5a2f13932"),
+        ("25:stale_check", "25b09f2341edf7bf"),
         ("26:stale_check", "bd727e0eab5cba9a"),
         ("27:set_extension", "c3039a7a21c8faf7"),
         ("28:unset_extension", "f3b20bc609b3dbd2"),
@@ -40088,8 +40457,8 @@ mod vault_visibility_coverage_tests {
         ("31:brain_diff", "a2606e9f6e90888b"),
         ("32:project_context", "9d93847b7555635b"),
         ("33:dead_code", "eecfb21ab2fa7ca8"),
-        ("34:hub_nodes", "db2bc0b2670c5b29"),
-        ("35:bridge_nodes", "cbfaa653dbe89ca8"),
+        ("34:hub_nodes", "522b3d7091d81769"),
+        ("35:bridge_nodes", "5f1aba92d777ce6c"),
         ("36:blast_radius", "eecfb21ab2fa7ca8"),
         ("37:get_summary", "dd01cdde236afd8b"),
         ("38:read_symbols", "69c6b02ce7f07b18"),
@@ -40124,6 +40493,22 @@ mod vault_visibility_coverage_tests {
             let none = call(&store, None, name, &args, None);
             let some_all = call(&store, None, name, &args, Some(&all));
             let key = format!("{index:02}:{name}");
+            if key == "25:stale_check" {
+                let payload: Value = serde_json::from_str(&none).expect("stale-check JSON");
+                assert_eq!(
+                    payload["incomplete_repos"],
+                    json!(["https://example.test/alpha"])
+                );
+                assert_eq!(payload["repos"][0]["status"], "incomplete");
+            } else if matches!(name, "hub_nodes" | "bridge_nodes") {
+                let payload: Value = serde_json::from_str(&none).expect("ranking JSON");
+                assert_eq!(payload["rankings_stale"], true);
+                assert_eq!(payload["incomplete_repos"], json!([]));
+                assert!(
+                    payload["resolver_generation_error"].is_string(),
+                    "{payload}"
+                );
+            }
             if normalise(none.clone()) != normalise(some_all.clone()) {
                 let at = none
                     .bytes()

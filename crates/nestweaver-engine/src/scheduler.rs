@@ -43,7 +43,7 @@ pub enum SchedulerCommand {
         branch: Option<String>,
     },
     RemoveRepo {
-        repo_id: String,
+        repo_url: String,
     },
     ReloadConfig {
         repos: Vec<(String, String, Option<PollOverride>, Option<String>)>,
@@ -86,25 +86,29 @@ impl PollScheduler {
 
     /// Register a repo for polling.
     ///
-    /// Registering a repo that is already tracked (same `repo_id` AND the same
-    /// canonical URL) updates that entry in place and keeps its adaptive state,
+    /// Registering a repo that is already tracked (same canonical URL) updates
+    /// that entry in place and keeps its adaptive state,
     /// instead of stacking a second schedule row for it (nw-921: each duplicate
     /// admin add made every poll interval probe the remote once more). The
     /// `repo_id` alone is not an identity: it is the configured name or the URL
     /// basename, so `github.com/acme/api` and `gitlab.com/vendor/api` share one
     /// and must stay two rows. A re-add without a poll override or branch keeps
     /// the existing ones; a change polls again immediately, as a fresh row would.
+    /// Returns true when an existing branch or poll policy changed and an old
+    /// probe must be discarded.
     pub fn add_repo(
         &mut self,
         repo_id: String,
         repo_url: String,
         poll_override: Option<PollOverride>,
         branch: Option<String>,
-    ) {
+    ) -> bool {
         let canonical = crate::jobs::canonical_repo_id(&repo_url);
-        if let Some(existing) = self.repos.iter_mut().find(|r| {
-            r.repo_id == repo_id && crate::jobs::canonical_repo_id(&r.repo_url) == canonical
-        }) {
+        if let Some(existing) = self
+            .repos
+            .iter_mut()
+            .find(|r| crate::jobs::canonical_repo_id(&r.repo_url) == canonical)
+        {
             let mut changed = false;
             if branch.is_some() && branch != existing.branch {
                 existing.branch = branch;
@@ -114,11 +118,12 @@ impl PollScheduler {
                 existing.poll_override = poll_override;
                 changed = true;
             }
+            existing.repo_id = repo_id;
             existing.repo_url = repo_url;
             if changed {
                 existing.next_poll_at = Instant::now();
             }
-            return;
+            return changed;
         }
         self.repos.push(RepoSchedule {
             repo_id,
@@ -128,6 +133,57 @@ impl PollScheduler {
             last_commit_time: None,
             next_poll_at: Instant::now(),
         });
+        false
+    }
+
+    /// Reconcile the full set of declared repositories. A surviving canonical
+    /// URL retains its polling history and deadline when its policy and branch
+    /// are unchanged. Return identities whose old probe must be discarded.
+    pub fn reload_config(
+        &mut self,
+        repos: Vec<(String, String, Option<PollOverride>, Option<String>)>,
+        min_poll: Option<Duration>,
+        max_poll: Option<Duration>,
+    ) -> Vec<String> {
+        let min_poll = min_poll.unwrap_or(self.min_poll);
+        let max_poll = max_poll.unwrap_or(self.max_poll);
+        let bounds_changed = min_poll != self.min_poll || max_poll != self.max_poll;
+        self.min_poll = min_poll;
+        self.max_poll = max_poll;
+
+        let mut existing: HashMap<_, _> = std::mem::take(&mut self.repos)
+            .into_iter()
+            .map(|repo| (crate::jobs::canonical_repo_id(&repo.repo_url), repo))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut invalidated = Vec::new();
+        for (repo_id, repo_url, poll_override, branch) in repos {
+            let key = crate::jobs::canonical_repo_id(&repo_url);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(mut repo) = existing.remove(&key) {
+                let branch_changed = branch != repo.branch;
+                let policy_changed = poll_override != repo.poll_override
+                    || (bounds_changed && poll_override.is_none());
+                if branch_changed {
+                    repo.last_commit_time = None;
+                }
+                if branch_changed || policy_changed {
+                    repo.next_poll_at = Instant::now();
+                    invalidated.push(key);
+                }
+                repo.repo_id = repo_id;
+                repo.repo_url = repo_url;
+                repo.poll_override = poll_override;
+                repo.branch = branch;
+                self.repos.push(repo);
+            } else {
+                self.add_repo(repo_id, repo_url, poll_override, branch);
+            }
+        }
+        invalidated.extend(existing.into_keys());
+        invalidated
     }
 
     /// Compute the next poll interval for a repo using the adaptive formula.
@@ -166,15 +222,22 @@ impl PollScheduler {
     }
 
     /// Update last commit time for a repo (called after checking ls-remote).
-    pub fn update_commit_time(&mut self, repo_id: &str, time: Instant) {
-        if let Some(repo) = self.repos.iter_mut().find(|r| r.repo_id == repo_id) {
+    pub fn update_commit_time(&mut self, repo_url: &str, time: Instant) {
+        let canonical = crate::jobs::canonical_repo_id(repo_url);
+        if let Some(repo) = self
+            .repos
+            .iter_mut()
+            .find(|r| crate::jobs::canonical_repo_id(&r.repo_url) == canonical)
+        {
             repo.last_commit_time = Some(time);
         }
     }
 
     /// Remove a repo from the scheduler.
-    pub fn remove_repo(&mut self, repo_id: &str) {
-        self.repos.retain(|r| r.repo_id != repo_id);
+    pub fn remove_repo(&mut self, repo_url: &str) {
+        let canonical = crate::jobs::canonical_repo_id(repo_url);
+        self.repos
+            .retain(|r| crate::jobs::canonical_repo_id(&r.repo_url) != canonical);
     }
 
     /// Number of tracked repos.
@@ -364,7 +427,7 @@ mod tests {
 
         if let Some(ago) = last_commit_ago {
             let commit_time = Instant::now() - ago;
-            sched.update_commit_time("test-repo", commit_time);
+            sched.update_commit_time("https://github.com/org/test", commit_time);
         }
 
         sched
@@ -398,7 +461,7 @@ mod tests {
         let mut sched = PollScheduler::with_defaults();
         sched.add_repo("r".into(), "https://example.invalid/r".into(), None, None);
         let committed = Instant::now();
-        sched.update_commit_time("r", committed);
+        sched.update_commit_time("https://example.invalid/r", committed);
         for _ in 0..8 {
             sched.add_repo(
                 "r".into(),
@@ -598,8 +661,83 @@ mod tests {
         sched.add_repo("repo-a".into(), "https://a.com".into(), None, None);
         sched.add_repo("repo-b".into(), "https://b.com".into(), None, None);
         assert_eq!(sched.repo_count(), 2);
-        sched.remove_repo("repo-a");
+        sched.remove_repo("https://a.com");
         assert_eq!(sched.repo_count(), 1);
+    }
+
+    #[test]
+    fn duplicate_names_do_not_alias_scheduler_mutations() {
+        let mut sched = PollScheduler::with_defaults();
+        let a = "https://example.invalid/org/api";
+        let b = "https://example.invalid/other/api";
+        sched.add_repo("api".into(), a.into(), None, None);
+        sched.add_repo("api".into(), b.into(), None, None);
+        let now = Instant::now();
+        sched.update_commit_time(b, now);
+        let unaffected_interval = sched.next_interval(&sched.repos[1]);
+        assert_eq!(sched.repos[0].last_commit_time, None);
+        assert_eq!(sched.repos[1].last_commit_time, Some(now));
+        sched.add_repo("renamed".into(), format!("{b}.git"), None, None);
+        assert_eq!(sched.repo_count(), 2);
+        assert_eq!(sched.repos[1].last_commit_time, Some(now));
+        sched.remove_repo(&format!("{a}.git"));
+        assert_eq!(sched.repo_count(), 1);
+        assert_eq!(sched.repos[0].repo_id, "renamed");
+        assert_eq!(sched.repos[0].last_commit_time, Some(now));
+        assert_eq!(sched.next_interval(&sched.repos[0]), unaffected_interval);
+    }
+
+    #[test]
+    fn reload_preserves_unaffected_same_named_repository_and_invalidates_changed_policy() {
+        let mut sched = PollScheduler::with_defaults();
+        let a = "https://example.invalid/org/api";
+        let b = "https://example.invalid/other/api";
+        for url in [a, b] {
+            sched.add_repo("api".into(), url.into(), None, Some("main".into()));
+        }
+        let now = Instant::now();
+        sched.update_commit_time(b, now);
+        assert_eq!(sched.due_repos().len(), 2);
+        let before = sched.repos[1].next_poll_at;
+        let interval = sched.next_interval(&sched.repos[1]);
+        let invalidated = sched.reload_config(
+            vec![("api".into(), format!("{b}.git"), None, Some("main".into()))],
+            None,
+            None,
+        );
+        assert_eq!(invalidated, vec![a.to_string()]);
+        assert_eq!(sched.repo_count(), 1);
+        assert_eq!(sched.repos[0].next_poll_at, before);
+        assert_eq!(sched.repos[0].last_commit_time, Some(now));
+        assert_eq!(sched.next_interval(&sched.repos[0]), interval);
+        assert!(sched.due_repos().is_empty());
+
+        let invalidated = sched.reload_config(
+            vec![(
+                "api".into(),
+                b.into(),
+                Some(PollOverride::Never),
+                Some("dev".into()),
+            )],
+            None,
+            None,
+        );
+        assert_eq!(invalidated, vec![b.to_string()]);
+        assert!(sched.repos[0].last_commit_time.is_none());
+        assert!(sched.due_repos().is_empty());
+        assert_eq!(
+            sched.reload_config(
+                vec![("api".into(), b.into(), None, Some("dev".into()))],
+                None,
+                None,
+            ),
+            vec![b.to_string()]
+        );
+        assert_eq!(
+            sched.due_repos().len(),
+            1,
+            "reload can remove a fixed policy"
+        );
     }
 
     // --- ReindexTracker tests ---

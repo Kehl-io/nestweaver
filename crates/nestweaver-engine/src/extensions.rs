@@ -3138,10 +3138,72 @@ mod tests {
     use super::*;
     use tempfile::NamedTempFile;
 
-    /// nw-109: with every property in a real sidecar array-valued, exact-only
-    /// matching meant key+value mode returned 0 results for 100% of live data —
-    /// the obvious question ("which nodes carry alias Widget") had no
-    /// expressible form. Membership makes it answerable.
+    /// Exercise the real directory fsync failure after rename using a child
+    /// with a fault restricted to its disposable extension sidecar parent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extension_parent_sync_failure_discloses_applied_write() {
+        const CHILD: &str = "NW_EXTENSION_PARENT_SYNC_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let db = root.join("brain.lbug");
+            let earlier = br#"{"fixture":{"value":1}}"#;
+            let later = br#"{"fixture":{"value":2}}"#;
+            write_extensions_serialized(&db, earlier).unwrap();
+            assert_eq!(std::fs::read(sidecar_path(&db)).unwrap(), earlier);
+            std::fs::write(root.join("fail"), b"fail").unwrap();
+            let error = write_extensions_serialized(&db, later).unwrap_err();
+            assert!(
+                error.to_string().contains("may already have been applied"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(sidecar_path(&db)).unwrap(), later);
+            assert!(
+                std::fs::read_to_string(root.join("fault.log"))
+                    .unwrap()
+                    .contains("directory sync EIO")
+            );
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("fixture");
+        std::fs::create_dir(&root).unwrap();
+        let shim = directory.path().join("sync-fault.so");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nestweaver-store/tests/fixtures/wal-sync-fault.c");
+        assert!(
+            std::process::Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(source)
+                .args(["-ldl", "-o"])
+                .arg(&shim)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "extensions::tests::extension_parent_sync_failure_discloses_applied_write",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("LD_PRELOAD", shim)
+            .env("NW_FAULT_ACTIVE_WAL", &root)
+            .env("NW_FAULT_FLAG", root.join("fail"))
+            .env("NW_FAULT_LOG", root.join("fault.log"))
+            .env("NW_FAULT_MODE", "directory-sync")
+            .env("NW_FAULT_ONCE", "1")
+            .output()
+            .unwrap();
+        eprintln!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 
     #[test]
     fn remove_extension_key_drops_one_key_and_keeps_the_rest() {
@@ -3200,6 +3262,10 @@ mod tests {
         );
     }
 
+    /// nw-109: with every property in a real sidecar array-valued, exact-only
+    /// matching meant key+value mode returned 0 results for 100% of live data —
+    /// the obvious question ("which nodes carry alias Widget") had no
+    /// expressible form. Membership makes it answerable.
     #[test]
     fn scalar_query_matches_a_member_of_an_array_valued_property() {
         let mut store: ExtensionStore = Default::default();

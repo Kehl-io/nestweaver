@@ -1084,8 +1084,7 @@ fn daemon_start_stop() {
         .stdout(contains("not running"));
 }
 
-/// nw-1112: the two warn-only config problems (weights that do not sum to
-/// 1.0, a duplicate repository name) reach the terminal of whoever runs
+/// A duplicate repository name reaches the terminal of whoever runs
 /// `daemon start` or `daemon restart --config`, not only the daemon log.
 #[test]
 fn daemon_start_and_restart_show_soft_config_warnings() {
@@ -1148,7 +1147,7 @@ credential_method = "gh"
         .arg(&weights)
         .assert()
         .success()
-        .stderr(contains("must sum to 1.0"));
+        .stderr(predicates::str::contains("must sum to 1.0").not());
     daemon_action_cmd(&db_path, "stop").assert().success();
 
     let start = daemon_action_cmd(&db_path, "start")
@@ -1182,7 +1181,7 @@ credential_method = "gh"
     );
     daemon_action_cmd(&db_path, "stop").assert().success();
 
-    // A bare start reuses the persisted config; the warning still names it.
+    // A bare start reuses the persisted proportional-weight config without a warning.
     daemon_action_cmd(&db_path, "start")
         .arg("--config")
         .arg(&weights)
@@ -1192,8 +1191,8 @@ credential_method = "gh"
     let persisted = daemon_action_cmd(&db_path, "start").assert().success();
     let stderr = String::from_utf8_lossy(&persisted.get_output().stderr).into_owned();
     assert!(
-        stderr.contains("warning: config ") && stderr.contains("must sum to 1.0"),
-        "a persisted-config start prints the warning: {stderr}"
+        !stderr.contains("must sum to 1.0"),
+        "a persisted-config start accepts proportional weights: {stderr}"
     );
 
     let restart = daemon_action_cmd(&db_path, "restart")
@@ -1204,8 +1203,8 @@ credential_method = "gh"
     let stderr = String::from_utf8_lossy(&restart.get_output().stderr).into_owned();
     assert_eq!(
         stderr.matches("must sum to 1.0").count(),
-        1,
-        "restart prints the warning once: {stderr}"
+        0,
+        "restart accepts proportional weights: {stderr}"
     );
 }
 
@@ -1395,6 +1394,205 @@ fn live_daemon_status_pipe_to_head_exits_quietly() {
     }
 }
 
+// daemon stop observes process existence through kill(pid, 0). A
+// foreground daemon remains a zombie until this test, its parent, reaps
+// it. The owned guard also reaps on assertion failure before DaemonGuard
+// checks the private instance.
+#[cfg(target_os = "linux")]
+#[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
+struct ForegroundChild(std::process::Child);
+
+#[cfg(target_os = "linux")]
+#[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
+impl Drop for ForegroundChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+            if !wait_until(Duration::from_secs(30), || {
+                self.0.try_wait().ok().flatten().is_some()
+            }) {
+                // Exclusively-owned disposable test process, after a
+                // failed graceful cleanup. Never used by production.
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(debug_assertions)]
+#[test]
+fn daemon_pidfile_stays_owned_across_blocking_read_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shutdown-blocked.lbug");
+    let marker = dir.path().join("read-entered");
+    let _guard = DaemonGuard::new(&db);
+    let child = StdCommand::new(bin_path())
+        .args(["daemon", "--db"])
+        .arg(&db)
+        .arg("run")
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .env("NESTWEAVER_TEST_CONNECTION_GRACE_MS", "100")
+        .env("NESTWEAVER_TEST_HOLD_BLOCKING_READ", &marker)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = ForegroundChild(child);
+    let id = nestweaver_daemon::instance_id_from_db_path(&db);
+    let pidfile = nestweaver_daemon::pidfile_path(&id);
+    let socket = nestweaver_daemon::socket_path(&id);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(nestweaver_client::DaemonClient::wait_healthy(
+        &db,
+        Duration::from_secs(15),
+    ))
+    .unwrap();
+    let alias = dir.path().join("shutdown-alias.lbug");
+    std::fs::hard_link(&db, &alias).unwrap();
+    // The daemon-owned backup opens and closes another graph descriptor,
+    // which releases its legacy POSIX writer lock. The inode authority must
+    // remain held even after the server future returns.
+    daemon_cmd()
+        .args(["backup", "save"])
+        .arg(dir.path().join("baseline.nwsnap.zst"))
+        .arg("--db")
+        .arg(&db)
+        .timeout(Duration::from_secs(15))
+        .assert()
+        .success()
+        .stderr(contains("Backing up via the running daemon"));
+    let mut client = rt
+        .block_on(nestweaver_client::DaemonClient::connect_existing(&db))
+        .unwrap();
+    let read = rt.spawn(async move {
+        client
+            .inner_mut()
+            .search(nestweaver_proto::BrainSearchRequest {
+                query: "fixture".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    assert!(wait_until(Duration::from_secs(10), || marker.exists()));
+    assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
+    assert!(wait_until(Duration::from_secs(10), || !socket.exists()));
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "native read still retains runtime"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pidfile).unwrap().trim(),
+        child.0.id().to_string()
+    );
+    daemon_action_cmd(&db, "run")
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .failure()
+        .stderr(contains("already running"));
+    let alias_refused = matches!(
+        nestweaver_store::acquire_existing_db_write_lease(&alias),
+        Err(nestweaver_store::WriteLeaseError::Held)
+    );
+    std::fs::remove_file(&marker).unwrap();
+    assert!(child.0.wait().unwrap().success());
+    assert!(
+        alias_refused,
+        "an alias writer must be refused while the native read drains"
+    );
+    assert!(nestweaver_store::acquire_existing_db_write_lease(&alias).is_ok());
+    read.abort();
+    assert!(!pidfile.exists());
+    daemon_action_cmd(&db, "start").assert().success();
+    daemon_action_cmd(&db, "stop").assert().success();
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(any(debug_assertions, feature = "ci-direct-tests"))]
+#[test]
+fn explicit_start_waits_for_matching_booting_incumbent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("paired-start.lbug");
+    let config = dir.path().join("matching.toml");
+    let other_config = dir.path().join("different.toml");
+    let contents = format!(
+        r#"instance_id = "paired-start"
+[snapshot_storage]
+backend = "local"
+path = "{}"
+[workspace]
+backend = "local"
+path = "{}"
+[inference]
+endpoint = "http://127.0.0.1:9"
+embedding_model = "offline"
+summary_model = "offline"
+[git]
+credential_method = "ssh"
+"#,
+        dir.path().join("snapshots").display(),
+        dir.path().join("workspace").display()
+    );
+    std::fs::write(&config, &contents).unwrap();
+    std::fs::write(&other_config, &contents).unwrap();
+    let _guard = DaemonGuard::new(&db);
+    let child = StdCommand::new(bin_path())
+        .args(["daemon", "--db"])
+        .arg(&db)
+        .args(["run", "--config"])
+        .arg(&config)
+        .env_remove("NESTWEAVER_NO_DAEMON")
+        .env_remove("NESTWEAVER_ALLOW_NO_DAEMON")
+        .env("NESTWEAVER_TEST_BOOT_DELAY_MS", "2500")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = ForegroundChild(child);
+    let id = nestweaver_daemon::instance_id_from_db_path(&db);
+    let pidfile = nestweaver_daemon::pidfile_path(&id);
+    assert!(wait_until(Duration::from_secs(5), || {
+        std::fs::read_to_string(&pidfile).is_ok_and(|pid| pid.trim() == child.0.id().to_string())
+    }));
+    assert!(std::os::unix::net::UnixStream::connect(nestweaver_daemon::socket_path(&id)).is_err());
+    daemon_action_cmd(&db, "start")
+        .arg("--config")
+        .arg(&config)
+        .timeout(Duration::from_secs(20))
+        .assert()
+        .success();
+    daemon_action_cmd(&db, "start")
+        .arg("--config")
+        .arg(&other_config)
+        .timeout(Duration::from_secs(5))
+        .assert()
+        .failure()
+        .stderr(contains("does not match"));
+    // Reap concurrently with the CLI stop. Waiting for stop before wait()
+    // is a deadlock: the CLI cannot distinguish a zombie from a live PID.
+    std::thread::scope(|scope| {
+        let reaper = scope.spawn(|| {
+            let mut exit = None;
+            assert!(
+                wait_until(Duration::from_secs(30), || {
+                    exit = child.0.try_wait().unwrap();
+                    exit.is_some()
+                }),
+                "foreground daemon did not exit"
+            );
+            exit.unwrap()
+        });
+        daemon_action_cmd(&db, "stop")
+            .env("NESTWEAVER_STOP_GRACE_SECS", "30")
+            .timeout(Duration::from_secs(35))
+            .assert()
+            .success();
+        assert!(reaper.join().unwrap().success());
+    });
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn daemon_normal_fork_start_hands_off_pidfile_lock_and_cleans_up() {
@@ -1562,6 +1760,49 @@ credential_method = "gh"
     assert!(!pidfile.exists(), "clean stop must retire the pidfile");
     assert!(!socket.exists(), "clean stop must retire the socket");
     assert!(!plist.exists(), "cleanup must leave no launch agent");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_temp_start_leaves_a_slow_booting_child_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("slow-boot.lbug");
+    let _guard = DaemonGuard::new(&db_path);
+    let started = std::time::Instant::now();
+    let mut command = daemon_action_cmd(&db_path, "start");
+    command
+        .env("NESTWEAVER_DAEMON_BOOT_TIMEOUT_SECS", "2")
+        .env("NESTWEAVER_TEST_BOOT_DELAY_MS", "8000")
+        .arg("--idle-timeout")
+        .arg("30");
+    let result = command.timeout(Duration::from_secs(12)).assert().failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(started.elapsed() < Duration::from_secs(7), "{stderr}");
+    assert!(stderr.contains("left running"), "{stderr}");
+    let instance_id = nestweaver_daemon::instance_id_from_db_path(&db_path);
+    let pid: i32 = std::fs::read_to_string(nestweaver_daemon::pidfile_path(&instance_id))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "owned child must still be alive"
+    );
+    assert!(stderr.contains(&format!("PID {pid}")), "{stderr}");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            let output = daemon_action_cmd(&db_path, "status")
+                .arg("--json")
+                .output()
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .is_ok_and(|status| status["state"] == "running")
+        }),
+        "slow child should become healthy"
+    );
+    daemon_action_cmd(&db_path, "stop").assert().success();
 }
 
 #[cfg(target_os = "macos")]
@@ -5732,6 +5973,106 @@ fn daemon_extension_arg_errors_use_tool_failed_format() {
             "tool set_extension failed: 'value' is required"
         );
     });
+}
+
+#[test]
+fn brain_refresh_preflight_reads_local_registrations_without_status_warming() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let db = dir.path().join("refresh-registration.lbug");
+    let vault = dir.path().join("vault");
+    write_test_vault(&vault);
+    let _guard = IsolatedDaemonGuard::new(&db, &home);
+    let command = || {
+        let mut cmd = daemon_cmd();
+        isolate_nestweaver_cmd(&mut cmd, &home);
+        cmd.timeout(Duration::from_secs(60));
+        cmd
+    };
+    command()
+        .args(["daemon", "--db"])
+        .arg(&db)
+        .args(["start", "--idle-timeout", "0"])
+        .env("RUST_LOG", "nestweaver_daemon=debug,nestweaver_mcp=debug")
+        .assert()
+        .success();
+    command()
+        .args(["brain", "add"])
+        .arg(&vault)
+        .args(["--instance", "registered", "--name", "stored-vault", "--db"])
+        .arg(&db)
+        .assert()
+        .success();
+
+    // The write invalidates the startup status snapshots. A refresh with a
+    // foreign explicit instance must still refuse, and an unspecified one
+    // must adopt the registered identity without asking for full status.
+    command()
+        .args(["brain", "refresh"])
+        .arg(&vault)
+        .args(["--instance", "foreign", "--db"])
+        .arg(&db)
+        .assert()
+        .failure()
+        .stderr(contains("already registered under instance 'registered'"));
+    command()
+        .args(["brain", "refresh"])
+        .arg(&vault)
+        .args(["--db"])
+        .arg(&db)
+        .arg("--json")
+        .assert()
+        .success()
+        .stdout(contains("stored-vault"));
+    let list = command()
+        .args(["brain", "list", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["instance_id"], "registered");
+    assert_eq!(rows[0]["name"], "stored-vault");
+
+    let logs_dir = home
+        .join("state/nestweaver")
+        .join(nestweaver_daemon::instance_id_from_db_path(&db));
+    let logs = || -> String {
+        std::fs::read_dir(&logs_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("daemon.log.")
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        wait_until(Duration::from_secs(5), || logs()
+            .matches("vault registration inventory read")
+            .count()
+            >= 2),
+        "{}",
+        logs()
+    );
+    let trace = logs();
+    assert_eq!(
+        trace.matches("status snapshot requested").count(),
+        0,
+        "{trace}"
+    );
+    assert_eq!(
+        trace.matches("status snapshot build started").count(),
+        4,
+        "only startup prewarm should build status: {trace}"
+    );
 }
 
 /// Final-hunt Z-2 (item 2): a vault added via the CLI and via MCP

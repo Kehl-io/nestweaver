@@ -857,7 +857,7 @@ pub const IGNORE_FILE_ERROR_REASON: &str = "ignore file could not be applied";
 fn is_ignore_file(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name == ".gitignore" || name == ".ignore")
-        || path.ends_with(".git/info/exclude")
+        || path.ends_with("info/exclude")
 }
 
 /// Whether an error (below its path wrappers) came from parsing an ignore
@@ -1481,7 +1481,42 @@ impl ContentReader for FilesystemReader {
             observation.observe(&self.repo_path.join(".gitignore"), true);
             observation.observe(&self.repo_path.join(".ignore"), true);
         }
-        let walker = WalkBuilder::new(&self.repo_path)
+        let mut builder = WalkBuilder::new(&self.repo_path);
+        builder.current_dir(&self.repo_path);
+        // The walker's own Git admin-file parser cannot handle separate Git
+        // directories, relative links, or newlines. Let Git resolve the
+        // checkout-local path. Explicit ignores are lower priority than any
+        // nested .gitignore; register global rules first so the shared
+        // exclude retains its higher precedence within explicit rules.
+        let shared_git_dir = crate::git_cmd::uses_shared_git_excludes(&self.repo_path);
+        if shared_git_dir {
+            let exclude =
+                crate::git_cmd::registered_checkout_git_path(&self.repo_path, "info/exclude")?;
+            if let Some(path) = ignore::gitignore::gitconfig_excludes_path()
+                && path.exists()
+                && let Some(error) = builder.add_ignore(&path)
+            {
+                self.record_walk_rows(classify_walk_error(&error, &self.repo_path));
+            }
+            if let Some(bytes) = crate::git_cmd::read_shared_git_exclude(&exclude)? {
+                // WalkBuilder::add_ignore opens its argument again. Feed it a
+                // private immutable copy of the verified bytes, so a rename
+                // to a FIFO at the original path cannot block enumeration.
+                // The builder anchors these explicit rules at current_dir,
+                // not the ignore file's temporary location.
+                let snapshot_dir = tempfile::tempdir().context("snapshot shared Git exclude")?;
+                let snapshot = snapshot_dir.path().join(".gitignore");
+                std::fs::write(&snapshot, bytes).context("write shared Git exclude snapshot")?;
+                if let Some(error) = builder.add_ignore(&snapshot) {
+                    let mut rows = classify_walk_error(&error, &self.repo_path);
+                    for row in &mut rows {
+                        row.path = walk_row_path(Some(&exclude), &self.repo_path);
+                    }
+                    self.record_walk_rows(rows);
+                }
+            }
+        }
+        let walker = builder
             // Git anchors global-excludes patterns at the worktree top; the
             // `ignore` crate anchors them at the process CWD unless told, so
             // `sub/deep/a.ts` in `~/.config/git/ignore` never matched.
@@ -1489,8 +1524,8 @@ impl ContentReader for FilesystemReader {
             .follow_links(false)
             .hidden(false)
             .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
+            .git_global(!shared_git_dir)
+            .git_exclude(!shared_git_dir)
             .filter_entry(move |e| {
                 if e.file_type().is_some_and(|ft| ft.is_dir()) {
                     // nw-325: every prune is RECORDED. Where the default is
@@ -2684,6 +2719,222 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(25));
         std::fs::write(root.join("visible/new.js"), "newFile()").unwrap();
         assert!(!source.is_current(root));
+    }
+
+    #[test]
+    fn shared_git_excludes_follow_linked_and_separate_admin_directories() {
+        let dir = TempDir::new().unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = crate::git_cmd::git_for_registered_checkout(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {:?}", output.stderr);
+        };
+        let admin = dir.path().join("admin\nmetadata");
+        git(
+            &main,
+            &["init", "--separate-git-dir", admin.to_str().unwrap()],
+        );
+        git(&main, &["config", "user.name", "Test"]);
+        git(&main, &["config", "user.email", "test@example.test"]);
+        std::fs::write(main.join("tracked.js"), "export function tracked() {}\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "base"]);
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        git(
+            &main,
+            &["worktree", "add", "-b", "first", first.to_str().unwrap()],
+        );
+        git(
+            &main,
+            &["worktree", "add", "-b", "second", second.to_str().unwrap()],
+        );
+        let exclude = admin.join("info/exclude");
+        for root in [&main, &first, &second] {
+            std::fs::create_dir(root.join("nested")).unwrap();
+            std::fs::write(root.join("blocked.js"), "export function blocked() {}\n").unwrap();
+            std::fs::write(root.join("nested/kept.js"), "export function kept() {}\n").unwrap();
+            std::fs::write(root.join("nested/.gitignore"), "!kept.js\n").unwrap();
+        }
+        let assert_inventory = |excluded: bool| {
+            for root in [&main, &first, &second] {
+                let reader = FilesystemReader::new(root);
+                let files = reader.list_files().unwrap();
+                assert_eq!(
+                    files.contains(&PathBuf::from("blocked.js")),
+                    !excluded,
+                    "{root:?} {files:?}"
+                );
+                assert!(
+                    files.contains(&PathBuf::from("nested/kept.js")),
+                    "{root:?} {files:?}"
+                );
+                assert!(files.contains(&PathBuf::from("tracked.js")));
+            }
+        };
+        let policy = || {
+            let proof = crate::git_cmd::shared_git_exclude_fingerprint(&main)
+                .unwrap()
+                .unwrap();
+            for root in [&first, &second] {
+                assert_eq!(
+                    crate::git_cmd::shared_git_exclude_fingerprint(root)
+                        .unwrap()
+                        .as_deref(),
+                    Some(proof.as_str())
+                );
+            }
+            proof
+        };
+        let unrelated = dir.path().join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        git(&unrelated, &["init", "-q"]);
+        assert!(
+            crate::git_cmd::shared_git_exclude_fingerprint(&unrelated)
+                .unwrap()
+                .is_none()
+        );
+        // A primary worktree with peers uses the same path resolver as its
+        // linked checkout, even though its .git entry is a directory.
+        git(
+            &unrelated,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "base",
+            ],
+        );
+        let ordinary_peer = dir.path().join("ordinary_peer");
+        git(
+            &unrelated,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "peer",
+                ordinary_peer.to_str().unwrap(),
+            ],
+        );
+        let ordinary_proof = crate::git_cmd::shared_git_exclude_fingerprint(&unrelated).unwrap();
+        assert!(ordinary_proof.is_some());
+        assert_eq!(
+            ordinary_proof,
+            crate::git_cmd::shared_git_exclude_fingerprint(&ordinary_peer).unwrap()
+        );
+        assert_inventory(false);
+        let initial = policy();
+        assert_ne!(ordinary_proof.as_deref(), Some(initial.as_str()));
+        let db = dir.path().join("graph.lbug");
+        let url = format!("file://{}", first.display());
+        let uid = nestweaver_schema::repo_uid("test", &url);
+        let sha = String::from_utf8(
+            crate::git_cmd::git_for_registered_checkout(&first)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let sha = sha.trim();
+        crate::index::index_directory(&first, &db, "test", &url, sha).unwrap();
+        let store = nestweaver_store::GraphStore::open_or_create(&db).unwrap();
+        assert_eq!(
+            store.get_repo_shared_git_exclude(&uid).unwrap().as_deref(),
+            Some(initial.as_str())
+        );
+        let replay = || {
+            let opts = crate::index::IndexOptions::new("test", &url, sha)
+                .write_gate(crate::WriteGate::new(), "shared_exclude_replay");
+            let result = crate::index::index_directory_in_background(
+                &store,
+                &first,
+                &db,
+                &opts,
+                None,
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(
+                store.get_repo_shared_git_exclude(&uid).unwrap().as_deref(),
+                Some(policy().as_str())
+            );
+            result
+        };
+        std::fs::write(&exclude, "# comment-only policy change\n").unwrap();
+        assert_ne!(initial, policy());
+        let unchanged = replay();
+        assert_eq!(unchanged.files_count, 0);
+        assert!(unchanged.files_unchanged > 0);
+        std::fs::write(&exclude, "blocked.js\nkept.js\n").unwrap();
+        assert_inventory(true);
+        let changed = policy();
+        assert_ne!(initial, changed);
+        replay();
+        assert!(store.lookup_symbols_by_name("blocked").unwrap().is_empty());
+        std::fs::remove_file(&exclude).unwrap();
+        assert_inventory(false);
+        assert_ne!(changed, policy());
+        replay();
+        assert_eq!(store.lookup_symbols_by_name("blocked").unwrap().len(), 1);
+        std::fs::write(&exclude, "blocked.js\n").unwrap();
+        assert_inventory(true);
+        assert_ne!(initial, policy());
+        std::fs::File::create(&exclude)
+            .unwrap()
+            .set_len(crate::index_limits::DEFAULT_MAX_SOURCE_FILE_BYTES + 1)
+            .unwrap();
+        assert!(crate::git_cmd::shared_git_exclude_fingerprint(&first).is_err());
+        assert!(FilesystemReader::new(&first).list_files().is_err());
+
+        // A special-file replacement is neither an absent policy nor a
+        // reason to hang the scanner. Both foreground and delegated index
+        // refusals leave the last complete graph and policy evidence intact.
+        use std::os::unix::ffi::OsStrExt;
+        std::fs::remove_file(&exclude).unwrap();
+        let fifo = std::ffi::CString::new(exclude.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let checkout = first.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(FilesystemReader::new(&checkout).list_files().is_err());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("shared Git exclude blocked on FIFO")
+        );
+        let previous_proof = store.get_repo_shared_git_exclude(&uid).unwrap();
+        let generation = store.graph_generation();
+        let opts = crate::index::IndexOptions::new("test", &url, sha)
+            .write_gate(crate::WriteGate::new(), "shared_exclude_fifo");
+        let failure =
+            crate::index::index_directory_in_background(&store, &first, &db, &opts, None, &|| {
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(failure.is::<crate::index::BackgroundIndexInputsChanged>());
+        assert!(
+            crate::index::index_directory_with_store(
+                &store, &first, &db, "test", &url, sha, false, None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            store.get_repo_shared_git_exclude(&uid).unwrap(),
+            previous_proof
+        );
+        assert_eq!(store.graph_generation(), generation);
+        assert_eq!(store.lookup_symbols_by_name("blocked").unwrap().len(), 1);
+        std::fs::remove_file(&exclude).unwrap();
+        assert_inventory(false);
     }
 
     #[test]

@@ -788,6 +788,66 @@ fn resolve_single_reference(
     };
     let source_uid = source_sym.uid(repo_uid, file_path);
 
+    // C-family value reads introduced from exact AST declarations and
+    // qualified identifiers require exact ownership, not generic name tiers.
+    if matches!(language, Language::C | Language::Cpp)
+        && reference.kind == ReferenceKind::ReadAccess
+        && (reference.context.starts_with("c_file_value_read:")
+            || reference.context == "cpp_qualified_value_read")
+    {
+        let position = reference
+            .context
+            .strip_prefix("c_file_value_read:")
+            .and_then(|value| value.parse::<usize>().ok());
+        let qualifier = reference.receiver.as_deref();
+        let mut targets = symbol_map
+            .get(reference.name.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|(target_file, symbol)| {
+                matches!(
+                    symbol.kind,
+                    SymbolKind::Constant | SymbolKind::Variable | SymbolKind::Property
+                ) && if let Some(position) = position {
+                    *target_file == file_path && symbol.start_byte == Some(position)
+                } else {
+                    qualifier.is_some()
+                        && symbol.scope_chain.as_deref() == qualifier
+                        && (*target_file == file_path
+                            || graph
+                                .imports_of(file_path)
+                                .iter()
+                                .any(|(_, imported)| imported.as_str() == *target_file))
+                }
+            });
+        let Some((target_file, symbol)) = targets.next() else {
+            return Some(unresolved_edge(source_uid, &reference.name, edge_type));
+        };
+        if targets.next().is_some() {
+            return Some(unresolved_edge(source_uid, &reference.name, edge_type));
+        }
+        let confidence = confidence_score(
+            if *target_file == file_path {
+                MatchType::SameFileExact
+            } else {
+                MatchType::ImportResolved
+            },
+            language,
+        );
+        return Some(ResolvedEdge {
+            source_uid,
+            target_uid: symbol.uid(repo_uid, target_file),
+            edge_type,
+            confidence,
+            link_type: None,
+            evidence: vec![EdgeEvidence {
+                kind: "c_value_declaration".to_string(),
+                weight: confidence,
+                note: None,
+            }],
+        });
+    }
+
     // In the Go grammar, `pkg.Name[T](x)` with one value argument is
     // structurally indistinguishable from a generic type conversion. The
     // parser marks only that ambiguous syntax here. It becomes a CALL only
@@ -8619,6 +8679,69 @@ mod tests {
 mod user_pain_reference_tests {
     use super::*;
     use nestweaver_parser::parse_source;
+
+    #[test]
+    fn c_cpp_exact_value_reads_reject_same_named_controls() {
+        for (path, language, source, expected) in [
+            (
+                "sample.c",
+                Language::C,
+                "#define MAXN 3\nenum Size { E_ONE = 1 };\nstatic const int kLimit = 2;\nstatic const int unused = 4;\nint main() { return MAXN + E_ONE + kLimit; }\n",
+                vec![("MAXN", None), ("E_ONE", None), ("kLimit", None)],
+            ),
+            (
+                "sample.cpp",
+                Language::Cpp,
+                "#define CPP_LIMIT 3\nnamespace Config { constexpr int Count = 1; }\nnamespace Other { constexpr int Count = 2; }\nenum class Mode { Ready, Idle };\nenum class OtherMode { Ready, NeverUsed };\nint main() { return Config::Count + int(Mode::Ready) + CPP_LIMIT; }\n",
+                vec![
+                    ("Count", Some("Config")),
+                    ("Ready", Some("Mode")),
+                    ("CPP_LIMIT", None),
+                ],
+            ),
+        ] {
+            let parsed = parse_source(std::path::Path::new(path), source).unwrap();
+            let main = parsed
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == "main")
+                .unwrap()
+                .uid("repo", path);
+            let mut actual = resolve_references(
+                &[(path.to_string(), parsed.symbols.clone(), parsed.references)],
+                language,
+                "repo",
+            )
+            .into_iter()
+            .filter(|edge| {
+                edge.source_uid == main
+                    && edge.edge_type == EdgeType::Accesses
+                    && !edge.target_uid.starts_with("unresolved:")
+            })
+            .map(|edge| edge.target_uid)
+            .collect::<Vec<_>>();
+            let mut want = expected
+                .into_iter()
+                .map(|(name, scope)| {
+                    parsed
+                        .symbols
+                        .iter()
+                        .find(|symbol| {
+                            symbol.name == name
+                                && scope.is_none_or(|scope| {
+                                    symbol.scope_chain.as_deref() == Some(scope)
+                                })
+                        })
+                        .unwrap()
+                        .uid("repo", path)
+                })
+                .collect::<Vec<_>>();
+            actual.sort();
+            actual.dedup();
+            want.sort();
+            assert_eq!(actual, want, "{path}");
+        }
+    }
     use std::path::Path;
 
     #[test]

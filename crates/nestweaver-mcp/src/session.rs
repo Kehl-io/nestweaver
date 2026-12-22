@@ -134,6 +134,20 @@ pub fn run_stdio(dispatch: impl FnMut(&Request, &CancelFlag) -> Value) -> anyhow
     )
 }
 
+/// Serve stdio until a lifetime check fails, including while stdin is idle.
+pub fn run_stdio_until(
+    dispatch: impl FnMut(&Request, &CancelFlag) -> Value,
+    should_stop: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    run_with_io_until(
+        std::io::BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+        MAX_STDIO_FRAME_BYTES,
+        dispatch,
+        should_stop,
+    )
+}
+
 /// Per-connection admission gate for stdio dispatch (nw-612). A connection is
 /// admitted when an `initialize` request has returned a success frame; until
 /// then `tools/list` and `tools/call` are refused with `INVALID_REQUEST` and
@@ -262,10 +276,24 @@ where
 /// [`run_with_io`] with an explicit frame limit, so tests can exercise the
 /// oversized-frame path without allocating 64 MiB.
 fn run_with_io_limited<R, W>(
+    reader: R,
+    writer: W,
+    max_frame_bytes: usize,
+    dispatch: impl FnMut(&Request, &CancelFlag) -> Value,
+) -> anyhow::Result<()>
+where
+    R: BufRead + Send + 'static,
+    W: Write + Send + 'static,
+{
+    run_with_io_until(reader, writer, max_frame_bytes, dispatch, || false)
+}
+
+fn run_with_io_until<R, W>(
     mut reader: R,
     writer: W,
     max_frame_bytes: usize,
     mut dispatch: impl FnMut(&Request, &CancelFlag) -> Value,
+    should_stop: impl Fn() -> bool,
 ) -> anyhow::Result<()>
 where
     R: BufRead + Send + 'static,
@@ -407,10 +435,20 @@ where
         // waiting for their responses. Drain the already received requests.
         failure_guard.clean_eof = true;
     });
-    for envelope in receiver {
-        let envelope = envelope?;
+    loop {
+        if should_stop() {
+            return Ok(());
+        }
+        let envelope = match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(envelope) => envelope?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let mut responses = Vec::new();
         for item in envelope.items {
+            if should_stop() {
+                return Ok(());
+            }
             match item {
                 Item::Reply(value) => responses.push(value),
                 Item::Dispatch(req, cancel) => {

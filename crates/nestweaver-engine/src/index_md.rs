@@ -3154,6 +3154,24 @@ fn vault_root_is_dir(root: &Path) -> bool {
     std::fs::metadata(root).is_ok_and(|meta| meta.is_dir())
 }
 
+// Capture the directory object before planning. A replacement at the same
+// path can be an entirely different vault even when it is a directory.
+#[cfg(unix)]
+fn watched_root_identity(root: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(root).ok()?;
+    meta.is_dir().then_some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn watched_root_identity(root: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+    let meta = std::fs::metadata(root).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    Some((root.canonicalize().ok()?, meta.created().ok()?))
+}
+
 impl ExactPathCache {
     pub(crate) fn new() -> Self {
         Self {
@@ -3261,6 +3279,7 @@ pub(crate) fn refresh_watched_paths(
     unwatchable: &[SkippedFile],
     lease: &WatchLeaseAcquirer<'_>,
 ) -> Result<WatchedRefresh, anyhow::Error> {
+    let root_identity = watched_root_identity(vault_root);
     let v_uid = vault_uid(instance_id, &vault_root.to_string_lossy());
     let mut not_landed = Vec::new();
     let mut files: HashSet<PathBuf> = store
@@ -3426,6 +3445,28 @@ pub(crate) fn refresh_watched_paths(
         unwatchable: unwatchable.to_vec(),
         captured: std::sync::Mutex::new(HashMap::new()),
     };
+    // The write lease may wait behind another publisher. Revalidate after
+    // acquiring it, immediately before each planned transaction. Once a
+    // transaction may have been attempted, use an ordinary error so the
+    // caller cannot release a possibly changed publication as unchanged.
+    let attempted = std::cell::Cell::new(false);
+    let checked_lease = || {
+        let guard = lease()?;
+        if root_identity.is_none() || watched_root_identity(vault_root) != root_identity {
+            if attempted.get() {
+                anyhow::bail!(
+                    "vault root changed during watched publication: {}",
+                    vault_root.display()
+                );
+            }
+            return Err(crate::watcher::VaultRootGone {
+                root: vault_root.to_path_buf(),
+            }
+            .into());
+        }
+        attempted.set(true);
+        Ok(guard)
+    };
     let since = index_markdown_since_with_reader_mode(
         store,
         &reader,
@@ -3433,7 +3474,7 @@ pub(crate) fn refresh_watched_paths(
         vault_name,
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(1),
         ignore_set,
-        Some(lease),
+        Some(&checked_lease),
         None,
     )?;
     // nw-bj7i: indexed notes the refresh kept because it could not read them

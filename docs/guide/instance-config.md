@@ -12,9 +12,9 @@ cp examples/minimal-instance.toml nestweaver-instance.toml
 nestweaver config validate nestweaver-instance.toml
 ```
 
-`config validate` parses the file and also checks what parsing alone does not: the `[embedding]` retrieval weights must be finite, non-negative and sum to 1.0, and no two `[[repos]]` entries may share a `name` (case-insensitive) or a `url`. A violation exits 1 (`--json`: `"valid": false`). Two `url`s count as the same when they name the same local directory. Absolute paths that exist are compared after symlinks, `.` and `..` are resolved. Other local paths are compared after `.` segments and trailing slashes are dropped. Remote URLs (`https://…`, `git@host:path`, `file://…`) and paths that start with `~` are compared as written. A relative path is never compared with an absolute one.
+`config validate` parses the file and also checks what parsing alone does not: the `[embedding]` retrieval weights must be finite and non-negative, with a positive finite sum, and no two `[[repos]]` entries may share a `name` (case-insensitive) or a `url`. A violation exits 1 (`--json`: `"valid": false`). Two `url`s count as the same when they name the same local directory. Absolute paths that exist are compared after symlinks, `.` and `..` are resolved. Other local paths are compared after `.` segments and trailing slashes are dropped. Remote URLs (`https://…`, `git@host:path`, `file://…`) and paths that start with `~` are compared as written. A relative path is never compared with an absolute one.
 
-The daemon applies the same rules when it starts, when `daemon restart` or the automatic restart after an upgrade prepares a replacement, and when the admin API reloads the config. A negative or non-finite weight, or a duplicate `url`, stops it. The daemon refuses to start. A restart is refused before the running daemon is stopped. A reload leaves the running config in place. Weights that do not sum to 1.0, and a duplicate `name`, only print a warning at daemon start, because the daemon ranks by the weights' proportions; `config validate` still rejects them. While a daemon runs, an edit that adds a duplicate `url` makes `index` and `watch` refuse until the file is fixed. The daemon remembers its verdict on the config until the file's content changes, so what a `url` resolves to (a symlink retargeted, a directory created later, a mount that appears) is re-checked only at the next config edit, reload or restart.
+The daemon applies the same rules when it starts, when `daemon restart` or the automatic restart after an upgrade prepares a replacement, and when the admin API reloads the config. A negative or non-finite weight, an all-zero or overflowing weight sum, or a duplicate `url` stops it. The daemon refuses to start. A restart is refused before the running daemon is stopped. A reload leaves the running config in place. Positive finite weight sums are normalized to proportions at query time, including after a successful reload. A duplicate `name` prints a warning at daemon start; `config validate` still rejects it. While a daemon runs, an edit that adds a duplicate `url` makes `index` and `watch` refuse until the file is fixed. The daemon remembers its verdict on the config until the file's content changes, so what a `url` resolves to (a symlink retargeted, a directory created later, a mount that appears) is re-checked only at the next config edit, reload or restart.
 
 A config file larger than 4 MiB, or one that is not a regular file (a FIFO, socket, device or directory), is refused on every route, including process substitution (`--config <(…)`) and `/dev/stdin`: write the config to a file. Use a regular database file or a new database path for `--db`; special files are not supported.
 
@@ -179,8 +179,8 @@ auto_repair_cache = true # default; set false to require an explicit `nestweaver
 # external_endpoint = "https://api.openai.com"
 # external_model = "text-embedding-3-small"
 
-# Retrieval fusion weights (must sum to 1.0, each non-negative; the runtime
-# blends them as given, so `nestweaver config validate` reports a violation)
+# Retrieval fusion weights (finite and non-negative, with a finite positive sum).
+# The runtime normalizes them to proportions; config validation rejects invalid triples.
 weight_ppr = 0.40         # graph structure (Personalized PageRank)
 weight_bm25 = 0.25        # text match
 weight_semantic = 0.35    # embedding similarity
@@ -1079,7 +1079,7 @@ setting, not a performance one**.
 | --- | --- | --- |
 | `NESTWEAVER_LBUG_MAX_THREADS` | `1` | Engine thread-pool size (`0` = library auto). |
 | `NESTWEAVER_LBUG_BUFFER_POOL_BYTES` | auto | Buffer pool size in bytes. A larger pool avoids eviction when the working set fits. |
-| `NESTWEAVER_LBUG_AUTO_CHECKPOINT` | on | Set `0`/`false`/`off` to defer automatic checkpoints. |
+| `NESTWEAVER_LBUG_AUTO_CHECKPOINT` | on | Set `0`/`false`/`off` to defer WAL-size-triggered checkpoints. Bulk COPY commits still checkpoint because those rows need the checkpoint to survive restart. |
 
 > **Raising `NESTWEAVER_LBUG_MAX_THREADS` re-opens a known crash window.**
 > The storage engine's optimistic page read has no reader pinning on native

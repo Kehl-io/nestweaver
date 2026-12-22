@@ -1592,13 +1592,10 @@ impl InstanceConfig {
     /// [`Self::from_toml_str`] on purpose: many readers load configs they do
     /// not enforce these rules on.
     ///
-    /// The runtime ranks by the proportions of the three retrieval weights, so
-    /// a sum other than 1.0 only changes the absolute relevance number; that is
-    /// why [`SemanticRule::WeightSum`] only warns at runtime. A negative
-    /// weight inverts a ranking signal and a non-finite one poisons every
-    /// score, so [`SemanticRule::WeightValue`] refuses. Repository identity is
-    /// keyed by url, so a duplicate name is a warning while a duplicate url
-    /// claims one repository twice and refuses.
+    /// Retrieval weights are normalized by their finite positive sum. Negative,
+    /// non-finite, all-zero and overflowing triples are refused.
+    /// Repository identity is keyed by url, so a duplicate name is a warning
+    /// while a duplicate url claims one repository twice and refuses.
     ///
     /// Duplicate urls are compared in three key spaces that never meet:
     /// - verbatim: a url with `://`, an scp-like `host:path` url or one that
@@ -1627,39 +1624,14 @@ impl InstanceConfig {
     ) -> Vec<SemanticProblem> {
         let mut problems = Vec::new();
         let embedding = &self.embedding;
-        let weights = [
-            ("weight_ppr", embedding.weight_ppr),
-            ("weight_bm25", embedding.weight_bm25),
-            ("weight_semantic", embedding.weight_semantic),
-        ];
-        for (name, weight) in weights {
-            if !weight.is_finite() || weight < 0.0 {
-                problems.push(SemanticProblem {
-                    rule: SemanticRule::WeightValue,
-                    message: format!("[embedding] {name} = {weight} must be a non-negative number"),
-                });
-            }
-        }
-        let sum: f64 = weights.iter().map(|(_, weight)| weight).sum();
-        // Each weight is finite and non-negative but their sum overflows: the
-        // runtime multiplies them into the scores, which would overflow and
-        // tie. Refuse through the refusing `WeightValue` rule (a
-        // `WeightSum` problem only warns at runtime).
-        if !sum.is_finite() && weights.iter().all(|(_, w)| w.is_finite() && *w >= 0.0) {
+        if let Err(reason) = normalize_retrieval_weights([
+            embedding.weight_ppr,
+            embedding.weight_bm25,
+            embedding.weight_semantic,
+        ]) {
             problems.push(SemanticProblem {
                 rule: SemanticRule::WeightValue,
-                message: "[embedding] the weights are too large: their sum is not a finite number"
-                    .to_string(),
-            });
-        }
-        if sum.is_finite() && (sum - 1.0).abs() > 1e-6 {
-            problems.push(SemanticProblem {
-                rule: SemanticRule::WeightSum,
-                message: format!(
-                    "[embedding] weight_ppr + weight_bm25 + weight_semantic = {}, but the \
-                     weights must sum to 1.0",
-                    bounded_number(sum)
-                ),
+                message: format!("[embedding] {reason}"),
             });
         }
         for repo in &self.repos {
@@ -1709,16 +1681,51 @@ impl InstanceConfig {
     }
 }
 
-/// A number for a message: plain with at most six decimals (trailing zeros
-/// dropped) in the ordinary range, scientific notation outside it, so an
-/// extreme value never prints hundreds of digits.
-fn bounded_number(value: f64) -> String {
-    let magnitude = value.abs();
-    if magnitude == 0.0 || (1e-3..1e6).contains(&magnitude) {
-        let text = format!("{value:.6}");
-        text.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        format!("{value:e}")
+/// Validate and normalize the effective retrieval blend for all callers.
+pub fn normalize_retrieval_weights(weights: [f64; 3]) -> Result<[f64; 3], &'static str> {
+    if weights
+        .iter()
+        .any(|weight| !weight.is_finite() || *weight < 0.0)
+    {
+        return Err(
+            "retrieval weights (weight_ppr, weight_bm25, weight_semantic) must be finite, non-negative numbers",
+        );
+    }
+    let sum: f64 = weights.iter().sum();
+    if !sum.is_finite() {
+        return Err(
+            "retrieval weights (weight_ppr, weight_bm25, weight_semantic) have a sum that is not a finite number",
+        );
+    }
+    if sum == 0.0 {
+        return Err(
+            "retrieval weights (weight_ppr, weight_bm25, weight_semantic) must have a positive sum",
+        );
+    }
+    Ok(weights.map(|weight| weight / sum))
+}
+
+/// Shared live retrieval defaults, updated only after a successful reload.
+pub type RuntimeRetrievalWeights = std::sync::Arc<std::sync::RwLock<Option<[f64; 3]>>>;
+
+/// Apply the live retrieval override to the boot config for this dispatch.
+pub fn retrieval_config_for_dispatch(
+    config: &Option<std::sync::Arc<InstanceConfig>>,
+    runtime: &RuntimeRetrievalWeights,
+) -> Option<std::sync::Arc<InstanceConfig>> {
+    let weights = *runtime
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match (config, weights) {
+        (Some(config), Some([ppr, bm25, semantic])) => {
+            let mut config = config.clone();
+            let embedding = &mut std::sync::Arc::make_mut(&mut config).embedding;
+            embedding.weight_ppr = ppr;
+            embedding.weight_bm25 = bm25;
+            embedding.weight_semantic = semantic;
+            Some(config)
+        }
+        _ => config.clone(),
     }
 }
 
@@ -1726,7 +1733,6 @@ fn bounded_number(value: f64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticRule {
     WeightValue,
-    WeightSum,
     DuplicateRepoName,
     DuplicateRepoUrl,
     /// A `[[repos]] poll` value that is not `never`, `manual` or a duration
@@ -3646,31 +3652,26 @@ path_deboost = []
             .semantic_problems()
     }
 
-    /// nw-1112: the sum is printed with bounded precision, so an extreme
-    /// weight cannot put hundreds of digits in a warning.
     #[test]
-    fn weight_sum_warning_is_short_for_extreme_sums() {
-        for weights in [
-            "weight_ppr = 1e308\nweight_bm25 = 0.0\nweight_semantic = 0.0\n",
-            "weight_ppr = 1e-300\nweight_bm25 = 0.0\nweight_semantic = 0.0\n",
-        ] {
-            let problems = semantic_problems(&format!("[embedding]\n{weights}"));
-            let sum = problems
-                .iter()
-                .find(|problem| problem.rule == SemanticRule::WeightSum)
-                .unwrap_or_else(|| panic!("a sum warning is expected: {problems:?}"));
-            assert!(
-                sum.message.len() < 200,
-                "{} chars: {}",
-                sum.message.len(),
-                sum.message
-            );
-            assert!(sum.message.contains("must sum to 1.0"), "{}", sum.message);
-        }
-        let ordinary = semantic_problems(
-            "[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
+    fn proportional_weights_are_normalized() {
+        let standard = normalize_retrieval_weights([0.4, 0.25, 0.35]).unwrap();
+        assert_eq!(
+            standard,
+            normalize_retrieval_weights([0.8, 0.5, 0.7]).unwrap()
         );
-        assert!(ordinary[0].message.contains("= 1.5,"), "{ordinary:?}");
+        assert_eq!(
+            [1.0, 0.0, 0.0],
+            normalize_retrieval_weights([1e-300, 0.0, 0.0]).unwrap()
+        );
+        for weights in [
+            [0.0; 3],
+            [-1.0, 1.0, 1.0],
+            [f64::NAN, 1.0, 1.0],
+            [f64::INFINITY, 1.0, 1.0],
+            [1e308; 3],
+        ] {
+            assert!(normalize_retrieval_weights(weights).is_err());
+        }
     }
 
     #[test]
@@ -3679,10 +3680,14 @@ path_deboost = []
         let sum = semantic_problems(
             "[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
         );
-        assert_eq!(sum.len(), 1, "{sum:?}");
-        assert_eq!(sum[0].rule, SemanticRule::WeightSum);
-        assert!(!sum[0].rule.refuses_at_runtime());
-        assert!(sum[0].message.contains("must sum to 1.0"), "{sum:?}");
+        assert!(sum.is_empty(), "{sum:?}");
+        assert_eq!(
+            semantic_problems(
+                "[embedding]\nweight_ppr = 0.0\nweight_bm25 = 0.0\nweight_semantic = 0.0\n"
+            )[0]
+            .rule,
+            SemanticRule::WeightValue
+        );
         let negative = semantic_problems(
             "[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n",
         );
@@ -3779,7 +3784,6 @@ path_deboost = []
     fn semantic_rules_refuse_only_value_and_url() {
         assert!(SemanticRule::WeightValue.refuses_at_runtime());
         assert!(SemanticRule::DuplicateRepoUrl.refuses_at_runtime());
-        assert!(!SemanticRule::WeightSum.refuses_at_runtime());
         assert!(!SemanticRule::DuplicateRepoName.refuses_at_runtime());
         assert!(!SemanticRule::PollValue.refuses_at_runtime());
     }
@@ -3845,7 +3849,7 @@ path_deboost = []
     }
 
     #[test]
-    fn from_file_validated_warns_on_sum_and_refuses_negative_weight() {
+    fn from_file_validated_accepts_proportions_and_refuses_negative_weight() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("instance.toml");
         std::fs::write(
@@ -3856,8 +3860,7 @@ path_deboost = []
         )
         .unwrap();
         let (_, warnings) = InstanceConfig::from_file_validated(&path).unwrap();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("must sum to 1.0"));
+        assert!(warnings.is_empty(), "{warnings:?}");
         std::fs::write(
             &path,
             format!(

@@ -2298,6 +2298,55 @@ mod context_tests {
         );
     }
 
+    #[test]
+    fn proportional_retrieval_weights_preserve_fused_scores_and_priors() {
+        let (dir, src) = hub_of_owners_repo(20);
+        let (_, store) =
+            index_directory_in_memory(&src, "test", "https://example.com/repo", "abc123").unwrap();
+        let tantivy =
+            nestweaver_store::TantivyIndex::open_or_create(&dir.path().join("t")).unwrap();
+        let priors = crate::config::RankingConfig {
+            dampen: vec![crate::config::GlobRule {
+                glob: "**".into(),
+                multiplier: 0.6,
+            }],
+            ..Default::default()
+        };
+        let run = |weights: [f64; 3]| {
+            let config = HybridSearchConfig {
+                weight_ppr: weights[0],
+                weight_bm25: weights[1],
+                weight_semantic: weights[2],
+                ..Default::default()
+            };
+            let mut result = super::build_brain_context_hybrid(
+                &store,
+                &["fromTemplate".to_string()],
+                Some(&tantivy),
+                &config,
+                None,
+                None,
+            )
+            .unwrap();
+            super::apply_ranking_priors(&mut result.seeds, &priors);
+            super::apply_ranking_priors(&mut result.connected, &priors);
+            result
+                .seeds
+                .into_iter()
+                .chain(result.connected)
+                .map(|node| (node.uid, node.relevance))
+                .collect::<Vec<_>>()
+        };
+        let baseline = run([0.4, 0.25, 0.35]);
+        let scaled = run([0.8, 0.5, 0.7]);
+        assert!(!baseline.is_empty());
+        assert_eq!(baseline.len(), scaled.len());
+        for ((uid, score), (other, other_score)) in baseline.iter().zip(scaled.iter()) {
+            assert_eq!(uid, other);
+            assert!((score - other_score).abs() < 1e-12);
+        }
+    }
+
     /// nw-113 final review Minor 1: a refill candidate that the semantic
     /// leg already put in `connected` is not listed a second time.
     #[test]
@@ -3528,6 +3577,18 @@ pub(crate) fn build_brain_context_hybrid_with_aliases_capped(
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     render_cap: Option<RenderCap<'_>>,
 ) -> Result<BrainContextResult, anyhow::Error> {
+    let mut normalized = config.clone();
+    [
+        normalized.weight_ppr,
+        normalized.weight_bm25,
+        normalized.weight_semantic,
+    ] = crate::config::normalize_retrieval_weights([
+        config.weight_ppr,
+        config.weight_bm25,
+        config.weight_semantic,
+    ])
+    .map_err(anyhow::Error::msg)?;
+    let config = &normalized;
     let profile_start = std::time::Instant::now();
     // Build a reverse lookup: alias (lowercase) → canonical name.
     // A single alias may appear under multiple canonicals — we collect all.

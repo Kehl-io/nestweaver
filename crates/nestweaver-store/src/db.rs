@@ -1455,10 +1455,10 @@ fn quarantine_stale_checkpoint_at(
 ///   NESTWEAVER_LBUG_BUFFER_POOL_BYTES buffer pool size in bytes (0 = auto);
 ///                                     a larger pool avoids eviction (and thus
 ///                                     the race) when the working set fits.
-///   NESTWEAVER_LBUG_AUTO_CHECKPOINT   "0"/"false" defers auto-checkpoints; the
-///                                     #678 corruption trigger needs several
-///                                     checkpoint-separated segments, so
-///                                     deferring during bulk load reduces it.
+///   NESTWEAVER_LBUG_AUTO_CHECKPOINT   "0"/"false"/"off" defers WAL-size-triggered
+///                                     checkpoints; mandatory COPY checkpoints
+///                                     still run so acknowledged rows survive
+///                                     strict replay (nw-issues.10).
 /// Virtual address space each open reserves when nothing bounds it.
 ///
 /// nw-241. lbug's default is 8 TiB, and every open reserves that much VA, so
@@ -1612,7 +1612,18 @@ fn hardened_system_config() -> lbug::SystemConfig {
                 "expected 0/false/off or 1/true/on (treated as on)",
             );
         }
-        cfg = cfg.auto_checkpoint(on);
+        if on {
+            cfg = cfg.auto_checkpoint(true);
+        } else {
+            // LadybugDB 0.23.1 suppresses the *mandatory* COPY_FROM
+            // checkpoint when autoCheckpoint is false (client_context.cpp).
+            // Its COPY_TABLE WAL record contains no row redo; recovery's
+            // replayCopyTableRecord is a no-op. Disable only the optional
+            // WAL-size trigger, leaving the native forced checkpoint and
+            // its commit failure reporting intact. The Rust API accepts a
+            // signed threshold; i64::MAX is beyond any supported WAL size.
+            cfg = cfg.auto_checkpoint(true).checkpoint_threshold(i64::MAX);
+        }
     }
     #[cfg(test)]
     if CHECKPOINT_EVERY_COMMIT.with(std::cell::Cell::get) {
@@ -1884,6 +1895,20 @@ fn open_lbug_with_recovery(
     // `open_crash_guard` for why a header check and an out-of-process probe
     // were both rejected.
     let _crash_guard = crate::open_crash_guard::arm(path);
+    // A bare writable open must honor a cooperating owner's inode anchor too.
+    // The legacy engine process lock can disappear when that owner closes an
+    // ancillary graph descriptor (for example, staging a backup).
+    if read_write
+        && recovery_authority.is_none()
+        && !crate::write_lease::current_process_claims_write_lease(path)
+        && crate::write_lease::wait_for_database_inode_writer_state(path)
+            == crate::write_lease::WriteLeaseState::Held
+    {
+        return Err(StoreError::Database(format!(
+            "another process holds writer authority for {}",
+            path.display()
+        )));
+    }
     // Refuse a database an older storage engine built BEFORE the engine sees
     // it: a writable open replays the log and checkpoints it into the file.
     let precheck = crate::engine_format::check(path)?;
@@ -11096,6 +11121,294 @@ mod wal_recovery_arm_tests {
         assert!(classify_checkpoint_failure("write-write conflict").is_none());
     }
 
+    /// Real Linux I/O fault at the pinned engine's sync syscall. The shim is
+    /// scoped to a disposable WAL in a child process, so other tests cannot
+    /// consume the injected fault or inherit poisoned state.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commit_wal_sync_failure_is_reported_as_outcome_unknown() {
+        const CHILD: &str = "NW_WAL_SYNC_FAULT_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let path = root.join("db.lbug");
+            let flag = root.join("fail");
+            let fault_log = root.join("fault.log");
+            let store = GraphStore::create(&path).unwrap();
+            store
+                .insert_symbol(&bulk_copy_symbol("acknowledged"))
+                .unwrap();
+            assert!(store.lookup_symbol("acknowledged").is_ok());
+            std::fs::write(&flag, b"fail").unwrap();
+
+            let error = store
+                .insert_symbol(&bulk_copy_symbol("uncertain"))
+                .unwrap_err();
+            eprintln!("first failed commit: {error}");
+            assert_eq!(
+                error.checkpoint_failure(),
+                Some(CheckpointFailure::WalPoisoned)
+            );
+            assert!(!error.is_committed_despite_error());
+            assert!(error.to_string().contains("outcome is unknown"), "{error}");
+            assert_eq!(store.reopen_reason(), Some(ReopenReason::WalPoisoned));
+            assert!(
+                std::fs::read_to_string(&fault_log)
+                    .unwrap()
+                    .contains("WAL sync EIO")
+            );
+            let old_read = store.lookup_symbol("acknowledged");
+            eprintln!("old handle read available: {}", old_read.is_ok());
+            let error = store
+                .insert_symbol(&bulk_copy_symbol("refused"))
+                .unwrap_err();
+            assert!(!error.is_committed_despite_error(), "{error}");
+
+            let conn = store.conn().unwrap();
+            let started = std::time::Instant::now();
+            assert_eq!(
+                store
+                    .reopen_after_deferred_checkpoint_waiting(
+                        None,
+                        std::time::Duration::from_millis(15)
+                    )
+                    .unwrap(),
+                ReopenOutcome::Busy
+            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            drop(conn);
+
+            if flag.exists() {
+                for _ in 0..2 {
+                    let error = store.reopen_after_deferred_checkpoint(None).unwrap_err();
+                    eprintln!("persistent reopen refusal: {error}");
+                    assert!(store.reopen_required());
+                    assert!(store.reopen_failure().is_some());
+                    let error = store.lookup_symbol("acknowledged").unwrap_err();
+                    assert!(
+                        error.to_string().contains("closed while it reopens"),
+                        "{error}"
+                    );
+                }
+                std::fs::remove_file(&flag).unwrap();
+            }
+            assert_eq!(
+                store.reopen_after_deferred_checkpoint(None).unwrap(),
+                ReopenOutcome::Reopened
+            );
+            assert!(!store.reopen_required());
+            assert!(store.lookup_symbol("acknowledged").is_ok());
+            assert!(
+                store.lookup_symbol("uncertain").is_ok(),
+                "the failed fsync had already appended a replayable commit"
+            );
+            assert!(store.lookup_symbol("refused").is_err());
+            store
+                .insert_symbol(&bulk_copy_symbol("after-recovery"))
+                .unwrap();
+            drop(store);
+            let reopened = GraphStore::open(&path).unwrap();
+            for uid in ["acknowledged", "uncertain", "after-recovery"] {
+                assert!(reopened.lookup_symbol(uid).is_ok(), "missing {uid}");
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("wal-sync-fault.so");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wal-sync-fault.c");
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(source)
+            .args(["-ldl", "-o"])
+            .arg(&shim)
+            .status()
+            .unwrap();
+        assert!(status.success(), "compile test WAL sync shim");
+        for mode in ["transient", "persistent"] {
+            let root = dir.path().join(mode);
+            std::fs::create_dir(&root).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "db::wal_recovery_arm_tests::commit_wal_sync_failure_is_reported_as_outcome_unknown",
+                    "--nocapture",
+                ])
+                .env(CHILD, &root)
+                .env("LD_PRELOAD", &shim)
+                .env("NW_FAULT_ACTIVE_WAL", root.join("db.lbug.wal"))
+                .env("NW_FAULT_FLAG", root.join("fail"))
+                .env("NW_FAULT_LOG", root.join("fault.log"))
+                .env("NESTWEAVER_LBUG_AUTO_CHECKPOINT", "0")
+                .env_remove("NW_FAULT_ONCE")
+                .env_remove("NW_FAULT_MODE");
+            if mode == "transient" {
+                child.env("NW_FAULT_ONCE", "1");
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("{mode}: {stdout}\n{stderr}");
+            assert!(output.status.success(), "{mode} fault witness failed");
+            assert!(
+                stdout.contains("1 passed"),
+                "child did not execute the test"
+            );
+        }
+    }
+
+    /// This deliberately constructed fixture has an independent acknowledged
+    /// boundary, unlike a production WAL. All replay attempts use copies.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_torn_wal_copy_preserves_only_the_acknowledged_fixture_prefix() {
+        const CHILD: &str = "NW_TORN_WAL_FAULT_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let original = root.join("original");
+            std::fs::create_dir(&original).unwrap();
+            let path = original.join("db.lbug");
+            let wal = path.with_added_extension("wal");
+            let raw =
+                lbug::Database::new(&path, bounded_system_config().auto_checkpoint(false)).unwrap();
+            let connection = lbug::Connection::new(&raw).unwrap();
+            connection
+                .query("CREATE NODE TABLE T(k STRING, PRIMARY KEY(k))")
+                .unwrap();
+            connection.query("CHECKPOINT").unwrap();
+            connection.query("CREATE (:T {k: 'acknowledged'})").unwrap();
+            let boundary = std::fs::metadata(&wal).unwrap().len();
+            assert!(boundary > 0);
+            std::fs::write(root.join("fail"), b"fail").unwrap();
+            let incomplete = "incomplete".repeat(1000);
+            let query = format!("CREATE (:T {{k: '{incomplete}'}})");
+            let error = connection.query(&query).unwrap_err();
+            assert_eq!(
+                classify_checkpoint_failure(&error.to_string()),
+                Some(CheckpointFailure::WalPoisoned)
+            );
+            drop(connection);
+            drop(raw);
+            let length = std::fs::metadata(&wal).unwrap().len();
+            assert!(
+                length > boundary + 2,
+                "the torn append must leave bytes after the measured boundary"
+            );
+            let fault = std::fs::read_to_string(root.join("fault.log")).unwrap();
+            assert!(fault.contains(&format!("offset={boundary} ")), "{fault}");
+            eprintln!("acknowledged boundary={boundary}, partial WAL bytes={length}, {fault}");
+
+            let snapshot = |directory: &std::path::Path| {
+                std::fs::read_dir(directory)
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        let bytes = std::fs::read(entry.path()).unwrap();
+                        (entry.file_name(), blake3::hash(&bytes))
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let original_hashes = snapshot(&original);
+            eprintln!("original file hashes: {original_hashes:?}");
+            for variant in ["strict", "inside-tail", "mid-log", "acknowledged-prefix"] {
+                let copy = root.join(variant);
+                std::fs::create_dir(&copy).unwrap();
+                for file in original_hashes.keys() {
+                    std::fs::copy(original.join(file), copy.join(file)).unwrap();
+                }
+                let db = copy.join("db.lbug");
+                let log = db.with_added_extension("wal");
+                match variant {
+                    "inside-tail" => std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&log)
+                        .unwrap()
+                        .set_len(boundary + (length - boundary) / 2)
+                        .unwrap(),
+                    "mid-log" => {
+                        let mut bytes = std::fs::read(&log).unwrap();
+                        // Test corruption of the acknowledged prefix independently
+                        // of the torn tail; the prefix alone must still refuse.
+                        bytes.truncate(boundary as usize);
+                        bytes[(boundary / 2) as usize] ^= 0xff;
+                        std::fs::write(&log, bytes).unwrap();
+                    }
+                    "acknowledged-prefix" => std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&log)
+                        .unwrap()
+                        .set_len(boundary)
+                        .unwrap(),
+                    _ => {}
+                }
+                let replay =
+                    lbug::Database::new(&db, bounded_system_config().auto_checkpoint(false));
+                if variant == "acknowledged-prefix" {
+                    let db = replay.unwrap();
+                    let connection = lbug::Connection::new(&db).unwrap();
+                    let rows: Vec<_> = connection
+                        .query("MATCH (t:T) RETURN t.k")
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                    assert_eq!(rows, vec![vec![lbug::Value::String("acknowledged".into())]]);
+                    eprintln!(
+                        "strict replay of the independently recorded prefix returned the sole acknowledged row"
+                    );
+                } else {
+                    let error = replay.expect_err("strict replay must refuse corrupted copy");
+                    eprintln!("{variant} refused: {error}");
+                }
+                assert_eq!(
+                    snapshot(&original),
+                    original_hashes,
+                    "original fixture changed"
+                );
+            }
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let shim = root.path().join("wal-sync-fault.so");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wal-sync-fault.c");
+        assert!(
+            std::process::Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(source)
+                .args(["-ldl", "-o"])
+                .arg(&shim)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "db::wal_recovery_arm_tests::strict_torn_wal_copy_preserves_only_the_acknowledged_fixture_prefix",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .env("LD_PRELOAD", shim)
+            .env(
+                "NW_FAULT_ACTIVE_WAL",
+                root.path().join("original/db.lbug.wal"),
+            )
+            .env("NW_FAULT_FLAG", root.path().join("fail"))
+            .env("NW_FAULT_LOG", root.path().join("fault.log"))
+            .env("NW_FAULT_ONCE", "1")
+            .env("NW_FAULT_MODE", "short-write")
+            .output()
+            .unwrap();
+        eprintln!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     pub(super) fn bulk_copy_symbol(uid: &str) -> nestweaver_schema::Symbol {
         nestweaver_schema::Symbol {
             uid: uid.to_string(),
@@ -11116,6 +11429,205 @@ mod wal_recovery_arm_tests {
             type_info: None,
             framework_hint: None,
             canonical_id: None,
+        }
+    }
+
+    /// The acknowledged rows must survive without relying on the database
+    /// destructor to perform a final checkpoint. Both the original crash
+    /// image and a hash-verified independent copy take the normal strict
+    /// store-open path.
+    #[test]
+    fn acknowledged_bulk_rows_survive_strict_reopen_with_both_checkpoint_policies() {
+        use nestweaver_schema::{EdgeType, File, ResolvedEdge};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::Path;
+
+        const CHILD: &str = "NW_TEST_ACKNOWLEDGED_BULK_CHILD";
+        let assert_graph = |store: &GraphStore| {
+            assert_eq!(
+                store.count_symbols().unwrap(),
+                4,
+                "every acknowledged symbol must survive"
+            );
+            for uid in ["autocommit", "caller", "callee", "logged-suffix"] {
+                assert_eq!(store.lookup_symbol(uid).unwrap().uid, uid);
+            }
+            let conn = store.conn().unwrap();
+            let memberships: BTreeSet<_> = conn
+                .query("MATCH (f:File)-[:FILE_HAS_SYMBOL]->(s:Symbol) RETURN f.uid, s.uid")
+                .unwrap()
+                .map(|row| {
+                    (
+                        crate::read::extract_string(&row, 0).unwrap(),
+                        crate::read::extract_string(&row, 1).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                memberships,
+                BTreeSet::from([
+                    ("file:copy".to_owned(), "caller".to_owned()),
+                    ("file:copy".to_owned(), "callee".to_owned()),
+                ])
+            );
+            let calls: Vec<_> = conn
+                .query("MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) RETURN a.uid, b.uid, r.confidence")
+                .unwrap()
+                .collect();
+            assert_eq!(
+                calls,
+                vec![vec![
+                    lbug::Value::String("caller".into()),
+                    lbug::Value::String("callee".into()),
+                    lbug::Value::Float(0.75),
+                ]]
+            );
+        };
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = Path::new(&path);
+            let store = GraphStore::create(path).unwrap();
+            let expected_threshold = if std::env::var("NESTWEAVER_LBUG_AUTO_CHECKPOINT").is_ok() {
+                i64::MAX
+            } else {
+                16 * 1024 * 1024 // pinned engine default
+            };
+            {
+                let conn = store.conn().unwrap();
+                let row = conn
+                    .query("CALL current_setting('auto_checkpoint') RETURN *")
+                    .unwrap()
+                    .next()
+                    .unwrap();
+                assert_eq!(row, vec![lbug::Value::String("True".into())]);
+                let row = conn
+                    .query("CALL current_setting('checkpoint_threshold') RETURN *")
+                    .unwrap()
+                    .next()
+                    .unwrap();
+                assert_eq!(
+                    row,
+                    vec![lbug::Value::String(expected_threshold.to_string())]
+                );
+            }
+
+            // Exercise COPY both as an autocommit statement and at the
+            // actual index transaction boundary (symbols, files, and edges).
+            store
+                .batch_insert_symbols(&[bulk_copy_symbol("autocommit")])
+                .unwrap();
+            let conn = store.begin_transaction().unwrap();
+            GraphStore::batch_insert_files_on(
+                &conn,
+                &[File {
+                    uid: "file:copy".into(),
+                    path: "src/a.ts".into(),
+                    repo_uid: "repo:copy".into(),
+                    content_hash: "hash".into(),
+                }],
+            )
+            .unwrap();
+            GraphStore::batch_insert_symbols_on(
+                &conn,
+                &[bulk_copy_symbol("caller"), bulk_copy_symbol("callee")],
+            )
+            .unwrap();
+            GraphStore::batch_insert_file_symbol_edges_on(
+                &conn,
+                &[("file:copy", "caller"), ("file:copy", "callee")],
+            )
+            .unwrap();
+            GraphStore::batch_insert_edges_on(
+                &conn,
+                &[ResolvedEdge {
+                    source_uid: "caller".into(),
+                    target_uid: "callee".into(),
+                    edge_type: EdgeType::Calls,
+                    confidence: 0.75,
+                    link_type: None,
+                    evidence: Vec::new(),
+                }],
+            )
+            .unwrap();
+            store.commit_transaction(&conn).unwrap();
+            drop(conn);
+
+            // An ordinary WAL-logged mutation need not checkpoint, even
+            // after a mandatory COPY checkpoint. Verify the strict replay
+            // also preserves this suffix rather than just checkpointed data.
+            let checkpoint_hash = blake3::hash(&std::fs::read(path).unwrap());
+            store
+                .insert_symbol(&bulk_copy_symbol("logged-suffix"))
+                .unwrap();
+            assert_eq!(
+                blake3::hash(&std::fs::read(path).unwrap()),
+                checkpoint_hash,
+                "ordinary low-volume commit unexpectedly checkpointed"
+            );
+            let wal = path.with_added_extension("wal");
+            assert!(std::fs::metadata(wal).unwrap().len() > 0);
+            assert_graph(&store);
+            eprintln!("acknowledged all rows with graph hash {checkpoint_hash}");
+            // Bypass every destructor and force-checkpoint-on-close path.
+            // This is a dedicated disposable subprocess with no live service.
+            unsafe { libc::_exit(0) };
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = |directory: &Path| {
+            std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let bytes = std::fs::read(entry.path()).unwrap();
+                    (entry.file_name(), (bytes.len(), blake3::hash(&bytes)))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        for policy in ["default", "off"] {
+            let original = root.path().join(format!("{policy}-original"));
+            let copy = root.path().join(format!("{policy}-copy"));
+            std::fs::create_dir(&original).unwrap();
+            std::fs::create_dir(&copy).unwrap();
+            let path = original.join("db.lbug");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "db::wal_recovery_arm_tests::acknowledged_bulk_rows_survive_strict_reopen_with_both_checkpoint_policies",
+                    "--nocapture",
+                ])
+                .env(CHILD, &path)
+                .env_remove("NESTWEAVER_LBUG_AUTO_CHECKPOINT");
+            if policy == "off" {
+                command.env("NESTWEAVER_LBUG_AUTO_CHECKPOINT", "0");
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{policy}: {stderr}");
+            assert!(
+                stderr.contains("acknowledged all rows"),
+                "{policy}: {stderr}"
+            );
+            eprintln!("{policy}: {stderr}");
+
+            let original_hashes = snapshot(&original);
+            assert!(original_hashes.contains_key(std::ffi::OsStr::new("db.lbug.wal")));
+            eprintln!("{policy} intact crash image bytes and BLAKE3: {original_hashes:?}");
+            for name in original_hashes.keys() {
+                std::fs::copy(original.join(name), copy.join(name)).unwrap();
+            }
+            assert_eq!(snapshot(&copy), original_hashes);
+            let copied_db = copy.join("db.lbug");
+            crate::engine_format::restamp_after_copy(&copied_db).unwrap();
+            let rebound = snapshot(&copy);
+            for (name, hash) in &original_hashes {
+                if name != "db.lbug.engine-format" {
+                    assert_eq!(&rebound[name], hash, "{policy}: {name:?}");
+                }
+            }
+            assert_graph(&GraphStore::open(&copied_db).unwrap());
+            assert_eq!(snapshot(&original), original_hashes);
+            assert_graph(&GraphStore::open(&path).unwrap());
         }
     }
 

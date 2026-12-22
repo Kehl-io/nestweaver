@@ -250,26 +250,20 @@ pub async fn metrics_handler() -> impl IntoResponse {
 
 /// Bearer tokens accepted by the authenticated `/metrics` route. `None`
 /// `auth_token` means auth is not configured (loopback dev) and the endpoint
-/// stays open for local scrape convenience.
+/// stays open for local scrape convenience when authorization policy is disabled.
 #[derive(Clone)]
 pub struct MetricsAuthState {
     pub auth_token: Option<String>,
     pub admin_token: Option<String>,
+    pub permission_source: std::sync::Arc<dyn nestweaver_engine::authz::PermissionSource>,
     /// The server's one failed-authentication limiter, shared with `/mcp`,
     /// `/admin/api` and gRPC (nw-oy9s). `None` keeps the plain 401.
     pub auth_failure_limiter: Option<std::sync::Arc<nestweaver_schema::http_auth::AuthRateLimiter>>,
 }
 
-/// Authenticated Prometheus `/metrics` endpoint for the network-facing MCP
-/// listener (S.5). Operational counters (repo counts, queue depth, success /
-/// failure rates) are a metadata leak on a non-loopback deployment, so this
-/// route requires a valid bearer token — either the query `auth_token` or the
-/// `admin_token`, matching how the MCP `/mcp` handler validates bearers.
-///
-/// When `auth_token` is `None` (no auth configured, i.e. a loopback-only dev
-/// bind) the endpoint stays open, preserving the existing local-scrape
-/// convenience. `validate_bind_security` forces `--auth-token` for any
-/// non-loopback bind, so on the network this route is always gated.
+/// Authenticated Prometheus endpoint on the MCP listener. Query credentials
+/// may scrape only when authorization policy is disabled. With an enabled
+/// policy, the full registry is reserved for the authenticated administrator.
 pub async fn metrics_authenticated(
     axum::extract::State(auth): axum::extract::State<MetricsAuthState>,
     request: axum::extract::Request,
@@ -277,24 +271,24 @@ pub async fn metrics_authenticated(
     use axum::response::IntoResponse;
     use subtle::ConstantTimeEq;
 
-    if let Some(ref expected) = auth.auth_token {
-        let provided = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(nestweaver_schema::http_auth::bearer_token);
-        let ok = match provided {
-            Some(t) => {
-                let query_match = bool::from(t.as_bytes().ct_eq(expected.as_bytes()));
-                let admin_match = auth
-                    .admin_token
-                    .as_ref()
-                    .map(|a| bool::from(t.as_bytes().ct_eq(a.as_bytes())))
-                    .unwrap_or(false);
-                query_match || admin_match
-            }
-            None => false,
-        };
+    let provided = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(nestweaver_schema::http_auth::bearer_token);
+    let matches = |expected: &Option<String>| {
+        provided
+            .zip(expected.as_deref())
+            .is_some_and(|(token, expected)| {
+                bool::from(token.as_bytes().ct_eq(expected.as_bytes()))
+            })
+    };
+    let admin_match = matches(&auth.admin_token);
+    let query_match = matches(&auth.auth_token);
+    let policy_enabled = auth.permission_source.is_enabled();
+
+    if auth.auth_token.is_some() || auth.admin_token.is_some() {
+        let ok = query_match || admin_match;
         if !ok {
             // nw-oy9s: a wrong bearer counts against the peer's shared
             // failed-authentication budget, keyed by the direct TCP peer.
@@ -322,6 +316,10 @@ pub async fn metrics_authenticated(
         }
     }
 
+    if policy_enabled && !admin_match {
+        return (axum::http::StatusCode::FORBIDDEN, "admin token required").into_response();
+    }
+
     render_metrics().into_response()
 }
 
@@ -335,12 +333,27 @@ mod tests {
     use tower::ServiceExt;
 
     fn app(auth_token: Option<&str>, admin_token: Option<&str>) -> Router {
+        policy_app(auth_token, admin_token, disabled_source())
+    }
+
+    fn disabled_source() -> std::sync::Arc<dyn nestweaver_engine::authz::PermissionSource> {
+        std::sync::Arc::new(nestweaver_engine::authz::StaticConfigPermissionSource::new(
+            Default::default(),
+        ))
+    }
+
+    fn policy_app(
+        auth_token: Option<&str>,
+        admin_token: Option<&str>,
+        permission_source: std::sync::Arc<dyn nestweaver_engine::authz::PermissionSource>,
+    ) -> Router {
         init_metrics();
         Router::new()
             .route("/metrics", get(metrics_authenticated))
             .with_state(MetricsAuthState {
                 auth_token: auth_token.map(String::from),
                 admin_token: admin_token.map(String::from),
+                permission_source,
                 auth_failure_limiter: None,
             })
     }
@@ -382,6 +395,90 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn enabled_policy_reserves_metrics_for_admin() {
+        use nestweaver_engine::authz::StaticConfigPermissionSource;
+        use std::sync::Arc;
+        let grants =
+            std::collections::HashMap::from([("query-tok".to_string(), vec!["repo".to_string()])]);
+        for source in [
+            StaticConfigPermissionSource::new(grants.clone()),
+            StaticConfigPermissionSource::new(Default::default())
+                .with_project_rules(grants.clone()),
+        ] {
+            let source = Arc::new(source);
+            let app = policy_app(Some("query-tok"), Some("admin-tok"), source.clone());
+            assert_eq!(
+                get_metrics(app.clone(), Some("query-tok")).await,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                get_metrics(app.clone(), Some("wrong")).await,
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(get_metrics(app, Some("admin-tok")).await, StatusCode::OK);
+            assert_eq!(
+                get_metrics(
+                    policy_app(Some("query-tok"), None, source.clone()),
+                    Some("query-tok")
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                get_metrics(policy_app(None, None, source), None).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_consults_the_effective_permission_source_for_each_request() {
+        use nestweaver_engine::authz::{Identity, PermissionSource, VisibleRepos};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct TogglePolicy(AtomicBool);
+        impl PermissionSource for TogglePolicy {
+            fn visible_repos(&self, _: &Identity, _: &[nestweaver_schema::Repo]) -> VisibleRepos {
+                if self.is_enabled() {
+                    VisibleRepos::Only(Default::default())
+                } else {
+                    VisibleRepos::All
+                }
+            }
+            fn is_enabled(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let source = std::sync::Arc::new(TogglePolicy(AtomicBool::new(false)));
+        let app = policy_app(Some("query-tok"), Some("admin-tok"), source.clone());
+        assert_eq!(
+            get_metrics(app.clone(), Some("query-tok")).await,
+            StatusCode::OK
+        );
+        source.0.store(true, Ordering::Release);
+        let request = |token| {
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let denied = app.clone().oneshot(request("query-tok")).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let denied_body = axum::body::to_bytes(denied.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&denied_body).contains("nestweaver_"));
+        let admin = app.clone().oneshot(request("admin-tok")).await.unwrap();
+        assert_eq!(admin.status(), StatusCode::OK);
+        let admin_body = axum::body::to_bytes(admin.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&admin_body).contains("nestweaver_"));
+        source.0.store(false, Ordering::Release);
+        assert_eq!(get_metrics(app, Some("query-tok")).await, StatusCode::OK);
+    }
+
     /// nw-oy9s: wrong bearers count against the shared failed-authentication
     /// budget. The 31st from one peer is answered 429 with `Retry-After`; a
     /// valid admin token from the same peer still answers 200.
@@ -393,6 +490,7 @@ mod tests {
             .with_state(MetricsAuthState {
                 auth_token: Some("query-tok".to_string()),
                 admin_token: Some("admin-tok".to_string()),
+                permission_source: disabled_source(),
                 auth_failure_limiter: Some(std::sync::Arc::new(
                     nestweaver_schema::http_auth::AuthRateLimiter::for_auth_failures(),
                 )),

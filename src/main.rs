@@ -2636,6 +2636,15 @@ const ENV_REGISTRY: &[EnvVar] = &[
         name: "NESTWEAVER_STOP_GRACE_SECS",
         role: EnvRole::Configures,
     },
+    // Test-only daemon lifecycle fixtures in debug or CI test builds.
+    EnvVar {
+        name: "NESTWEAVER_TEST_BOOT_DELAY_MS",
+        role: EnvRole::Internal,
+    },
+    EnvVar {
+        name: "NESTWEAVER_TEST_HOLD_BLOCKING_READ",
+        role: EnvRole::Internal,
+    },
     // Test-only, debug builds: how long the daemon keeps waiting for client
     // connections to close after its drain, instead of ten seconds.
     EnvVar {
@@ -3849,11 +3858,15 @@ fn resolver_ranking_note(store: &nestweaver_store::GraphStore) -> Option<String>
         let repos = store.list_repos(None)?;
         let generations =
             nestweaver_engine::resolver_generation::load_strict(db_path)?.unwrap_or_default();
-        let stale = generations.stale_repos(repos.iter().map(|repo| repo.uid.as_str()));
-        Ok(nestweaver_engine::resolver_generation::staleness_note_for(
-            &stale,
-            Some(repos.len()),
-        ))
+        let (stale, incomplete) = generations.partition_ranking_staleness(store, &repos)?;
+        let total = Some(repos.len());
+        let notes = nestweaver_engine::resolver_generation::staleness_note_for(&stale, total)
+            .into_iter()
+            .chain(
+                nestweaver_engine::resolver_generation::incomplete_index_note(&incomplete, total),
+            )
+            .collect::<Vec<_>>();
+        Ok((!notes.is_empty()).then(|| notes.join(" ")))
     })();
     match note {
         Ok(note) => note,
@@ -3911,6 +3924,15 @@ fn warn_stale_resolver_rankings_no_store(staleness: &ResolverStaleness) {
     // `total: None` — see `staleness_note_for`. This route knows WHICH repos
     // are stale but not how many exist, so it prints a floor rather than a
     // denominator it cannot support.
+    if let Some(note) = nestweaver_engine::resolver_generation::incomplete_index_note(
+        &staleness.incomplete_repos,
+        None,
+    ) {
+        eprintln!("warning: {note}");
+        if staleness.stale_repos.is_empty() {
+            return;
+        }
+    }
     match nestweaver_engine::resolver_generation::staleness_note_for(&staleness.stale_repos, None) {
         Some(note) => eprintln!("warning: {note}"),
         // Stale with nothing nameable: the sidecar is absent entirely, so
@@ -3982,6 +4004,7 @@ struct ResolverStaleness {
     /// [`ResolverStaleness::from_sidecar`]. Population 1 of 4 — see the
     /// struct-level doc comment above.
     stale_repos: Vec<String>,
+    incomplete_repos: Vec<String>,
     /// Verification failed; an empty stale list does not establish freshness.
     verification_error: Option<String>,
 }
@@ -3997,24 +4020,26 @@ impl ResolverStaleness {
     /// mismatch on an otherwise current graph was reported as every repository
     /// being resolver-incompatible.
     fn from_store(store: &nestweaver_store::GraphStore) -> Self {
-        let verification = (|| -> anyhow::Result<Vec<String>> {
+        let verification = (|| -> anyhow::Result<(Vec<String>, Vec<String>)> {
             let Some(db_path) = store.db_path() else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             };
             let repos = store.list_repos(None)?;
             let generations =
                 nestweaver_engine::resolver_generation::load_strict(db_path)?.unwrap_or_default();
-            Ok(generations.stale_repos(repos.iter().map(|repo| repo.uid.as_str())))
+            generations.partition_ranking_staleness(store, &repos)
         })();
         match verification {
-            Ok(stale_repos) => Self {
-                rankings_stale: !stale_repos.is_empty(),
+            Ok((stale_repos, incomplete_repos)) => Self {
+                rankings_stale: !stale_repos.is_empty() || !incomplete_repos.is_empty(),
                 stale_repos,
+                incomplete_repos,
                 verification_error: None,
             },
             Err(error) => Self {
                 rankings_stale: true,
                 stale_repos: Vec::new(),
+                incomplete_repos: Vec::new(),
                 verification_error: Some(format!("{error:#}")),
             },
         }
@@ -4048,6 +4073,13 @@ impl ResolverStaleness {
                     .iter()
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect(),
+                incomplete_repos: value
+                    .get("incomplete_repos")
+                    .and_then(|repos| repos.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|repo| repo.as_str().map(str::to_owned))
+                    .collect(),
                 verification_error: value
                     .get("resolver_generation_error")
                     .and_then(serde_json::Value::as_str)
@@ -4063,12 +4095,28 @@ impl ResolverStaleness {
                 .get("resolver_verification_error")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
+            let incomplete_repos: Vec<String> = compatibility
+                .get("incomplete_repos")
+                .and_then(|repos| repos.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|repo| {
+                    repo.get("repo_uid")
+                        .and_then(|uid| uid.as_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            let stale_repos: Vec<String> = repos
+                .iter()
+                .filter_map(|repo| repo.as_str().map(str::to_owned))
+                .filter(|uid| !incomplete_repos.contains(uid))
+                .collect();
             return Self {
-                rankings_stale: !repos.is_empty() || verification_error.is_some(),
-                stale_repos: repos
-                    .iter()
-                    .filter_map(|repo| repo.as_str().map(str::to_owned))
-                    .collect(),
+                rankings_stale: !stale_repos.is_empty()
+                    || !incomplete_repos.is_empty()
+                    || verification_error.is_some(),
+                stale_repos,
+                incomplete_repos,
                 verification_error,
             };
         }
@@ -4102,12 +4150,14 @@ impl ResolverStaleness {
                 Self {
                     rankings_stale: !sidecar.exists() || !stale_repos.is_empty(),
                     stale_repos,
+                    incomplete_repos: Vec::new(),
                     verification_error: None,
                 }
             }
             Err(error) => Self {
                 rankings_stale: true,
                 stale_repos: Vec::new(),
+                incomplete_repos: Vec::new(),
                 verification_error: Some(format!("{error:#}")),
             },
         }
@@ -4439,6 +4489,7 @@ fn ranking_json_payload<T: serde::Serialize>(
         key: rows,
         "rankings_stale": staleness.rankings_stale,
         "stale_repos": stale_repos,
+        "incomplete_repos": staleness.incomplete_repos,
         // The candidate population, and whether `--top` cut it. `total` is NOT
         // `len(list)`: it counts every symbol with at least one code edge, so
         // `returned < total` is a real completeness ratio rather than a
@@ -4533,6 +4584,7 @@ fn print_repo_map_json(
         // them is a reason to trust the ordering.
         "rankings_stale": staleness.rankings_stale,
         "stale_repos": staleness.stale_repos,
+        "incomplete_repos": staleness.incomplete_repos,
     });
     if let Some(error) = &staleness.verification_error {
         payload["resolver_generation_error"] = error.clone().into();
@@ -10514,7 +10566,7 @@ enum ServerAction {
         /// Certificate validity in days (1-36500)
         #[arg(long, default_value_t = DEFAULT_TLS_VALIDITY_DAYS, value_parser = clap::value_parser!(u32).range(1..=36500))]
         validity_days: u32,
-        /// Generate client certificate for mTLS
+        /// Generate an optional client certificate (does not enable mutual TLS)
         #[arg(long)]
         client: bool,
         /// Replace an existing CA, private key and signed bundle.
@@ -13295,71 +13347,41 @@ fn rpc_max_note_bytes(
 /// `watch`, so no path silently stamps symbols under the literal `"default"`
 /// when a `--config` names an instance.
 /// Existing vault registrations whose root path equals `root`, as
-/// `(instance_id, vault_uid)`.
-///
-/// Read through the same daemon-or-direct path `brain status` uses. A DB that
-/// does not exist yet yields an empty list rather than an error: the first
-/// refresh of a brand-new database is a legitimate create.
+/// `(instance_id, vault_uid)`. This is local mutation admission, so only
+/// the selected local graph can supply a registration. No full status read
+/// (or upstream inventory) is needed to find the vault identity.
 fn vault_registrations_for_root(
     use_daemon: bool,
     db_path: &Path,
     config: Option<&Path>,
     root: &Path,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    // This is a CREATE preflight, not a read query: an uncreated local DB
-    // cannot contain registrations. Do not dial or discover remote vaults.
-    if !db_path.exists() {
+    // A genuinely uncreated local DB cannot contain registrations. Do not
+    // dial or discover remote vaults before the first refresh creates it.
+    let Some(selected) = selected_existing_database(db_path)? else {
         return Ok(Vec::new());
-    }
-    let root_str = root.to_string_lossy().to_string();
-    let matches_root = |candidate: &str| candidate == root_str;
+    };
+    let root_str = root.to_string_lossy();
 
-    if let Some(value) = try_hybrid_json_rpc_checked(
-        use_daemon,
-        db_path,
-        config,
-        "brain_status",
-        serde_json::json!({}),
-    )? {
-        return Ok(value
-            .get("vaults")
-            .and_then(|v| v.as_array())
-            .map(|vaults| {
-                vaults
-                    .iter()
-                    .filter(|v| {
-                        v.get("root_path")
-                            .and_then(|p| p.as_str())
-                            .is_some_and(matches_root)
-                    })
-                    .filter_map(|v| {
-                        Some((
-                            v.get("instance_id")?.as_str()?.to_string(),
-                            v.get("uid")?.as_str()?.to_string(),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default());
-    }
-
-    // Explicit CI direct branch only; normal RPC failures already returned.
-    Ok(match open_store(Some(db_path)) {
-        Ok(store) => store
-            .list_vaults(None)
-            .map(|vaults| {
-                vaults
-                    .into_iter()
-                    .filter(|v| matches_root(&v.root_path))
-                    .map(|v| (v.instance_id, v.uid))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Err(error) => {
-            tracing::debug!("vault_registrations_for_root: store read skipped: {error}");
-            Vec::new()
+    let vaults: Vec<nestweaver_schema::Vault> = if use_daemon
+        && let Some(value) =
+            try_local_daemon_json_rpc(db_path, config, "list_vaults", serde_json::json!({}))?
+    {
+        serde_json::from_value(unwrap_hybrid_payload(value))
+            .context("decode local vault registrations before refresh")?
+    } else {
+        // The explicit CI direct route remains supported. A daemon query may
+        // never silently fall back to a direct store (even with config).
+        if use_daemon {
+            ensure_direct_store_fallback_allowed(db_path, config)?;
         }
-    })
+        open_store(Some(&selected))?.list_vaults(None)?
+    };
+    Ok(vaults
+        .into_iter()
+        .filter(|vault| vault.root_path == root_str)
+        .map(|vault| (vault.instance_id, vault.uid))
+        .collect())
 }
 
 /// The instance the caller EXPLICITLY asked for, if any.
@@ -16604,6 +16626,18 @@ fn verify_explicit_config_before_start_success(
     ))
 }
 
+/// Only an incumbent can attest before we launch. A fresh launch must skip
+/// this bounded readiness wait and attest the newly started daemon below.
+#[cfg(any(target_os = "macos", test))]
+fn verify_existing_launchd_incumbent(
+    launchd_loaded: bool,
+    live_pidfile: bool,
+    accepting_socket: bool,
+    verify: impl FnOnce() -> anyhow::Result<()>,
+) -> Option<anyhow::Result<()>> {
+    (launchd_loaded || live_pidfile || accepting_socket).then(verify)
+}
+
 /// Whether an explicit `start --config` may displace the incumbent it found.
 /// The macOS launchd branch computes this from three raw signals so the
 /// decision itself is unit-testable off-platform; the wiring there only
@@ -17130,9 +17164,7 @@ fn require_existing_db(db_path: &std::path::Path) -> anyhow::Result<()> {
 /// database, no daemon socket exists, or the endpoint fails verification or is
 /// not a read-only replica.
 fn anchor_served_by_read_only_replica(db_path: &Path) -> bool {
-    /// Bound on the attach. The attach's own first health check has no
-    /// timeout, and a daemon that holds the socket but never answers must not
-    /// turn an immediate `db_not_found` into an unbounded wait.
+    /// Bound the entire attach (connection, health check, and identity evidence).
     const ATTACH_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
     if !matches!(selected_existing_database(db_path), Ok(None)) || !daemon_socket_present(db_path) {
@@ -17152,7 +17184,7 @@ fn anchor_served_by_read_only_replica(db_path: &Path) -> bool {
     let attached = rt.block_on(async {
         tokio::time::timeout(
             ATTACH_BOUND,
-            nestweaver_client::hybrid::HybridClient::connect_existing_verified_read(
+            nestweaver_client::hybrid::HybridClient::connect_existing_verified_replica(
                 db_path,
                 effective.as_path(),
                 &cwd,
@@ -17160,12 +17192,7 @@ fn anchor_served_by_read_only_replica(db_path: &Path) -> bool {
         )
         .await
     });
-    match attached {
-        Ok(Ok(Some(mut hybrid))) => {
-            nestweaver_mcp::daemon_serves_read_only_replica(hybrid.inner_mut(), &rt)
-        }
-        _ => false,
-    }
+    matches!(attached, Ok(Ok(Some(_))))
 }
 
 /// The refusal for an anchor with no database file. When a verified read-only
@@ -17540,10 +17567,25 @@ mod repo_map_resolver_generation_tests {
                 root_path: Some(root.display().to_string()),
             })
             .unwrap();
-        let generation = store.graph_generation();
-        drop(store);
         let ahead = uid.to_string();
         let old = format!("{uid}-old");
+        // Both rows represent completed source publications, not Repo nodes
+        // left by interrupted indexing.
+        for repo_uid in [&ahead, &old] {
+            store
+                .insert_file(&nestweaver_schema::File {
+                    uid: nestweaver_schema::file_uid(repo_uid, "a.js"),
+                    path: "a.js".to_owned(),
+                    repo_uid: repo_uid.clone(),
+                    content_hash: "indexed".to_owned(),
+                })
+                .unwrap();
+            store
+                .set_repo_index_policy(repo_uid, "fixture-eligibility")
+                .unwrap();
+        }
+        let generation = store.graph_generation();
+        drop(store);
         nestweaver_engine::resolver_generation::record(&graph_path, &ahead).unwrap();
         nestweaver_engine::resolver_generation::record(&graph_path, &old).unwrap();
         let stamp_name = format!(
@@ -17658,6 +17700,10 @@ mod repo_map_resolver_generation_tests {
             current.stale_repos
         );
         assert!(
+            current.incomplete_repos.is_empty(),
+            "both fixtures were fully published"
+        );
+        assert!(
             resolver_ranking_note(&store).is_none(),
             "repo-map must not advise `index --force` for a Git SHA mismatch: {:?}",
             resolver_ranking_note(&store)
@@ -17683,6 +17729,7 @@ mod repo_map_resolver_generation_tests {
         let stale = ResolverStaleness::from_store(&store);
         assert!(stale.rankings_stale);
         assert_eq!(stale.stale_repos, vec![old.clone()]);
+        assert!(stale.incomplete_repos.is_empty());
         let note = resolver_ranking_note(&store).expect("an incompatible generation still warns");
         assert!(
             note.contains("1 of 2 repo(s) were incompatible with this resolver"),
@@ -18784,6 +18831,62 @@ fn macos_temp_daemon_command(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     command
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, PartialEq, Eq)]
+enum TempStartFailure {
+    Reaped,
+    LeftRunning,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn temp_start_failure_disposition(child_exited: bool, cleanup: impl FnOnce()) -> TempStartFailure {
+    if child_exited {
+        cleanup();
+        TempStartFailure::Reaped
+    } else {
+        TempStartFailure::LeftRunning
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn temp_start_boot_timeout(db_path: &Path) -> std::time::Duration {
+    nestweaver_client::autostart::daemon_boot_timeout_for(db_path)
+}
+
+#[cfg(test)]
+#[test]
+fn temp_start_failure_never_signals_a_live_child() {
+    let cleaned = std::cell::Cell::new(false);
+    assert_eq!(
+        temp_start_failure_disposition(false, || cleaned.set(true)),
+        TempStartFailure::LeftRunning
+    );
+    assert!(!cleaned.get(), "a live child retains runtime ownership");
+    assert_eq!(
+        temp_start_failure_disposition(true, || cleaned.set(true)),
+        TempStartFailure::Reaped
+    );
+    assert!(
+        cleaned.get(),
+        "an exited child permits unowned-runtime cleanup"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn temp_start_uses_the_size_scaled_boot_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.lbug");
+    std::fs::File::create(&db)
+        .unwrap()
+        .set_len(2 * 1024 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(
+        temp_start_boot_timeout(&db),
+        nestweaver_client::autostart::daemon_boot_timeout_for(&db)
+    );
 }
 
 /// Wait for a temporary macOS daemon without losing sight of its child.
@@ -26825,7 +26928,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 nestweaver_mcp::tools::set_allowed_tools(allowed.clone());
             }
             if let Some((hybrid, rt)) = replica_attach {
-                run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path)
+                run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path, true)
                     .context("mcp server (verified replica)")?;
                 return Ok((EXIT_SUCCESS, None));
             }
@@ -26862,7 +26965,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         upstreams = ?hybrid.upstream_info(),
                         "MCP daemon proxy with hybrid routing"
                     );
-                    run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path)
+                    run_mcp_hybrid(hybrid, rt, lite, track_interactions, &db_path, false)
                         .context("mcp server (hybrid mode)")?;
                 } else {
                     let grpc_client = hybrid.inner().clone();
@@ -30556,7 +30659,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             // no-op and must not erase configured intent.
                             let launchd_owned =
                                 nestweaver_daemon::launchd::is_running(&instance_id);
-                            let live_pidfile = pidfile_flock_held(&pidfile);
+                            // A launchd job may bind in the state directory
+                            // even when this client has a different XDG runtime.
+                            let live_pidfile =
+                                nestweaver_daemon::lifecycle::pidfile_candidates(&instance_id)
+                                    .iter()
+                                    .any(|candidate| pidfile_flock_held(candidate));
                             if config_abs.is_none() && (launchd_owned || live_pidfile) {
                                 let rt = tokio::runtime::Runtime::new()
                                     .context("failed to create tokio runtime")?;
@@ -30638,19 +30746,28 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             // mutate implicitly — but a dead launchd
                             // registration or an unowned pidfile is not an
                             // incumbent at all (see incumbent_displacement_verdict).
-                            if let Some(requested_config) = config_abs.as_deref() {
-                                // The held flock, not a numeric PID plus
-                                // kill(0), is the ownership proof. The latter
-                                // could identify an unrelated recycled PID.
-                                match verify_explicit_config_before_start_success(
-                                    &db_path_abs,
-                                    Some(requested_config),
-                                ) {
+                            if let Some(requested_config) = config_abs.as_deref()
+                                && let Some(verification) = verify_existing_launchd_incumbent(
+                                    launchd_owned,
+                                    live_pidfile,
+                                    nestweaver_daemon::lifecycle::accepting_daemon_socket(
+                                        &instance_id,
+                                    )
+                                    .is_some(),
+                                    || {
+                                        verify_explicit_config_before_start_success(
+                                            &db_path_abs,
+                                            Some(requested_config),
+                                        )
+                                    },
+                                )
+                            {
+                                match verification {
                                     Ok(()) => {
                                         eprintln!("Daemon already running with requested config.");
                                         return Ok((EXIT_SUCCESS, None));
                                     }
-                                    Err(error) if launchd_owned || live_pidfile => {
+                                    Err(error) => {
                                         // nw-729. A healthy job bound on the
                                         // state-dir socket is not this
                                         // process's to replace, even when it
@@ -30664,15 +30781,12 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                                 &instance_id,
                                             )
                                         {
-                                            eprintln!(
-                                                "Daemon already running under launchd (socket {}). \
-                                                 Not replacing a healthy job from a different runtime directory. \
-                                                 Stop it with `nestweaver daemon --db {} stop` before installing \
-                                                 a new agent.",
+                                            return Err(error).context(format!(
+                                                "cannot confirm explicit --config on the healthy launchd daemon (socket {}); \
+                                                 stop it with `nestweaver daemon --db {} stop` before installing a new agent",
                                                 socket.display(),
                                                 db_path.display()
-                                            );
-                                            return Ok((EXIT_SUCCESS, None));
+                                            ));
                                         }
                                         // Self-heal. An incumbent attesting
                                         // CompiledDefaults provenance IS the bad
@@ -30763,11 +30877,6 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                                 ));
                                             }
                                         }
-                                    }
-                                    Err(_) => {
-                                        // No live ownership evidence: this is
-                                        // a cold start; final attestation below
-                                        // still protects a concurrent winner.
                                     }
                                 }
                             }
@@ -30900,6 +31009,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             if let Some(socket) =
                                 nestweaver_daemon::launchd::hidden_healthy_socket(&instance_id)
                             {
+                                // The supervised listener may have appeared
+                                // after preflight. It still has to attest an
+                                // explicit requested config before success.
+                                verify_explicit_config_before_start_success(
+                                    &db_path_abs,
+                                    config_abs.as_deref(),
+                                )?;
                                 eprintln!(
                                     "Daemon already running under launchd (socket {}). \
                                      Not replacing a healthy job from a different runtime directory. \
@@ -31103,7 +31219,7 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                         eprintln!("  PID file:  {}", pidfile.display());
                         eprintln!("  Socket:    {}", socket.display());
 
-                        let boot_timeout = nestweaver_client::autostart::daemon_boot_timeout();
+                        let boot_timeout = temp_start_boot_timeout(&db_path_abs);
                         let boot_started = std::time::Instant::now();
                         match wait_for_macos_temp_daemon(
                             &mut child,
@@ -31123,17 +31239,22 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                         );
                                     }
                                 } else {
-                                    // A concurrent start won the pidfile race.
-                                    // Stop and reap this losing child if it has
-                                    // not observed the lock loss yet, then use
-                                    // the healthy daemon that owns the instance.
-                                    if child
+                                    // Let the losing child observe the instance-lock refusal.
+                                    let deadline = std::time::Instant::now()
+                                        + std::time::Duration::from_secs(5);
+                                    while child
                                         .try_wait()
                                         .context("inspect losing temporary daemon child")?
                                         .is_none()
                                     {
-                                        let _ = child.kill();
-                                        let _ = child.wait();
+                                        if std::time::Instant::now() >= deadline {
+                                            eprintln!(
+                                                "Losing temporary daemon child PID {} left running",
+                                                child.id()
+                                            );
+                                            break;
+                                        }
+                                        std::thread::sleep(std::time::Duration::from_millis(50));
                                     }
                                 }
                                 let remaining = boot_timeout
@@ -31161,20 +31282,27 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 Ok((EXIT_SUCCESS, None))
                             }
                             Err(error) => {
-                                if child
+                                let exited = child
                                     .try_wait()
                                     .context("inspect failed temporary daemon child")?
-                                    .is_none()
-                                {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
+                                    .is_some();
+                                let disposition = temp_start_failure_disposition(exited, || {
+                                    report_runtime_cleanup(&remove_unowned_daemon_runtime(
+                                        &db_path_abs,
+                                        &pidfile,
+                                        &socket,
+                                        &nestweaver_daemon::effective_config_binding_path(
+                                            &instance_id,
+                                        ),
+                                    ));
+                                });
+                                if disposition == TempStartFailure::LeftRunning {
+                                    eprintln!(
+                                        "temporary daemon PID {} left running; it may still be opening the database. Check 'nestweaver daemon --db {} status' and stop it explicitly if needed",
+                                        child.id(),
+                                        db_path_abs.display()
+                                    );
                                 }
-                                report_runtime_cleanup(&remove_unowned_daemon_runtime(
-                                    &db_path_abs,
-                                    &pidfile,
-                                    &socket,
-                                    &nestweaver_daemon::effective_config_binding_path(&instance_id),
-                                ));
                                 anyhow::bail!(
                                     "temporary daemon for {} did not become healthy: {error:#}",
                                     db_path_abs.display()
@@ -31364,19 +31492,21 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                                 let rt = tokio::runtime::Runtime::new()
                                     .expect("failed to create tokio runtime");
                                 let config_path = effective_config.clone();
-                                rt.block_on(async {
-                                    if let Err(e) = nestweaver_daemon::run_server(
-                                        &db_path,
-                                        idle,
-                                        config_path.as_deref(),
-                                        None,
-                                    )
-                                    .await
-                                    {
-                                        eprintln!("Daemon error: {e:#}");
-                                        std::process::exit(1);
-                                    }
-                                });
+                                let mut instance_lifetime =
+                                    nestweaver_daemon::InstanceLifetime::default();
+                                let result = rt.block_on(nestweaver_daemon::run_server(
+                                    &db_path,
+                                    idle,
+                                    config_path.as_deref(),
+                                    None,
+                                    &mut instance_lifetime,
+                                ));
+                                drop(rt);
+                                drop(instance_lifetime);
+                                if let Err(e) = result {
+                                    eprintln!("Daemon error: {e:#}");
+                                    std::process::exit(1);
+                                }
                             }
                             daemonize2::Outcome::Parent(Ok(parent)) => {
                                 // A3: `main` deliberately skipped installing a
@@ -31594,15 +31724,20 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             "honoring persisted startup intent (no --config supplied)"
                         );
                     }
-                    rt.block_on(async {
+                    let mut instance_lifetime = nestweaver_daemon::InstanceLifetime::default();
+                    let result = rt.block_on(async {
                         nestweaver_daemon::run_server(
                             &db_path,
                             idle,
                             effective_config.as_path(),
                             server_opts,
+                            &mut instance_lifetime,
                         )
                         .await
-                    })?;
+                    });
+                    drop(rt);
+                    drop(instance_lifetime);
+                    result?;
                     Ok((EXIT_SUCCESS, None))
                 }
 
@@ -32413,8 +32548,10 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 println!("  server.pem       Server certificate");
                 println!("  server-key.pem   Server private key");
                 if client {
-                    println!("  client.pem       Client certificate (mTLS)");
-                    println!("  client-key.pem   Client private key (mTLS)");
+                    println!(
+                        "  client.pem       Client certificate (optional; mutual TLS is not enforced)"
+                    );
+                    println!("  client-key.pem   Client private key");
                 }
                 if !report.removed.is_empty() {
                     println!();
@@ -39852,6 +39989,29 @@ mod incumbent_displacement_tests {
     fn configured() -> EffectiveConfigBindingSource {
         EffectiveConfigBindingSource::Configured {
             path: "/cfg/instance.toml".to_string(),
+        }
+    }
+
+    #[test]
+    fn cold_launchd_start_skips_incumbent_readiness_wait() {
+        let result = verify_existing_launchd_incumbent(false, false, false, || {
+            panic!("cold launch must happen before the readiness wait")
+        });
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn launchd_incumbent_evidence_requires_config_attestation() {
+        for (loaded, pidfile, socket) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let result = verify_existing_launchd_incumbent(loaded, pidfile, socket, || {
+                anyhow::bail!("configuration mismatch")
+            });
+            let error = result.expect("incumbent must attest").unwrap_err();
+            assert!(error.to_string().contains("configuration mismatch"));
         }
     }
 
@@ -48521,6 +48681,7 @@ mod cli_honesty_sweep_tests {
         ResolverStaleness {
             rankings_stale: false,
             stale_repos: vec![],
+            incomplete_repos: vec![],
             verification_error: None,
         }
     }
@@ -48586,6 +48747,7 @@ mod cli_honesty_sweep_tests {
                 "repo:default:alpha".to_string(),
                 "repo:default:mike".to_string(),
             ],
+            incomplete_repos: vec![],
             verification_error: None,
         };
         let payload = ranking_json_payload(

@@ -85,7 +85,14 @@ pub async fn impact(
     let state2 = state.clone();
     let uid2 = uid.clone();
     let params2 = params.clone();
-    let local = with_rank_event(&state, move || impact_response(&state2, &uid2, &params2)).await;
+    let local = with_rank_event(&state, move || {
+        impact_read_boundary(
+            &state2.store,
+            std::time::Instant::now() + super::context::CONTEXT_READ_BUDGET,
+            || impact_response(&state2, &uid2, &params2),
+        )
+    })
+    .await;
     let Some(fed) = state.federation.get().filter(|f| f.is_configured()) else {
         return Ok(Json(local?).into_response());
     };
@@ -236,6 +243,21 @@ pub async fn impact(
     Ok(Json(value).into_response())
 }
 
+fn impact_read_boundary<T>(
+    store: &nestweaver_store::GraphStore,
+    deadline: std::time::Instant,
+    read: impl FnOnce() -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    store.with_read_deadline(deadline, || {
+        nestweaver_store::GraphStore::check_read_deadline()
+            .map_err(|_| ApiError::impact_timeout())?;
+        let result = read();
+        nestweaver_store::GraphStore::check_read_deadline()
+            .map_err(|_| ApiError::impact_timeout())?;
+        result
+    })
+}
+
 fn impact_response(
     state: &Arc<AppState>,
     uid: &str,
@@ -254,7 +276,12 @@ fn impact_response(
     let target = state
         .store
         .lookup_symbol(uid)
-        .map_err(|_| ApiError::not_found(format!("symbol '{uid}' not found")))?;
+        .map_err(|error| match error {
+            nestweaver_store::StoreError::NotFound => {
+                ApiError::not_found(format!("symbol '{uid}' not found"))
+            }
+            other => ApiError::from(other),
+        })?;
 
     if workspace.kind == WorkspaceKind::Vault {
         return Ok(unsupported_workspace_response(&workspace, limit));
@@ -697,6 +724,15 @@ fn target_repo_is_stale(state: &Arc<AppState>, target: &Symbol) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_impact_read_has_a_timeout_marker() {
+        let store = nestweaver_store::GraphStore::in_memory().unwrap();
+        let result = impact_read_boundary(&store, std::time::Instant::now(), || Ok(()));
+        let error = result.expect_err("expired impact read must fail");
+        assert_eq!(error.status, axum::http::StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(error.body.unwrap()["error"], "impact_timeout");
+    }
 
     /// nw-113: the impact graph labels an owner `path::<module>`, as the
     /// target and as an impacted node.

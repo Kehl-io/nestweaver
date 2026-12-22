@@ -314,9 +314,17 @@ pub fn git_for_registered_checkout(root: &Path) -> Command {
 
 /// Read exactly one administrative path so newlines in the path remain data.
 pub(crate) fn registered_checkout_git_path(root: &Path, name: &str) -> Result<std::path::PathBuf> {
+    registered_checkout_git_path_with_timeout(root, name, git_net_timeout())
+}
+
+fn registered_checkout_git_path_with_timeout(
+    root: &Path,
+    name: &str,
+    timeout: std::time::Duration,
+) -> Result<std::path::PathBuf> {
     let mut cmd = git_for_registered_checkout(root);
     cmd.args(["rev-parse", "--path-format=absolute", "--git-path", name]);
-    let output = run_git_with_timeout(cmd, git_net_timeout())
+    let output = run_git_with_timeout(cmd, timeout)
         .with_context(|| format!("locate Git path {name} in {}", root.display()))?;
     anyhow::ensure!(output.status.success(), "could not locate Git path {name}");
     let path = output
@@ -330,6 +338,84 @@ pub(crate) fn registered_checkout_git_path(root: &Path, name: &str) -> Result<st
         "Git returned a relative path for {name}"
     );
     Ok(path)
+}
+
+/// A primary worktree with linked peers, a linked worktree, or a checkout
+/// with its Git administrative directory stored externally.
+pub(crate) fn uses_shared_git_excludes(root: &Path) -> bool {
+    let dot_git = root.join(".git");
+    dot_git.is_file() || dot_git.join("worktrees").is_dir()
+}
+
+/// Evidence for Git excludes shared with other worktrees or stored outside
+/// this checkout. Include the Git-resolved identity and contents; a missing
+/// file (including a missing parent) is a stable, distinct state.
+pub fn shared_git_exclude_fingerprint(root: &Path) -> Result<Option<String>> {
+    if !uses_shared_git_excludes(root) {
+        return Ok(None);
+    }
+    let path = registered_checkout_git_path_with_timeout(
+        root,
+        "info/exclude",
+        std::time::Duration::from_millis(500),
+    )?;
+    let contents = read_shared_git_exclude(&path)?
+        .as_deref()
+        .map(crate::hash::blake3_hex_bytes);
+    let evidence = serde_json::to_vec(&(
+        crate::hash::blake3_hex_bytes(path.as_os_str().as_encoded_bytes()),
+        contents,
+    ))?;
+    Ok(Some(crate::hash::blake3_hex_bytes(&evidence)))
+}
+
+/// Read shared exclusion bytes without following a special-file replacement
+/// into a blocking open. NotFound is an observed missing policy; all other
+/// failures must reach the caller instead of masquerading as no exclusions.
+pub(crate) fn read_shared_git_exclude(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let limit = crate::index_limits::DEFAULT_MAX_SOURCE_FILE_BYTES;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect Git exclude {}", path.display()));
+        }
+    };
+    anyhow::ensure!(
+        metadata.is_file(),
+        "Git exclude {} is not a regular file",
+        path.display()
+    );
+    anyhow::ensure!(
+        metadata.len() <= limit,
+        "Git exclude {} exceeds the {limit}-byte policy input limit",
+        path.display()
+    );
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open Git exclude {}", path.display()));
+        }
+    };
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Git exclude {} was replaced by a non-regular file",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= limit,
+        "Git exclude {} exceeds the {limit}-byte policy input limit",
+        path.display()
+    );
+    Ok(Some(bytes))
 }
 
 /// An isolated `git` command for `repo` that also disables every program the

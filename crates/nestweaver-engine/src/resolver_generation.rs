@@ -405,7 +405,9 @@ use std::path::Path;
 /// 29 — nw-809: names destructured from whole-module JS/TS bindings resolve,
 ///      and any-case App/Main entry files are roots. Cache 23 reparses facts;
 ///      force reindex once to publish the new CALLS edges and entry roots.
-pub const RESOLVER_GENERATION: u32 = 29; // Whole-module destructured names and App/Main roots.
+/// 30 — nw-1054: C declaration-byte value reads and C++ qualified constants
+///      and enum values resolve by exact scope; cache 24 reparses facts.
+pub const RESOLVER_GENERATION: u32 = 30; // C and C++ exact value references.
 
 /// An unrecorded repo reads as generation 0, so the current generation must
 /// stay above it — otherwise the pre-fix data this module exists to flag would
@@ -427,6 +429,36 @@ impl ResolverGenerations {
     /// before this record existed, which is generation 0 by definition.
     pub fn generation_for(&self, repo_uid: &str) -> u32 {
         self.repos.get(repo_uid).copied().unwrap_or(0)
+    }
+
+    /// Distinguish unfinished publication from completed graphs whose resolver
+    /// version differs. An interrupted first run may have no SHA or generation;
+    /// a finished filesystem-only index can legitimately have an empty SHA.
+    pub fn index_unfinished(&self, store: &GraphStore, repo: &Repo) -> anyhow::Result<bool> {
+        Ok(store.repo_index_incomplete(repo)?
+            || (repo.indexed_sha.is_empty()
+                && !self.repos.contains_key(&repo.uid)
+                && !store.repo_has_content(repo)?
+                && store.get_repo_index_policy(&repo.uid)?.is_none()))
+    }
+
+    pub fn partition_ranking_staleness(
+        &self,
+        store: &GraphStore,
+        repos: &[Repo],
+    ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let mut stale = Vec::new();
+        let mut incomplete = Vec::new();
+        for repo in repos {
+            if self.index_unfinished(store, repo)? {
+                incomplete.push(repo.uid.clone());
+            } else if self.generation_for(&repo.uid) != RESOLVER_GENERATION {
+                stale.push(repo.uid.clone());
+            }
+        }
+        stale.sort_unstable();
+        incomplete.sort_unstable();
+        Ok((stale, incomplete))
     }
 
     /// Repo uids whose edges were not produced by exactly

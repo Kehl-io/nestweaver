@@ -69,6 +69,17 @@ impl ApiError {
         }
     }
 
+    pub fn impact_timeout() -> Self {
+        let message =
+            "Impact read exceeded its deadline; retry shortly or narrow the impact depth.";
+        Self {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: message.into(),
+            body: Some(json!({"error": "impact_timeout", "message": message, "retryable": true})),
+            retry_after: Some(axum::http::HeaderValue::from_static("1")),
+        }
+    }
+
     /// Only typed cancellation is deadline evidence. Context's read boundary
     /// converts actual scoped expiry to this variant, including Rust rendering;
     /// unrelated native interruption text remains an internal error.

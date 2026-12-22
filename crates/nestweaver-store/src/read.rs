@@ -286,6 +286,21 @@ fn tolerate_missing_project_relation<T: Default>(
     }
 }
 
+/// Only the pinned binder's diagnostic for the selected relationship is
+/// schema compatibility evidence. Missing properties, native interruption and
+/// other failures must not masquerade as a successful empty relation.
+pub(crate) fn is_missing_relationship(error: &lbug::Error, relation: &str) -> bool {
+    matches!(error, lbug::Error::FailedQuery(message) | lbug::Error::FailedPreparedStatement(message)
+        if message == &format!("Binder exception: Table {relation} does not exist."))
+}
+
+pub(crate) fn classify_relationship_read_failure(error: lbug::Error) -> StoreError {
+    if let Err(cancelled) = GraphStore::check_read_deadline() {
+        return cancelled;
+    }
+    StoreError::from(error)
+}
+
 pub(crate) fn extract_string(row: &[Value], idx: usize) -> Result<String, StoreError> {
     let val = row
         .get(idx)
@@ -3790,16 +3805,19 @@ impl GraphStore {
 
     /// Returns all Symbol nodes and code-level edges for clustering.
     pub fn load_code_symbols_and_edges(&self) -> Result<CodeGraph, StoreError> {
-        self.load_code_symbols_and_edges_hooked(|| {})
+        self.load_code_symbols_and_edges_hooked(|_| {}, |_, _| {})
     }
 
     /// [`Self::load_code_symbols_and_edges`] with `after_query` called each
-    /// time a query returns and before its rows are walked. Production passes
-    /// a no-op; a test uses it to let a read deadline lapse mid-load.
+    /// time a query returns and before its rows are walked. Tests use
+    /// `after_query` to let a deadline lapse mid-load and
+    /// `before_relationship_query` to force a long native relationship read.
     pub(crate) fn load_code_symbols_and_edges_hooked(
         &self,
-        mut after_query: impl FnMut(),
+        mut after_query: impl FnMut(&crate::db::StoreConnection<'_>),
+        mut before_relationship_query: impl FnMut(&str, &mut String),
     ) -> Result<CodeGraph, StoreError> {
+        Self::check_read_deadline()?;
         let conn = self.conn()?;
 
         let q = "MATCH (s:Symbol) RETURN s.uid, s.name, s.file_path, s.kind, s.repo_uid";
@@ -3810,7 +3828,7 @@ impl GraphStore {
             }
             StoreError::Query(e.to_string())
         })?;
-        after_query();
+        after_query(&conn);
         let mut symbols = Vec::new();
         for row in result {
             GraphStore::check_read_deadline()?;
@@ -3834,22 +3852,16 @@ impl GraphStore {
             .collect();
         let mut edges: Vec<(String, String, f64)> = Vec::new();
         for et in &edge_types {
-            let q =
+            let mut q =
                 format!("MATCH (a:Symbol)-[r:{et}]->(b:Symbol) RETURN a.uid, b.uid, r.confidence");
+            before_relationship_query(et, &mut q);
             GraphStore::check_read_deadline()?;
             let result = match conn.query(&q) {
                 Ok(r) => r,
-                Err(e) => {
-                    // An engine timeout or interrupt is not a missing table:
-                    // surface it instead of returning a partial edge list.
-                    GraphStore::check_read_deadline()?;
-                    tracing::trace!(
-                        "load_code_symbols_and_edges: edge type {et} skipped (table may not exist): {e}"
-                    );
-                    continue;
-                }
+                Err(e) if is_missing_relationship(&e, et) => continue,
+                Err(e) => return Err(classify_relationship_read_failure(e)),
             };
-            after_query();
+            after_query(&conn);
             for row in result {
                 GraphStore::check_read_deadline()?;
                 let src = extract_string(&row, 0)?;
@@ -3859,6 +3871,7 @@ impl GraphStore {
             }
         }
 
+        Self::check_read_deadline()?;
         Ok((symbols, edges))
     }
 
@@ -5746,6 +5759,31 @@ impl GraphStore {
         let mut rows = conn
             .execute(&mut statement, vec![("k", Value::String(key))])
             .map_err(|error| StoreError::Query(format!("read resolver input proof: {error}")))?;
+        rows.next().map(|row| extract_string(&row, 0)).transpose()
+    }
+
+    /// Shared Git excludes covered by the last committed source inventory.
+    pub fn get_repo_shared_git_exclude(
+        &self,
+        repo_uid: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn()?;
+        let mut statement = conn
+            .prepare("MATCH (m:Meta {key: $k}) RETURN m.value")
+            .map_err(|error| {
+                StoreError::Query(format!("prepare shared Git exclude proof: {error}"))
+            })?;
+        let mut rows = conn
+            .execute(
+                &mut statement,
+                vec![(
+                    "k",
+                    Value::String(format!("repo-shared-git-exclude-v1:{repo_uid}")),
+                )],
+            )
+            .map_err(|error| {
+                StoreError::Query(format!("read shared Git exclude proof: {error}"))
+            })?;
         rows.next().map(|row| extract_string(&row, 0)).transpose()
     }
 

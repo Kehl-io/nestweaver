@@ -507,14 +507,17 @@ credential_method = "ssh"
         config_validate_problems(&config)
     }
 
-    /// QA: `config validate` accepted weights that do not sum to 1.0,
-    /// negative weights and duplicate `[[repos]]` names.
+    /// `config validate` accepts proportional positive weights and refuses
+    /// invalid weights and duplicate `[[repos]]` names.
     #[test]
     fn validate_refuses_bad_weights_and_duplicate_repos() {
         assert!(problems("[[repos]]\nurl = \"https://x/a\"\n").is_empty());
         let sum =
             problems("[embedding]\nweight_ppr = 0.9\nweight_bm25 = 0.9\nweight_semantic = 0.9\n");
-        assert!(sum.iter().any(|p| p.contains("sum to 1.0")), "{sum:?}");
+        assert!(sum.is_empty(), "proportional weights are valid: {sum:?}");
+        let zero =
+            problems("[embedding]\nweight_ppr = 0.0\nweight_bm25 = 0.0\nweight_semantic = 0.0\n");
+        assert!(zero.iter().any(|p| p.contains("positive sum")), "{zero:?}");
         let negative =
             problems("[embedding]\nweight_ppr = -0.5\nweight_bm25 = 1.0\nweight_semantic = 0.5\n");
         assert!(

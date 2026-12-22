@@ -661,6 +661,8 @@ nestweaver daemon --db ./brain.lbug run \
   --auth-token "$NESTWEAVER_AUTH_TOKEN"
 ```
 
+The optional `--client` flag generates a client certificate and private key. NestWeaver listeners do not enforce mutual TLS or authenticate client certificates. Configure bearer tokens for client authentication.
+
 #### Re-running is key rotation, not initialization
 
 `init-tls` **refuses** to touch a directory that already holds any of `ca.pem`,
@@ -1662,7 +1664,7 @@ The admin API is mounted on the MCP HTTP server (`:9379`) under `/admin/api/` an
 | `/admin/api/dead-letter/{id}/retry` | POST | Retry a failed job |
 | `/admin/api/dead-letter/{id}` | DELETE | Dismiss a failed job |
 | `/admin/api/status` | GET | Server status — what `nestweaver server status` reads |
-| `/admin/api/metrics` | GET | Prometheus metrics, admin-token-gated (the same series as the unauthenticated `/metrics`, so a single scrape target works on either port) |
+| `/admin/api/metrics` | GET | Prometheus metrics, admin-token-gated (the same series as `/metrics`, so a single scrape target works on either port) |
 
 `GET /admin` issues a permanent redirect to `/admin/api/status`.
 
@@ -1674,7 +1676,7 @@ on the same listener. Route these four if NestWeaver is behind a reverse proxy:
 | `/auth/device` | POST | none (per-peer-IP rate limited) | Start the device flow; returns a user code |
 | `/auth/token` | POST | none (per-peer-IP rate limited) | Poll for the issued token |
 | `/auth/device/approve` | POST | admin token | Operator approves a pending device |
-| `/metrics` | GET | Prometheus metrics (served by the daemon on the MCP HTTP port `:9379`; requires a valid bearer token when `auth_token` is configured — the query token or the admin token both work, it is not admin-only; open only on unauthenticated loopback dev binds) |
+| `/metrics` | GET | Prometheus metrics (served by the daemon on the MCP HTTP port `:9379`; requires the admin token when authorization policy is enabled; otherwise accepts query or admin tokens, or an unauthenticated loopback dev bind. Authorization-rule changes require a daemon restart) |
 
 "Per-IP" for `/auth/device`, `/auth/token` and unauthenticated MCP requests means
 the direct TCP peer address, for both the plaintext listener and daemon-terminated

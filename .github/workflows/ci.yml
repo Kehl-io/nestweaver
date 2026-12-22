@@ -765,8 +765,12 @@ jobs:
             "$BIN" daemon --db "$TARGET_DB" status \
               >"$OUTPUT_DIR/daemon-status.txt" 2>"$OUTPUT_DIR/daemon-status.stderr" || true
           fi
-          if [ -n "${RUNTIME_DIR:-}" ] && [ -f "$RUNTIME_DIR/daemon.log" ]; then
-            cp "$RUNTIME_DIR/daemon.log" "$OUTPUT_DIR/daemon.log"
+          if [ -n "${RUNTIME_DIR:-}" ]; then
+            for log in "$RUNTIME_DIR"/daemon.log "$RUNTIME_DIR"/daemon.log.*; do
+              if [ -f "$log" ]; then
+                cp "$log" "$OUTPUT_DIR/"
+              fi
+            done
           fi
           if [ -n "${INSTANCE_ID:-}" ]; then
             launchctl print "gui/$(id -u)/io.kehl.nestweaver.$INSTANCE_ID" \
@@ -1512,6 +1516,7 @@ jobs:
           python3 -m unittest discover -s tests/support -p test_release_publication_failure.py -v
           python3 -m unittest discover -s tests/support -p test_release_context.py -v
           python3 -m unittest discover -s tests/support -p test_release_reliability.py -v
+          python3 -m unittest discover -s tests/support -p test_skill_resolver_generation.py -v
           python3 scripts/verify-ci-runtime-contracts.py
           node npm/nestweaver.test.js
           bash scripts/dedupe-changelog-entries.sh --self-test

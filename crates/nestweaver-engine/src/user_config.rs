@@ -185,6 +185,94 @@ pub fn strip_jsonc_comments(source: &str) -> String {
     out
 }
 
+/// Compare decimal values independently of their JSON spelling. Ignore zero
+/// padding, and express the remaining digits at a common decimal exponent.
+fn decimal_value(number: &str) -> Option<(bool, String, i64)> {
+    let (negative, number) = number
+        .strip_prefix('-')
+        .map_or((false, number), |n| (true, n));
+    let (mantissa, exponent) = match number.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (number, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let significant_without_padding = significant.trim_end_matches('0');
+    let exponent = exponent
+        .map_or(Some(0), |value| value.parse::<i64>().ok())?
+        .checked_sub(fraction.len().try_into().ok()?)?
+        .checked_add(
+            (significant.len() - significant_without_padding.len())
+                .try_into()
+                .ok()?,
+        )?;
+    Some((negative, significant_without_padding.to_owned(), exponent))
+}
+
+/// The input has already passed serde_json's grammar and recursion checks.
+/// Inspect its original tokens before any rewrite can discard information.
+fn ensure_json_rewrite_preserves_values(source: &str) -> Result<(), &'static str> {
+    let bytes = source.as_bytes();
+    let mut objects = Vec::<std::collections::HashSet<String>>::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                objects.push(Default::default());
+                i += 1;
+            }
+            b'}' => {
+                objects.pop();
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                let is_key = bytes[i..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b':');
+                if is_key {
+                    let key: String = serde_json::from_str(&source[start..i])
+                        .map_err(|_| "invalid object key")?;
+                    if !objects
+                        .last_mut()
+                        .expect("validated JSON object")
+                        .insert(key)
+                    {
+                        return Err("duplicate JSON object key");
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let original = &source[start..i];
+                let represented: serde_json::Number =
+                    serde_json::from_str(original).map_err(|_| "unsupported JSON numeric value")?;
+                let original_value = decimal_value(original);
+                if original_value.is_none()
+                    || original_value != decimal_value(&represented.to_string())
+                {
+                    return Err("JSON numeric value would change on rewrite");
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
 /// A user-owned JSON (or JSONC) configuration document, read but not yet
 /// modified.
 #[derive(Debug, Clone)]
@@ -262,6 +350,13 @@ pub fn read_json_config(path: &Path, remedy: &str) -> Result<JsonConfig, anyhow:
             path.display(),
         );
     }
+
+    ensure_json_rewrite_preserves_values(&stripped).map_err(|reason| {
+        anyhow::anyhow!(
+            "{} cannot be safely rewritten: {reason}. NestWeaver changed nothing. Fix the file or move it aside, then run {remedy} again.",
+            path.display(),
+        )
+    })?;
 
     Ok(JsonConfig {
         existed: true,
@@ -478,6 +573,31 @@ mod tests {
         assert!(message.contains("line 1 column"), "{message}");
         assert!(message.contains("changed nothing"), "{message}");
         assert!(message.contains("`nestweaver setup`"), "{message}");
+    }
+
+    #[test]
+    fn refuses_duplicate_keys_and_lossy_numbers_without_changing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (source, reason) in [
+            (
+                r#"{"nested":[{"a":1,"\u0061":2}]}"#,
+                "duplicate JSON object key",
+            ),
+            (r#"{"n":123456789012345678901234567890}"#, "numeric value"),
+            (r#"{"n":-9223372036854775809}"#, "numeric value"),
+            (r#"{"n":1.000000000000000001}"#, "numeric value"),
+            (r#"{"n":1e-999}"#, "numeric value"),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let message = read_json_config(&path, "`nestweaver setup`")
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(reason), "{message}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+        std::fs::write(&path, r#"{"n":[1e2, 0.00100, 18446744073709551615, 1e20], "a": [{"x":1},{"x":2}], "s":"12:34"}"#).unwrap();
+        assert!(read_json_config(&path, "`nestweaver setup`").is_ok());
     }
 
     #[test]

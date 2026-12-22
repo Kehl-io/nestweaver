@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade notes
+
+- Resolver generation 30 and parsed cache 24 publish exact C/C++ value
+  references and correct C++ enum scopes. After upgrading all clients, run
+  `nestweaver stale-check` and force-index repositories marked
+  `outdated_resolver`. Incomplete first indexes can be retried with plain
+  `index`. Save a backup with the prior binary before upgrading.
+
+- Normalize finite, non-negative retrieval weights by their positive finite sum. Proportional weights now yield the same relevance and ordering. Invalid effective weights are refused by configuration validation and query entry points.
+- Restrict operational metrics to the admin token when repository or project authorization rules are enabled.
+- Refuse configuration rewrites that would lose duplicate JSON keys or change numeric values. Supported rewrites still normalize whitespace and key order.
+
 ## [12.4.3](https://github.com/Kehl-io/nestweaver/compare/v12.4.2...v12.4.3) (2026-12-19)
 
 

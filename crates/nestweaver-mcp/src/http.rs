@@ -459,6 +459,7 @@ pub struct McpHttpState {
     pub tantivy: Option<Arc<TantivyIndex>>,
     pub db_path: PathBuf,
     pub instance_cfg: Option<Arc<nestweaver_engine::InstanceConfig>>,
+    pub runtime_retrieval_weights: nestweaver_engine::config::RuntimeRetrievalWeights,
     pub sessions: Arc<McpSessions>,
     /// Cancellation keys include both established session and authenticated
     /// role; equal request IDs in different clients cannot cancel each other.
@@ -615,6 +616,7 @@ impl McpHttpState {
             tantivy,
             db_path,
             instance_cfg,
+            runtime_retrieval_weights: Default::default(),
             sessions: Arc::new(McpSessions::new()),
             in_flight: Arc::new(DashMap::new()),
             mcp_session_gauge: Arc::new(AtomicU32::new(0)),
@@ -660,6 +662,7 @@ impl McpHttpState {
             tantivy,
             db_path,
             instance_cfg,
+            runtime_retrieval_weights: Default::default(),
             sessions: Arc::new(McpSessions::new()),
             in_flight: Arc::new(DashMap::new()),
             mcp_session_gauge: Arc::new(AtomicU32::new(0)),
@@ -1486,7 +1489,10 @@ async fn handle_mcp(
                 None => state.tantivy.clone(),
             };
             let db_path = state.db_path.clone();
-            let instance_cfg = state.instance_cfg.clone();
+            let instance_cfg = nestweaver_engine::config::retrieval_config_for_dispatch(
+                &state.instance_cfg,
+                &state.runtime_retrieval_weights,
+            );
             let lite = state.lite;
             let server_mode = state.server_mode;
             #[cfg(feature = "daemon")]

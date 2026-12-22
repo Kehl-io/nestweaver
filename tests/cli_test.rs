@@ -12501,6 +12501,15 @@ fn a_supported_format_scope_pair_still_exports() {
 
 // ── `server init-tls` is key rotation, not initialization ─────────────────
 
+#[test]
+fn init_tls_client_help_describes_optional_certificate() {
+    nestweaver_cmd()
+        .args(["server", "init-tls", "--help"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("does not enable mutual TLS"));
+}
+
 /// The six files `server init-tls` owns, mirroring
 /// `nestweaver_engine::tls::MANAGED_FILES`.
 const TLS_MANAGED: [&str; 6] = [
@@ -12546,7 +12555,8 @@ fn init_tls_refuses_to_destroy_an_existing_ca_and_its_force_remedy_runs() {
             "--client",
         ])
         .assert()
-        .success();
+        .success()
+        .stdout(predicates::str::contains("mutual TLS is not enforced"));
     let before = tls_snapshot(&tls);
     assert_eq!(before.len(), 6, "the first run writes the whole bundle");
 
@@ -18246,6 +18256,26 @@ fn brain_context_repo_filter_keeps_its_failure_class() {
     });
 }
 
+#[test]
+fn direct_brain_context_rejects_invalid_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = two_web_apps(dir.path());
+    for flags in [
+        vec!["--weight-ppr=-1"],
+        vec!["--weight-ppr=NaN"],
+        vec!["--weight-ppr=0", "--weight-bm25=0", "--weight-semantic=0"],
+        vec!["--weight-ppr=1e308", "--weight-bm25=1e308"],
+    ] {
+        nestweaver_cmd()
+            .args(["brain", "context", "greet_one", "--db"])
+            .arg(&db)
+            .args(flags)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("retrieval weights"));
+    }
+}
+
 /// nw-969: guards the direct route's contract: an unresolved seed exits 2
 /// with the investigate hint (text and `--json`), never `missing field
 /// connected`. This test runs with `NESTWEAVER_NO_DAEMON=1`, so it does not
@@ -18879,17 +18909,14 @@ fn existing_db_fixture_autostart_writes_only_inside_its_root_and_is_reaped() {
     );
 }
 
-/// An existing-database fixture whose config carries one warn-only problem:
-/// search weights that do not sum to 1.0 (nw-hud6).
+/// An existing-database fixture whose config carries one warn-only problem.
 fn soft_config_warning_fixture() -> ExistingDbCliFixture {
     let fixture = ExistingDbCliFixture::new();
     let text = std::fs::read_to_string(&fixture.config).unwrap();
-    let text = text.replacen(
-        "[embedding]\n",
-        "[embedding]\nweight_ppr = 0.5\nweight_bm25 = 0.5\nweight_semantic = 0.5\n",
-        1,
+    let text = text.replacen("repos = []\n", "", 1);
+    let text = format!(
+        "{text}\n[[repos]]\nurl = \"https://example.invalid/one\"\nname = \"shared\"\n[[repos]]\nurl = \"https://example.invalid/two\"\nname = \"shared\"\n"
     );
-    assert!(text.contains("weight_ppr"), "{text}");
     std::fs::write(&fixture.config, text).unwrap();
     nestweaver_engine::config::InstanceConfig::from_file(&fixture.config).unwrap();
     nestweaver_store::GraphStore::open_or_create(&fixture.db).unwrap();
@@ -18925,7 +18952,7 @@ fn daemon_start_against_a_running_daemon_prints_no_soft_config_warning() {
     let stderr = String::from_utf8_lossy(&again.stderr);
     assert_eq!(again.status.code(), Some(0), "{stderr}");
     assert!(
-        !stderr.contains("must sum to 1.0"),
+        !stderr.contains("duplicate [[repos]] name"),
         "a no-op start printed the soft warning: {stderr}"
     );
 }
@@ -18939,7 +18966,7 @@ fn a_real_daemon_start_still_prints_the_soft_config_warning() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert_eq!(
-        stderr.matches("must sum to 1.0").count(),
+        stderr.matches("duplicate [[repos]] name").count(),
         1,
         "a real start prints the warning once: {stderr}"
     );
