@@ -77,7 +77,7 @@ jobs:
       # With `draft: true`, GitHub does not create a tag until publication. A
       # single Release Please invocation can then fail its second pass while it
       # looks for that intentionally absent tag, stranding an unreachable draft.
-      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5
         id: release
         with:
           # The built-in token deliberately leaves automation-authored PRs
@@ -399,7 +399,7 @@ jobs:
       # publication red.
       located: ${{ steps.release_pr.outputs.located }}
     steps:
-      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5
         id: release
         with:
           token: ${{ github.token }}
