@@ -10831,6 +10831,48 @@ use crate::config::{Settings, load as load_config};
         );
     }
 
+    #[test]
+    fn parse_csharp_contextual_identifiers_and_generic_calls() {
+        let source = r#"public class Example {
+    public void with() {}
+    public void partial() {}
+    public void required() {}
+    public int Generic<T>(T value) => 0;
+    public void Test() {
+        with();
+        partial();
+        required();
+        Generic<int>(1);
+    }
+    public void Bindings() {
+        int required = 1;
+        int partial = 2;
+        int with = 3;
+    }
+}"#;
+        let parsed = parse_source(Path::new("Example.cs"), source).unwrap();
+        assert!(!parsed.has_syntax_errors);
+        for name in ["with", "partial", "required", "Generic"] {
+            assert!(
+                parsed.references.iter().any(|reference| {
+                    reference.kind == ReferenceKind::Call && reference.name == name
+                }),
+                "missing call to {name}: {:?}",
+                parsed.references
+            );
+        }
+        for name in ["required", "partial", "with"] {
+            assert!(
+                parsed
+                    .type_bindings
+                    .iter()
+                    .any(|binding| binding.var_name == name),
+                "missing binding {name}: {:?}",
+                parsed.type_bindings
+            );
+        }
+    }
+
     // ── Kotlin tests ─────────────────────────────────────────────────────
 
     #[test]
@@ -13147,6 +13189,29 @@ use crate::config::{Settings, load as load_config};
                 })
             );
         }
+    }
+
+    #[test]
+    fn scala_02615_extracts_multiple_declaration_patterns() {
+        let source = r#"object Example {
+  val (a,b), (c,d) = (1,2)
+  val x, (e,f) = (3,4)
+  var y, (g,h) = (5,6)
+  def call(): Int = 1
+  def use(): Int = call()
+}"#;
+        let parsed = parse_source(Path::new("Example.scala"), source).unwrap();
+        assert!(!parsed.has_syntax_errors);
+        for name in ["x", "y"] {
+            assert!(
+                parsed.symbols.iter().any(|symbol| symbol.name == name),
+                "missing declaration {name}: {:?}",
+                parsed.symbols
+            );
+        }
+        assert!(parsed.references.iter().any(|reference| {
+            reference.kind == ReferenceKind::Call && reference.name == "call"
+        }));
     }
 
     // ── Elixir tests ────────────────────────────────────────────────────

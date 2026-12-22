@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 
 spec = importlib.util.spec_from_file_location('openssl_source', Path(__file__).with_name('release-openssl-source.py'))
@@ -11,6 +12,19 @@ spec.loader.exec_module(module)
 
 
 class OpenSSLSource(unittest.TestCase):
+    def test_vendored_openssl_matches_ladybug_major_requirement(self):
+        # LadybugDB 0.23.1 rejects OpenSSL major versions other than 3 at
+        # CMake configure time. Its release build consumes Cargo's vendored
+        # OpenSSL, even when the ordinary CI runner has system OpenSSL 3.
+        lockfile = Path(__file__).resolve().parents[1] / 'Cargo.lock'
+        with lockfile.open('rb') as stream:
+            packages = tomllib.load(stream)['package']
+        majors = {
+            package['version'].partition('+')[2].split('.')[0]
+            for package in packages if package['name'] == 'openssl-src'
+        }
+        self.assertEqual(majors, {'3'}, 'LadybugDB requires vendored OpenSSL 3')
+
     def test_layouts_and_current_build_only(self):
         with tempfile.TemporaryDirectory() as directory:
             for layout in ('openssl-sys-oldhash/out', 'openssl-sys/newhash/out'):
