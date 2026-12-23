@@ -263,9 +263,21 @@ pub struct InstallReport {
 /// released when this value is dropped.
 pub struct TlsDir {
     dir: PathBuf,
-    /// Held open purely to hold the `flock`; closing it releases the lock.
+    /// On Unix, holds the flock until the guard explicitly releases it.
     _lock: File,
     recovered: Vec<&'static str>,
+}
+
+#[cfg(unix)]
+impl Drop for TlsDir {
+    fn drop(&mut self) {
+        // A duplicated or fork-inherited descriptor can keep this open file
+        // description alive after the installer finishes, even with O_CLOEXEC.
+        // Release the flock explicitly before closing our descriptor.
+        if let Err(error) = self._lock.unlock() {
+            tracing::warn!(%error, "failed to explicitly release TLS install lock");
+        }
+    }
 }
 
 impl TlsDir {
@@ -1152,6 +1164,79 @@ mod tests {
         assert_coherent(dir.path());
     }
 
+    /// Build the exact on-disk state an interrupted install leaves.
+    fn interrupt_install(dir: &Path, retired_count: usize, installed_count: usize) {
+        let replacement = generate_tls_bundle(&[], 365, true).unwrap();
+        let staging = dir.join(STAGING_DIR);
+        let retired = dir.join(RETIRED_DIR);
+        create_private_dir(&staging).unwrap();
+        create_private_dir(&retired).unwrap();
+        for (name, pem, mode) in bundle_members(&replacement) {
+            write_private_file(&staging.join(name), pem.as_bytes(), mode).unwrap();
+        }
+        let names: Vec<&str> = MANAGED_FILES.iter().map(|(n, _)| *n).collect();
+        write_private_file(
+            &dir.join(JOURNAL_FILE),
+            serde_json::json!({ "retiring": names, "installing": names })
+                .to_string()
+                .as_bytes(),
+            0o600,
+        )
+        .unwrap();
+        for name in names.iter().rev().take(retired_count) {
+            fs::rename(dir.join(name), retired.join(name)).unwrap();
+        }
+        for name in names.iter().take(installed_count) {
+            fs::rename(staging.join(name), dir.join(name)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_can_reopen_while_an_old_lock_descriptor_is_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let held = TlsDir::open(path).unwrap();
+        held.install(&generate_tls_bundle(&[], 365, true).unwrap())
+            .unwrap();
+        let original: Vec<_> = MANAGED_FILES
+            .iter()
+            .map(|(name, _)| (*name, fs::read(path.join(name)).unwrap()))
+            .collect();
+
+        // A clone shares the same open file description as a descriptor
+        // inherited by a child between fork and exec.
+        let inherited = held._lock.try_clone().unwrap();
+        let err = match TlsDir::open(path) {
+            Ok(_) => panic!("an active installer must exclude competing installers"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("already installing into"));
+        // The failed contender must not release the active owner's lock.
+        assert!(TlsDir::open(path).is_err());
+
+        interrupt_install(path, MANAGED_FILES.len(), 2);
+        drop(held);
+        let recovered = TlsDir::open(path)
+            .expect("the previous installer must release its lock despite a live duplicate");
+        assert_eq!(recovered.recovered().len(), MANAGED_FILES.len());
+        assert_coherent(path);
+        for (name, contents) in &original {
+            assert_eq!(&fs::read(path.join(name)).unwrap(), contents, "{name}");
+        }
+        assert!(!path.join(JOURNAL_FILE).exists());
+        assert!(!path.join(STAGING_DIR).exists());
+        assert!(!path.join(RETIRED_DIR).exists());
+
+        drop(inherited);
+        assert!(
+            TlsDir::open(path).is_err(),
+            "the new owner must remain locked"
+        );
+        drop(recovered);
+        TlsDir::open(path).expect("the recovered installer must release its lock");
+    }
+
     /// An install interrupted between "old bundle moved aside" and "new
     /// bundle fully in place" is rolled back to the previous bundle by the
     /// next `TlsDir::open`, from EVERY point it can be interrupted at.
@@ -1177,30 +1262,7 @@ mod tests {
                     .map(|(n, _)| ((*n).to_string(), fs::read(dir.path().join(n)).unwrap()))
                     .collect();
 
-                // Build the exact on-disk state a crash at this point leaves.
-                let replacement = generate_tls_bundle(&[], 365, true).unwrap();
-                let staging = dir.path().join(STAGING_DIR);
-                let retired = dir.path().join(RETIRED_DIR);
-                create_private_dir(&staging).unwrap();
-                create_private_dir(&retired).unwrap();
-                for (name, pem, mode) in bundle_members(&replacement) {
-                    write_private_file(&staging.join(name), pem.as_bytes(), mode).unwrap();
-                }
-                let names: Vec<&str> = MANAGED_FILES.iter().map(|(n, _)| *n).collect();
-                write_private_file(
-                    &dir.path().join(JOURNAL_FILE),
-                    serde_json::json!({ "retiring": names, "installing": names })
-                        .to_string()
-                        .as_bytes(),
-                    0o600,
-                )
-                .unwrap();
-                for name in names.iter().rev().take(retired_count) {
-                    fs::rename(dir.path().join(name), retired.join(name)).unwrap();
-                }
-                for name in names.iter().take(installed_count) {
-                    fs::rename(staging.join(name), dir.path().join(name)).unwrap();
-                }
+                interrupt_install(dir.path(), retired_count, installed_count);
 
                 let recovered = TlsDir::open(dir.path()).unwrap();
                 assert_coherent(dir.path());
