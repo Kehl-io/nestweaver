@@ -19326,7 +19326,10 @@ pub async fn run_server(
                     .context("parse TLS certificate PEM")?;
                 let key =
                     PrivateKeyDer::from_pem_slice(&key_pem).context("parse TLS private key PEM")?;
-                let mut server_config = rustls::ServerConfig::builder()
+                let provider = std::sync::Arc::new(crate::ring_crypto_provider());
+                let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .context("configure rustls protocol versions for manual TLS")?
                     .with_no_client_auth()
                     .with_single_cert(certs, key)
                     .context("build rustls ServerConfig")?;
@@ -31799,7 +31802,10 @@ repos = ["alpha"]
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let key = PrivateKeyDer::from_pem_slice(bundle.server_key_pem.as_bytes()).unwrap();
-        let mut server_config = rustls::ServerConfig::builder()
+        let provider = std::sync::Arc::new(crate::ring_crypto_provider());
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap();

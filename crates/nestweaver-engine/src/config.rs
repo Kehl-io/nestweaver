@@ -1928,7 +1928,20 @@ fn lock_config_file_mutation() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn lock_config_path(path: &std::path::Path) -> Result<std::fs::File, anyhow::Error> {
+struct ConfigPathLock(std::fs::File);
+
+impl Drop for ConfigPathLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep this open file description alive until
+        // exec, even with O_CLOEXEC. Release the lock before the in-process
+        // mutation guard is dropped instead of relying on the last close.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "failed to explicitly release config mutation lock");
+        }
+    }
+}
+
+fn lock_config_path(path: &std::path::Path) -> Result<ConfigPathLock, anyhow::Error> {
     let real = std::fs::canonicalize(path)?;
     let lock_path = real.with_file_name(format!(
         "{}.lock",
@@ -1963,7 +1976,7 @@ fn lock_config_path(path: &std::path::Path) -> Result<std::fs::File, anyhow::Err
             lock_path.display()
         )
     })?;
-    Ok(file)
+    Ok(ConfigPathLock(file))
 }
 
 /// Atomically replace the config file with `contents` (nw-900): readers see
@@ -4426,6 +4439,28 @@ url = "https://github.com/example/keep-me"
         assert_eq!(std::fs::read_to_string(&path).unwrap(), MINIMAL_TOML);
         drop(held);
         assert!(append_repo_to_config_file(&path, "https://example.com/org/new", None).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_writer_releases_lock_with_an_inherited_file_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance.toml");
+        std::fs::write(&path, MINIMAL_TOML).unwrap();
+        let held = lock_config_path(&path).unwrap();
+        // A duplicate models the file description inherited by a concurrent
+        // fork before exec closes its copy of the O_CLOEXEC descriptor.
+        let inherited = held.0.try_clone().unwrap();
+        assert!(lock_config_path(&path).is_err());
+        drop(held);
+        assert!(append_repo_to_config_file(&path, "https://example.com/org/new", None).unwrap());
+        drop(inherited);
+        let cfg = InstanceConfig::from_file(&path).unwrap();
+        assert!(
+            cfg.repos
+                .iter()
+                .any(|repo| repo.url == "https://example.com/org/new")
+        );
     }
 
     #[cfg(unix)]

@@ -17,7 +17,9 @@ use std::time::Duration;
 /// 5: nw-957/nw-976: heading-path wikilink anchors, collision-free duplicate
 /// heading slugs, no tags from wikilink text, and block ids inside code are not
 /// block references.
-pub const MARKDOWN_LINK_DERIVATION_VERSION: u32 = 6;
+/// 7: Comrak 1.4 fixes nested Markdown links and heading text; refresh notes
+/// to remove invalid outer links and replace old heading identities.
+pub const MARKDOWN_LINK_DERIVATION_VERSION: u32 = 7;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CAPTURE_NOTES: usize = 100_000;
 const PREPARATION_BUDGET: Duration = Duration::from_secs(60);

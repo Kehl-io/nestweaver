@@ -407,7 +407,9 @@ use std::path::Path;
 ///      force reindex once to publish the new CALLS edges and entry roots.
 /// 30 — nw-1054: C declaration-byte value reads and C++ qualified constants
 ///      and enum values resolve by exact scope; cache 24 reparses facts.
-pub const RESOLVER_GENERATION: u32 = 30; // C and C++ exact value references.
+/// 31 — C# 0.25 and Scala 0.26.15 grammar updates change captured declarations
+///      and calls; cache 25 reparses unchanged files to replace old facts.
+pub const RESOLVER_GENERATION: u32 = 31;
 
 /// An unrecorded repo reads as generation 0, so the current generation must
 /// stay above it — otherwise the pre-fix data this module exists to flag would

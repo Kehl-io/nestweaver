@@ -2641,6 +2641,21 @@ top 2 body
     }
 
     #[test]
+    fn nested_markdown_link_does_not_emit_an_invalid_outer_link() {
+        let md =
+            "# [prefix [a](b.md)[x]](c.md)\n\n[a [b](b.md) [x]](c.md)\n\n[normal](existing.md)\n";
+        let parsed = parse_markdown("test.md", md).unwrap();
+        assert_eq!(parsed.title, "[prefix a[x]](c.md)");
+        let targets: Vec<_> = parsed
+            .wikilinks
+            .iter()
+            .filter(|link| link.markdown_url)
+            .map(|link| link.target.as_str())
+            .collect();
+        assert_eq!(targets, vec!["b.md", "b.md", "existing.md"]);
+    }
+
+    #[test]
     fn markdown_urls_keep_original_bytes_and_distinguish_literal_wikilinks() {
         let note = parse_markdown(
             "source.md",

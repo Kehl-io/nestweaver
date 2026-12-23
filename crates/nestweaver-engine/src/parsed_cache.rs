@@ -87,7 +87,9 @@ use serde::{Deserialize, Serialize};
 ///      parser facts; discard earlier facts.
 /// 24 — nw-1054: C declaration-byte reads, C++ qualified constants and enum
 ///      scopes change parser facts; discard earlier facts.
-const CACHE_VERSION: u32 = 24; // C and C++ exact value references.
+/// 25 — C# 0.25 and Scala 0.26.15 change declaration and call captures;
+///      discard facts from the earlier grammars.
+const CACHE_VERSION: u32 = 25;
 
 /// A log larger than this (and than the base) is folded into the base.
 const LOG_COMPACT_MIN_BYTES: u64 = 64 * 1024 * 1024;
