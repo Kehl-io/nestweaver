@@ -2794,8 +2794,13 @@ fn probe_pidfile_lock(pidfile: &Path) -> std::io::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    // SAFETY: the live file owns this descriptor; dropping it releases a lock.
+    // SAFETY: the live file owns this descriptor.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        // A child may have inherited the open file description during the
+        // probe. Release the acquired lock explicitly before closing it.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         return Ok(false);
     }
     let error = std::io::Error::last_os_error();
@@ -3316,8 +3321,26 @@ pub fn gc_orphaned_daemon_dirs_for(db_path: &Path) -> std::io::Result<DaemonGcRe
     gc_orphaned_daemon_dirs_filtered(&daemon_gc_roots(), Some(db_path))
 }
 
+/// GC admission lasts only as long as this guard. Other descriptors may share
+/// its open file description after a fork, so closing the file alone is not
+/// enough to release the lock when GC is finished.
 #[cfg(unix)]
-fn gc_spawn_admission(runtime: &Path) -> std::io::Result<Option<std::fs::File>> {
+struct GcSpawnAdmission(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for GcSpawnAdmission {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the guard owns the locked file and its descriptor is live.
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(%error, "cannot release GC spawn admission");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn gc_spawn_admission(runtime: &Path) -> std::io::Result<Option<GcSpawnAdmission>> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     std::fs::create_dir_all(runtime)?;
@@ -3340,7 +3363,8 @@ fn gc_spawn_admission(runtime: &Path) -> std::io::Result<Option<std::fs::File>> 
             Err(error)
         };
     }
-    let held = file.metadata()?;
+    let admission = GcSpawnAdmission(file);
+    let held = admission.0.metadata()?;
     let current = std::fs::symlink_metadata(path)?;
     if !held.is_file()
         || !current.is_file()
@@ -3351,7 +3375,7 @@ fn gc_spawn_admission(runtime: &Path) -> std::io::Result<Option<std::fs::File>> 
             "spawnlock pathname changed during admission",
         ));
     }
-    Ok(Some(file))
+    Ok(Some(admission))
 }
 
 /// Detach the admitted runtime namespace atomically. A newly admitted client
@@ -4017,7 +4041,7 @@ pub fn apply_daemon_gc_plan(plan: &DaemonGcPlan) -> std::io::Result<DaemonGcRepo
         let runtime = &item.runtime;
         #[cfg(unix)]
         let _spawn_admission = match gc_spawn_admission(runtime) {
-            Ok(Some(file)) => file,
+            Ok(Some(admission)) => admission,
             Ok(None) => {
                 report.spared_spawnlock.push(name.to_string());
                 report.spared.push(name.to_string());
@@ -5766,7 +5790,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gc_spares_spawn_handshakes_and_collects_unrelated_orphans() {
-        use std::os::fd::AsRawFd;
         let scratch = tempfile::tempdir().unwrap();
         let roots = DaemonGcRoots {
             state: scratch.path().join("state"),
@@ -5775,11 +5798,13 @@ mod tests {
         };
         for name in ["aaaaaaaa", "bbbbbbbb"] {
             let state = roots.state.join(name);
+            let database = scratch.path().join(format!("missing-gc-{name}.lbug"));
             std::fs::create_dir_all(&state).unwrap();
             std::fs::write(
                 state.join("daemon.log"),
                 format!(
-                    "[daemon] starting for /tmp/missing-gc-{name}.lbug (instance label-{name})\n"
+                    "[daemon] starting for {} (instance label-{name})\n",
+                    database.display()
                 ),
             )
             .unwrap();
@@ -5787,20 +5812,21 @@ mod tests {
         }
         let runtime = roots.pidfile_root().join("aaaaaaaa");
         let held = gc_spawn_admission(&runtime).unwrap().unwrap();
+        // Model the descriptor a concurrent fork could retain after the
+        // admission owner finishes, keeping it open through the second sweep.
+        let inherited = held.0.try_clone().unwrap();
         let report = gc_orphaned_daemon_dirs_in(&roots).unwrap();
         assert_eq!(report.spared_spawnlock, vec!["aaaaaaaa"]);
         assert!(runtime.join("daemon.spawnlock").exists());
         assert!(roots.state.join("aaaaaaaa").exists());
         assert!(!roots.state.join("bbbbbbbb").exists());
         assert!(!roots.pidfile_root().join("bbbbbbbb").exists());
-        assert_eq!(
-            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
         drop(held);
         let report = gc_orphaned_daemon_dirs_in(&roots).unwrap();
         assert!(report.removed.iter().any(|(_, name)| name == "aaaaaaaa"));
+        assert!(!roots.state.join("aaaaaaaa").exists());
         assert!(!runtime.exists());
+        drop(inherited);
     }
 
     #[cfg(unix)]
@@ -5863,6 +5889,7 @@ mod tests {
         std::fs::write(runtime.join("successor"), "alive").unwrap();
         drop(held);
         assert!(runtime.join("successor").exists());
+        assert!(gc_spawn_admission(&runtime).unwrap().is_none());
         drop(successor);
     }
 
