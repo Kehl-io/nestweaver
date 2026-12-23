@@ -2,20 +2,19 @@
 
 ## Unreleased
 
+## [12.4.4](https://github.com/Kehl-io/nestweaver/compare/v12.4.3...v12.4.4) (2026-12-23)
+
 ### Upgrade notes
 
-- Resolver generation 30 and parsed cache 24 publish exact C/C++ value
-  references and correct C++ enum scopes. After upgrading all clients, run
-  `nestweaver stale-check` and force-index repositories marked
-  `outdated_resolver`. Incomplete first indexes can be retried with plain
-  `index`. Save a backup with the prior binary before upgrading.
-
-- Normalize finite, non-negative retrieval weights by their positive finite sum. Proportional weights now yield the same relevance and ordering. Invalid effective weights are refused by configuration validation and query entry points.
+- Back up with the prior binary before installing this release. Stop its daemon and editor/agent clients, then run `nestweaver backup save <file> --db <db> --config <config>`. Keep the archive outside the database directory. Update every client and service binary path before reconnecting. For rollback, stop the new daemon and restore that archive into a fresh directory using the prior binary (`nestweaver backup restore <file> --data-dir <fresh-dir>`). The archive restores the graph as it was when saved. LadybugDB 0.23.1 and storage format 53 remain unchanged from 12.4.3.
+- Resolver generation 31 and parsed cache 25 include exact C/C++ value references and additional C# and Scala resolution fixes. Validate your instance config, then run `nestweaver stale-check --db <db> --config <config>` and force-index repositories marked `outdated_resolver` using `nestweaver index --repo <path> --db <db> --config <config> --force`. Incomplete first indexes can be retried with plain `index`. An incremental index at the same commit may leave old edges in place.
+- Markdown derivation 7 automatically re-derives eligible vaults. If a vault still needs a refresh, run `nestweaver brain refresh <vault> --db <db> --config <config>`. Verify repository and vault readback before restarting agents.
+- Upgrade read-only snapshot replicas before their origin, or together with it. An older replica refuses snapshots carrying the newly indexed resolver generation at its next restart.
+- Normalize finite, non-negative retrieval weights by their positive finite sum. Proportional weights yield the same relevance and ordering. Invalid effective weights are refused by configuration validation and query entry points.
 - Restrict operational metrics to the admin token when repository or project authorization rules are enabled.
 - Refuse configuration rewrites that would lose duplicate JSON keys or change numeric values. Supported rewrites still normalize whitespace and key order.
 
-## [12.4.4](https://github.com/Kehl-io/nestweaver/compare/v12.4.3...v12.4.4) (2026-12-23)
-
+See the [installation and upgrade guidance](https://docs.nestweaver.kehl.io/getting-started/) for the full procedure.
 
 ### Bug Fixes
 
