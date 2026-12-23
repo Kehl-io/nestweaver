@@ -525,13 +525,12 @@ fn checkpoint_operation(
 fn lock_operation_journal(
     publication_root: &Path,
     operation_uuid: &str,
-) -> anyhow::Result<nestweaver_store::stable_anchor::StableAnchor> {
+) -> anyhow::Result<nestweaver_store::stable_anchor::ExclusiveAnchor> {
     let path = operation_state_path(publication_root, operation_uuid)?;
     let path = nestweaver_store::canonical_db_path(&path);
-    Ok(nestweaver_store::stable_anchor::StableAnchor::acquire(
+    Ok(nestweaver_store::stable_anchor::ExclusiveAnchor::acquire(
         "publication-operation-journal",
         &path,
-        true,
     )?)
 }
 
@@ -539,7 +538,7 @@ fn checkpoint_operation_locked(
     publication_root: &Path,
     operation_uuid: &str,
     expected_revision: u64,
-    journal_lock: &nestweaver_store::stable_anchor::StableAnchor,
+    journal_lock: &nestweaver_store::stable_anchor::ExclusiveAnchor,
     update: impl FnOnce(&mut PublicationOperationState) -> anyhow::Result<()>,
 ) -> anyhow::Result<PublicationOperationState> {
     let incumbent = load_operation(publication_root, operation_uuid)?;

@@ -772,6 +772,26 @@ impl Drop for ProcessPublicationRootClaim {
     }
 }
 
+/// An independently acquired publication flock. Release the description even
+/// if a concurrently forked child still has an inherited descriptor open.
+#[derive(Debug)]
+struct PublicationFileLock(std::fs::File);
+
+impl PublicationFileLock {
+    fn acquire(file: std::fs::File) -> std::io::Result<Self> {
+        lock_publication_file(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for PublicationFileLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "failed to release publication file lock");
+        }
+    }
+}
+
 /// Cross-process exclusion for one publication root.
 ///
 /// The `IndexPublicationLease` is an in-process coordinator — a `Mutex` plus a
@@ -789,12 +809,12 @@ impl Drop for ProcessPublicationRootClaim {
 /// Held by rebuild, rollback, discard and prune. Released on drop.
 #[derive(Debug)]
 pub struct PublicationRootLock {
-    anchor: nestweaver_store::stable_anchor::StableAnchor,
-    root_file: std::fs::File,
-    _file: std::fs::File,
+    anchor: nestweaver_store::stable_anchor::ExclusiveAnchor,
+    root_file: PublicationFileLock,
+    _file: PublicationFileLock,
     root: PathBuf,
     path: PathBuf,
-    // Declared last so the OS lock closes before another thread in this
+    // Declared last so the OS locks release before another thread in this
     // process can claim the root.
     _process_claim: ProcessPublicationRootClaim,
 }
@@ -824,16 +844,15 @@ impl PublicationRootLock {
         let process_claim = ProcessPublicationRootClaim::acquire(&path).ok_or_else(|| {
             publication_lock_contention(&path, std::io::ErrorKind::WouldBlock.into())
         })?;
-        let anchor = nestweaver_store::stable_anchor::StableAnchor::acquire(
+        let anchor = nestweaver_store::stable_anchor::ExclusiveAnchor::acquire(
             "publication-root",
             &canonical_root,
-            true,
         )
         .map_err(|error| publication_lock_contention(&path, error))?;
         // Lock the directory inode as well: its new name after a rename must
         // not manufacture another owner for the displaced publication tree.
         let root_file = std::fs::File::open(&canonical_root)?;
-        lock_publication_file(&root_file)
+        let root_file = PublicationFileLock::acquire(root_file)
             .map_err(|error| publication_lock_contention(&path, error))?;
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -842,7 +861,8 @@ impl PublicationRootLock {
             .truncate(false)
             .open(&path)
             .with_context(|| format!("open publication lock {}", path.display()))?;
-        lock_publication_file(&file).map_err(|error| publication_lock_contention(&path, error))?;
+        let file = PublicationFileLock::acquire(file)
+            .map_err(|error| publication_lock_contention(&path, error))?;
         Ok(Self {
             anchor,
             root_file,
@@ -862,8 +882,11 @@ impl PublicationRootLock {
     /// relative paths and symlink aliases.
     pub fn authorizes(&self, publication_root: &Path) -> bool {
         self.anchor.is_current()
-            && nestweaver_store::stable_anchor::descriptor_matches_path(&self.root_file, &self.root)
-            && nestweaver_store::stable_anchor::descriptor_matches_path(&self._file, &self.path)
+            && nestweaver_store::stable_anchor::descriptor_matches_path(
+                &self.root_file.0,
+                &self.root,
+            )
+            && nestweaver_store::stable_anchor::descriptor_matches_path(&self._file.0, &self.path)
             && std::fs::canonicalize(publication_root).is_ok_and(|root| root == self.root)
     }
 
@@ -2553,6 +2576,45 @@ mod tests {
             error.to_string().contains("another publication operation"),
             "the production API must report cross-process contention: {error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_owner_releases_independently_acquired_locks_with_inherited_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("brain.lbug.publications");
+        let owner = PublicationRootLock::acquire(&root).unwrap();
+        let inherited_root = owner.root_file.0.try_clone().unwrap();
+        let inherited_lock = owner._file.0.try_clone().unwrap();
+        let root_probe = std::fs::File::open(&root).unwrap();
+        let lock_probe = std::fs::File::open(root.join("LOCK")).unwrap();
+        assert!(matches!(
+            root_probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(
+            lock_probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        drop(owner);
+        let successor = PublicationRootLock::acquire(&root).unwrap();
+        assert!(successor.authorizes(&root));
+        drop(inherited_root);
+        drop(inherited_lock);
+        assert!(matches!(
+            root_probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(
+            lock_probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(successor);
+        root_probe.try_lock().unwrap();
+        lock_probe.try_lock().unwrap();
+        root_probe.unlock().unwrap();
+        lock_probe.unlock().unwrap();
     }
 
     #[cfg(unix)]
