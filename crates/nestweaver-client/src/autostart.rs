@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use nestweaver_schema::scoped_flock::ScopedFlock;
 use tracing::{debug, info, warn};
 
 /// Internal locked-FD handoff used only by a parent that owns [`SpawnLock`]
@@ -120,11 +121,15 @@ impl SpawnLock {
             "inherited parent spawnlock FD does not identify {}",
             spawn_lock_path.display()
         );
-        anyhow::ensure!(
-            !try_acquire_pidfile_lock(&expected)?,
-            "inherited parent spawnlock {} is not locked",
-            spawn_lock_path.display()
-        );
+        if try_acquire_pidfile_lock(&expected)? {
+            expected
+                .unlock()
+                .context("release unexpected spawnlock probe")?;
+            bail!(
+                "inherited parent spawnlock {} is not locked",
+                spawn_lock_path.display()
+            );
+        }
         let inherited_lock =
             unsafe { libc::flock(inherited.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         anyhow::ensure!(
@@ -145,13 +150,13 @@ impl SpawnLock {
     }
 
     fn acquire_at(instance_id: String, spawn_lock_path: &Path) -> Result<Self> {
-        Self::acquire_at_with_opened(instance_id, spawn_lock_path, || {})
+        Self::acquire_at_with_opened(instance_id, spawn_lock_path, |_| {})
     }
 
     fn acquire_at_with_opened(
         instance_id: String,
         spawn_lock_path: &Path,
-        mut opened: impl FnMut(),
+        mut opened: impl FnMut(&fs::File),
     ) -> Result<Self> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         loop {
@@ -170,11 +175,16 @@ impl SpawnLock {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error).context("open spawn lock"),
             };
-            opened();
+            opened(&file);
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return Err(std::io::Error::last_os_error()).context("lock daemon spawn");
             }
-            let held = file.metadata()?;
+            let lock = Self {
+                file,
+                instance_id: instance_id.clone(),
+                unlock_on_drop: AtomicBool::new(true),
+            };
+            let held = lock.file.metadata()?;
             anyhow::ensure!(held.is_file(), "spawn lock must be a regular file");
             // GC retires the runtime directory while holding this flock. A
             // waiter may own the retired inode when woken: never hand that
@@ -185,11 +195,7 @@ impl SpawnLock {
                         && current.dev() == held.dev()
                         && current.ino() == held.ino() =>
                 {
-                    return Ok(Self {
-                        file,
-                        instance_id,
-                        unlock_on_drop: AtomicBool::new(true),
-                    });
+                    return Ok(lock);
                 }
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -433,8 +439,7 @@ fn ensure_daemon_impl(
     // Try a non-blocking exclusive flock. Every daemon server owns this lock
     // for its process lifetime, regardless of whether launchd, a foreground
     // child, or a non-macOS daemonized launcher created it.
-    let fd = file.as_raw_fd();
-    match try_acquire_pidfile_lock(&file) {
+    let mut lock = match try_acquire_pidfile_lock(&file) {
         Ok(false) => {
             // Lock held by the running daemon — it's alive.
             if let Some(pid) = read_pid_from_file(&mut file) {
@@ -447,38 +452,35 @@ fn ensure_daemon_impl(
             }
             return Ok(sock);
         }
-        Ok(true) => {
-            // Flock is on THIS inode, not the path. A live daemon can still
-            // hold the original after the pathname was unlinked and rewritten;
-            // `create(true)` then opens a new inode we can lock with no
-            // contention. Adopt that incumbent — never describe it as a
-            // stale-cleaned pidfile.
-            if socket_accepts_connections(&sock) {
-                debug!(
-                    "acquired flock on a pidfile inode while a live daemon still serves the socket; adopting without cleanup"
-                );
-                wait_for_socket(&sock)?;
-                return Ok(sock);
-            }
-            // nw-729. The caller's runtime dir (often `$XDG_RUNTIME_DIR`) has
-            // no listener, but a launchd job for this same database may
-            // already be serving the state-dir socket. Attach to it. Spawning
-            // `daemon start` from here would bootout that job and rewrite its
-            // plist into this process's XDG paths.
-            if let Some(supervised) =
-                nestweaver_daemon::lifecycle::accepting_daemon_socket(&instance_id)
-            {
-                debug!(
-                    socket = %supervised.display(),
-                    "attaching to the daemon already listening outside this process's runtime dir"
-                );
-                unsafe { libc::flock(fd, libc::LOCK_UN) };
-                drop(file);
-                wait_for_socket(&supervised)?;
-                return Ok(supervised);
-            }
-        }
+        Ok(true) => ScopedFlock::from_locked(file),
         Err(error) => bail!("flock on pidfile failed: {error}"),
+    };
+
+    // Flock is on THIS inode, not the path. A live daemon can still
+    // hold the original after the pathname was unlinked and rewritten;
+    // `create(true)` then opens a new inode we can lock with no
+    // contention. Adopt that incumbent — never describe it as a
+    // stale-cleaned pidfile.
+    if socket_accepts_connections(&sock) {
+        debug!(
+            "acquired flock on a pidfile inode while a live daemon still serves the socket; adopting without cleanup"
+        );
+        wait_for_socket(&sock)?;
+        return Ok(sock);
+    }
+    // nw-729. The caller's runtime dir (often `$XDG_RUNTIME_DIR`) has
+    // no listener, but a launchd job for this same database may
+    // already be serving the state-dir socket. Attach to it. Spawning
+    // `daemon start` from here would bootout that job and rewrite its
+    // plist into this process's XDG paths.
+    if let Some(supervised) = nestweaver_daemon::lifecycle::accepting_daemon_socket(&instance_id) {
+        debug!(
+            socket = %supervised.display(),
+            "attaching to the daemon already listening outside this process's runtime dir"
+        );
+        drop(lock);
+        wait_for_socket(&supervised)?;
+        return Ok(supervised);
     }
 
     // We acquired the lock, so no daemon owns THIS pidfile inode. Its numeric
@@ -489,8 +491,8 @@ fn ensure_daemon_impl(
     // the old PID and mtime. Only log after the pathname inode is gone, and
     // never unlink a replacement inode (a live daemon can hold flock on an
     // unlinked original while `create(true)` made this new file).
-    let stale_pid = read_pid_from_file(&mut file);
-    match reap_unowned_pidfile(&file, &pidfile, stale_pid) {
+    let stale_pid = read_pid_from_file(lock.file_mut());
+    match reap_unowned_pidfile(lock.file(), &pidfile, stale_pid) {
         Ok(UnownedPidfileReap::Unlinked { pid: Some(pid) }) => {
             warn!(pid, "unowned daemon pidfile is stale — cleaning up");
         }
@@ -533,8 +535,7 @@ fn ensure_daemon_impl(
     stop_legacy_daemon(&instance_id);
 
     // Release the pidfile flock before spawning so the daemon can acquire it for its lifetime.
-    unsafe { libc::flock(fd, libc::LOCK_UN) };
-    drop(file);
+    drop(lock);
 
     // Serialize concurrent auto-starts on a SEPARATE spawn-lock. The pidfile
     // flock had to be released above for the daemon to take it.
@@ -1624,15 +1625,17 @@ credential_method = "gh"
         let (proceed, wait) = std::sync::mpsc::channel();
         let target = path.clone();
         let waiter = std::thread::spawn(move || {
-            let mut initial = true;
-            SpawnLock::acquire_at_with_opened("instance".into(), &target, || {
-                if initial {
-                    initial = false;
-                    tx.send(()).unwrap();
-                    wait.recv().unwrap();
-                }
-            })
-            .unwrap()
+            let mut inherited = None;
+            let replacement =
+                SpawnLock::acquire_at_with_opened("instance".into(), &target, |file| {
+                    if inherited.is_none() {
+                        inherited = Some(file.try_clone().unwrap());
+                        tx.send(()).unwrap();
+                        wait.recv().unwrap();
+                    }
+                })
+                .unwrap();
+            (replacement, inherited.unwrap())
         });
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         fs::rename(&runtime, dir.path().join("retired")).unwrap();
@@ -1640,11 +1643,19 @@ credential_method = "gh"
         fs::write(&path, "").unwrap();
         proceed.send(()).unwrap();
         drop(first);
-        let acquired = waiter.join().unwrap();
+        let (acquired, inherited) = waiter.join().unwrap();
         assert_eq!(
             acquired.file.metadata().unwrap().ino(),
             fs::metadata(&path).unwrap().ino()
         );
+        // The waiter held the retired inode before reopening the current
+        // one. An unrelated inherited descriptor must not retain that lock.
+        let retired = fs::File::open(dir.path().join("retired/daemon.spawnlock")).unwrap();
+        assert!(try_acquire_pidfile_lock(&retired).unwrap());
+        retired.unlock().unwrap();
+        drop(inherited);
+        let current = fs::File::open(&path).unwrap();
+        assert!(!try_acquire_pidfile_lock(&current).unwrap());
     }
 
     #[test]

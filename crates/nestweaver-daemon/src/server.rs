@@ -15703,7 +15703,9 @@ fn replica_working_dir(db_path: &Path, instance_id: &str) -> PathBuf {
 /// `fs::copy` can truncate a live sibling's open working copy. Two opens of the
 /// same pidfile hold independent open-file descriptions, so `flock(LOCK_EX)`
 /// from a second process fails even though the first holder is also us-shaped.
-fn claim_instance_lock(instance_id: &str) -> Result<Option<std::fs::File>, anyhow::Error> {
+fn claim_instance_lock(
+    instance_id: &str,
+) -> Result<Option<nestweaver_schema::scoped_flock::ScopedFlock>, anyhow::Error> {
     #[cfg(not(target_os = "macos"))]
     {
         // daemonize2 acquired this flock before forking and the child inherited
@@ -15732,7 +15734,9 @@ fn claim_instance_lock(instance_id: &str) -> Result<Option<std::fs::File>, anyho
 /// Fails if another open file description already holds the lock. Split out from
 /// [`claim_instance_lock`] so the flock semantics are unit-testable against a
 /// plain temp path, without touching the per-instance runtime dir or env.
-fn claim_pidfile_lock(pid_path: &Path) -> Result<std::fs::File, anyhow::Error> {
+fn claim_pidfile_lock(
+    pid_path: &Path,
+) -> Result<nestweaver_schema::scoped_flock::ScopedFlock, anyhow::Error> {
     if let Some(parent) = pid_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create runtime dir: {}", parent.display()))?;
@@ -15761,20 +15765,23 @@ fn claim_pidfile_lock(pid_path: &Path) -> Result<std::fs::File, anyhow::Error> {
         }
     }
 
-    // The lock is ours: now it is safe to replace the contents.
+    // The lock is ours: now it is safe to replace the contents. Arm the
+    // guard before any fallible PID publication so errors release it too.
+    let lock = nestweaver_schema::scoped_flock::ScopedFlock::from_locked(pid_file);
     {
         use std::io::{Seek, Write};
+        let mut pid_file = lock.file();
         pid_file
             .set_len(0)
             .with_context(|| format!("truncate pidfile: {}", pid_path.display()))?;
-        (&pid_file)
+        pid_file
             .seek(std::io::SeekFrom::Start(0))
             .with_context(|| format!("rewind pidfile: {}", pid_path.display()))?;
-        write!(&pid_file, "{}", std::process::id())
+        write!(pid_file, "{}", std::process::id())
             .with_context(|| format!("write pidfile: {}", pid_path.display()))?;
     }
 
-    Ok(pid_file)
+    Ok(lock)
 }
 
 /// Build a rustls TLS acceptor backed by an in-memory self-signed certificate
@@ -17533,7 +17540,7 @@ fn require_snapshot_replica_columns(
 /// runtime drain, including when a blocking task outlives the server future.
 #[derive(Default)]
 pub struct InstanceLifetime {
-    lock: Option<std::fs::File>,
+    lock: Option<nestweaver_schema::scoped_flock::ScopedFlock>,
     store_authority: Option<Arc<lifecycle::DbWriteLease>>,
     clean_runtime: Option<(std::path::PathBuf, String)>,
 }
@@ -30764,9 +30771,15 @@ repos = ["alpha"]
             "err was: {err}"
         );
 
-        // Release the first holder; the lock is now free to claim again.
+        // A child of an unrelated concurrent fork can retain the description
+        // after the logical owner drops. Simulate that deterministically.
+        let inherited = first.file().try_clone().unwrap();
         drop(first);
-        expect_authority_released(|| claim_pidfile_lock(&pid_path));
+        let replacement = claim_pidfile_lock(&pid_path)
+            .expect("a stray duplicate must not retain the released instance lock");
+        drop(inherited);
+        assert!(claim_pidfile_lock(&pid_path).is_err());
+        drop(replacement);
     }
 
     #[test]

@@ -267,6 +267,14 @@ pub fn prune_authority_registry_in(
     root: &Path,
     options: &AuthorityPruneOptions<'_>,
 ) -> std::io::Result<AuthorityPruneReport> {
+    prune_authority_registry_in_with_locked(root, options, |_| {})
+}
+
+fn prune_authority_registry_in_with_locked(
+    root: &Path,
+    options: &AuthorityPruneOptions<'_>,
+    mut locked: impl FnMut(&File),
+) -> std::io::Result<AuthorityPruneReport> {
     use std::io::Read;
     let mut report = AuthorityPruneReport::default();
     let uid = unsafe { libc::geteuid() };
@@ -359,9 +367,11 @@ pub fn prune_authority_registry_in(
                 continue;
             }
         }
+        let lock = nestweaver_schema::scoped_flock::ScopedFlock::from_locked(file);
+        locked(lock.file());
         // Re-check under the lock: the entry may have been replaced, or its
         // scope recreated, since it was classified.
-        if !descriptor_matches_path(&file, &path) {
+        if !descriptor_matches_path(lock.file(), &path) {
             continue;
         }
         if scope.as_deref().is_some_and(scope_exists) {
@@ -645,6 +655,45 @@ mod tests {
             registry_entries(root.path()),
             vec![anchor_key("database-namespace", live.path())]
         );
+    }
+
+    #[test]
+    fn gc_dry_run_releases_sweep_lock_even_with_an_inherited_description() {
+        let root = private_root();
+        let gone = root.path().join("absent-scope");
+        let anchor = StableAnchor::acquire_in(root.path(), "test", &gone, true).unwrap();
+        let path = anchor.path.clone();
+        // This fixture owns the initial anchor exclusively; release its
+        // setup lock so an unrelated fork cannot contaminate the sweep test.
+        anchor.file.unlock().unwrap();
+        drop(anchor);
+        let mut inherited = None;
+        let contender = File::open(&path).unwrap();
+        let report = prune_authority_registry_in_with_locked(
+            root.path(),
+            &AuthorityPruneOptions {
+                protected: &HashSet::new(),
+                only: None,
+                legacy_min_age: std::time::Duration::from_secs(3600),
+                dry_run: true,
+            },
+            |file| {
+                assert!(matches!(
+                    contender.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                inherited = Some(file.try_clone().unwrap());
+            },
+        )
+        .unwrap();
+        assert_eq!(report.removed_orphaned, 1);
+        assert!(path.exists());
+        let inherited = inherited.expect("the sweep must acquire the record lock");
+        contender
+            .try_lock()
+            .expect("dry-run scope must release the sweep lock");
+        drop(inherited);
+        contender.unlock().unwrap();
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub mod repo_url;
 pub mod responses;
 #[cfg(unix)]
 pub mod runtime_paths;
+#[cfg(unix)]
+pub mod scoped_flock;
 pub mod uid;
 pub mod version;
 
