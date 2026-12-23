@@ -16,6 +16,29 @@ pub struct StableAnchor {
     path: PathBuf,
 }
 
+/// An exclusive anchor with a single logical owner and no ownership handoff.
+/// An inherited descriptor must not extend the lifetime of this guard.
+#[derive(Debug)]
+pub struct ExclusiveAnchor(StableAnchor);
+
+impl ExclusiveAnchor {
+    pub fn acquire(domain: &str, canonical_path: &Path) -> std::io::Result<Self> {
+        StableAnchor::acquire(domain, canonical_path, true).map(Self)
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.0.is_current()
+    }
+}
+
+impl Drop for ExclusiveAnchor {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.file.unlock() {
+            tracing::warn!(%error, "failed to release exclusive authority anchor");
+        }
+    }
+}
+
 /// Match an open descriptor to a non-symlink pathname without opening another
 /// descriptor (closing one could release a process-wide POSIX database lock).
 pub fn descriptor_matches_path(file: &File, path: &Path) -> bool {
@@ -244,6 +267,14 @@ pub fn prune_authority_registry_in(
     root: &Path,
     options: &AuthorityPruneOptions<'_>,
 ) -> std::io::Result<AuthorityPruneReport> {
+    prune_authority_registry_in_with_locked(root, options, |_| {})
+}
+
+fn prune_authority_registry_in_with_locked(
+    root: &Path,
+    options: &AuthorityPruneOptions<'_>,
+    mut locked: impl FnMut(&File),
+) -> std::io::Result<AuthorityPruneReport> {
     use std::io::Read;
     let mut report = AuthorityPruneReport::default();
     let uid = unsafe { libc::geteuid() };
@@ -336,9 +367,11 @@ pub fn prune_authority_registry_in(
                 continue;
             }
         }
+        let lock = nestweaver_schema::scoped_flock::ScopedFlock::from_locked(file);
+        locked(lock.file());
         // Re-check under the lock: the entry may have been replaced, or its
         // scope recreated, since it was classified.
-        if !descriptor_matches_path(&file, &path) {
+        if !descriptor_matches_path(lock.file(), &path) {
             continue;
         }
         if scope.as_deref().is_some_and(scope_exists) {
@@ -471,6 +504,11 @@ impl StableAnchor {
                 path: path.clone(),
             };
             if !anchor.is_current() {
+                // This acquisition has not been handed to a caller. Release
+                // the rejected inode even if a forked child inherited it.
+                if let Err(error) = anchor.file.unlock() {
+                    tracing::warn!(%error, "failed to release rejected authority anchor");
+                }
                 continue;
             }
             if metadata.len() == 0 {
@@ -617,6 +655,45 @@ mod tests {
             registry_entries(root.path()),
             vec![anchor_key("database-namespace", live.path())]
         );
+    }
+
+    #[test]
+    fn gc_dry_run_releases_sweep_lock_even_with_an_inherited_description() {
+        let root = private_root();
+        let gone = root.path().join("absent-scope");
+        let anchor = StableAnchor::acquire_in(root.path(), "test", &gone, true).unwrap();
+        let path = anchor.path.clone();
+        // This fixture owns the initial anchor exclusively; release its
+        // setup lock so an unrelated fork cannot contaminate the sweep test.
+        anchor.file.unlock().unwrap();
+        drop(anchor);
+        let mut inherited = None;
+        let contender = File::open(&path).unwrap();
+        let report = prune_authority_registry_in_with_locked(
+            root.path(),
+            &AuthorityPruneOptions {
+                protected: &HashSet::new(),
+                only: None,
+                legacy_min_age: std::time::Duration::from_secs(3600),
+                dry_run: true,
+            },
+            |file| {
+                assert!(matches!(
+                    contender.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                inherited = Some(file.try_clone().unwrap());
+            },
+        )
+        .unwrap();
+        assert_eq!(report.removed_orphaned, 1);
+        assert!(path.exists());
+        let inherited = inherited.expect("the sweep must acquire the record lock");
+        contender
+            .try_lock()
+            .expect("dry-run scope must release the sweep lock");
+        drop(inherited);
+        contender.unlock().unwrap();
     }
 
     #[test]
@@ -781,6 +858,34 @@ mod tests {
                 scope.display()
             );
         }
+    }
+
+    #[test]
+    fn exclusive_anchor_releases_while_an_inherited_description_remains_open() {
+        let registry = private_root();
+        let scope = tempfile::tempdir().unwrap();
+        let acquire = || {
+            StableAnchor::acquire_in(registry.path(), "publication-root", scope.path(), true)
+                .map(ExclusiveAnchor)
+        };
+        let owner = acquire().unwrap();
+        let inherited = owner.0.file.try_clone().unwrap();
+        let probe = File::open(&owner.0.path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        let successor = acquire().unwrap();
+        assert!(successor.is_current());
+        drop(inherited);
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(successor);
+        probe.try_lock().unwrap();
+        probe.unlock().unwrap();
     }
 
     #[test]

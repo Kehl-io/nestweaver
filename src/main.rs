@@ -31411,6 +31411,9 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             anyhow::bail!("flock on pidfile failed: {err}");
                         }
 
+                        let pid_lock =
+                            nestweaver_schema::scoped_flock::ScopedFlock::from_locked(pid_lock);
+
                         // We proved this inode is unowned, so any numeric PID
                         // is stale. Preserve it only as an ignore value for the
                         // shared readiness policy until the child rewrites the
@@ -31467,7 +31470,6 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                             .stderr(stderr_file)
                             .working_directory(".");
 
-                        unsafe { libc::flock(pid_lock_fd, libc::LOCK_UN) };
                         drop(pid_lock);
 
                         match unsafe { daemonize.execute() } {
