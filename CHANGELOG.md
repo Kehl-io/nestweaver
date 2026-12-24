@@ -2,17 +2,52 @@
 
 ## Unreleased
 
+## [12.4.4](https://github.com/Kehl-io/nestweaver/compare/v12.4.3...v12.4.4) (2026-12-23)
+
 ### Upgrade notes
 
-- Resolver generation 30 and parsed cache 24 publish exact C/C++ value
-  references and correct C++ enum scopes. After upgrading all clients, run
-  `nestweaver stale-check` and force-index repositories marked
-  `outdated_resolver`. Incomplete first indexes can be retried with plain
-  `index`. Save a backup with the prior binary before upgrading.
-
-- Normalize finite, non-negative retrieval weights by their positive finite sum. Proportional weights now yield the same relevance and ordering. Invalid effective weights are refused by configuration validation and query entry points.
+- Back up with the prior binary before installing this release. Stop its daemon and editor/agent clients, then run `nestweaver backup save <file> --db <db> --config <config>`. Keep the archive outside the database directory. Update every client and service binary path before reconnecting. For rollback, stop the new daemon and restore that archive into a fresh directory using the prior binary (`nestweaver backup restore <file> --data-dir <fresh-dir>`). The archive restores the graph as it was when saved. LadybugDB 0.23.1 and storage format 53 remain unchanged from 12.4.3.
+- Resolver generation 31 and parsed cache 25 include exact C/C++ value references and additional C# and Scala resolution fixes. Validate your instance config, then run `nestweaver stale-check --db <db> --config <config>` and force-index repositories marked `outdated_resolver` using `nestweaver index --repo <path> --db <db> --config <config> --force`. Incomplete first indexes can be retried with plain `index`. An incremental index at the same commit may leave old edges in place.
+- Markdown derivation 7 automatically re-derives eligible vaults. If a vault still needs a refresh, run `nestweaver brain refresh <vault> --db <db> --config <config>`. Verify repository and vault readback before restarting agents.
+- Upgrade read-only snapshot replicas before their origin, or together with it. An older replica refuses snapshots carrying the newly indexed resolver generation at its next restart.
+- Normalize finite, non-negative retrieval weights by their positive finite sum. Proportional weights yield the same relevance and ordering. Invalid effective weights are refused by configuration validation and query entry points.
 - Restrict operational metrics to the admin token when repository or project authorization rules are enabled.
 - Refuse configuration rewrites that would lose duplicate JSON keys or change numeric values. Supported rewrites still normalize whitespace and key order.
+
+See the [installation and upgrade guidance](https://docs.nestweaver.kehl.io/getting-started/) for the full procedure.
+
+### Bug Fixes
+
+* allow bounded retirement of inherited inode authority ([7389791](https://github.com/Kehl-io/nestweaver/commit/7389791f133735f0737fba0f7dd17fb5d762f999))
+* cancel active stdio requests when attached replica is lost ([7487ba5](https://github.com/Kehl-io/nestweaver/commit/7487ba5fcb8c5e59a75ec6d3e8719b441d43fb64))
+* **daemon:** explicitly release GC admission locks ([c166748](https://github.com/Kehl-io/nestweaver/commit/c1667486b7b109bda0bd49c1569abd0434a26349))
+* **deps:** qualify Rust dependency upgrades for release ([aac9513](https://github.com/Kehl-io/nestweaver/commit/aac951323488b4a2b3e8bf1bfb73c21d48a1aa29))
+* distinguish scoped C and C++ values in dead-code reachability ([5ea85c2](https://github.com/Kehl-io/nestweaver/commit/5ea85c2d279f0c43dab53b2d75ec5af6e898181b))
+* **engine:** explicitly release TLS install locks ([509bbbb](https://github.com/Kehl-io/nestweaver/commit/509bbbb96e44c24c945ace24ee6b19fde99cc881))
+* **engine:** release config locks before inherited handles close ([a32ed3c](https://github.com/Kehl-io/nestweaver/commit/a32ed3cc895105589788fb0137cece57b8f49fd8))
+* explicitly release transient daemon and registry locks ([67e6988](https://github.com/Kehl-io/nestweaver/commit/67e6988ad4ab123c5b789b3cf15facd56a1efb15))
+* harden daemon lifecycle, polling and replica sessions ([13824a1](https://github.com/Kehl-io/nestweaver/commit/13824a14c74a761548db75fe8af18af5a1ee2542))
+* initialize the daemon metrics registry before the first scrape ([5d6dc79](https://github.com/Kehl-io/nestweaver/commit/5d6dc79ac7d18f4f2b097e6984e68eff5e4c7ca9))
+* preserve index correctness across watcher, resolver and ranking paths ([9aafb5e](https://github.com/Kehl-io/nestweaver/commit/9aafb5e3ba5fc5cd51f80b6a564887eefaca4da0))
+* preserve migrated clones when path-conditioned Git origins change ([5d3b80a](https://github.com/Kehl-io/nestweaver/commit/5d3b80aaee0d4f5eabb38e883da574806a88df07))
+* preserve partial mutation state in response budget refusals ([3b01811](https://github.com/Kehl-io/nestweaver/commit/3b01811acf5fe3a0e9f3a22617aef8e8a97efff6))
+* preserve unaffected repository schedules during configuration reload ([8b96e85](https://github.com/Kehl-io/nestweaver/commit/8b96e85cb627053eb6fe8be54d744d6bc792daab))
+* **publication:** explicitly release unshared publication ownership ([f3de545](https://github.com/Kehl-io/nestweaver/commit/f3de545352cc838ca08161ea491178b5aa6810ec))
+* reconcile shared Git excludes across registered worktrees ([948225e](https://github.com/Kehl-io/nestweaver/commit/948225e09080ee2f7da3ebf36f6d1402b0044566))
+* refuse legacy clone migration when effective Git origins disagree ([4dfc4d6](https://github.com/Kehl-io/nestweaver/commit/4dfc4d6bb028924b238b4db826202b7851e7427c))
+* refuse unreadable shared Git exclusion policy safely ([ecd8fa9](https://github.com/Kehl-io/nestweaver/commit/ecd8fa93baa37b3193344a3313c59af6aecd7fa6))
+* retain database ownership and expose uncertain storage outcomes ([12310ea](https://github.com/Kehl-io/nestweaver/commit/12310eab9710680f49f70ea0be0918d6f02d574b))
+* retain database writer authority through runtime drain ([df562ec](https://github.com/Kehl-io/nestweaver/commit/df562ecd2b465a65f1b7b140adef7e1b83046745))
+* secure clone migration, configuration rewrites and retrieval policies ([21dddb1](https://github.com/Kehl-io/nestweaver/commit/21dddb1378832150496a7ac7b1744f651d341513))
+* skip incumbent attestation before a cold launchd start ([49ef37b](https://github.com/Kehl-io/nestweaver/commit/49ef37b752fcf7a780e3d2f27de9615c807bf306))
+* **store:** preserve mandatory bulk-copy checkpoints when periodic checkpoints are deferred ([41f95bd](https://github.com/Kehl-io/nestweaver/commit/41f95bd462e711fea3e40ca2b2fbfbe8871a0368))
+* use borrowed path for replica socket connector ([d61caac](https://github.com/Kehl-io/nestweaver/commit/d61caacc08f6b11a879ad9d6181066dbd6d2f8cc))
+
+
+### Performance Improvements
+
+* avoid ancestor walks for noncandidate value reads ([a499a9e](https://github.com/Kehl-io/nestweaver/commit/a499a9e6cdbc0e1946cc62fd3c947cd25a154548))
+* **daemon:** limit vault refresh preflight and status snapshot work ([c186f7e](https://github.com/Kehl-io/nestweaver/commit/c186f7e8733f10e4af8a469cba779f2119136bb8))
 
 ## [12.4.3](https://github.com/Kehl-io/nestweaver/compare/v12.4.2...v12.4.3) (2026-12-19)
 
