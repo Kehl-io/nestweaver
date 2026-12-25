@@ -62,7 +62,7 @@ export class NestWeaverApi {
     if (!Array.isArray(result?.nodes)) {
       throw new Error("The impact endpoint did not return affected symbols.");
     }
-    return result;
+    return { ...result, nodes: result.nodes.filter((node) => node.uid !== uid) };
   }
   context(seeds: string[]) { return this.get<any>(`/api/v1/context?seeds=${seeds.map(encodeURIComponent).join(',')}`); }
   guide(): Promise<string> {

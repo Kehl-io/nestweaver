@@ -47,20 +47,45 @@ async function fixture(t, routes) {
 }
 
 test('impact chat resolves exact-case, qualified names and encodes the returned UID', async (t) => {
-  const spec = 'src/a & b.ts::ExactName';
+  const spec = 'src/architecture & b.ts::BuildGuide';
   const uid = 'sym:repo:/part#one';
   const symbolPath = `/api/v1/symbol/${encodeURIComponent(spec)}`;
   const impactPath = `/api/v1/impact/${encodeURIComponent(uid)}`;
   const { chat, requests } = await fixture(t, {
-    [symbolPath]: [200, { symbol: { uid, name: 'ExactName' } }],
-    [impactPath]: [200, { nodes: [{ name: 'ExistingCaller', file_path: 'src/caller.ts', start_line: 6 }] }],
+    [symbolPath]: [200, { symbol: { uid, name: 'BuildGuide' } }],
+    [impactPath]: [200, { nodes: [
+      { uid, name: 'BuildGuide', file_path: 'src/architecture & b.ts', start_line: 2, role: 'target' },
+      { uid: 'caller-uid', name: 'ExistingCaller', file_path: 'src/caller.ts', start_line: 6, role: 'caller' },
+    ] }],
   });
   const output = await chat(`What is the impact of \`${spec}\`?`);
   const callers = await chat(`callers of "${spec}"`);
   assert.deepEqual(requests, [symbolPath, impactPath, symbolPath, impactPath]);
-  assert.match(output, /Impact of src\/a & b\.ts::ExactName/);
+  assert.match(output, /Impact of src\/architecture & b\.ts::BuildGuide.*\(1 affected symbol\)/);
   assert.match(output, /ExistingCaller.*src\/caller\.ts:6/);
+  assert.doesNotMatch(output, /- `BuildGuide`/);
   assert.match(callers, /ExistingCaller.*src\/caller\.ts:6/);
+});
+
+test('impact syntax preserves guide-like names and quoted literals and excludes a lone target', async (t) => {
+  const { chat, requests } = await fixture(t, {
+    '/api/v1/symbol/BuildGuide': [200, { symbol: { uid: 'build-uid' } }],
+    '/api/v1/symbol/BuildGuide()': [200, { symbol: { uid: 'literal-uid' } }],
+    '/api/v1/impact/build-uid': [200, { nodes: [{ uid: 'build-uid', name: 'BuildGuide', role: 'target' }] }],
+    '/api/v1/impact/literal-uid': [200, { nodes: [{ uid: 'literal-uid', name: 'BuildGuide()', role: 'target' }] }],
+    '/api/v1/guide': [200, { content: 'Existing architecture guide' }],
+  });
+  const impact = await chat('what calls BuildGuide()?');
+  assert.match(impact, /Impact of BuildGuide.*0 affected symbols/);
+  assert.doesNotMatch(impact, /- `BuildGuide`/);
+  assert.match(await chat('impact of BuildGuide'), /Impact of BuildGuide.*0 affected symbols/);
+  assert.match(await chat('impact of `BuildGuide()`'), /Impact of BuildGuide\(\).*0 affected symbols/);
+  assert.match(await chat('show me the architecture guide'), /Existing architecture guide/);
+  assert.deepEqual(requests, [
+    '/api/v1/symbol/BuildGuide', '/api/v1/impact/build-uid',
+    '/api/v1/symbol/BuildGuide', '/api/v1/impact/build-uid',
+    '/api/v1/symbol/BuildGuide()', '/api/v1/impact/literal-uid', '/api/v1/guide',
+  ]);
 });
 
 test('missing and ambiguous symbols have guidance and skip the impact request', async (t) => {

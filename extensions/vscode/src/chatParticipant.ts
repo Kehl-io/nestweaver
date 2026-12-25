@@ -5,8 +5,13 @@ export function registerChatParticipant(context: vscode.ExtensionContext, api: N
   const participant = vscode.chat.createChatParticipant('nestweaver', async (request, _ctx, stream, _token) => {
     const query = request.prompt.toLowerCase();
     const explicitSearch = request.prompt.match(/^\s*(?:search|find)\s+/i);
+    const impactMatch = request.prompt.match(
+      /\b(?:impact|blast radius|what calls|callers of|depends on)\b\s*(.*)/i
+    );
+    const explicitGuide = /^\s*(?:guide|overview|architecture)\b/i.test(request.prompt);
+    const guideKeywords = query.includes('architecture') || query.includes('overview') || query.includes('guide');
 
-    if (!explicitSearch && (query.includes('architecture') || query.includes('overview') || query.includes('guide'))) {
+    if (!explicitSearch && (explicitGuide || (!impactMatch && guideKeywords))) {
       stream.markdown('Fetching codebase architecture...\n\n');
       try {
         const guide = await api.guide();
@@ -17,11 +22,11 @@ export function registerChatParticipant(context: vscode.ExtensionContext, api: N
       return;
     }
 
-    const impactMatch = request.prompt.match(/\b(?:impact|blast radius|what calls|callers of|depends on)\b\s*(.*)/i);
     if (!explicitSearch && impactMatch) {
       const selector = impactMatch[1].replace(/^(?:of|for|on)\s+/i, '');
       const symbolMatch = selector.match(/^`([^`]+)`|^"([^"]+)"|^(\S+)/);
-      const symbol = symbolMatch?.[1] ?? symbolMatch?.[2] ?? symbolMatch?.[3]?.replace(/[.!?,]+$/, '');
+      const unquoted = symbolMatch?.[3]?.replace(/[.!?,]+$/, '').replace(/\(\)$/, '');
+      const symbol = symbolMatch?.[1] ?? symbolMatch?.[2] ?? unquoted;
       if (!symbol) {
         stream.markdown('Name a symbol to analyze, for example `impact of MySymbol`.');
         return;
@@ -29,7 +34,8 @@ export function registerChatParticipant(context: vscode.ExtensionContext, api: N
       stream.markdown(`Analyzing impact of \`${symbol}\`...\n\n`);
       try {
         const result = await api.impact(symbol);
-        stream.markdown(`**Impact of ${symbol}** (${result.nodes.length} affected symbols)\n\n`);
+        const count = result.nodes.length;
+        stream.markdown(`**Impact of ${symbol}** (${count} affected ${count === 1 ? 'symbol' : 'symbols'})\n\n`);
         for (const node of result.nodes.slice(0, 10)) {
           stream.markdown(`- \`${node.name}\` (${node.file_path}:${node.start_line})\n`);
         }
