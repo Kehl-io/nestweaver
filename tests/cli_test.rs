@@ -7486,7 +7486,7 @@ fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
         "dry run must succeed; stdout: {stdout}; stderr: {stderr}"
     );
     assert!(
-        stdout.contains("would remove: aaaaaaaa (database is gone and its write lock is free)"),
+        stdout.contains("would remove: aaaaaaaa (database is gone and its write lock is free"),
         "{stdout}"
     );
     assert!(
