@@ -227,7 +227,7 @@ impl WriteGate {
                 let ticket = WaitTicket::new(&self.waiting);
                 let blocked_on = self.holder_snapshot();
                 let waited_since = Instant::now();
-                let mut acquire = Box::pin(Arc::clone(&self.mutex).lock_owned());
+                let mut acquire = std::pin::pin!(Arc::clone(&self.mutex).lock_owned());
                 let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
                 let mut context = std::task::Context::from_waker(&waker);
                 let mut next_report = WRITE_WAIT_REPORT_INTERVAL;

@@ -1464,6 +1464,68 @@ fn unix_millis() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Source receipts and a writer-observed graph baseline for one captured
+/// operation input. Source fingerprints include unchanged sources as well.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationRelinkScope {
+    pub input_fingerprint: String,
+    pub source_fingerprints: BTreeMap<String, String>,
+    pub graph_base_generation: Option<u64>,
+}
+
+fn relink_base_key(input_fingerprint: &str) -> String {
+    format!(
+        "relink/base_generation/{}",
+        crate::hash::blake3_hex(input_fingerprint)
+    )
+}
+
+/// Capture once, under the operation's writer authority, BEFORE any source
+/// graph mutations for this input. Crash replay retains the original baseline;
+/// observing a later generation must never re-bless anonymous graph drift.
+pub fn record_code_link_base_generation(
+    publication_root: &Path,
+    operation_uuid: &str,
+    expected_revision: u64,
+    generation: u64,
+) -> anyhow::Result<PublicationOperationState> {
+    checkpoint_operation(
+        publication_root,
+        operation_uuid,
+        expected_revision,
+        |state| {
+            if state.phase != PublicationPhase::Graph
+                || state.cancel_requested
+                || state.failure.is_some()
+            {
+                anyhow::bail!("publication graph baseline requires an active graph phase");
+            }
+            let key = relink_base_key(&state.plan.input_fingerprint);
+            state
+                .completed_artifacts
+                .entry(key)
+                .or_insert_with(|| generation.to_string());
+            Ok(())
+        },
+    )
+}
+
+pub fn code_link_scope(state: &PublicationOperationState) -> PublicationRelinkScope {
+    PublicationRelinkScope {
+        input_fingerprint: state.plan.input_fingerprint.clone(),
+        source_fingerprints: state
+            .completed_artifacts
+            .iter()
+            .filter(|(key, _)| key.starts_with("graph/repo/") || key.starts_with("graph/vault/"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        graph_base_generation: state
+            .completed_artifacts
+            .get(&relink_base_key(&state.plan.input_fingerprint))
+            .and_then(|value| value.parse().ok()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2517,67 +2579,5 @@ mod tests {
         )
         .unwrap();
         assert!(list_operations(dir.path()).unwrap().is_empty());
-    }
-}
-
-/// Source receipts and a writer-observed graph baseline for one captured
-/// operation input. Source fingerprints include unchanged sources as well.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicationRelinkScope {
-    pub input_fingerprint: String,
-    pub source_fingerprints: BTreeMap<String, String>,
-    pub graph_base_generation: Option<u64>,
-}
-
-fn relink_base_key(input_fingerprint: &str) -> String {
-    format!(
-        "relink/base_generation/{}",
-        crate::hash::blake3_hex(input_fingerprint)
-    )
-}
-
-/// Capture once, under the operation's writer authority, BEFORE any source
-/// graph mutations for this input. Crash replay retains the original baseline;
-/// observing a later generation must never re-bless anonymous graph drift.
-pub fn record_code_link_base_generation(
-    publication_root: &Path,
-    operation_uuid: &str,
-    expected_revision: u64,
-    generation: u64,
-) -> anyhow::Result<PublicationOperationState> {
-    checkpoint_operation(
-        publication_root,
-        operation_uuid,
-        expected_revision,
-        |state| {
-            if state.phase != PublicationPhase::Graph
-                || state.cancel_requested
-                || state.failure.is_some()
-            {
-                anyhow::bail!("publication graph baseline requires an active graph phase");
-            }
-            let key = relink_base_key(&state.plan.input_fingerprint);
-            state
-                .completed_artifacts
-                .entry(key)
-                .or_insert_with(|| generation.to_string());
-            Ok(())
-        },
-    )
-}
-
-pub fn code_link_scope(state: &PublicationOperationState) -> PublicationRelinkScope {
-    PublicationRelinkScope {
-        input_fingerprint: state.plan.input_fingerprint.clone(),
-        source_fingerprints: state
-            .completed_artifacts
-            .iter()
-            .filter(|(key, _)| key.starts_with("graph/repo/") || key.starts_with("graph/vault/"))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
-        graph_base_generation: state
-            .completed_artifacts
-            .get(&relink_base_key(&state.plan.input_fingerprint))
-            .and_then(|value| value.parse().ok()),
     }
 }
