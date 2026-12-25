@@ -2456,10 +2456,72 @@ pub fn database_present(db_path: &Path) -> bool {
         return true;
     }
     let anchor = nestweaver_engine::publication::instance_anchor_database(db_path);
-    let root = nestweaver_engine::publication::default_publication_root(&anchor);
-    nestweaver_engine::publication::current_pointer_path(&root)
+    publication_current_for_anchor(&anchor)
         .try_exists()
         .unwrap_or(true)
+}
+
+fn publication_current_for_anchor(anchor: &Path) -> PathBuf {
+    let root = nestweaver_engine::publication::default_publication_root(anchor);
+    nestweaver_engine::publication::current_pointer_path(&root)
+}
+
+/// Evidence about a database whose instance GC may reclaim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GcDatabasePresence {
+    Present,
+    Missing,
+    LocationUnavailable,
+}
+
+pub(crate) const GC_DATABASE_LOCATION_UNAVAILABLE_REASON: &str =
+    "database location unavailable (volume may be unmounted)";
+
+pub(crate) fn gc_database_presence(db_path: &Path) -> GcDatabasePresence {
+    let anchor = nestweaver_engine::publication::instance_anchor_database(db_path);
+    let current = publication_current_for_anchor(&anchor);
+    for path in [db_path, current.as_path()] {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return GcDatabasePresence::Present,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return GcDatabasePresence::LocationUnavailable,
+        }
+    }
+    // Publication slots can be pruned while the stable anchor's parent is
+    // still reachable. Evaluate the parent of that anchor, not of a slot.
+    let reachable = anchor.parent().is_some_and(|parent| {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::metadata(parent).is_ok_and(|metadata| metadata.is_dir())
+    });
+    if reachable {
+        GcDatabasePresence::Missing
+    } else {
+        GcDatabasePresence::LocationUnavailable
+    }
+}
+
+#[cfg(test)]
+/// A scratch directory outside every temp root (the temp-database rule
+/// treats `$TMPDIR`, `/tmp` and the macOS temp folders as temporary), so a
+/// database inside it counts as a real one. Removed on drop, panic
+/// included. Fails rather than skipping when no such location exists.
+pub(crate) fn non_temp_gc_scratch() -> tempfile::TempDir {
+    let mut bases = vec![PathBuf::from("/var/tmp"), PathBuf::from("/dev/shm")];
+    bases.extend(std::env::var_os("HOME").map(PathBuf::from));
+    for base in &bases {
+        if let Ok(dir) = tempfile::Builder::new()
+            .prefix("nw-meta-gc-")
+            .tempdir_in(base)
+            && !is_recorded_temp_db_path(&dir.path().join("brain.lbug"))
+        {
+            return dir;
+        }
+    }
+    panic!("no writable scratch location outside the temp roots among {bases:?}");
 }
 
 /// Unlink every per-instance directory a TEMP-database daemon created, on its
@@ -2612,9 +2674,9 @@ pub struct DaemonGcReport {
     pub reclaimed_bytes: u64,
     /// Instances whose database still exists.
     pub kept: Vec<String>,
-    /// Instances spared because something still owns them: the
-    /// database write lock, an unreadable database lock state, pidfile flock,
-    /// or spawn handshake. The union of those lists, deduplicated — a healthy
+    /// Instances spared by an ownership or availability check: the
+    /// database write lock, unreadable lock state, pidfile flock, spawn
+    /// handshake, or a missing database with an unavailable parent. The union of those lists, deduplicated — a healthy
     /// daemon can appear in two of them, because two independent facts are true of
     /// it at once. Sparing applies to EVERY root the instance occupies: a
     /// live daemon's runtime files are never reclaimed.
@@ -2635,6 +2697,9 @@ pub struct DaemonGcReport {
     pub spared_pidfile_lock: Vec<String>,
     /// Instances with a busy spawn handshake.
     pub spared_spawnlock: Vec<String>,
+    /// Instances whose database location cannot be verified, for instance
+    /// when the parent directory is missing or inaccessible.
+    pub spared_database_location_unavailable: Vec<(String, PathBuf)>,
     /// Instances left alone because their database could not be identified —
     /// in every root they occupy. Not an error: unidentifiable means
     /// undeletable, by design.
@@ -3637,7 +3702,7 @@ pub struct DaemonGcItem {
     db_path: Option<PathBuf>,
     bytes: u64,
     runtime: PathBuf,
-    ownership: Option<StateDirOwnership>,
+    assessment: Option<(StateDirOwnership, GcDatabasePresence)>,
     pidfile: PlanPidfile,
 }
 
@@ -3710,6 +3775,7 @@ impl DaemonGcPlan {
 fn decide_identified_instance(
     db_path: &Path,
     ownership: StateDirOwnership,
+    database: GcDatabasePresence,
 ) -> (DaemonGcDisposition, String) {
     if ownership.is_owned() {
         let mut facts = Vec::new();
@@ -3726,8 +3792,14 @@ fn decide_identified_instance(
         if ownership.pidfile_lock_held {
             facts.push("pidfile lock held".to_string());
         }
-        if !database_present(db_path) {
-            facts.push("daemon alive but its database is gone".to_string());
+        match database {
+            GcDatabasePresence::Present => {}
+            GcDatabasePresence::Missing => {
+                facts.push("daemon alive but its database is gone".to_string());
+            }
+            GcDatabasePresence::LocationUnavailable => {
+                facts.push(GC_DATABASE_LOCATION_UNAVAILABLE_REASON.to_string());
+            }
         }
         return (DaemonGcDisposition::Spare, facts.join("; "));
     }
@@ -3737,16 +3809,18 @@ fn decide_identified_instance(
             "database is under a temp directory and its write lock is free".to_string(),
         );
     }
-    if database_present(db_path) {
-        return (
-            DaemonGcDisposition::Keep,
-            "database still present".to_string(),
-        );
-    }
-    (
-        DaemonGcDisposition::Remove,
-        "database is gone and its write lock is free".to_string(),
-    )
+    let (disposition, reason) = match database {
+        GcDatabasePresence::Present => (DaemonGcDisposition::Keep, "database still present"),
+        GcDatabasePresence::Missing => (
+            DaemonGcDisposition::Remove,
+            "database is gone and its write lock is free",
+        ),
+        GcDatabasePresence::LocationUnavailable => (
+            DaemonGcDisposition::Spare,
+            GC_DATABASE_LOCATION_UNAVAILABLE_REASON,
+        ),
+    };
+    (disposition, reason.to_string())
 }
 
 /// Record the facts behind a spared instance, one list per fact.
@@ -3755,6 +3829,7 @@ fn record_daemon_gc_spare(
     name: &str,
     db_path: &Path,
     ownership: StateDirOwnership,
+    database: GcDatabasePresence,
 ) {
     // Record every fact that is true, not just the first one found.
     match ownership.database {
@@ -3788,7 +3863,7 @@ fn record_daemon_gc_spare(
     // launchd agents and directory ownership, never whether `--db` still
     // exists. Name the gap and the remedy, in addition to (not instead of) the
     // ownership facts already recorded above.
-    if !database_present(db_path) {
+    if database == GcDatabasePresence::Missing {
         tracing::info!(
             instance = name,
             db = %db_path.display(),
@@ -3797,6 +3872,11 @@ fn record_daemon_gc_spare(
         );
         report
             .spared_daemon_database_gone
+            .push((name.to_string(), db_path.to_path_buf()));
+    }
+    if database == GcDatabasePresence::LocationUnavailable {
+        report
+            .spared_database_location_unavailable
             .push((name.to_string(), db_path.to_path_buf()));
     }
     report.spared.push(name.to_string());
@@ -3811,6 +3891,7 @@ fn finish_daemon_gc_report(report: &mut DaemonGcReport) {
     report.spared_database_unreadable.sort();
     report.spared_pidfile_lock.sort();
     report.spared_spawnlock.sort();
+    report.spared_database_location_unavailable.sort();
     report.spared_daemon_database_gone.sort();
     report.unidentified.sort();
 }
@@ -3841,9 +3922,9 @@ impl DaemonGcPlan {
 }
 
 fn record_planned_non_removal(report: &mut DaemonGcReport, item: &DaemonGcItem) {
-    match (item.disposition, item.ownership, item.db_path.as_deref()) {
-        (DaemonGcDisposition::Spare, Some(ownership), Some(db_path)) => {
-            record_daemon_gc_spare(report, &item.instance, db_path, ownership)
+    match (item.disposition, item.assessment, item.db_path.as_deref()) {
+        (DaemonGcDisposition::Spare, Some((ownership, database)), Some(db_path)) => {
+            record_daemon_gc_spare(report, &item.instance, db_path, ownership, database)
         }
         (DaemonGcDisposition::Unidentified, ..) => report.unidentified.push(item.instance.clone()),
         _ => report.kept.push(item.instance.clone()),
@@ -3910,7 +3991,7 @@ pub fn plan_orphaned_daemon_dirs(
                 db_path: None,
                 bytes: 0,
                 runtime,
-                ownership: None,
+                assessment: None,
                 pidfile: PlanPidfile::NotNeeded,
             });
             continue;
@@ -3922,7 +4003,8 @@ pub fn plan_orphaned_daemon_dirs(
             database: db_write_lock(&db_path),
             pidfile_lock_held: false,
         };
-        let (disposition, mut reason) = decide_identified_instance(&db_path, ownership);
+        let database = gc_database_presence(&db_path);
+        let (disposition, mut reason) = decide_identified_instance(&db_path, ownership, database);
         locations.sort_by_key(|(_, path)| path == &runtime);
         let mut pidfile = PlanPidfile::NotNeeded;
         let mut bytes = 0;
@@ -3962,7 +4044,7 @@ pub fn plan_orphaned_daemon_dirs(
             db_path: Some(db_path),
             bytes,
             runtime,
-            ownership: Some(ownership),
+            assessment: Some((ownership, database)),
             pidfile,
         });
     }
@@ -4060,9 +4142,10 @@ pub fn apply_daemon_gc_plan(plan: &DaemonGcPlan) -> std::io::Result<DaemonGcRepo
             ownership.pidfile_lock_held |=
                 pidfile_lock_held_at(&base.join("nestweaver").join(name).join("daemon.pid"));
         }
-        match decide_identified_instance(db_path, ownership).0 {
+        let database = gc_database_presence(db_path);
+        match decide_identified_instance(db_path, ownership, database).0 {
             DaemonGcDisposition::Spare => {
-                record_daemon_gc_spare(&mut report, name, db_path, ownership);
+                record_daemon_gc_spare(&mut report, name, db_path, ownership, database);
                 continue;
             }
             DaemonGcDisposition::Remove if item.disposition == DaemonGcDisposition::Remove => {}
@@ -6013,32 +6096,13 @@ mod tests {
         });
     }
 
-    /// A scratch directory outside every temp root (the temp-database rule
-    /// treats `$TMPDIR`, `/tmp` and the macOS temp folders as temporary), so a
-    /// database inside it counts as a real one. Removed on drop, panic
-    /// included. Fails rather than skipping when no such location exists.
-    fn non_temp_scratch() -> tempfile::TempDir {
-        let mut bases = vec![PathBuf::from("/var/tmp"), PathBuf::from("/dev/shm")];
-        bases.extend(std::env::var_os("HOME").map(PathBuf::from));
-        for base in &bases {
-            if let Ok(dir) = tempfile::Builder::new()
-                .prefix("nw-meta-gc-")
-                .tempdir_in(base)
-                && !is_recorded_temp_db_path(&dir.path().join("brain.lbug"))
-            {
-                return dir;
-            }
-        }
-        panic!("no writable scratch location outside the temp roots among {bases:?}");
-    }
-
     #[cfg(unix)]
     #[test]
     fn daemon_meta_naming_an_existing_non_temp_database_is_kept() {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
-        let scratch = non_temp_scratch();
+        let scratch = non_temp_gc_scratch();
         let db = scratch.path().join("brain.lbug");
         std::fs::write(&db, b"x").unwrap();
         assert!(!is_recorded_temp_db_path(&db));
@@ -6056,19 +6120,15 @@ mod tests {
         });
     }
 
-    /// Pins today's rule for a metadata-identified instance whose non-temp
-    /// database file is missing: with no lock held the state directory (logs,
-    /// crash record, this file; nothing irreplaceable) is removed. The caveat
-    /// is a database on an unmounted volume, which reads as "gone"; that is
-    /// the same outcome a log-identified directory already gets, and keeping
-    /// such a directory is a separate card.
+    /// A stopped metadata-identified instance with a missing database in a
+    /// reachable non-temp directory is still removed.
     #[cfg(unix)]
     #[test]
     fn daemon_meta_naming_a_missing_non_temp_database_is_removed_like_a_logged_one() {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
-        let scratch = non_temp_scratch();
+        let scratch = non_temp_gc_scratch();
         let db = scratch.path().join("brain.lbug");
         assert!(!db.exists());
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
@@ -6082,6 +6142,76 @@ mod tests {
             assert!(report.removed.iter().any(|(_, name)| name == &instance));
             assert!(!log_dir(&instance).exists());
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_spares_unavailable_database_location_and_rechecks_at_apply() {
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let scratch = non_temp_gc_scratch();
+        let parent = scratch.path().join("volume");
+        let db = parent.join("brain.lbug");
+        std::fs::create_dir(&parent).unwrap();
+        with_xdg_state_and_runtime(state.path(), runtime.path(), || {
+            let instance = seed_meta_only_state_dir(&db);
+            let roots = scratch_gc_roots(state.path(), runtime.path(), fallback.path());
+            let deletion = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+            assert_eq!(
+                deletion.items()[0].disposition(),
+                DaemonGcDisposition::Remove
+            );
+
+            // Simulate the volume disappearing after preview but before apply.
+            std::fs::rename(&parent, scratch.path().join("offline-volume")).unwrap();
+            let unavailable = plan_orphaned_daemon_dirs(&roots, None).unwrap();
+            assert_eq!(
+                unavailable.items()[0].disposition(),
+                DaemonGcDisposition::Spare
+            );
+            assert_eq!(
+                unavailable.items()[0].reason(),
+                GC_DATABASE_LOCATION_UNAVAILABLE_REASON
+            );
+            let actual = apply_daemon_gc_plan(&deletion).unwrap();
+            assert_eq!(actual, unavailable.predicted_report());
+            assert_eq!(
+                actual.spared_database_location_unavailable,
+                vec![(instance.clone(), db)]
+            );
+            assert!(actual.removed.is_empty());
+            assert!(log_dir(&instance).join(DAEMON_META_FILE).is_file());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_database_presence_requires_absence_under_a_reachable_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let target = scratch.path().join("volume");
+        let alias = scratch.path().join("alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        assert_eq!(
+            gc_database_presence(&alias.join("brain.lbug")),
+            GcDatabasePresence::LocationUnavailable,
+            "a dangling parent does not establish absence"
+        );
+        std::fs::create_dir(&target).unwrap();
+        assert_eq!(
+            gc_database_presence(&alias.join("brain.lbug")),
+            GcDatabasePresence::Missing
+        );
+        let file = scratch.path().join("non-directory");
+        std::fs::write(&file, b"test").unwrap();
+        assert_eq!(
+            gc_database_presence(&file.join("brain.lbug")),
+            GcDatabasePresence::LocationUnavailable,
+            "a metadata error is not evidence the database was deleted"
+        );
+        let db_link = scratch.path().join("dangling.lbug");
+        std::os::unix::fs::symlink(target.join("unavailable/brain.lbug"), &db_link).unwrap();
+        assert_eq!(gc_database_presence(&db_link), GcDatabasePresence::Present);
     }
 
     #[cfg(unix)]
@@ -6451,11 +6581,13 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
+        let scratch = non_temp_gc_scratch();
+        let deleted_db = scratch.path().join("brain.lbug");
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
             // Reaped from ALL THREE roots: database path is gone. This is the
             // exact shape that accumulated 2,695 runtime dirs / 1,682
             // spawnlocks / 264 fallback dirs on the maintainer's machine.
-            seed_state_dir("aaaaaaaa", "/nonexistent-root-98765/brain.lbug");
+            seed_state_dir("aaaaaaaa", deleted_db.to_str().unwrap());
             let rt_a = seed_runtime_dir("aaaaaaaa");
             let fb_a = seed_fallback_dir(fallback.path(), "aaaaaaaa");
             // Reaped: temp database, whether or not it still exists.
@@ -6581,9 +6713,11 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
+        let scratch = non_temp_gc_scratch();
+        let deleted_db = scratch.path().join("brain.lbug");
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
             // Remove: database gone, every root present.
-            seed_state_dir("aaaaaaaa", "/nonexistent-root-98765/brain.lbug");
+            seed_state_dir("aaaaaaaa", deleted_db.to_str().unwrap());
             seed_runtime_dir("aaaaaaaa");
             seed_fallback_dir(fallback.path(), "aaaaaaaa");
             // Remove: temp database; state directory only, no runtime
@@ -6683,8 +6817,10 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
+        let scratch = non_temp_gc_scratch();
+        let deleted_db = scratch.path().join("brain.lbug");
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
-            seed_state_dir("aaaaaaaa", "/nonexistent-root-98765/brain.lbug");
+            seed_state_dir("aaaaaaaa", deleted_db.to_str().unwrap());
             let rt = seed_runtime_dir("aaaaaaaa");
             let roots = scratch_gc_roots(state.path(), runtime.path(), fallback.path());
             let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
@@ -6715,9 +6851,10 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
+        let scratch = non_temp_gc_scratch();
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
-            let db_a = Path::new("/nonexistent-root-1/a.lbug");
-            let db_b = Path::new("/nonexistent-root-1/b.lbug");
+            let db_a = &scratch.path().join("a.lbug");
+            let db_b = &scratch.path().join("b.lbug");
             let id_a = instance_id_from_db_path(db_a);
             let id_b = instance_id_from_db_path(db_b);
             seed_state_dir(&id_a, db_a.to_str().unwrap());
@@ -6756,8 +6893,10 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
+        let scratch = non_temp_gc_scratch();
+        let deleted_db = scratch.path().join("brain.lbug");
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
-            seed_state_dir("aaaaaaaa", "/nonexistent-root-98765/brain.lbug");
+            seed_state_dir("aaaaaaaa", deleted_db.to_str().unwrap());
             let rt = runtime_dir("aaaaaaaa");
             std::fs::create_dir_all(&rt).unwrap();
             std::fs::write(rt.join("daemon.pid"), format!("{}\n", std::process::id())).unwrap();
@@ -6805,8 +6944,10 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
+        let scratch = non_temp_gc_scratch();
+        let deleted_db = scratch.path().join("brain.lbug");
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
-            seed_state_dir("aaaaaaaa", "/nonexistent-root-98765/brain.lbug");
+            seed_state_dir("aaaaaaaa", deleted_db.to_str().unwrap());
             let rt = seed_runtime_dir("aaaaaaaa");
             let roots = scratch_gc_roots(state.path(), runtime.path(), fallback.path());
             let plan = plan_orphaned_daemon_dirs(&roots, None).unwrap();
@@ -6834,8 +6975,10 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let fallback = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
+        let scratch = non_temp_gc_scratch();
+        let deleted_db = scratch.path().join("brain.lbug");
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
-            seed_state_dir("aaaaaaaa", "/nonexistent-root-98765/brain.lbug");
+            seed_state_dir("aaaaaaaa", deleted_db.to_str().unwrap());
             seed_runtime_dir("aaaaaaaa");
             let fb = seed_fallback_dir(fallback.path(), "aaaaaaaa");
             let roots = scratch_gc_roots(state.path(), runtime.path(), fallback.path());
@@ -7887,8 +8030,10 @@ mod tests {
         let link_parent = tempfile::tempdir().unwrap();
         let link = link_parent.path().join("fallback");
         std::os::unix::fs::symlink(target.path(), &link).unwrap();
+        let scratch = non_temp_gc_scratch();
+        let deleted_db = scratch.path().join("brain.lbug");
         with_xdg_state_and_runtime(state.path(), runtime.path(), || {
-            seed_state_dir("aaaabbbb", "/nonexistent-root-98765/brain.lbug");
+            seed_state_dir("aaaabbbb", deleted_db.to_str().unwrap());
             let rt = seed_runtime_dir("aaaabbbb");
             let roots = DaemonGcRoots {
                 state: state.path().join("nestweaver"),

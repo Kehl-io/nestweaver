@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::lifecycle;
+use crate::lifecycle::{self, GC_DATABASE_LOCATION_UNAVAILABLE_REASON, GcDatabasePresence};
 
 /// Directory holding per-instance launch agents (`~/Library/LaunchAgents`).
 fn launchd_agents_dir() -> PathBuf {
@@ -216,6 +216,9 @@ pub struct GcReport {
     /// pidfile flock (e.g. the DB volume is transiently unmounted), so reaping
     /// would kill a healthy daemon and delete its plist.
     pub spared: Vec<String>,
+    /// Labels whose database location could not be verified, for instance
+    /// when the parent directory is missing. Also counted in `spared`.
+    pub spared_database_location_unavailable: Vec<String>,
     /// Labels whose plist could not be read (at planning, or when re-read just
     /// before the bootout). The re-check fails toward not acting: these agents
     /// are left alone.
@@ -228,16 +231,16 @@ pub enum GcVerdict {
     Reap,
     Keep,
     Spare,
+    SpareDatabaseUnavailable,
     /// The plist could not be read, so nothing is known; leave the agent alone.
     Unreadable,
 }
 
-/// Decide an agent's fate. Reaping a LIVE daemon is the catastrophic direction —
-/// `bootout` also deletes the plist, so nothing restarts it when a transiently
-/// unmounted volume returns — so when the DB path is gone we only reap if no live
-/// daemon holds the pidfile flock (a crash-looper dies at DB-open before ever
-/// taking the lock). Temp/unparseable DBs are always ephemeral cruft. Probe
-/// errors resolve to `daemon_live = true` upstream, biasing toward Spare.
+/// Keep agents for unavailable database locations so they can restart when the
+/// volume returns. When a database is missing from a reachable directory, reap
+/// only if no daemon holds the pidfile flock. A crash-looper dies at DB-open
+/// before taking that lock. Temp/unparseable DBs remain eligible for reaping.
+/// Errors checking liveness resolve to `daemon_live = true` upstream.
 /// The verdict plus the sentence the sweep reports for it: one decision
 /// function feeds the dry-run preview and the real run, so they cannot word
 /// (or reach) different answers.
@@ -247,7 +250,7 @@ pub enum GcVerdict {
 fn gc_verdict_with_reason(
     db_parsed: bool,
     is_temp: bool,
-    db_exists: bool,
+    database: GcDatabasePresence,
     daemon_live: Option<bool>,
 ) -> (GcVerdict, &'static str) {
     if !db_parsed {
@@ -256,8 +259,15 @@ fn gc_verdict_with_reason(
     if is_temp {
         return (GcVerdict::Reap, "database is under a temp directory");
     }
-    if db_exists {
-        return (GcVerdict::Keep, "database still present");
+    match database {
+        GcDatabasePresence::Present => return (GcVerdict::Keep, "database still present"),
+        GcDatabasePresence::LocationUnavailable => {
+            return (
+                GcVerdict::SpareDatabaseUnavailable,
+                GC_DATABASE_LOCATION_UNAVAILABLE_REASON,
+            );
+        }
+        GcDatabasePresence::Missing => {}
     }
     match daemon_live {
         Some(true) => (
@@ -324,25 +334,24 @@ fn agent_gc_decision(
 ) -> Option<(GcVerdict, &'static str)> {
     daemon_agent_instance_id(label)?;
     let db = parse_db_path_from_plist(plist);
-    let (db_parsed, is_temp, db_exists) = match &db {
-        Some(p) => (
-            true,
-            lifecycle::is_recorded_temp_db_path(p),
-            lifecycle::database_present(p),
-        ),
-        None => (false, false, false),
-    };
-    // Only probe liveness when it actually decides the outcome (DB gone,
-    // non-temp) — avoids a flock syscall on every kept/temp agent.
-    let daemon_live = if db_parsed && !is_temp && !db_exists {
+    let is_temp = db
+        .as_deref()
+        .is_some_and(lifecycle::is_recorded_temp_db_path);
+    let database = db
+        .as_deref()
+        .filter(|_| !is_temp)
+        .map_or(GcDatabasePresence::Missing, lifecycle::gc_database_presence);
+    // Only probe liveness when it actually decides the outcome (an absent
+    // non-temp DB with reachable parent).
+    let daemon_live = if db.is_some() && !is_temp && database == GcDatabasePresence::Missing {
         daemon_is_live(label)
     } else {
         Some(false)
     };
     Some(gc_verdict_with_reason(
-        db_parsed,
+        db.is_some(),
         is_temp,
-        db_exists,
+        database,
         daemon_live,
     ))
 }
@@ -352,7 +361,7 @@ fn agent_gc_decision(
 /// when its `--db` path is under a temp dir, is unparseable, or is gone AND no
 /// live daemon holds its pidfile flock. Agents whose DB is present — a file, or
 /// a publication `CURRENT` beside a logical anchor — are kept; agents whose DB
-/// is gone but whose daemon is still alive (transient unmount) are spared.
+/// is missing while the daemon is live or its location is unavailable are spared.
 pub fn gc_orphaned_agents() -> Result<GcReport> {
     gc_orphaned_agents_for(None)
 }
@@ -375,7 +384,7 @@ impl AgentGcEntry {
             GcVerdict::Reap if self.liveness_checked_at_apply => "would remove unless live",
             GcVerdict::Reap => "would remove",
             GcVerdict::Keep => "keep",
-            GcVerdict::Spare => "spare",
+            GcVerdict::Spare | GcVerdict::SpareDatabaseUnavailable => "spare",
             GcVerdict::Unreadable => "leave alone",
         }
     }
@@ -417,15 +426,24 @@ impl AgentGcPlan {
     pub fn predicted_report(&self) -> GcReport {
         let mut report = GcReport::default();
         for entry in &self.entries {
-            let label = entry.label.clone();
-            match entry.verdict {
-                GcVerdict::Reap => report.removed.push(label),
-                GcVerdict::Keep => report.kept.push(label),
-                GcVerdict::Spare => report.spared.push(label),
-                GcVerdict::Unreadable => report.unreadable.push(label),
-            }
+            record_agent_gc_verdict(&mut report, entry.label.clone(), entry.verdict);
         }
         report
+    }
+}
+
+fn record_agent_gc_verdict(report: &mut GcReport, label: String, verdict: GcVerdict) {
+    match verdict {
+        GcVerdict::Reap => report.removed.push(label),
+        GcVerdict::Keep => report.kept.push(label),
+        GcVerdict::Spare => report.spared.push(label),
+        GcVerdict::SpareDatabaseUnavailable => {
+            report
+                .spared_database_location_unavailable
+                .push(label.clone());
+            report.spared.push(label);
+        }
+        GcVerdict::Unreadable => report.unreadable.push(label),
     }
 }
 
@@ -574,16 +592,11 @@ pub fn apply_agent_gc_plan_with(
             }
             planned => planned,
         };
-        match verdict {
-            GcVerdict::Reap => {
-                bootout(&entry.label);
-                let _ = std::fs::remove_file(&plist);
-                report.removed.push(label);
-            }
-            GcVerdict::Keep => report.kept.push(label),
-            GcVerdict::Spare => report.spared.push(label),
-            GcVerdict::Unreadable => report.unreadable.push(label),
+        if verdict == GcVerdict::Reap {
+            bootout(&entry.label);
+            let _ = std::fs::remove_file(&plist);
         }
+        record_agent_gc_verdict(&mut report, label, verdict);
     }
     report
 }
@@ -2483,7 +2496,9 @@ mod tests {
             agent_gc_verdict(label, "not a plist", |_| Some(true)),
             Some(GcVerdict::Reap)
         ));
-        let gone = "/nonexistent-root-13579/definitely/not/here/brain.lbug";
+        let scratch = lifecycle::non_temp_gc_scratch();
+        let db = scratch.path().join("brain.lbug");
+        let gone = db.to_str().unwrap();
         assert!(matches!(
             agent_gc_verdict(label, &render(gone), |_| Some(false)),
             Some(GcVerdict::Reap)
@@ -2497,7 +2512,7 @@ mod tests {
     /// A scratch LaunchAgents directory: one agent per verdict, a login item
     /// and an unrelated agent that gc must never judge.
     fn gc_agents_fixture() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = lifecycle::non_temp_gc_scratch();
         let render = |id: &str, db: &str| {
             generate_plist(
                 id,
@@ -2523,12 +2538,12 @@ mod tests {
         // Spare: database gone, a live daemon holds the pidfile lock.
         write(
             "io.kehl.nestweaver.cccccccc",
-            render("cccccccc", "/nonexistent-root-77/c.lbug"),
+            render("cccccccc", dir.path().join("c.lbug").to_str().unwrap()),
         );
         // Reap: database gone, nothing live.
         write(
             "io.kehl.nestweaver.dddddddd",
-            render("dddddddd", "/nonexistent-root-77/d.lbug"),
+            render("dddddddd", dir.path().join("d.lbug").to_str().unwrap()),
         );
         // Never judged: not per-instance daemon agents.
         write(
@@ -2819,38 +2834,78 @@ mod tests {
     }
 
     #[test]
+    fn agent_gc_spares_unavailable_database_location_and_rechecks_before_bootout() {
+        let agents = tempfile::tempdir().unwrap();
+        let scratch = lifecycle::non_temp_gc_scratch();
+        let parent = scratch.path().join("volume");
+        std::fs::create_dir(&parent).unwrap();
+        let label = "io.kehl.nestweaver.aaaaaaaa";
+        let path = agents.path().join(format!("{label}.plist"));
+        let plist = generate_plist(
+            "aaaaaaaa",
+            Path::new("/usr/local/bin/nestweaver"),
+            &parent.join("brain.lbug"),
+            &scratch.path().join("daemon.log"),
+            None,
+        );
+        std::fs::write(&path, &plist).unwrap();
+        let deletion = plan_orphaned_agents_in(agents.path(), None, pidfiles_in(scratch.path()));
+        assert_eq!(deletion.entries()[0].verdict(), GcVerdict::Reap);
+
+        std::fs::rename(&parent, scratch.path().join("offline-volume")).unwrap();
+        let unavailable = plan_orphaned_agents_in(agents.path(), None, pidfiles_in(scratch.path()));
+        assert_eq!(
+            unavailable.entries()[0].verdict(),
+            GcVerdict::SpareDatabaseUnavailable
+        );
+        assert_eq!(
+            unavailable.entries()[0].reason(),
+            GC_DATABASE_LOCATION_UNAVAILABLE_REASON
+        );
+        let actual = apply_agent_gc_plan_with(
+            &deletion,
+            |_| panic!("an unavailable database does not require a liveness probe"),
+            |_| panic!("an unavailable database's agent must never be booted out"),
+        );
+        assert_eq!(actual, unavailable.predicted_report());
+        assert_eq!(actual.spared_database_location_unavailable, vec![label]);
+        assert!(actual.removed.is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), plist);
+    }
+
+    #[test]
     fn gc_verdict_spares_live_daemon_but_reaps_crash_looper() {
-        // args: (db_parsed, is_temp, db_exists, daemon_live)
+        use GcDatabasePresence::{Missing, Present};
         let verdict =
-            |parsed, temp, exists, live| gc_verdict_with_reason(parsed, temp, exists, live).0;
+            |parsed, temp, database, live| gc_verdict_with_reason(parsed, temp, database, live).0;
         // Unparseable plist → reap as cruft.
         assert!(matches!(
-            verdict(false, false, false, Some(false)),
+            verdict(false, false, Missing, Some(false)),
             GcVerdict::Reap
         ));
         // Temp DB → always reap (ephemeral; the original leak), liveness irrelevant.
         assert!(matches!(
-            verdict(true, true, false, Some(true)),
+            verdict(true, true, Missing, Some(true)),
             GcVerdict::Reap
         ));
         // Real DB present → keep.
         assert!(matches!(
-            verdict(true, false, true, Some(false)),
+            verdict(true, false, Present, Some(false)),
             GcVerdict::Keep
         ));
         // DB gone but a live daemon holds the pidfile flock (transient unmount) → SPARE.
         assert!(matches!(
-            verdict(true, false, false, Some(true)),
+            verdict(true, false, Missing, Some(true)),
             GcVerdict::Spare
         ));
         // DB gone and no live daemon (crash-looper / orphan) → reap.
         assert!(matches!(
-            verdict(true, false, false, Some(false)),
+            verdict(true, false, Missing, Some(false)),
             GcVerdict::Reap
         ));
         // DB gone, liveness not probed (dry run) → reap, flagged for apply.
         assert_eq!(
-            gc_verdict_with_reason(true, false, false, None),
+            gc_verdict_with_reason(true, false, Missing, None),
             (GcVerdict::Reap, LIVENESS_NOT_PROBED_REASON)
         );
     }
