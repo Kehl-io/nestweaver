@@ -4,8 +4,9 @@ import { NestWeaverApi } from './api';
 export function registerChatParticipant(context: vscode.ExtensionContext, api: NestWeaverApi) {
   const participant = vscode.chat.createChatParticipant('nestweaver', async (request, _ctx, stream, _token) => {
     const query = request.prompt.toLowerCase();
+    const explicitSearch = request.prompt.match(/^\s*(?:search|find)\s+/i);
 
-    if (query.includes('architecture') || query.includes('overview') || query.includes('guide')) {
+    if (!explicitSearch && (query.includes('architecture') || query.includes('overview') || query.includes('guide'))) {
       stream.markdown('Fetching codebase architecture...\n\n');
       try {
         const guide = await api.guide();
@@ -16,14 +17,20 @@ export function registerChatParticipant(context: vscode.ExtensionContext, api: N
       return;
     }
 
-    if (query.includes('impact') || query.includes('blast radius') || query.includes('what calls')) {
-      const symbolMatch = query.match(/(?:impact|calls|callers of|depends on)\s+(\w+)/i);
-      const symbol = symbolMatch?.[1] || request.prompt.split(' ').pop() || '';
+    const impactMatch = request.prompt.match(/\b(?:impact|blast radius|what calls|callers of|depends on)\b\s*(.*)/i);
+    if (!explicitSearch && impactMatch) {
+      const selector = impactMatch[1].replace(/^(?:of|for|on)\s+/i, '');
+      const symbolMatch = selector.match(/^`([^`]+)`|^"([^"]+)"|^(\S+)/);
+      const symbol = symbolMatch?.[1] ?? symbolMatch?.[2] ?? symbolMatch?.[3]?.replace(/[.!?,]+$/, '');
+      if (!symbol) {
+        stream.markdown('Name a symbol to analyze, for example `impact of MySymbol`.');
+        return;
+      }
       stream.markdown(`Analyzing impact of \`${symbol}\`...\n\n`);
       try {
         const result = await api.impact(symbol);
-        stream.markdown(`**Impact of ${symbol}** (${result.nodes?.length ?? 0} affected symbols)\n\n`);
-        for (const node of (result.nodes || []).slice(0, 10)) {
+        stream.markdown(`**Impact of ${symbol}** (${result.nodes.length} affected symbols)\n\n`);
+        for (const node of result.nodes.slice(0, 10)) {
           stream.markdown(`- \`${node.name}\` (${node.file_path}:${node.start_line})\n`);
         }
       } catch (e: any) {
@@ -33,7 +40,7 @@ export function registerChatParticipant(context: vscode.ExtensionContext, api: N
     }
 
     if (query.includes('search') || query.includes('find')) {
-      const searchTerm = request.prompt.replace(/^(search|find)\s+/i, '').trim();
+      const searchTerm = request.prompt.slice(explicitSearch?.[0].length ?? 0).trim();
       stream.markdown(`Searching for \`${searchTerm}\`...\n\n`);
       try {
         const results = await api.search(searchTerm);
