@@ -2456,14 +2456,10 @@ pub fn database_present(db_path: &Path) -> bool {
         return true;
     }
     let anchor = nestweaver_engine::publication::instance_anchor_database(db_path);
-    publication_current_for_anchor(&anchor)
+    let root = nestweaver_engine::publication::default_publication_root(&anchor);
+    nestweaver_engine::publication::current_pointer_path(&root)
         .try_exists()
         .unwrap_or(true)
-}
-
-fn publication_current_for_anchor(anchor: &Path) -> PathBuf {
-    let root = nestweaver_engine::publication::default_publication_root(anchor);
-    nestweaver_engine::publication::current_pointer_path(&root)
 }
 
 /// Evidence about a database whose instance GC may reclaim.
@@ -2478,15 +2474,42 @@ pub(crate) const GC_DATABASE_LOCATION_UNAVAILABLE_REASON: &str =
     "database location unavailable (volume may be unmounted)";
 
 pub(crate) fn gc_database_presence(db_path: &Path) -> GcDatabasePresence {
-    let anchor = nestweaver_engine::publication::instance_anchor_database(db_path);
-    let current = publication_current_for_anchor(&anchor);
-    for path in [db_path, current.as_path()] {
+    use nestweaver_engine::publication::{
+        current_pointer_path, default_publication_root, instance_anchor_database,
+    };
+    use std::io::ErrorKind;
+
+    let anchor = instance_anchor_database(db_path);
+    let root = default_publication_root(&anchor);
+    let current = current_pointer_path(&root);
+    let separate_anchor = (db_path != anchor.as_path()).then_some(anchor.as_path());
+    let mut unavailable = false;
+    for path in [db_path, current.as_path()]
+        .into_iter()
+        .chain(separate_anchor)
+    {
         match std::fs::symlink_metadata(path) {
             Ok(_) => return GcDatabasePresence::Present,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return GcDatabasePresence::LocationUnavailable,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => unavailable = true,
         }
     }
+    if unavailable {
+        return GcDatabasePresence::LocationUnavailable;
+    }
+
+    // An absent publication root is normal for an unpublished database. A
+    // dangling publication-root symlink also gives ENOENT for CURRENT, but
+    // the publication can be on a temporarily unavailable volume.
+    match std::fs::symlink_metadata(&root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(metadata)
+            if metadata.is_symlink()
+                && std::fs::metadata(&root).is_ok_and(|target| target.is_dir()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        _ => return GcDatabasePresence::LocationUnavailable,
+    }
+
     // Publication slots can be pruned while the stable anchor's parent is
     // still reachable. Evaluate the parent of that anchor, not of a slot.
     let reachable = anchor.parent().is_some_and(|parent| {
@@ -6212,6 +6235,40 @@ mod tests {
         let db_link = scratch.path().join("dangling.lbug");
         std::os::unix::fs::symlink(target.join("unavailable/brain.lbug"), &db_link).unwrap();
         assert_eq!(gc_database_presence(&db_link), GcDatabasePresence::Present);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_database_presence_preserves_unavailable_publication_alias() {
+        use nestweaver_engine::publication::{current_pointer_path, default_publication_root};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let anchor = scratch.path().join("brain.lbug");
+        let root = default_publication_root(&anchor);
+        let volume = scratch.path().join("volume");
+        assert_eq!(gc_database_presence(&anchor), GcDatabasePresence::Missing);
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(gc_database_presence(&anchor), GcDatabasePresence::Missing);
+        std::fs::remove_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&volume, &root).unwrap();
+        assert_eq!(
+            gc_database_presence(&anchor),
+            GcDatabasePresence::LocationUnavailable
+        );
+
+        std::fs::create_dir(&volume).unwrap();
+        assert_eq!(gc_database_presence(&anchor), GcDatabasePresence::Missing);
+        std::fs::write(current_pointer_path(&volume), b"publication data").unwrap();
+        assert_eq!(gc_database_presence(&anchor), GcDatabasePresence::Present);
+
+        // A malformed or stale slot path can fail with ENOTDIR while CURRENT
+        // still establishes that the logical database is present.
+        let slot = root.join("slots/old-slot/graph.lbug");
+        std::fs::write(volume.join("slots"), b"not a directory").unwrap();
+        assert_eq!(gc_database_presence(&slot), GcDatabasePresence::Present);
+        std::fs::remove_file(current_pointer_path(&volume)).unwrap();
+        std::fs::write(&anchor, b"standalone database").unwrap();
+        assert_eq!(gc_database_presence(&slot), GcDatabasePresence::Present);
     }
 
     #[cfg(unix)]
