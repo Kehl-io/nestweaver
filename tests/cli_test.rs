@@ -7440,7 +7440,8 @@ fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
         out
     }
 
-    let scratch = tempfile::tempdir().expect("scratch dir");
+    // The recorded database paths must exercise the non-temporary GC policy.
+    let scratch = tempfile::tempdir_in("/var/tmp").expect("non-temp scratch dir");
     let state = scratch.path().join("state");
     let runtime = scratch.path().join("runtime");
     let fallback = scratch.path().join("fallback");
@@ -7459,14 +7460,18 @@ fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
         };
         std::fs::write(dir.join("daemon.log"), log).unwrap();
     };
-    seed("aaaaaaaa", Some("/nonexistent-root-31337/brain.lbug"));
+    let deleted_db = scratch.path().join("deleted.lbug");
+    let unavailable_db = scratch.path().join("offline").join("brain.lbug");
+    seed("aaaaaaaa", Some(deleted_db.to_str().unwrap()));
     seed("bbbbbbbb", Some("/bin/sh"));
     seed("cccccccc", None);
+    seed("dddddddd", Some(unavailable_db.to_str().unwrap()));
 
     let before = snapshot(scratch.path());
     let output = nestweaver_cmd()
         .args(["daemon", "gc", "--dry-run"])
         .env_remove("NESTWEAVER_DB")
+        .env_remove("TMPDIR")
         .env("HOME", &home)
         .env("XDG_STATE_HOME", &state)
         .env("XDG_RUNTIME_DIR", &runtime)
@@ -7480,7 +7485,14 @@ fn daemon_gc_dry_run_previews_every_sweep_and_changes_nothing() {
         output.status.success(),
         "dry run must succeed; stdout: {stdout}; stderr: {stderr}"
     );
-    assert!(stdout.contains("would remove:"), "{stdout}");
+    assert!(
+        stdout.contains("would remove: aaaaaaaa (database is gone and its write lock is free)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("spare: dddddddd (database location unavailable"),
+        "{stdout}"
+    );
     assert!(stdout.contains("keep: bbbbbbbb"), "{stdout}");
     assert!(stdout.contains("unidentified: cccccccc"), "{stdout}");
     assert!(

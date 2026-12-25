@@ -6379,13 +6379,18 @@ fn gc_spares_running_daemon_reaps_orphans_and_stop_leaves_nothing() {
         sock.display()
     );
 
-    // Seed an unambiguous orphan (database path gone) under every root.
+    // Seed a non-temp database deletion under a reachable parent.
+    let orphan_db_parent = tempfile::tempdir_in("/var/tmp").expect("non-temp scratch dir");
+    let orphan_db = orphan_db_parent.path().join("brain.lbug");
     let orphan = "0011aabb";
     let orphan_state = state.join("nestweaver").join(orphan);
     std::fs::create_dir_all(&orphan_state).unwrap();
     std::fs::write(
         orphan_state.join("daemon.log"),
-        "[daemon] starting for /nonexistent-gc-test-root/brain.lbug (instance x-0011aabb)\n",
+        format!(
+            "[daemon] starting for {} (instance x-{orphan})\n",
+            orphan_db.display()
+        ),
     )
     .unwrap();
     let orphan_runtime = runtime.join("nestweaver").join(orphan);
@@ -6397,7 +6402,8 @@ fn gc_spares_running_daemon_reaps_orphans_and_stop_leaves_nothing() {
     // Global sweep (no --db): `--db` now scopes gc to one instance, so this
     // counterweight must omit it to still reap the unrelated orphan.
     let mut gc = daemon_cmd();
-    gc.env("XDG_STATE_HOME", &state)
+    gc.env_remove("TMPDIR")
+        .env("XDG_STATE_HOME", &state)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("NESTWEAVER_SOCK_FALLBACK_DIR", &fallback)
         .args(["daemon", "gc"])
