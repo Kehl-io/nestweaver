@@ -8,7 +8,6 @@
 ### Bug Fixes
 
 * **ci:** address Rust 1.101 Clippy regressions ([78e2083](https://github.com/Kehl-io/nestweaver/commit/78e20830c756fd496e9178e5cb64ff0898ce8d8b))
-* **ci:** address Rust 1.101 Clippy regressions ([68be25e](https://github.com/Kehl-io/nestweaver/commit/68be25e0db0e556aa315ea1a573c7f0e65492ba0))
 * **daemon:** retain GC state when database locations are unavailable (nw-1001) ([e3cb28c](https://github.com/Kehl-io/nestweaver/commit/e3cb28cf7bbe4163bc820e9bbce9b4398aa7a3a4))
 * **daemon:** spare GC state for unavailable publication aliases (nw-1001) ([31193cb](https://github.com/Kehl-io/nestweaver/commit/31193cb21683c68c02c34e169dadd47d357efcc4))
 * tolerate slow local Git reindex validation (nw-issues.29) ([15b927b](https://github.com/Kehl-io/nestweaver/commit/15b927babd46de47f97bea102f6202758a561030))
