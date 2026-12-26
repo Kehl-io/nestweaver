@@ -10794,7 +10794,7 @@ enum DaemonAction {
     /// Remove orphaned daemon runtime state.
     ///
     /// On macOS, sweeps orphaned launch agents left by ephemeral/test daemons —
-    /// ones whose `--db` path no longer exists or lives under a temp dir. On
+    /// ones whose `--db` is gone from a reachable directory or lives under a temp dir. On
     /// EVERY platform, sweeps orphaned per-instance directories under exactly
     /// the three roots a daemon writes: the persistent state root
     /// (`~/.local/state/nestweaver`, daemon logs), the runtime root
@@ -10804,7 +10804,9 @@ enum DaemonAction {
     /// socket-fallback root (`/tmp/nw-sock-<uid>`, used only when the runtime
     /// socket path exceeds the 104-byte sun_path limit). Live instances are
     /// spared under every root, and each ownership proof (database write
-    /// lock, pidfile lock) is reported as its own separate fact.
+    /// lock, pidfile lock) is reported as its own separate fact. Non-temporary
+    /// instances and their launch agents are spared when the database location
+    /// is unavailable, such as when its parent directory is missing.
     ///
     /// Pass `--db PATH` to limit the sweep to that database's instance.
     /// Omitting `--db` remains a global sweep.
@@ -20447,6 +20449,16 @@ fn render_daemon_gc_report(
             );
         }
     }
+    if !report.spared_database_location_unavailable.is_empty() {
+        push_line!(
+            out,
+            "  spared (database location unavailable; volume may be unmounted): {}",
+            report.spared_database_location_unavailable.len()
+        );
+        for (instance, db_path) in &report.spared_database_location_unavailable {
+            push_line!(out, "    {instance}: {}", db_path.display());
+        }
+    }
     // NOT evidence of ownership — evidence that we could not
     // tell. Kept on its own line so it can never be read as
     // "something holds this".
@@ -20484,6 +20496,7 @@ fn render_agent_gc_summary(
     removed: &[String],
     kept: usize,
     spared: &[String],
+    unavailable: &[String],
     unreadable: &[String],
     dry_run: bool,
 ) -> String {
@@ -20512,11 +20525,12 @@ fn render_agent_gc_summary(
             );
         }
     }
-    // A live daemon still holds the pidfile lock even though its
-    // DB path is currently missing (e.g. an unmounted volume) —
-    // reaping it would kill a healthy daemon, so it was spared.
     for label in spared {
-        push_line!(out, "  spared (live daemon, DB path missing): {label}");
+        if unavailable.contains(label) {
+            push_line!(out, "  spared (database location unavailable): {label}");
+        } else {
+            push_line!(out, "  spared (live daemon, DB path missing): {label}");
+        }
     }
     for label in unreadable {
         push_line!(out, "  left alone (plist could not be read): {label}");
@@ -20548,6 +20562,7 @@ fn render_agent_gc_report(report: &nestweaver_daemon::launchd::GcReport, dry_run
         &report.removed,
         report.kept.len(),
         &report.spared,
+        &report.spared_database_location_unavailable,
         &report.unreadable,
         dry_run,
     )
@@ -20795,7 +20810,7 @@ mod daemon_gc_preview_tests {
                 .unwrap();
             }
         };
-        write_state("aaaaaaaa", Some("/nonexistent-root-31337/brain.lbug"));
+        write_state("aaaaaaaa", scratch.path().join("deleted.lbug").to_str());
         write_state("bbbbbbbb", Some("/bin/sh"));
         write_state("cccccccc", None);
 
@@ -20840,17 +20855,22 @@ mod daemon_gc_preview_tests {
                 "pidonly1".into(),
                 "spawn001".into(),
                 "unread01".into(),
+                "offline1".into(),
             ],
             spared_database_unreadable: vec!["unread01".into()],
             spared_database_write_lock: vec![("bothlock".into(), Some(5))],
             spared_pidfile_lock: vec!["bothlock".into(), "pidonly1".into()],
             spared_spawnlock: vec!["spawn001".into()],
+            spared_database_location_unavailable: vec![(
+                "offline1".into(),
+                "/missing/brain.lbug".into(),
+            )],
             ..DaemonGcReport::default()
         };
         let text = render_daemon_gc_report(&report, false);
         assert!(text.contains("Removed 2 instance(s)"), "{text}");
         assert!(text.contains("3 director"), "{text}");
-        assert!(text.contains("spared 4"), "{text}");
+        assert!(text.contains("spared 5"), "{text}");
         let section = |heading: &str| -> Vec<String> {
             text.lines()
                 .skip_while(|line| !line.contains(heading))
@@ -20878,6 +20898,8 @@ mod daemon_gc_preview_tests {
         let unreadable = section("spared (database lock state unreadable");
         assert_eq!(unreadable.len(), 1, "{text}");
         assert!(unreadable[0].starts_with("unread01"), "{text}");
+        let unavailable = section("spared (database location unavailable");
+        assert_eq!(unavailable, vec!["offline1: /missing/brain.lbug"], "{text}");
         // Every spared instance is named under some proof line.
         for instance in &report.spared {
             assert!(
@@ -20915,9 +20937,10 @@ mod daemon_gc_preview_tests {
             runtime: Some(scratch.path().join("runtime")),
             socket_fallback: scratch.path().join("fallback"),
         };
+        let deleted_db = scratch.path().join("deleted.lbug");
         for (id, boot) in [
             ("aaaaaaaa", Some("/bin/sh")),
-            ("bbbbbbbb", Some("/nonexistent-root-31337/brain.lbug")),
+            ("bbbbbbbb", deleted_db.to_str()),
             ("cccccccc", None),
         ] {
             let dir = roots.state.join(id);
@@ -20992,14 +21015,17 @@ mod daemon_gc_preview_tests {
             socket_fallback: scratch.path().join("fallback"),
         };
         for (id, db) in [
-            ("aaaaaaaa", "/nonexistent-root-31337/a.lbug"),
-            ("bbbbbbbb", "/nonexistent-root-31337/b.lbug"),
+            ("aaaaaaaa", scratch.path().join("a.lbug")),
+            ("bbbbbbbb", scratch.path().join("b.lbug")),
         ] {
             let dir = roots.state.join(id);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join("daemon.log"),
-                format!("[daemon] starting for {db} (instance label-{id})\n"),
+                format!(
+                    "[daemon] starting for {} (instance label-{id})\n",
+                    db.display()
+                ),
             )
             .unwrap();
         }
@@ -21038,11 +21064,15 @@ mod daemon_gc_preview_tests {
     #[test]
     fn agent_gc_text_covers_every_verb() {
         let removed = vec!["io.kehl.nestweaver.aaaaaaaa".to_string()];
-        let spared = vec!["io.kehl.nestweaver.cccccccc".to_string()];
+        let unavailable = vec!["io.kehl.nestweaver.bbbbbbbb".to_string()];
+        let spared = vec![
+            "io.kehl.nestweaver.cccccccc".to_string(),
+            unavailable[0].clone(),
+        ];
         let unreadable = vec!["io.kehl.nestweaver.eeeeeeee".to_string()];
 
-        let dry = render_agent_gc_summary(&removed, 2, &spared, &unreadable, true);
-        assert!(dry.contains("Would remove 1 orphaned launch agent(s); kept 2 live, spared 1."));
+        let dry = render_agent_gc_summary(&removed, 2, &spared, &unavailable, &unreadable, true);
+        assert!(dry.contains("Would remove 1 orphaned launch agent(s); kept 2 live, spared 2."));
         assert!(dry.contains("  would remove: io.kehl.nestweaver.aaaaaaaa"));
         assert!(
             dry.contains("  spared (live daemon, DB path missing): io.kehl.nestweaver.cccccccc")
@@ -21052,12 +21082,15 @@ mod daemon_gc_preview_tests {
             "{dry}"
         );
 
-        let real = render_agent_gc_summary(&removed, 2, &spared, &unreadable, false);
+        assert!(
+            dry.contains("  spared (database location unavailable): io.kehl.nestweaver.bbbbbbbb")
+        );
+        let real = render_agent_gc_summary(&removed, 2, &spared, &unavailable, &unreadable, false);
         assert!(real.contains("Removed 1 orphaned launch agent(s)"));
         assert!(real.contains("  removed: io.kehl.nestweaver.aaaaaaaa"));
         assert!(real.contains("left alone (plist could not be read)"));
 
-        let none = render_agent_gc_summary(&[], 1, &[], &[], true);
+        let none = render_agent_gc_summary(&[], 1, &[], &[], &[], true);
         assert_eq!(
             none,
             "No orphaned launch agents found (1 kept, 0 spared).\n"
