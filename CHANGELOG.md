@@ -4,10 +4,14 @@
 
 ## [12.4.5](https://github.com/Kehl-io/nestweaver/compare/v12.4.4...v12.4.5) (2026-12-26)
 
+### Upgrade notes
+
+- If you are already on 12.4.4, this patch introduces no storage migration, resolver or cache generation change, or vault refresh requirement. Follow the [installation and upgrade guidance](https://docs.nestweaver.kehl.io/getting-started/) for backups and upgrades from older versions.
+- Daemon cleanup preserves diagnostics and launch agents when the database location is unavailable. Automatic reindex can recover from slow local Git without publishing an unverified revision.
+- VS Code chat resolves symbol names to canonical IDs for impact analysis and reports the actual affected callers.
 
 ### Bug Fixes
 
-* **ci:** address Rust 1.101 Clippy regressions ([78e2083](https://github.com/Kehl-io/nestweaver/commit/78e20830c756fd496e9178e5cb64ff0898ce8d8b))
 * **daemon:** retain GC state when database locations are unavailable (nw-1001) ([e3cb28c](https://github.com/Kehl-io/nestweaver/commit/e3cb28cf7bbe4163bc820e9bbce9b4398aa7a3a4))
 * **daemon:** spare GC state for unavailable publication aliases (nw-1001) ([31193cb](https://github.com/Kehl-io/nestweaver/commit/31193cb21683c68c02c34e169dadd47d357efcc4))
 * tolerate slow local Git reindex validation (nw-issues.29) ([15b927b](https://github.com/Kehl-io/nestweaver/commit/15b927babd46de47f97bea102f6202758a561030))
