@@ -37,6 +37,7 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
+    "test": "npm run compile && node --test test/chat-impact.test.cjs",
     "watch": "tsc -watch -p ./"
   },
   "devDependencies": {
