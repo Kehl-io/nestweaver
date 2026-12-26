@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [12.4.5](https://github.com/Kehl-io/nestweaver/compare/v12.4.4...v12.4.5) (2026-12-26)
+
+
+### Bug Fixes
+
+* **ci:** address Rust 1.101 Clippy regressions ([78e2083](https://github.com/Kehl-io/nestweaver/commit/78e20830c756fd496e9178e5cb64ff0898ce8d8b))
+* **ci:** address Rust 1.101 Clippy regressions ([68be25e](https://github.com/Kehl-io/nestweaver/commit/68be25e0db0e556aa315ea1a573c7f0e65492ba0))
+* **daemon:** retain GC state when database locations are unavailable (nw-1001) ([e3cb28c](https://github.com/Kehl-io/nestweaver/commit/e3cb28cf7bbe4163bc820e9bbce9b4398aa7a3a4))
+* **daemon:** spare GC state for unavailable publication aliases (nw-1001) ([31193cb](https://github.com/Kehl-io/nestweaver/commit/31193cb21683c68c02c34e169dadd47d357efcc4))
+* tolerate slow local Git reindex validation (nw-issues.29) ([15b927b](https://github.com/Kehl-io/nestweaver/commit/15b927babd46de47f97bea102f6202758a561030))
+* **vscode:** prioritize impact intent and count affected symbols (nw-issues.32) ([065c2ff](https://github.com/Kehl-io/nestweaver/commit/065c2ffe97bcea611ec3e04bd3a9175da255b0f7))
+* **vscode:** resolve chat impact by symbol UID (nw-issues.32) ([64c0479](https://github.com/Kehl-io/nestweaver/commit/64c04796cca68066c3be001ffde56acb7090827c))
+
 ## [12.4.4](https://github.com/Kehl-io/nestweaver/compare/v12.4.3...v12.4.4) (2026-12-23)
 
 ### Upgrade notes
