@@ -5406,8 +5406,14 @@ fn verify_automatic_head(root: &Path, expected: &str) -> anyhow::Result<()> {
     // A loaded machine may delay or hang the subprocess. Treat failure to
     // confirm HEAD as a deferral instead of holding the writer for the
     // network Git timeout.
-    let output = crate::git_cmd::run_git_with_timeout(git, std::time::Duration::from_millis(500))
-        .map_err(|_| BackgroundIndexInputsChanged("could not verify Git HEAD promptly"))?;
+    let output = crate::git_cmd::run_git_with_timeout(
+        git,
+        crate::git_cmd::LOCAL_GIT_VALIDATION_TIMEOUT,
+    )
+    .map_err(|error| {
+        tracing::debug!(error = %format_args!("{error:#}"), "automatic Git HEAD probe failed");
+        BackgroundIndexInputsChanged("could not verify Git HEAD promptly")
+    })?;
     if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != expected {
         return Err(BackgroundIndexInputsChanged("Git HEAD moved").into());
     }
@@ -5777,7 +5783,7 @@ where
         Some(root) => match crate::git_cmd::shared_git_exclude_fingerprint(Path::new(root)) {
             Ok(proof) => proof,
             Err(error) if background.is_some() => {
-                tracing::warn!(repo_uid = %r_uid, %error, "deferred automatic index until shared Git exclude is readable");
+                tracing::warn!(repo_uid = %r_uid, error = %format_args!("{error:#}"), "deferred automatic index until shared Git exclude is readable");
                 return Err(BackgroundIndexInputsChanged(
                     "shared Git exclude could not be read safely",
                 )

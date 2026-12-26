@@ -2,6 +2,7 @@ use super::{
     ConnectionGuard, DaemonState, EffectiveConfigProvenance, current_repo_eligibility_config,
 };
 use anyhow::{Context, ensure};
+use nestweaver_engine::git_cmd::{LOCAL_GIT_POLL_TIMEOUT, LOCAL_GIT_VALIDATION_TIMEOUT};
 use nestweaver_engine::index::{
     BackgroundIndexInputsChanged, IndexOptions, index_directory_in_background,
 };
@@ -21,7 +22,6 @@ type EmbedOnChange = Mutex<Option<Box<dyn Fn() + Send>>>;
 const CATCH_UP_PATHS: usize = 512;
 const HEAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const HEAD_PROBE_BUDGET: usize = 8;
-const HEAD_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const WATCHED_HEAD_GRACE: Duration = Duration::from_secs(12);
 
 pub(super) fn open(store: &GraphStore, db: &Path) -> anyhow::Result<Mutex<LocalIndexQueue>> {
@@ -93,8 +93,8 @@ pub(super) fn enqueue(
     // checkouts and refused identities to the guarded inline watcher.
     if !already_pending && root.join(".git").try_exists()? {
         let shutdown = AtomicBool::new(false);
-        if checkout_matches_identity(&repo, root, &shutdown) != Some(true)
-            || checkout_head(root, &shutdown).is_none()
+        if checkout_matches_identity(&repo, root, &shutdown, LOCAL_GIT_POLL_TIMEOUT) != Some(true)
+            || checkout_head(root, &shutdown, LOCAL_GIT_POLL_TIMEOUT).is_none()
         {
             return Ok(false);
         }
@@ -242,21 +242,24 @@ impl LocalHeadPoll {
                     continue;
                 }
             }
-            let Some(head) = checkout_head(root, &state.shutdown_started) else {
+            let Some(head) = checkout_head(root, &state.shutdown_started, LOCAL_GIT_POLL_TIMEOUT)
+            else {
                 continue;
             };
             // Shared Git excludes can change source coverage without moving
             // HEAD. Every registered affected checkout participates in this
             // bounded census, including peers without the interactive watcher.
-            let exclude_proof = match nestweaver_engine::git_cmd::shared_git_exclude_fingerprint(
-                root,
-            ) {
-                Ok(proof) => proof,
-                Err(error) => {
-                    tracing::debug!(repo_uid = %repo.uid, %error, "deferred shared Git exclude probe");
-                    None
-                }
-            };
+            let exclude_proof =
+                match nestweaver_engine::git_cmd::shared_git_exclude_fingerprint_with_timeout(
+                    root,
+                    LOCAL_GIT_POLL_TIMEOUT,
+                ) {
+                    Ok(proof) => proof,
+                    Err(error) => {
+                        tracing::debug!(repo_uid = %repo.uid, %error, "deferred shared Git exclude probe");
+                        None
+                    }
+                };
             let exclude_changed =
                 shared_git_exclude_changed(&state.store, &repo.uid, exclude_proof.as_deref())?;
             if head == repo.indexed_sha && !exclude_changed {
@@ -272,7 +275,13 @@ impl LocalHeadPoll {
             {
                 continue;
             }
-            if checkout_matches_identity(repo, root, &state.shutdown_started) != Some(true) {
+            if checkout_matches_identity(
+                repo,
+                root,
+                &state.shutdown_started,
+                LOCAL_GIT_POLL_TIMEOUT,
+            ) != Some(true)
+            {
                 continue;
             }
             let Ok(_admission) = ConnectionGuard::background_write(state) else {
@@ -341,7 +350,7 @@ fn is_git_revision(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn checkout_head(root: &Path, shutdown: &AtomicBool) -> Option<String> {
+fn checkout_head(root: &Path, shutdown: &AtomicBool, timeout: Duration) -> Option<String> {
     let dot_git = root.join(".git");
     let metadata = dot_git.metadata().ok()?;
     if !(metadata.is_dir() || small_regular_file(&metadata)) || !is_registered_checkout_path(root) {
@@ -357,6 +366,7 @@ fn checkout_head(root: &Path, shutdown: &AtomicBool) -> Option<String> {
             "HEAD^{commit}",
         ],
         shutdown,
+        timeout,
     )?;
     if !output.status.success() {
         return None;
@@ -368,7 +378,7 @@ fn checkout_head(root: &Path, shutdown: &AtomicBool) -> Option<String> {
         .strip_prefix("true\n\n")?
         .strip_suffix('\n')?;
     if !is_git_revision(head)
-        || (metadata.is_file() && !small_gitfile_metadata(root, shutdown))
+        || (metadata.is_file() && !small_gitfile_metadata(root, shutdown, timeout))
         || nestweaver_engine::ensure_own_git_metadata(root).is_err()
     {
         return None;
@@ -376,11 +386,15 @@ fn checkout_head(root: &Path, shutdown: &AtomicBool) -> Option<String> {
     Some(head.to_owned())
 }
 
-fn small_gitfile_metadata(root: &Path, shutdown: &AtomicBool) -> bool {
-    let Some(admin) = checkout_git(root, &["rev-parse", "--absolute-git-dir"], shutdown)
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-    else {
+fn small_gitfile_metadata(root: &Path, shutdown: &AtomicBool, timeout: Duration) -> bool {
+    let Some(admin) = checkout_git(
+        root,
+        &["rev-parse", "--absolute-git-dir"],
+        shutdown,
+        timeout,
+    )
+    .filter(|output| output.status.success())
+    .and_then(|output| String::from_utf8(output.stdout).ok()) else {
         return false;
     };
     let Some(admin) = admin.strip_suffix('\n').map(Path::new) else {
@@ -409,8 +423,18 @@ fn is_registered_checkout_path(root: &Path) -> bool {
         && root.canonicalize().is_ok_and(|canonical| canonical == root)
 }
 
-fn checkout_matches_identity(repo: &Repo, root: &Path, shutdown: &AtomicBool) -> Option<bool> {
-    let output = checkout_git(root, &["config", "--get", "remote.origin.url"], shutdown)?;
+fn checkout_matches_identity(
+    repo: &Repo,
+    root: &Path,
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> Option<bool> {
+    let output = checkout_git(
+        root,
+        &["config", "--get", "remote.origin.url"],
+        shutdown,
+        timeout,
+    )?;
     let url = match output.status.code() {
         Some(0) => {
             let url = std::str::from_utf8(&output.stdout).ok()?.trim();
@@ -449,24 +473,36 @@ fn validate_checkout_for_publication(
         "local reindex Git metadata presence changed"
     );
     if git_backed {
-        if !checkout_matches_identity(repo, root, shutdown)
+        if !checkout_matches_identity(repo, root, shutdown, LOCAL_GIT_VALIDATION_TIMEOUT)
             .context("could not verify the registered local checkout's origin")?
         {
             return Err(ForeignCheckout.into());
         }
         ensure!(
-            checkout_head(root, shutdown).as_deref() == Some(expected_head),
+            checkout_head(root, shutdown, LOCAL_GIT_VALIDATION_TIMEOUT)
+                .context("could not verify the registered local checkout's HEAD for publication")?
+                == expected_head,
             "local reindex checkout HEAD or Git metadata changed during preparation"
         );
     }
     Ok(())
 }
 
-fn checkout_git(root: &Path, args: &[&str], shutdown: &AtomicBool) -> Option<Output> {
+fn checkout_git(
+    root: &Path,
+    args: &[&str],
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> Option<Output> {
     let mut git = nestweaver_engine::git_cmd::git_for_registered_checkout(root);
     git.args(args);
-    nestweaver_engine::git_cmd::run_git_with_timeout_cancellable(git, HEAD_PROBE_TIMEOUT, shutdown)
-        .ok()
+    match nestweaver_engine::git_cmd::run_git_with_timeout_cancellable(git, timeout, shutdown) {
+        Ok(output) => Some(output),
+        Err(error) => {
+            tracing::debug!(?args, %error, "registered checkout Git probe failed");
+            None
+        }
+    }
 }
 
 fn run_next(
@@ -562,10 +598,19 @@ fn index_claim(
     );
     let git_backed = claim.root.join(".git").try_exists()?;
     let head = if git_backed {
-        let head = checkout_head(&claim.root, &state.shutdown_started)
-            .context("could not verify HEAD for the registered local checkout")?;
-        if !checkout_matches_identity(&repo, &claim.root, &state.shutdown_started)
-            .context("could not verify the registered local checkout's origin")?
+        let head = checkout_head(
+            &claim.root,
+            &state.shutdown_started,
+            LOCAL_GIT_VALIDATION_TIMEOUT,
+        )
+        .context("could not verify HEAD for the registered local checkout")?;
+        if !checkout_matches_identity(
+            &repo,
+            &claim.root,
+            &state.shutdown_started,
+            LOCAL_GIT_VALIDATION_TIMEOUT,
+        )
+        .context("could not verify the registered local checkout's origin")?
         {
             return Ok(ClaimOutcome::Discarded);
         }
@@ -747,7 +792,7 @@ mod tests {
         };
         let shutdown = AtomicBool::new(false);
         assert_eq!(
-            checkout_matches_identity(&repo, &root, &shutdown),
+            checkout_matches_identity(&repo, &root, &shutdown, LOCAL_GIT_VALIDATION_TIMEOUT),
             Some(true)
         );
         validate_checkout_for_publication(&repo, &root, true, &head, &shutdown).unwrap();
@@ -777,7 +822,7 @@ mod tests {
             "https://example.test/foreign.git",
         ]);
         assert_eq!(
-            checkout_matches_identity(&repo, &root, &shutdown),
+            checkout_matches_identity(&repo, &root, &shutdown, LOCAL_GIT_VALIDATION_TIMEOUT),
             Some(false)
         );
         assert!(

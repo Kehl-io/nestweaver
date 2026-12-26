@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import os
+import shutil
 import signal
 import subprocess
 import time
@@ -23,6 +25,25 @@ def git(fixture, *args):
                                    env=fixture.env, text=True, timeout=20).strip()
 
 
+def delay_publication_head_check(fixture):
+    real_git = shutil.which("git", path=fixture.env["PATH"])
+    assert real_git is not None
+    bin_dir = fixture.root / "slow-git"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "git"
+    # The census uses HEAD^{commit}. Delay the separate automatic index
+    # verification while leaving the discovery pass and ordinary Git alone.
+    wrapper.write_text('''#!/bin/sh
+if [ "$#" = 3 ] && [ "$1" = rev-parse ] && [ "$2" = --verify ] && [ "$3" = HEAD ]; then
+    sleep 0.8
+fi
+exec "$NW_FIXTURE_REAL_GIT" "$@"
+''')
+    wrapper.chmod(0o700)
+    fixture.env["NW_FIXTURE_REAL_GIT"] = real_git
+    fixture.env["PATH"] = os.pathsep.join((str(bin_dir), fixture.env["PATH"]))
+
+
 def commit(fixture, marker):
     (fixture.repo / "main.js").write_text(f"export function {marker}() {{ return 1; }}\n")
     git(fixture, "commit", "-am", marker)
@@ -32,6 +53,7 @@ def commit(fixture, marker):
 def wait_for_revision(fixture, revision, marker):
     deadline = time.monotonic() + 45
     indexed = None
+    queue = None
     while time.monotonic() < deadline:
         result = fixture.run("list-repos", "--db", fixture.db, "--json", timeout=15)
         indexed = next(
@@ -42,10 +64,14 @@ def wait_for_revision(fixture, revision, marker):
         if indexed == revision:
             result = fixture.run("search", marker, "--db", fixture.db, "--json", timeout=15)
             if any(row["name"] == marker for row in json.loads(result.stdout)["results"]):
-                fixture.record(kind="git_revision_searchable", revision=revision, marker=marker)
-                return
+                status = fixture.run("brain", "status", "--db", fixture.db, "--json", timeout=15)
+                queue = json.loads(status.stdout)["index_publication"]["local_reindex"]
+                if queue == {"pending": 0, "running": 0}:
+                    fixture.record(kind="git_revision_searchable", revision=revision,
+                                   marker=marker, queue=queue)
+                    return
         time.sleep(0.25)
-    raise AssertionError(f"wanted searchable {revision} ({marker}), last indexed {indexed}")
+    raise AssertionError(f"wanted searchable {revision} ({marker}), last indexed {indexed}, queue {queue}")
 
 
 def check_watched_head(fixture, before, decoy, origin):
@@ -99,6 +125,7 @@ def main():
     fixture.repo = fixture.root / "repo with\na newline"
     print(f"Local Git catch-up fixture: {fixture.root}", flush=True)
     with fixture:
+        delay_publication_head_check(fixture)
         fixture.create_repository()
         origin = "https://example.invalid/fixture/registered"
         set_origin(fixture, origin)

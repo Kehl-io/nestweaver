@@ -30,6 +30,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+/// Keep the rotating checkout census responsive when one Git process stalls.
+pub const LOCAL_GIT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A claimed publication can tolerate short host stalls, within a bounded
+/// local budget independent of network timeouts.
+pub const LOCAL_GIT_VALIDATION_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Timeout for the network-touching but *lightweight* git operations
 /// (fetch/ls-remote/rev-parse/config): they exchange only refs or small deltas,
 /// so a healthy call finishes in well under a minute. Override with
@@ -351,14 +358,18 @@ pub(crate) fn uses_shared_git_excludes(root: &Path) -> bool {
 /// this checkout. Include the Git-resolved identity and contents; a missing
 /// file (including a missing parent) is a stable, distinct state.
 pub fn shared_git_exclude_fingerprint(root: &Path) -> Result<Option<String>> {
+    shared_git_exclude_fingerprint_with_timeout(root, LOCAL_GIT_VALIDATION_TIMEOUT)
+}
+
+/// Use the census budget when probing several registered repositories.
+pub fn shared_git_exclude_fingerprint_with_timeout(
+    root: &Path,
+    timeout: Duration,
+) -> Result<Option<String>> {
     if !uses_shared_git_excludes(root) {
         return Ok(None);
     }
-    let path = registered_checkout_git_path_with_timeout(
-        root,
-        "info/exclude",
-        std::time::Duration::from_millis(500),
-    )?;
+    let path = registered_checkout_git_path_with_timeout(root, "info/exclude", timeout)?;
     let contents = read_shared_git_exclude(&path)?
         .as_deref()
         .map(crate::hash::blake3_hex_bytes);
