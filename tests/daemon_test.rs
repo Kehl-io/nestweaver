@@ -1255,6 +1255,70 @@ fn autostart_accepts_a_database_name_that_starts_with_a_dash() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn daemon_autostart_does_not_keep_the_callers_writer_open() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    let db_path = dir.path().join("test.lbug");
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    write_test_repo(&repo_dir);
+    create_db(&repo_dir, &db_path);
+    let _guard = IsolatedDaemonGuard::new(&db_path, &home);
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    let mut autostart = StdCommand::new(bin_path());
+    autostart
+        .args(["stale-check", "--db"])
+        .arg(&db_path)
+        .env_remove("NESTWEAVER_NO_DAEMON");
+    // SAFETY: fcntl is async-signal-safe. Set inheritance in the child only
+    // so the test runner's parallel commands never acquire the writer.
+    unsafe {
+        autostart.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 || libc::fcntl(fd, libc::F_DUPFD, 64) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut autostart = Command::from_std(autostart);
+    isolate_nestweaver_cmd(&mut autostart, &home);
+    autostart
+        .env("NESTWEAVER_EPHEMERAL_IDLE_TIMEOUT_SECS", "60")
+        .assert()
+        .success();
+    drop(writer);
+
+    let mut readiness = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll receives one initialized entry and a bounded timeout.
+    assert_eq!(
+        unsafe { libc::poll(&mut readiness, 1, 5_000) },
+        1,
+        "the caller must see EOF before daemon stop"
+    );
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+
+    let mut status = daemon_action_cmd(&db_path, "status");
+    isolate_nestweaver_cmd(&mut status, &home);
+    let status = status.arg("--json").assert().success();
+    let status: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(
+        status["state"], "running",
+        "daemon must still serve: {status}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn live_daemon_status_pipe_to_head_exits_quietly() {
