@@ -92,6 +92,12 @@ pub(crate) struct VaultRootLostDuringPublication {
     pub(crate) root: PathBuf,
 }
 
+/// The watcher's current ignore policy cannot replay previously committed
+/// writes. A full policy reconciliation must publish the resulting inventory.
+#[derive(Debug, thiserror::Error)]
+#[error("vault watcher recovery awaits publication of the newly excluded note inventory")]
+struct VaultReplayNeedsPolicyRefresh;
+
 fn is_vault_root_loss(error: &anyhow::Error) -> bool {
     error.downcast_ref::<VaultRootGone>().is_some()
         || error
@@ -1214,6 +1220,15 @@ impl BrainWatcher {
             }
             match result {
                 Err(error)
+                    if recovering
+                        && error
+                            .downcast_ref::<VaultReplayNeedsPolicyRefresh>()
+                            .is_some() =>
+                {
+                    tracing::warn!(root = %self.vault_root.display(), %error);
+                    failures = failures.saturating_add(1);
+                }
+                Err(error)
                     if self.pin_root_identity
                         && (ready || recovering)
                         && is_vault_root_loss(&error) =>
@@ -1258,6 +1273,35 @@ impl BrainWatcher {
                 root: self.vault_root.clone(),
             }
             .into());
+        }
+        Ok(())
+    }
+
+    fn require_replayable_inventory(
+        &self,
+        store: &GraphStore,
+        v_uid: &str,
+        owed: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let excluded: HashSet<_> = owed
+            .iter()
+            .filter(|path| !self.event_targets_graph(path))
+            .filter_map(|path| path.strip_prefix(&self.vault_root).ok())
+            .collect();
+        if excluded.is_empty() {
+            return Ok(());
+        }
+        // A watched batch skips these paths. Clearing the dirty marker alone
+        // (for example, the daemon's rank/generation recovery) does not
+        // reconcile the inventory under the changed policy.
+        if store.is_index_publication_dirty()
+            || store
+                .list_notes(Some(v_uid))?
+                .iter()
+                .any(|note| excluded.contains(Path::new(&note.file_path)))
+            || store.is_index_publication_dirty()
+        {
+            return Err(VaultReplayNeedsPolicyRefresh.into());
         }
         Ok(())
     }
@@ -1434,18 +1478,22 @@ impl BrainWatcher {
         // disk. A failure does not stop live watching (the supervisor would
         // only restart into the same failure): it is disclosed in the
         // skipped-notes status and retried from the loop below with backoff.
+        // Debt may include notes whose text already landed. A drift scan
+        // alone cannot see their unfinished links, so replay those paths too.
+        let owed = store
+            .db_path()
+            .map(|db| crate::index_md::vault_owed_note_paths(db, &self.vault_root))
+            .unwrap_or_default();
+        if recovering {
+            self.require_replayable_inventory(store, &v_uid, &owed)?;
+        }
         let mut pending = match self.attempt_reconciliation(
             store,
             tantivy.as_deref(),
             &v_uid,
             on_change,
             None,
-            // nw-668: notes a previous run still owed (their text landed,
-            // their code links did not) — invisible to the drift below.
-            store
-                .db_path()
-                .map(|db| crate::index_md::vault_owed_note_paths(db, &self.vault_root))
-                .unwrap_or_default(),
+            owed,
             0,
         ) {
             Ok(pending) => pending,
@@ -5485,6 +5533,86 @@ mod tests {
         assert!(crate::index_md::vault_owed_note_paths(&db_path, &root).is_empty());
         assert!(!store.is_index_publication_dirty());
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_recovery_preserves_excluded_debt_until_policy_inventory_publishes() {
+        let _guard = serial_watcher_test();
+        let (_dir, root, _db_dir, db_path, store, v_uid, mut watcher) = root_state_fixture(&[
+            ("a.md", "# A\n"),
+            ("b.md", "# B\n"),
+            ("keep.md", "# Keep\n"),
+        ]);
+        watcher.pin_root_identity = true;
+        let paths = vec![root.join("a.md"), root.join("b.md")];
+        crate::index_md::record_vault_wikilink_debt(Some(&db_path), &root, &paths);
+        let io = crate::index::FileSystemIndexEpilogueIo;
+        drop(
+            watcher
+                .establish_graph_publication_with_io(&store, &io, &[])
+                .unwrap(),
+        );
+
+        fs::write(root.join(".brainignore"), "a.md\nb.md\n").unwrap();
+        assert!(watcher.reload_ignore_policy().unwrap());
+        let error = watcher
+            .run_inner(&store, &None, true, || panic!("unpublished recovery"))
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<VaultReplayNeedsPolicyRefresh>()
+                .is_some()
+        );
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&db_path, &root),
+            paths
+        );
+        assert!(store.is_index_publication_dirty());
+
+        // The generic publication repair only republishes ranks and the
+        // generation over the existing graph. The vault inventory is still old.
+        let repair = watcher
+            .establish_graph_publication_with_io(&store, &io, &[])
+            .unwrap();
+        watcher
+            .finalize_graph_publication_with_io(repair, &io)
+            .unwrap();
+        let error = watcher
+            .run_inner(&store, &None, true, || panic!("stale inventory"))
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<VaultReplayNeedsPolicyRefresh>()
+                .is_some()
+        );
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&db_path, &root),
+            paths
+        );
+        assert!(!store.is_index_publication_dirty());
+
+        let reader = crate::index_md::filesystem_vault_reader(&root, watcher.note_limits)
+            .strict_enumeration();
+        let vault = store.lookup_vault(&v_uid).unwrap();
+        crate::index_md::refresh_registered_markdown_policy(
+            &reader,
+            &store,
+            &vault,
+            &[],
+            || Ok(()),
+        )
+        .unwrap();
+        let stop = watcher.shutdown_handle();
+        watcher
+            .run_inner(&store, &None, true, || stop.stop())
+            .unwrap();
+
+        let notes = store.list_notes(Some(&v_uid)).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].file_path, "keep.md");
+        assert!(crate::index_md::vault_owed_note_paths(&db_path, &root).is_empty());
+        assert!(!store.is_index_publication_dirty());
     }
 
     /// nw-0rmg counterweight: the watch route is exempt from nw-287's

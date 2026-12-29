@@ -2410,7 +2410,7 @@ fn disclose_vault_root_recovery(value: &mut serde_json::Value, state: &DaemonSta
         "target": target,
         "retry_after_seconds": retry_after_seconds,
         "warning": format!(
-            "vault watcher paused for {target}: waiting for the original vault directory to return; next probe in {retry_after_seconds}s. If a verified replacement mount has a different directory identity, stop the watch session and start it again."
+            "vault watcher paused for {target}: waiting for the original vault directory and any pending inventory publication; next recovery check in {retry_after_seconds}s. If a verified replacement mount has a different directory identity, stop the watch session and start it again."
         ),
     });
     match value
