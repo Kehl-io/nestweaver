@@ -1,7 +1,8 @@
 //! Daemon-owned Markdown link derivation records and admission.
 use super::{
     ConnectionGuard, DaemonState, IndexedSearchMutation, establish_search_reconciliation_debt,
-    finish_search_reconciliation_with_proof, run_full_vault_refresh_with_bridge_debt,
+    establish_search_reconciliation_debt_after, finish_search_reconciliation_with_proof,
+    run_full_vault_refresh_with_bridge_debt,
 };
 use nestweaver_engine::index_limits::NoteLimits;
 use nestweaver_engine::index_md::MarkdownRefreshResult;
@@ -642,7 +643,7 @@ fn reconcile_policy_named(
     vault_uid: &str,
     expected: Option<WatchedRoot>,
 ) -> anyhow::Result<()> {
-    let (vault, coverage, admission, root_change_time) = {
+    let (vault, coverage, mut admission, root_change_time) = {
         let _gate = state.write_gate.blocking_lock("vault_policy_prepare");
         anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
         let vault = state.store.lookup_vault(vault_uid)?;
@@ -724,6 +725,14 @@ fn reconcile_policy_named(
                     );
                     // A remove admitted during the off-gate scan must stay removed.
                     state.store.lookup_vault(&vault.uid)?;
+                    // Search recovery can consume preflight debt while this scan
+                    // is off-gate. Re-establish debt on every actual write
+                    // admission, including reacquisition after publication yield.
+                    admission = establish_search_reconciliation_debt_after(
+                        state,
+                        "vault_policy",
+                        Some(admission),
+                    )?;
                     Ok(gate)
                 },
             )

@@ -24401,6 +24401,91 @@ repos = ["alpha"]
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn policy_reinstates_search_debt_consumed_before_publication() {
+        let state = test_state_with_writer();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::write(root.join("Keep.md"), "# Keep\n").unwrap();
+        std::fs::write(root.join("Drop.md"), "# Drop\n").unwrap();
+        let indexed = index_vault_via_rpc(&state, &root).await;
+        assert_eq!(indexed.last().unwrap().phase, Phase::Done as i32);
+        assert!(
+            load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none()
+        );
+        let uid = state.store.list_vaults(None).unwrap().remove(0).uid;
+        std::fs::write(root.join(".brainignore"), "Drop.md\n").unwrap();
+        let worker = state.clone();
+        let observed = Arc::new(AtomicBool::new(false));
+        let postflight_observed = observed.clone();
+        tokio::task::spawn_blocking(move || {
+            struct ResetPolicyPhaseHook;
+            impl Drop for ResetPolicyPhaseHook {
+                fn drop(&mut self) {
+                    vault_derivation::tests::set_phase_hook(None);
+                }
+            }
+            let _reset = ResetPolicyPhaseHook;
+            let hook_state = worker.clone();
+            let preflight_owner = std::cell::Cell::new(None);
+            vault_derivation::tests::set_phase_hook(Some(Box::new(move |phase| match phase {
+                "reconciling ignore policy" => {
+                    let _gate = hook_state.write_gate.blocking_lock("search_debt_recovery");
+                    let debt = load_search_reconciliation_debt(&hook_state.db_path)
+                        .unwrap()
+                        .expect("the off-gate scan owes preflight debt");
+                    preflight_owner.set(Some(debt.owner));
+                    let reconciliation = hook_state.search.current_snapshot().reconciliation;
+                    assert!(matches!(
+                        reconciliation,
+                        SearchIndexReconciliation::Available(_)
+                    ));
+                    reconcile_pending_search_debt(
+                        &hook_state,
+                        reconciliation,
+                        "search_writer_recovery",
+                    )
+                    .unwrap();
+                    assert!(
+                        load_search_reconciliation_debt(&hook_state.db_path)
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(hook_state.store.list_notes(None).unwrap().len(), 2);
+                }
+                "policy refresh returned" => {
+                    let notes = hook_state.store.list_notes(None).unwrap();
+                    assert_eq!(notes.len(), 1, "the real policy replacement has committed");
+                    assert_eq!(notes[0].file_path, "Keep.md");
+                    let debt = load_search_reconciliation_debt(&hook_state.db_path)
+                        .unwrap()
+                        .expect("the committed replacement needs durable search debt");
+                    assert_eq!(debt.operation, "vault_policy");
+                    assert!(debt.owner > preflight_owner.get().expect("preflight ran"));
+                    postflight_observed.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            })));
+            vault_derivation::migrate_background(&worker, &uid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(observed.load(Ordering::SeqCst));
+        assert!(
+            load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            vault_derivation_record(&state).phase,
+            nestweaver_engine::markdown_derivation::DerivationPhase::Current
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn policy_inventory_reconciliation_retains_failure_backoff_across_retries() {
         use nestweaver_engine::markdown_derivation::DerivationPhase;
         let state = test_state_with_writer();
