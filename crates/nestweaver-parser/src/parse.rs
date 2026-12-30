@@ -1916,7 +1916,15 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     let rewritten = (lang == Language::TypeScript && original_tree.root_node().has_error())
         .then(|| rewrite_type_star_exports(source))
         .flatten();
-    let tree = if let Some(rewritten) = rewritten.as_deref() {
+    let sqlite_recovery = (lang == Language::Sql && original_tree.root_node().has_error())
+        .then(|| mask_sqlite_trigger_blocks(&original_tree, source))
+        .flatten()
+        .and_then(|rewritten| parser.parse(&rewritten, None))
+        .filter(|tree| !tree.root_node().has_error());
+    let recovered_sqlite_tail = sqlite_recovery.is_some();
+    let tree = if let Some(recovered) = sqlite_recovery {
+        recovered
+    } else if let Some(rewritten) = rewritten.as_deref() {
         parser
             .parse(rewritten, None)
             .filter(|tree| !tree.root_node().has_error())
@@ -3013,7 +3021,12 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
     let type_bindings =
         extract_types_from_tree(&tree, &ts_lang, source_bytes, lang, &local_bindings);
 
-    let partial_parse_reason = if lang == Language::Sql
+    let partial_parse_reason = if recovered_sqlite_tail {
+        Some(
+            "partial_parse: SQL trigger was not analyzed; surrounding statements were recovered"
+                .into(),
+        )
+    } else if lang == Language::Sql
         && tree.root_node().has_error()
         && sqlite_trigger_error_tail(&tree, source, &symbols)
     {
@@ -3027,7 +3040,7 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
         symbols,
         references,
         type_bindings,
-        has_syntax_errors: tree.root_node().has_error(),
+        has_syntax_errors: recovered_sqlite_tail || tree.root_node().has_error(),
         partial_parse_reason,
     })
 }
@@ -3067,6 +3080,133 @@ fn assign_same_line_ordinals(symbols: &mut [RawSymbol]) {
     }
 }
 
+fn trigger_error_node(node: tree_sitter::Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "ERROR"
+        && node
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "keyword_trigger")
+}
+
+/// Parse the ordinary SQL around complete SQLite trigger blocks separately
+/// from their unsupported bodies without changing source offsets.
+fn mask_sqlite_trigger_blocks(tree: &tree_sitter::Tree, source: &str) -> Option<Vec<u8>> {
+    let mut masked = None;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for error in root
+        .named_children(&mut cursor)
+        .filter(|node| trigger_error_node(*node))
+    {
+        let start = error.start_byte();
+        let len = sqlite_trigger_end(&source.as_bytes()[start..error.end_byte()])?;
+        let bytes = masked.get_or_insert_with(|| source.as_bytes().to_vec());
+        for byte in &mut bytes[start..start + len] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    }
+    masked
+}
+
+fn sqlite_trigger_end(source: &[u8]) -> Option<usize> {
+    let mut tokens = SqlTriggerTokens { rest: source };
+    if !tokens.next()?.eq_ignore_ascii_case(b"create") {
+        return None;
+    }
+    let mut token = tokens.next()?;
+    if token.eq_ignore_ascii_case(b"temp") || token.eq_ignore_ascii_case(b"temporary") {
+        token = tokens.next()?;
+    }
+    if !token.eq_ignore_ascii_case(b"trigger") {
+        return None;
+    }
+    loop {
+        let token = tokens.next()?;
+        if token.eq_ignore_ascii_case(b"begin") {
+            break;
+        }
+        if token == b";" {
+            return None;
+        }
+    }
+    loop {
+        // SQLite permits DML/SELECT statements here. Refuse an unexpected
+        // next statement rather than swallowing a declaration beyond a
+        // malformed or unterminated trigger.
+        let head = tokens.next()?;
+        if ![
+            b"delete".as_slice(),
+            b"insert",
+            b"replace",
+            b"select",
+            b"update",
+            b"with",
+        ]
+        .iter()
+        .any(|keyword| head.eq_ignore_ascii_case(keyword))
+        {
+            return None;
+        }
+        while tokens.next()? != b";" {}
+        let before_end = tokens.rest;
+        if tokens.next()?.eq_ignore_ascii_case(b"end") && tokens.next()? == b";" {
+            return Some(source.len() - tokens.rest.len());
+        }
+        tokens.rest = before_end;
+    }
+}
+
+struct SqlTriggerTokens<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> SqlTriggerTokens<'a> {
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            self.rest = self.rest.trim_ascii_start();
+            if let Some(comment) = self.rest.strip_prefix(b"--") {
+                self.rest = &comment[comment.iter().position(|&byte| byte == b'\n')?..];
+            } else if let Some(comment) = self.rest.strip_prefix(b"/*") {
+                let end = comment.windows(2).position(|pair| pair == b"*/")? + 2;
+                self.rest = &comment[end..];
+            } else {
+                break;
+            }
+        }
+        let first = *self.rest.first()?;
+        let is_word = |byte: u8| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
+        };
+        let end = match first {
+            b'\'' | b'"' | b'`' | b'[' => {
+                let delimiter = if first == b'[' { b']' } else { first };
+                let mut end = 1;
+                loop {
+                    end += self.rest[end..]
+                        .iter()
+                        .position(|&byte| byte == delimiter)?
+                        + 1;
+                    if first == b'[' || self.rest.get(end) != Some(&delimiter) {
+                        break end;
+                    }
+                    end += 1;
+                }
+            }
+            word if is_word(word) => self
+                .rest
+                .iter()
+                .position(|&byte| !is_word(byte))
+                .unwrap_or(self.rest.len()),
+            _ => 1,
+        };
+        let (token, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        Some(token)
+    }
+}
+
 /// tree-sitter-sequel 0.3.13 represents SQLite's `CREATE TRIGGER ... BEGIN
 /// ... END` region as an ERROR that can swallow all following SQL statements.
 /// Disclose only when that ERROR actually extends past the last captured
@@ -3086,14 +3226,7 @@ fn sqlite_trigger_error_tail(
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
         let error_end_row = node.end_position().row as u32;
-        if node.kind() != "ERROR" || error_end_row < last_symbol_end {
-            continue;
-        }
-        let mut child_cursor = node.walk();
-        if !node
-            .named_children(&mut child_cursor)
-            .any(|child| child.kind() == "keyword_trigger")
-        {
+        if error_end_row < last_symbol_end || !trigger_error_node(node) {
             continue;
         }
         let Ok(error_text) = node.utf8_text(source.as_bytes()) else {

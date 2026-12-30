@@ -327,20 +327,42 @@ fn postgres_trigger_captures_only_the_trigger_name() {
 }
 
 #[test]
-fn sqlite_trigger_tail_loss_keeps_prefix_and_discloses_partial_parse() {
+fn sqlite_trigger_recovers_surrounding_statements_and_discloses_partial_parse() {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/sql/trigger_sqlite.sql");
-    let source = std::fs::read_to_string(&fixture).unwrap();
+    let mut source = std::fs::read_to_string(&fixture).unwrap();
+    source.push_str("SELECT sum(id) FROM a2;\n");
     let parsed = parse_source(Path::new("sql/trigger_sqlite.sql"), &source).unwrap();
     assert!(
         parsed.has_syntax_errors,
         "fixture must exercise the grammar boundary"
     );
-    assert!(parsed.symbols.iter().any(|symbol| symbol.name == "a1"));
+    for (name, line) in [
+        ("a1", 1),
+        ("a2", 3),
+        ("v1", 4),
+        ("b1", 5),
+        ("b2", 6),
+        ("v2", 7),
+    ] {
+        let symbol = parsed
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == name)
+            .unwrap_or_else(|| panic!("missing {name}; symbols: {:?}", parsed.symbols));
+        assert_eq!(symbol.start_line, line);
+        assert!(source[symbol.start_byte.unwrap()..symbol.end_byte.unwrap()].contains(name));
+    }
+    assert!(
+        parsed
+            .references
+            .iter()
+            .any(|reference| reference.name == "sum" && reference.start_line == 8)
+    );
     assert!(parsed.unparsable_skip("sql/trigger_sqlite.sql").is_none());
     let partial = parsed
         .partial_parse_skip("sql/trigger_sqlite.sql")
-        .expect("trigger tail loss is disclosed without hiding the valid prefix");
+        .expect("the unsupported trigger body remains disclosed");
     assert_eq!(partial.reason_code, SkipReasonCode::ParseError);
     assert!(partial.reason.starts_with("partial_parse:"));
 
@@ -352,6 +374,43 @@ fn sqlite_trigger_tail_loss_keeps_prefix_and_discloses_partial_parse() {
         "coverage warning travels beside the file"
     );
     assert!(batch.skipped[0].reason.starts_with("partial_parse:"));
+}
+
+#[test]
+fn sqlite_trigger_recovery_ignores_quoted_and_comment_delimiters() {
+    let source = r#"CREATE TABLE a1 (id INTEGER);
+CREATE TEMP TRIGGER trg AFTER INSERT ON a1
+BEGIN
+  UPDATE a1 SET id = CASE WHEN id = 0 THEN 2 ELSE 1 END;
+  SELECT 'x''; END; y' /* ; END; */; -- ; END;
+END; CREATE TABLE "tail" (id INTEGER);
+"#;
+    let path = Path::new("fixture.sql");
+    let parsed = parse_source(path, source).unwrap();
+    assert!(
+        parsed
+            .symbols
+            .iter()
+            .any(|symbol| { symbol.name.trim_matches('"') == "tail" && symbol.start_line == 6 })
+    );
+    assert!(parsed.has_syntax_errors);
+    assert!(
+        parsed
+            .partial_parse_reason
+            .as_deref()
+            .unwrap()
+            .contains("surrounding")
+    );
+
+    let missing_end = source.replace("END; CREATE TABLE", "CREATE TABLE");
+    let malformed = parse_source(path, &missing_end).unwrap();
+    assert!(malformed.has_syntax_errors);
+    assert!(
+        malformed
+            .partial_parse_reason
+            .as_deref()
+            .is_none_or(|reason| !reason.contains("surrounding"))
+    );
 }
 
 #[test]
