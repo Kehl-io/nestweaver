@@ -123,6 +123,9 @@ pub trait PermissionSource: Send + Sync {
     }
 }
 
+/// Machine-readable ServeUi refusal for active repository or project authorization.
+pub const LOOPBACK_UI_AUTHORIZATION_REFUSED: &str = "authorization_policy_enabled";
+
 /// Consistent guidance for CLI and daemon startup refusals.
 pub fn loopback_ui_refusal(
     source: &dyn PermissionSource,

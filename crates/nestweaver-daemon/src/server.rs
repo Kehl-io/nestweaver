@@ -10345,7 +10345,7 @@ impl NestWeaverDaemon for DaemonService {
                 ok: false,
                 message: message.to_string(),
                 port: 0,
-                error: "authorization_policy_enabled".to_string(),
+                error: nestweaver_engine::authz::LOOPBACK_UI_AUTHORIZATION_REFUSED.to_string(),
             }));
         }
         // A replica cannot index: a code watcher against its read-only backing
