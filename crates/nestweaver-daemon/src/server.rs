@@ -2141,6 +2141,12 @@ pub struct WatcherRegistration {
     started: std::time::Instant,
     started_unix_seconds: u64,
     vault_root_probe_at: Option<Instant>,
+    vault_root: Option<RegisteredVaultRoot>,
+}
+
+struct RegisteredVaultRoot {
+    path: PathBuf,
+    identity: Option<(u64, u64)>,
 }
 
 fn watcher_status(state: &DaemonState) -> Option<nestweaver_proto::WatcherStatus> {
@@ -5432,6 +5438,16 @@ fn register_watcher(
     force: bool,
     owner_pid: Option<i32>,
 ) -> Result<u64, Status> {
+    register_watcher_with_vault_root(state, handle, force, owner_pid, None)
+}
+
+fn register_watcher_with_vault_root(
+    state: &DaemonState,
+    handle: nestweaver_engine::ShutdownHandle,
+    force: bool,
+    owner_pid: Option<i32>,
+    vault_root: Option<RegisteredVaultRoot>,
+) -> Result<u64, Status> {
     let mut guard = state
         .watcher_stop
         .lock()
@@ -5478,10 +5494,18 @@ fn register_watcher(
         id,
         handle,
         owner_pid,
-        kind: "unknown".to_string(),
-        target: String::new(),
+        kind: if vault_root.is_some() {
+            "vault"
+        } else {
+            "unknown"
+        }
+        .to_string(),
+        target: vault_root
+            .as_ref()
+            .map_or_else(String::new, |root| root.path.display().to_string()),
         started: Instant::now(),
         vault_root_probe_at: None,
+        vault_root,
         started_unix_seconds: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -9852,8 +9876,17 @@ impl NestWeaverDaemon for DaemonService {
             // orphaned by a killed CLI is reclaimed automatically instead of
             // blocking every later vault watch until the daemon restarts. `force`
             // remains the override for an incumbent whose owner is ALIVE.
-            let watcher_id = match register_watcher(&self.state, shutdown_handle, force, owner_pid)
-            {
+            let root = RegisteredVaultRoot {
+                path: vault_path.clone(),
+                identity: watcher.admitted_root_identity(),
+            };
+            let watcher_id = match register_watcher_with_vault_root(
+                &self.state,
+                shutdown_handle,
+                force,
+                owner_pid,
+                Some(root),
+            ) {
                 Ok(id) => id,
                 Err(e) if e.code() == tonic::Code::AlreadyExists => {
                     return Ok(Response::new(WatchVaultResponse {
@@ -9869,7 +9902,6 @@ impl NestWeaverDaemon for DaemonService {
                 }
                 Err(e) => return Err(e),
             };
-            describe_watcher(&self.state, watcher_id, "vault", &vault_path);
             let state = self.state.clone();
             let mutation_factory = daemon_mutation_lease_factory(self.state.clone());
             watcher = watcher.with_mutation_lease_factory(mutation_factory);
@@ -24111,6 +24143,150 @@ repos = ["alpha"]
         assert!(service.stop_watch(stop).await.unwrap().into_inner().ok);
         let _ = state.shutdown_tx.send(true);
         migrator.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_policy_respects_the_registered_watcher_root() {
+        let state = test_state_with_writer();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("vault");
+        let moved = root.with_file_name("moved");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("Keep.md"), "# Keep\n").unwrap();
+        std::fs::write(root.join("Drop.md"), "# Drop\n").unwrap();
+        let indexed = index_vault_via_rpc(&state, &root).await;
+        assert_eq!(indexed.last().unwrap().phase, Phase::Done as i32);
+        let service = DaemonService::new(state.clone());
+        let watching = service
+            .watch_vault(Request::new(WatchVaultRequest {
+                vault_path: root.display().to_string(),
+                vault_name_defaulted: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(watching.ok, "{}", watching.message);
+        let id = watching.watcher_id;
+        let stop = state
+            .watcher_stop
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .handle
+            .clone();
+        let mut cleanup = PendingVaultWatch {
+            state: state.clone(),
+            id,
+            stop,
+            armed: true,
+        };
+        let uid = state.store.list_vaults(None).unwrap().remove(0).uid;
+        let note_paths = || {
+            state
+                .store
+                .list_notes(Some(&uid))
+                .unwrap()
+                .into_iter()
+                .map(|note| note.file_path)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let original = note_paths();
+
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".brainignore"), "*.md\n").unwrap();
+        assert!(
+            eventually(|| {
+                state
+                    .watcher_stop
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|watcher| watcher.vault_root_probe_at.is_some())
+            })
+            .await
+        );
+        assert!(vault_derivation::inspect_next(&state).unwrap().is_none());
+        let check_background = async || {
+            let worker = state.clone();
+            let uid = uid.clone();
+            tokio::task::spawn_blocking(move || vault_derivation::migrate_background(&worker, &uid))
+                .await
+                .unwrap()
+                .unwrap_err()
+        };
+        assert!(
+            check_background()
+                .await
+                .to_string()
+                .contains("admitted watcher root")
+        );
+        assert_eq!(note_paths(), original);
+        std::fs::write(root.join("Foreign.md"), "# Foreign\n").unwrap();
+        std::fs::write(root.join(".brainignore"), "Drop.md\n").unwrap();
+        assert!(vault_derivation::inspect_next(&state).unwrap().is_none());
+        assert!(
+            check_background()
+                .await
+                .to_string()
+                .contains("admitted watcher root")
+        );
+        assert_eq!(note_paths(), original);
+        assert!(!state.store.is_index_publication_dirty());
+        assert!(state.store.index_publication_lease_is_unowned());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(moved.join("Drift.md"), "# Drift\n").unwrap();
+        std::fs::write(moved.join(".brainignore"), "Drop.md\n").unwrap();
+        std::fs::rename(&moved, &root).unwrap();
+        assert_eq!(
+            vault_derivation::inspect_next(&state).unwrap().as_deref(),
+            Some(uid.as_str())
+        );
+        let worker = state.clone();
+        let worker_uid = uid.clone();
+        tokio::task::spawn_blocking(move || {
+            vault_derivation::migrate_background(&worker, &worker_uid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            eventually(|| {
+                state
+                    .watcher_stop
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|watcher| {
+                        watcher.id == id && watcher.vault_root_probe_at.is_none()
+                    })
+            })
+            .await
+        );
+        assert_eq!(
+            note_paths(),
+            ["Drift.md".to_string(), "Keep.md".to_string()]
+                .into_iter()
+                .collect()
+        );
+        std::fs::write(root.join("Live.md"), "# Live\n").unwrap();
+        assert!(eventually(|| note_paths().contains("Live.md")).await);
+        assert!(stop_and_drain_watcher(&state, id).await);
+        cleanup.armed = false;
+
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("Operator.md"), "# Deliberately admitted\n").unwrap();
+        let indexed = index_vault_via_rpc(&state, &root).await;
+        assert_eq!(indexed.last().unwrap().phase, Phase::Done as i32);
+        assert_eq!(
+            note_paths(),
+            ["Operator.md".to_string()].into_iter().collect()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
