@@ -27,7 +27,9 @@ use nestweaver_federation::health::{
     MaintenanceProbe, code_is_down, effective_timeout_for_tool, eject_with_cap,
     handle_query_timeout_for_tool, is_upstream_down, local_entry_for_server_repo, log_tool_timeout,
 };
-use nestweaver_federation::results::{count_results, inject_or_wrap_provenance, set_stale_repos};
+use nestweaver_federation::results::{
+    count_results, inject_or_wrap_provenance, reply_usable_for, set_stale_repos,
+};
 
 use crate::DaemonClient;
 use crate::discovery::{RoutingMode, discover_upstreams_with_config};
@@ -400,7 +402,7 @@ impl HybridClient {
                 // Try to enrich with upstream status data (best-effort).
                 if self.has_upstreams() {
                     let timeout = self.upstream_timeout(tool_name, params);
-                    match self.query_upstream(tool_name, params, timeout).await {
+                    match self.query_upstream(tool_name, params, timeout, false).await {
                         Ok(server) if reply_usable(tool_name, &server) => {
                             // Merge scalar/missing keys from server into local result.
                             if let (Some(local_obj), Some(server_obj)) =
@@ -459,18 +461,18 @@ impl HybridClient {
     /// Server-preferred routing: query upstream first, fall back to local.
     async fn query_server_preferred(&mut self, tool_name: &str, params: &Value) -> Result<Value> {
         let timeout = self.upstream_timeout(tool_name, params);
-        match self.query_upstream(tool_name, params, timeout).await {
-            Ok(mut r) => {
-                inject_or_wrap_provenance(&mut r, &["server"], &[]);
-                Ok(r)
+        match self.query_upstream(tool_name, params, timeout, true).await {
+            Ok(mut reply) => {
+                inject_or_wrap_provenance(&mut reply, &["server"], &[]);
+                return Ok(reply);
             }
-            Err(e) => {
-                debug!(error = %e, tool = tool_name, "server-preferred: upstream failed, falling back to local");
-                let mut r = self.query_local(tool_name, params).await?;
-                inject_or_wrap_provenance(&mut r, &["local"], &[]);
-                Ok(r)
+            Err(error) => {
+                debug!(%error, tool = tool_name, "server-preferred: upstream failed, falling back to local");
             }
         }
+        let mut reply = self.query_local(tool_name, params).await?;
+        inject_or_wrap_provenance(&mut reply, &["local"], &[]);
+        Ok(reply)
     }
 
     /// Two-tier routing: local impact + org-wide impact from server.
@@ -553,7 +555,7 @@ impl HybridClient {
             stale_repo = force_server_for_stale_repo,
             "fallback: local results sparse or stale, querying server"
         );
-        match self.query_upstream(tool_name, params, timeout).await {
+        match self.query_upstream(tool_name, params, timeout, false).await {
             Ok(server_result) if !reply_usable(tool_name, &server_result) => {
                 debug!(
                     tool = tool_name,
@@ -654,13 +656,16 @@ impl HybridClient {
                         profile,
                     ),
                 )
-                .await;
+                .await
+                .map(|result| {
+                    result.map(|reply| reply_usable_for(&tool, &p, &reply).then_some(reply))
+                });
                 match &res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(Some(_))) => u.record_tool_latency(&tool, started.elapsed()),
+                    Ok(Ok(None)) => {
                         u.record_query_outcome(
-                            nestweaver_federation::upstream::QueryOutcome::Success,
+                            nestweaver_federation::upstream::QueryOutcome::Unusable,
                         );
-                        u.record_tool_latency(&tool, started.elapsed());
                     }
                     Ok(Err(e)) => u.record_query_outcome(if is_upstream_down(e) {
                         nestweaver_federation::upstream::QueryOutcome::Unavailable
@@ -687,11 +692,9 @@ impl HybridClient {
             Ok(l) => l,
             Err(local_err) => {
                 // The local tier failed (e.g. the daemon is restarting/busy).
-                // Degrade to server-only if the upstream answered — matching every
-                // other hybrid mode (fallback/server-preferred all degrade
-                // gracefully) — instead of failing a request the server could
-                // satisfy. Only propagate the error when BOTH tiers are down.
-                if let Ok(Ok(server)) = server_result {
+                // Preserve the local error unless the upstream supplied an
+                // answer usable by this request.
+                if let Ok(Ok(Some(server))) = server_result {
                     let mut result = server;
                     inject_or_wrap_provenance(&mut result, &["server"], &[]);
                     return Ok(result);
@@ -701,23 +704,16 @@ impl HybridClient {
         };
 
         match server_result {
-            Ok(Ok(server)) if !reply_usable(tool_name, &server) => {
+            Ok(Ok(None)) => {
                 debug!(
                     tool = tool_name,
                     "merge: upstream reply is not a usable answer, using local only"
                 );
-                // nw-tw8v: the body is discarded. Record it on the exact handle
-                // this task queried, as the failure arms below do.
-                if let Some(idx) = selected_idx {
-                    self.upstreams[idx].record_query_outcome(
-                        nestweaver_federation::upstream::QueryOutcome::Unusable,
-                    );
-                }
                 let mut result = local;
                 inject_or_wrap_provenance(&mut result, &["local"], &[]);
                 Ok(result)
             }
-            Ok(Ok(server)) => {
+            Ok(Ok(Some(server))) => {
                 let mappings = selected_idx
                     .map(|i| &self.upstreams[i].vault_mappings)
                     .cloned()
@@ -790,7 +786,7 @@ impl HybridClient {
         }
         let timeout = self.upstream_timeout(tool_name, params);
         let local = self.query_local(tool_name, params).await?;
-        match self.query_upstream(tool_name, params, timeout).await {
+        match self.query_upstream(tool_name, params, timeout, false).await {
             Ok(server) if reply_usable(tool_name, &server) => {
                 let mut merged = nestweaver_federation::results::compose_fanout_results(
                     tool_name, &local, &server,
@@ -986,6 +982,7 @@ impl HybridClient {
         tool_name: &str,
         params: &Value,
         timeout: Duration,
+        require_usable_reply: bool,
     ) -> Result<Value> {
         let repo_hint = extract_repo_hint(params);
         let upstream = find_upstream_for_repo(&self.upstreams, repo_hint)
@@ -1021,10 +1018,16 @@ impl HybridClient {
         )
         .await
         {
+            Ok(Ok(result))
+                if require_usable_reply && !reply_usable_for(tool_name, params, &result) =>
+            {
+                upstream
+                    .record_query_outcome(nestweaver_federation::upstream::QueryOutcome::Unusable);
+                anyhow::bail!("upstream reply was not usable for {tool_name}");
+            }
             Ok(Ok(result)) => {
                 // Recorded as a success here. A caller that discards the body
-                // records `Unusable` itself (`record_unusable_upstream`);
-                // server-preferred routing returns the body as the answer.
+                // records `Unusable` itself (`record_unusable_upstream`).
                 upstream.record_tool_latency(tool_name, started.elapsed());
                 Ok(result)
             }
@@ -2968,30 +2971,82 @@ mod tests {
         }
     }
 
-    /// nw-tw8v: server-preferred routing returns the upstream body as the
-    /// answer even when it is not this tool's usual shape, so the attempt is
-    /// a `success`, not `unusable`. nw-sgey tracks whether that body should be
-    /// returned at all.
     #[tokio::test]
-    async fn server_preferred_bare_reply_is_not_recorded_unusable() {
-        // `Primary` promotes the Merge tool `search_symbols` to ServerPreferred.
-        let (mut client, _local_calls, server_calls, tasks) = fake_regex_hybrid(
-            RoutingMode::Primary,
-            FakeRegexReply::Body(json!({"results": []}).to_string()),
-            FakeRegexReply::Body("not json".to_string()),
-        )
-        .await;
-        let result = client
-            .query("search_symbols", &json!({"query": "needle"}))
-            .await
-            .expect("query");
-        assert_eq!(calls(&server_calls), 1, "upstream was asked");
-        // The bare body is returned as the answer. It is not an object, so it
-        // carries no `_meta`; read the recorded outcome from the handle.
-        assert_eq!(result, json!("not json"), "{result}");
-        assert_eq!(client.upstreams[0].query_outcome(), "success");
-        for task in tasks {
-            task.abort();
+    async fn server_preferred_requires_a_usable_reply() {
+        // Primary promotes the Merge tool search_symbols to ServerPreferred.
+        for (reply, source, outcome, local_count) in [
+            (
+                FakeRegexReply::Body("not json".into()),
+                "local",
+                "unusable",
+                1,
+            ),
+            (
+                FakeRegexReply::Body(r#"{"results":"oops"}"#.into()),
+                "local",
+                "unusable",
+                1,
+            ),
+            (FakeRegexReply::Body("[]".into()), "server", "success", 0),
+            (
+                FakeRegexReply::Status(tonic::Code::InvalidArgument),
+                "local",
+                "rejected",
+                1,
+            ),
+        ] {
+            let (mut client, local_calls, server_calls, tasks) = fake_regex_hybrid(
+                RoutingMode::Primary,
+                FakeRegexReply::Body(
+                    json!({"results": [fake_regex_row("local/a.rs")]}).to_string(),
+                ),
+                reply,
+            )
+            .await;
+            let result = client
+                .query("search_symbols", &json!({"query": "needle"}))
+                .await
+                .expect("query");
+            assert_eq!(calls(&server_calls), 1);
+            assert_eq!(calls(&local_calls), local_count);
+            assert_eq!(result["_meta"]["sources"], json!([source]));
+            assert_eq!(result["results"].as_array().unwrap().len(), local_count);
+            assert_eq!(client.upstreams[0].query_outcome(), outcome);
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_preserves_local_error_when_upstream_reply_is_unusable() {
+        for (body, usable) in [("not json", false), ("[]", true)] {
+            let (mut client, local_calls, server_calls, tasks) = fake_regex_hybrid(
+                RoutingMode::Merge,
+                FakeRegexReply::Status(tonic::Code::FailedPrecondition),
+                FakeRegexReply::Body(body.into()),
+            )
+            .await;
+            let result = client
+                .query("search_symbols", &json!({"query": "needle"}))
+                .await;
+            assert_eq!(calls(&local_calls), 1);
+            assert_eq!(calls(&server_calls), 1);
+            if usable {
+                let result = result.expect("valid server fallback");
+                assert_eq!(result["_meta"]["sources"], json!(["server"]));
+                assert_eq!(client.upstreams[0].query_outcome(), "success");
+            } else {
+                let error = result.expect_err("malformed server reply cannot hide a local error");
+                assert!(
+                    format!("{error:#}").contains("fake upstream failure"),
+                    "{error:#}"
+                );
+                assert_eq!(client.upstreams[0].query_outcome(), "unusable");
+            }
+            for task in tasks {
+                task.abort();
+            }
         }
     }
 
