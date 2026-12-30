@@ -575,9 +575,17 @@ config and points out rule patterns that match a declared vault without matching
 a repository. To serve a vault to callers with restricted tokens, use a separate
 server instance.
 
-The loopback web UI (`nestweaver ui`) is outside this boundary: it binds
-`127.0.0.1`, is started by the administrator and carries no principal identity,
-for repositories, projects, and vaults.
+The loopback web UI (`nestweaver ui`) binds `127.0.0.1` and serves requests
+without a caller identity. The standalone UI and daemon `ServeUi` refuse to
+start when either authorization rule table has entries. Use an authorized CLI
+or MCP client for access under those rules. Instances with no rule entries can
+start the UI as usual, including instances with role tokens alone.
+
+On a trusted machine where every loopback client may read all repositories,
+projects, and vaults served by the UI, set `allow_unrestricted_loopback_ui =
+true` under `[authz]` in the instance config. This opt-in defaults to false and
+takes effect after a daemon restart. RPC and MCP requests still enforce the
+configured authorization rules.
 
 ```toml
 [authz.rules]

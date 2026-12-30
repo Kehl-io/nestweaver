@@ -27209,6 +27209,23 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 }
             }
             if !daemon_ok {
+                let effective_config = nestweaver_client::RestartConfig::for_automatic_cold_start(
+                    &db_path,
+                    config.as_deref(),
+                )?;
+                if let Some(path) = effective_config.as_path() {
+                    let cfg = nestweaver_engine::InstanceConfig::from_file(path)
+                        .with_context(|| format!("loading UI config {}", path.display()))?;
+                    if let Some(authz) = cfg.authz.as_ref()
+                        && let Some(message) = nestweaver_engine::authz::loopback_ui_refusal(
+                            &authz.build_permission_source(),
+                            Some(authz),
+                        )
+                    {
+                        anyhow::bail!("{message}");
+                    }
+                }
+
                 let port = if port == 0 { 3000 } else { port };
                 // Fallback: run the UI server directly (no daemon).
                 let tantivy_path = tantivy_sidecar_path_for(&db_path);

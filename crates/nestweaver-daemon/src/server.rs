@@ -10334,6 +10334,20 @@ impl NestWeaverDaemon for DaemonService {
         }
         let req = request.into_inner();
         let state = self.state.clone();
+        if let Some(message) = nestweaver_engine::authz::loopback_ui_refusal(
+            state.permission_source.as_ref(),
+            state
+                .instance_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.authz.as_ref()),
+        ) {
+            return Ok(Response::new(ServeUiResponse {
+                ok: false,
+                message: message.to_string(),
+                port: 0,
+                error: "authorization_policy_enabled".to_string(),
+            }));
+        }
         // A replica cannot index: a code watcher against its read-only backing
         // store could only fail every batch (nw-888). Serving the UI itself
         // stays allowed.
@@ -19235,17 +19249,10 @@ pub async fn run_server(
                 runtime_repo_configs: runtime_repo_configs.clone(),
                 reload_enqueue_debt: Default::default(),
                 runtime_retrieval_weights: state.runtime_retrieval_weights.clone(),
-                startup_authz_rules: state
+                startup_authz: state
                     .instance_cfg
                     .as_ref()
-                    .and_then(|cfg| cfg.authz.as_ref())
-                    .map(|authz| authz.rules.clone())
-                    .unwrap_or_default(),
-                startup_authz_project_rules: state
-                    .instance_cfg
-                    .as_ref()
-                    .and_then(|cfg| cfg.authz.as_ref())
-                    .map(|authz| authz.project_rules.clone())
+                    .and_then(|cfg| cfg.authz.clone())
                     .unwrap_or_default(),
                 admin_token: admin_tok.clone(),
                 auth_token: opts.auth_token.clone(),
@@ -31998,8 +32005,7 @@ repos = ["alpha"]
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: None,
             device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -32765,6 +32771,62 @@ repos = ["alpha"]
                 !String::from_utf8_lossy(&bytes[..count]).contains("graph:updated"),
                 "stopped UI must not retain generation event work"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_ui_requires_explicit_opt_in_when_authorization_is_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance.toml");
+        write_provenance_test_config(&path, dir.path());
+        let base = std::fs::read_to_string(&path).unwrap();
+
+        for (rules, allow_ui, expected) in [
+            ("[authz.rules]\nfixture = []", false, false),
+            ("[authz.project_rules]\nfixture = []", false, false),
+            ("[authz.rules]\nfixture = []", true, true),
+            ("[authz.rules]", false, true),
+        ] {
+            let config = Arc::new(
+                nestweaver_engine::InstanceConfig::from_toml_str(&format!(
+                    "{base}\n[authz]\nallow_unrestricted_loopback_ui = {allow_ui}\n{rules}\n"
+                ))
+                .unwrap(),
+            );
+            let mut state = test_state_with_writer();
+            let daemon = Arc::get_mut(&mut state).unwrap();
+            daemon.permission_source = build_daemon_permission_source(Some(&config));
+            daemon.instance_cfg = Some(config);
+            if rules == "[authz.rules]" {
+                daemon.admin_token = Some("fixture-admin".to_string());
+            }
+            let service = DaemonService::new(state.clone());
+            let port = free_port();
+
+            let mut restricted = admin_serve_ui_request(port);
+            restricted
+                .extensions_mut()
+                .insert(crate::auth::IsAdmin(false));
+            let error = service.serve_ui(restricted).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
+
+            let response = service
+                .serve_ui(admin_serve_ui_request(port))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.ok, expected, "{rules}: {}", response.message);
+            if expected {
+                assert_eq!(response.port, u32::from(port));
+                let mut stop = Request::new(StopUiRequest {});
+                stop.extensions_mut().insert(crate::auth::IsAdmin(true));
+                assert!(service.stop_ui(stop).await.unwrap().into_inner().ok);
+            } else {
+                assert_eq!(response.error, "authorization_policy_enabled");
+                assert_eq!(response.port, 0);
+                assert!(response.message.contains("allow_unrestricted_loopback_ui"));
+                assert!(state.ui_server.lock().unwrap().is_none());
+            }
         }
     }
 

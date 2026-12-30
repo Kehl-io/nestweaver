@@ -123,6 +123,17 @@ pub trait PermissionSource: Send + Sync {
     }
 }
 
+/// Consistent guidance for CLI and daemon startup refusals.
+pub fn loopback_ui_refusal(
+    source: &dyn PermissionSource,
+    config: Option<&crate::config::AuthzConfig>,
+) -> Option<&'static str> {
+    (source.is_enabled() && !config.is_some_and(|authz| authz.allow_unrestricted_loopback_ui))
+        .then_some(
+            "The loopback web UI cannot start because this instance has repository or project authorization rules. The UI serves data without checking those rules. Use an authorized CLI or MCP client. To deliberately allow unrestricted loopback access, set allow_unrestricted_loopback_ui = true under [authz] in the instance config and restart the daemon if running.",
+        )
+}
+
 /// The projects whose metadata an identity may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VisibleProjects {

@@ -965,6 +965,58 @@ fn mcp_jsonrpc_envelope_validation_matches_direct_and_daemon_modes() {
 }
 
 #[test]
+fn direct_ui_refuses_repository_or_project_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("instance.toml");
+    let db = dir.path().join("brain.lbug");
+    for table in ["rules", "project_rules"] {
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+instance_id = "ui-authorization-fixture"
+repos = []
+
+[snapshot_storage]
+backend = "local"
+path = "{}"
+
+[workspace]
+backend = "local"
+path = "{}"
+
+[inference]
+endpoint = "http://127.0.0.1:11434"
+embedding_model = "unused"
+summary_model = "unused"
+
+[git]
+credential_method = "gh"
+
+[authz.{table}]
+fixture = []
+"#,
+                dir.path().join("snapshots").display(),
+                dir.path().join("workspace").display(),
+            ),
+        )
+        .unwrap();
+
+        no_daemon_cmd()
+            .args(["ui", "--no-open", "--db"])
+            .arg(&db)
+            .arg("--config")
+            .arg(&config)
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .failure()
+            .stderr(contains("The loopback web UI cannot start"))
+            .stderr(contains("allow_unrestricted_loopback_ui"));
+        assert!(!db.exists(), "the UI must refuse before opening the store");
+    }
+}
+
+#[test]
 fn direct_mcp_fails_closed_on_config_and_exposes_only_read_tools() {
     let dir = tempfile::tempdir().unwrap();
     let repo_dir = dir.path().join("repo");
