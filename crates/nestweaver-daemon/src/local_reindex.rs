@@ -527,7 +527,9 @@ fn run_next(
         return Ok(false);
     };
     let repo_uid = &claim.repo_uid;
+    let started = Instant::now();
     let outcome = index_claim(state, queue, &claim);
+    let attempt_ms = started.elapsed().as_millis() as u64;
     let complete = matches!(
         &outcome,
         Ok(ClaimOutcome::Published | ClaimOutcome::Discarded)
@@ -558,7 +560,13 @@ fn run_next(
         Ok(ClaimOutcome::Discarded) => tracing::debug!(repo_uid, "local reindex claim discarded"),
         Ok(ClaimOutcome::Pending) => tracing::debug!(repo_uid, "local reindex remains pending"),
         Err(error) if error.is::<BackgroundIndexInputsChanged>() => {
-            tracing::debug!(repo_uid, %error, "local reindex inputs changed; queued retry");
+            tracing::debug!(
+                repo_uid,
+                generation = claim.generation,
+                attempt_ms,
+                %error,
+                "local reindex inputs changed; queued retry"
+            );
         }
         Err(error) => {
             tracing::warn!(repo_uid, %error, "local reindex remains pending after failure")
