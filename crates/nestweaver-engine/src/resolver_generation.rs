@@ -409,7 +409,10 @@ use std::path::Path;
 ///      and enum values resolve by exact scope; cache 24 reparses facts.
 /// 31 — C# 0.25 and Scala 0.26.15 grammar updates change captured declarations
 ///      and calls; cache 25 reparses unchanged files to replace old facts.
-pub const RESOLVER_GENERATION: u32 = 31;
+/// 32 — Recover statements around supported SQLite trigger boundaries. Cache
+///      26 reparses affected sources; force reindex to publish the declarations
+///      and references that the trigger used to hide.
+pub const RESOLVER_GENERATION: u32 = 32;
 
 /// An unrecorded repo reads as generation 0, so the current generation must
 /// stay above it — otherwise the pre-fix data this module exists to flag would
