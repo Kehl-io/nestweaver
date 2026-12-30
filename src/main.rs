@@ -16752,16 +16752,20 @@ fn acquire_daemon_start_spawn_lock(
     inherited_fd: Option<std::ffi::OsString>,
 ) -> anyhow::Result<Option<nestweaver_client::autostart::SpawnLock>> {
     if let Some(inherited_fd) = inherited_fd {
-        let inherited_fd = inherited_fd
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("inherited parent spawnlock FD is not valid UTF-8"))?
-            .parse::<std::os::fd::RawFd>()
-            .context("inherited parent spawnlock FD is not an integer")?;
+        let inherited_fd = parse_parent_spawn_lock_fd(&inherited_fd)?;
         nestweaver_client::autostart::SpawnLock::inherit_parent_handoff(db_path, inherited_fd)
             .map(Some)
     } else {
         nestweaver_client::autostart::SpawnLock::acquire(db_path).map(Some)
     }
+}
+
+fn parse_parent_spawn_lock_fd(value: &std::ffi::OsStr) -> anyhow::Result<std::os::fd::RawFd> {
+    value
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("inherited parent spawnlock FD is not valid UTF-8"))?
+        .parse()
+        .context("inherited parent spawnlock FD is not an integer")
 }
 
 async fn start_and_verify_restarted_daemon(
@@ -19763,6 +19767,29 @@ fn main() {
             ..
         }
     );
+    let is_daemon_start = matches!(
+        &cli.command,
+        Commands::Daemon {
+            action: DaemonAction::Start { .. },
+            ..
+        }
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if is_daemon_start || is_daemon_run {
+        // Retain the candidate for the normal spawn-lock validation. A bad
+        // value still fails at that validation with the usual diagnostic.
+        let handoff = std::env::var_os(nestweaver_client::autostart::PARENT_SPAWN_LOCK_FD_ENV)
+            .and_then(|value| parse_parent_spawn_lock_fd(&value).ok());
+        // SAFETY: parsing CLI arguments has not created a runtime, started
+        // threads, or retained descriptors beyond the standard streams.
+        if let Err(error) = unsafe { cli::daemon_descriptors::close_inherited_descriptors(handoff) }
+        {
+            let _ = write_stderr(format_args!(
+                "could not close inherited daemon descriptors: {error}"
+            ));
+            process::exit(EXIT_ERROR);
+        }
+    }
     // A3. `daemon start` needs the same exemption on Linux, where it does NOT
     // re-exec `daemon run`: it forks in-process with daemonize2 and calls
     // `run_server` in the child (see the `cfg(not(target_os = "macos"))` start
@@ -19784,16 +19811,7 @@ fn main() {
     // re-derives the same socket path and re-emits both into the daemon log,
     // and every arm below reinstalls the parent's subscriber the moment the
     // fork decision is known. It is still a behavior change on this command.
-    #[cfg(not(target_os = "macos"))]
-    let forks_into_daemon = matches!(
-        &cli.command,
-        Commands::Daemon {
-            action: DaemonAction::Start { .. },
-            ..
-        }
-    );
-    #[cfg(target_os = "macos")]
-    let forks_into_daemon = false;
+    let forks_into_daemon = cfg!(not(target_os = "macos")) && is_daemon_start;
     CLI_NO_COLOR.store(
         cli.no_color || cli.plain,
         std::sync::atomic::Ordering::Relaxed,

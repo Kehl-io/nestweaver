@@ -3277,9 +3277,16 @@ pub(crate) fn refresh_watched_paths(
     ignore_set: &GlobSet,
     note_limits: crate::index_limits::NoteLimits,
     unwatchable: &[SkippedFile],
+    admitted_root_matches: &dyn Fn() -> bool,
     lease: &WatchLeaseAcquirer<'_>,
 ) -> Result<WatchedRefresh, anyhow::Error> {
     let root_identity = watched_root_identity(vault_root);
+    if !admitted_root_matches() {
+        return Err(crate::watcher::VaultRootGone {
+            root: vault_root.to_path_buf(),
+        }
+        .into());
+    }
     let v_uid = vault_uid(instance_id, &vault_root.to_string_lossy());
     let mut not_landed = Vec::new();
     let mut files: HashSet<PathBuf> = store
@@ -3451,19 +3458,31 @@ pub(crate) fn refresh_watched_paths(
     // caller cannot release a possibly changed publication as unchanged.
     let attempted = std::cell::Cell::new(false);
     let checked_lease = || {
-        let guard = lease()?;
-        if root_identity.is_none() || watched_root_identity(vault_root) != root_identity {
+        let guard = lease();
+        if matches!(&guard, Err(error)
+            if error.downcast_ref::<crate::watcher::WatchMutationRefused>().is_some())
+        {
+            return guard;
+        }
+        // The caller's lease factory also checks ignore policy. A root loss
+        // can make that check fail before it returns the guard; retain the
+        // root-loss reason even then, except when shutdown already won.
+        if root_identity.is_none()
+            || watched_root_identity(vault_root) != root_identity
+            || !admitted_root_matches()
+        {
             if attempted.get() {
-                anyhow::bail!(
-                    "vault root changed during watched publication: {}",
-                    vault_root.display()
-                );
+                return Err(crate::watcher::VaultRootLostDuringPublication {
+                    root: vault_root.to_path_buf(),
+                }
+                .into());
             }
             return Err(crate::watcher::VaultRootGone {
                 root: vault_root.to_path_buf(),
             }
             .into());
         }
+        let guard = guard?;
         attempted.set(true);
         Ok(guard)
     };
@@ -9239,6 +9258,7 @@ mod tests {
             &GlobSet::empty(),
             crate::index_limits::NoteLimits::default(),
             unwatchable,
+            &|| true,
             &lease,
         )
     }
@@ -9828,6 +9848,7 @@ mod tests {
             &GlobSet::empty(),
             crate::index_limits::NoteLimits::default(),
             &[],
+            &|| true,
             &lease,
         )
         .expect("an unstat-able note must not fail the batch");

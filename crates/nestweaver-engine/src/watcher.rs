@@ -69,9 +69,9 @@ pub struct WatchMutationRefused;
 struct WatchPolicyChanged;
 
 /// nw-0rmg: the watched vault root is gone (missing, not a directory, or an
-/// empty directory with a different identity now sits at its path, as after
-/// an unmount that leaves the mount point). The batch is refused: a missing
-/// root is not evidence that its notes were deleted. Ends the watcher.
+/// a replacement now sits at its path, as after an unmount that leaves the
+/// mount point). The batch is refused: a missing
+/// root is not evidence that its notes were deleted. Ends the subscription.
 ///
 /// It is only ever raised before any graph write: at the top of
 /// `process_batch`, while collecting directory-event paths, and in the
@@ -82,6 +82,27 @@ struct WatchPolicyChanged;
 #[error("vault root '{}' was deleted or unmounted", .root.display())]
 pub(crate) struct VaultRootGone {
     pub(crate) root: PathBuf,
+}
+
+/// The root disappeared after a watched transaction could have committed.
+/// Retirement must preserve the abandoned marker and persisted replay debt.
+#[derive(Debug, thiserror::Error)]
+#[error("vault root changed during watched publication: {}", .root.display())]
+pub(crate) struct VaultRootLostDuringPublication {
+    pub(crate) root: PathBuf,
+}
+
+/// The watcher's current ignore policy cannot replay previously committed
+/// writes. A full policy reconciliation must publish the resulting inventory.
+#[derive(Debug, thiserror::Error)]
+#[error("vault watcher recovery awaits publication of the newly excluded note inventory")]
+struct VaultReplayNeedsPolicyRefresh;
+
+fn is_vault_root_loss(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<VaultRootGone>().is_some()
+        || error
+            .downcast_ref::<VaultRootLostDuringPublication>()
+            .is_some()
 }
 
 /// nw-0rmg: what the vault root looks like at the top of a batch or a tick.
@@ -382,8 +403,11 @@ pub struct BrainWatcher {
     /// nw-0rmg: the vault root's `(device, inode)` when the watcher was built
     /// (`None` where the platform has none, or the root was not there). An
     /// empty directory with a different identity at the same path is a gone
-    /// root; a populated one re-baselines this value (see `vault_root_state`).
+    /// root; a direct watcher may re-baseline on a populated replacement.
     root_identity: std::sync::Mutex<Option<(u64, u64)>>,
+    /// An automatically restarted daemon subscription must stay bound to the
+    /// root admitted by the original WatchVault request.
+    pin_root_identity: bool,
 }
 
 impl BrainWatcher {
@@ -594,7 +618,9 @@ impl BrainWatcher {
         &self,
         publication: nestweaver_store::IndexPublicationLease<'_>,
     ) {
-        if self.stop_flag.load(Ordering::Acquire) {
+        // This batch may have inherited an interrupted publication. Its
+        // own refusal cannot prove the previous owner made no graph writes.
+        if publication.is_recovered() || self.stop_flag.load(Ordering::Acquire) {
             return;
         }
         let _lease = match self.acquire_mutation_lease("watch_vault_batch") {
@@ -671,6 +697,7 @@ impl BrainWatcher {
             unwatchable_rows: std::sync::Mutex::new(Vec::new()),
             startup_unreadable_rows: std::sync::Mutex::new(Vec::new()),
             root_identity: std::sync::Mutex::new(root_identity),
+            pin_root_identity: false,
         }
     }
 
@@ -679,15 +706,17 @@ impl BrainWatcher {
     /// `Path::exists` could not tell the two apart (it is `false` for any
     /// error, including a parent that refuses search).
     ///
-    /// The configured path is the vault's identity, so a populated directory
-    /// at that path is treated as the vault even when its `(device, inode)`
-    /// changed (a remount gets a new device; FUSE and CIFS file systems may
-    /// not keep inode numbers stable). The baseline is then re-taken. Only an
-    /// empty directory with a different identity (an empty mount point, or a
-    /// fresh empty folder) reads `Gone`. Entries whose names start with `.`
-    /// do not make a directory populated.
+    /// A direct watcher may re-baseline a populated replacement. A supervised
+    /// watcher requires the originally admitted directory: starting a full
+    /// drift scan of a different directory would infer deletions in the vault
+    /// that moved away.
     fn vault_root_state(&self) -> VaultRootState {
-        match std::fs::metadata(&self.vault_root) {
+        let metadata = if self.pin_root_identity {
+            std::fs::symlink_metadata(&self.vault_root)
+        } else {
+            std::fs::metadata(&self.vault_root)
+        };
+        match metadata {
             Ok(meta) if !meta.is_dir() => VaultRootState::Gone,
             Ok(meta) => {
                 let current = dir_identity(&meta);
@@ -695,6 +724,9 @@ impl BrainWatcher {
                     .root_identity
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.pin_root_identity && (baseline.is_none() || current != *baseline) {
+                    return VaultRootState::Gone;
+                }
                 if baseline.is_none() || current == *baseline {
                     return VaultRootState::Present;
                 }
@@ -1085,7 +1117,7 @@ impl BrainWatcher {
     ///
     /// Opens its own `GraphStore` from `self.db_path`. For sharing a store
     /// with the web server, use `run_with_store` instead.
-    pub fn run(self) -> Result<(), anyhow::Error> {
+    pub fn run(mut self) -> Result<(), anyhow::Error> {
         self.ensure_ignore_loaded()?;
         // nw-C1: this watcher is a writer, so it reconciles an abandoned
         // publication left by a crashed indexer instead of inheriting the wedge.
@@ -1097,13 +1129,13 @@ impl BrainWatcher {
             &self.db_path,
             &authority,
         )?);
-        self.run_inner(store, None)
+        self.run_inner(&store, &None, false, || {})
     }
 
     /// Run under an exact writer authority already held by the caller for the
     /// watcher's complete lifetime.
     pub fn run_with_write_lease(
-        self,
+        mut self,
         authority: &nestweaver_store::DbWriteLease,
     ) -> Result<(), anyhow::Error> {
         self.ensure_ignore_loaded()?;
@@ -1111,7 +1143,7 @@ impl BrainWatcher {
             &self.db_path,
             authority,
         )?);
-        self.run_inner(store, None)
+        self.run_inner(&store, &None, false, || {})
     }
 
     /// Like `run`, but uses a caller-provided `Arc<GraphStore>` and invokes
@@ -1119,12 +1151,159 @@ impl BrainWatcher {
     /// also receives the graph-generation bump so the web server can emit
     /// an SSE event to connected clients.
     pub fn run_with_store(
-        self,
+        mut self,
         store: Arc<GraphStore>,
         on_change: Option<Box<dyn Fn() + Send>>,
     ) -> Result<(), anyhow::Error> {
         self.ensure_ignore_loaded()?;
-        self.run_inner(store, on_change)
+        self.run_inner(&store, &on_change, false, || {})
+    }
+
+    /// Run a daemon-owned watch session. After losing a ready subscription,
+    /// wait for the admitted vault to return and re-run startup drift before
+    /// resuming live monitoring. Retain the original stop handle throughout.
+    /// The retry callback receives the next probe deadline, then `None` once
+    /// startup has completed and the watcher can receive live events again.
+    pub fn run_with_vault_root_recovery(
+        mut self,
+        store: Arc<GraphStore>,
+        on_change: Option<Box<dyn Fn() + Send>>,
+        admitted_root: &Path,
+        mut on_retry: impl FnMut(Option<Instant>),
+    ) -> Result<(), anyhow::Error> {
+        anyhow::ensure!(
+            self.vault_root == admitted_root,
+            "vault root changed while starting the watcher"
+        );
+        self.ensure_ignore_loaded()?;
+        self.pin_root_identity = cfg!(unix);
+        let mut failures: u32 = 0;
+        while !self.stop_flag.load(Ordering::Acquire) {
+            let recovering = failures > 0;
+            if recovering {
+                let deadline =
+                    Instant::now() + reconcile_retry_delay(self.reconcile_retry_base, failures);
+                on_retry(Some(deadline));
+                // The worker owns no mutation lease during the wait. Poll
+                // the shared stop flag even at the longest retry interval.
+                while !self.stop_flag.load(Ordering::Acquire) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                }
+                if self.stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if !self.returned_vault_root_ready() {
+                    failures = failures.saturating_add(1);
+                    continue;
+                }
+                if let Err(error) = self.reload_ignore_policy() {
+                    tracing::warn!(root = %self.vault_root.display(), %error,
+                        "vault watcher recovery is waiting for a readable ignore policy");
+                    failures = failures.saturating_add(1);
+                    continue;
+                }
+            }
+
+            let mut ready = false;
+            let result = self.run_inner(&store, &on_change, recovering, || {
+                ready = true;
+                if recovering {
+                    on_retry(None);
+                }
+            });
+            if self.stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            match result {
+                Err(error)
+                    if recovering
+                        && error
+                            .downcast_ref::<VaultReplayNeedsPolicyRefresh>()
+                            .is_some() =>
+                {
+                    tracing::warn!(root = %self.vault_root.display(), %error);
+                    failures = failures.saturating_add(1);
+                }
+                Err(error)
+                    if self.pin_root_identity
+                        && (ready || recovering)
+                        && is_vault_root_loss(&error) =>
+                {
+                    failures = if ready { 1 } else { failures.saturating_add(1) };
+                }
+                result => return result,
+            }
+        }
+        Ok(())
+    }
+
+    fn pinned_vault_root_matches(&self) -> bool {
+        matches!(self.vault_root_state(), VaultRootState::Present)
+            && self
+                .vault_root
+                .canonicalize()
+                .is_ok_and(|canonical| canonical == self.vault_root)
+    }
+
+    fn returned_vault_root_ready(&self) -> bool {
+        self.pinned_vault_root_matches()
+            && std::fs::read_dir(&self.vault_root).is_ok_and(|mut entries| {
+                entries.any(|entry| {
+                    entry.is_ok_and(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+                })
+            })
+    }
+
+    fn require_subscription_root(&self, recovering: bool) -> anyhow::Result<()> {
+        if !self.pin_root_identity {
+            return Ok(());
+        }
+        let available = if recovering {
+            self.returned_vault_root_ready()
+        } else {
+            self.pinned_vault_root_matches()
+                || matches!(self.vault_root_state(), VaultRootState::Unreachable(_))
+        };
+        if !available {
+            return Err(VaultRootGone {
+                root: self.vault_root.clone(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn require_replayable_inventory(
+        &self,
+        store: &GraphStore,
+        v_uid: &str,
+        owed: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let excluded: HashSet<_> = owed
+            .iter()
+            .filter(|path| !self.event_targets_graph(path))
+            .filter_map(|path| path.strip_prefix(&self.vault_root).ok())
+            .collect();
+        if excluded.is_empty() {
+            return Ok(());
+        }
+        // A watched batch skips these paths. Clearing the dirty marker alone
+        // (for example, the daemon's rank/generation recovery) does not
+        // reconcile the inventory under the changed policy.
+        if store.is_index_publication_dirty()
+            || store
+                .list_notes(Some(v_uid))?
+                .iter()
+                .any(|note| excluded.contains(Path::new(&note.file_path)))
+            || store.is_index_publication_dirty()
+        {
+            return Err(VaultReplayNeedsPolicyRefresh.into());
+        }
+        Ok(())
     }
 
     /// nw-684: refuse to start, before any scan or reconciliation, when the
@@ -1138,13 +1317,16 @@ impl BrainWatcher {
 
     /// Shared implementation used by both `run` and `run_with_store`.
     fn run_inner(
-        mut self,
-        store: Arc<GraphStore>,
-        on_change: Option<Box<dyn Fn() + Send>>,
+        &mut self,
+        store: &GraphStore,
+        on_change: &Option<Box<dyn Fn() + Send>>,
+        recovering: bool,
+        on_ready: impl FnOnce(),
     ) -> Result<(), anyhow::Error> {
         if self.stop_flag.load(Ordering::Acquire) {
             anyhow::bail!("brain watcher stopped before startup");
         }
+        self.require_subscription_root(recovering)?;
         // Subscribe before slow initialization: the channel buffers every
         // mutation while initial publication and callbacks are running.
         // Channel from the debouncer into our loop.
@@ -1171,15 +1353,21 @@ impl BrainWatcher {
         };
         #[cfg(not(test))]
         let tree = crate::watch_tree::TreeWatch::start(watcher, &self.vault_root);
-        let mut tree = tree.with_context(|| format!("watch {}", self.vault_root.display()))?;
+        let mut tree = match tree {
+            Ok(tree) => tree,
+            Err(error) => {
+                self.require_subscription_root(recovering)?;
+                return Err(error).with_context(|| format!("watch {}", self.vault_root.display()));
+            }
+        };
         // notify 9 reports directories it could not watch to the handler
         // while `watch` runs; disclose them like the failed-watch fallback did.
         tree.absorb_startup_errors(&rx, &requeue);
         drop(requeue);
-        self.disclose_unwatchable_dirs(&store, tree.unwatchable(), true);
+        self.disclose_unwatchable_dirs(store, tree.unwatchable(), true);
         let mut subscribed_unwatchable = tree.unwatchable().to_vec();
         // Use external Tantivy if provided (daemon mode), otherwise open from path.
-        let tantivy: Option<Arc<TantivyIndex>> = if let Some(ext) = self.external_tantivy.take() {
+        let tantivy: Option<Arc<TantivyIndex>> = if let Some(ext) = self.external_tantivy.clone() {
             Some(ext)
         } else {
             match &self.tantivy_path {
@@ -1201,76 +1389,84 @@ impl BrainWatcher {
         // Make sure the Vault node exists — first-time runs (no prior
         // `brain add`) still get a working graph.
         let v_uid = vault_uid(&self.instance_id, &self.vault_root.to_string_lossy());
-        // An empty name keeps a registered vault's own name; later batches
-        // resolve it the same way in the refresh route.
-        let vault_name = crate::vault_registration::effective_vault_name(
-            &store,
-            &v_uid,
-            &self.vault_name,
-            &self.vault_root,
-        );
-        // nw-608: before publishing the Vault node below.
-        crate::vault_registration::refuse_new_local_vault(
-            &store,
-            &v_uid,
-            &vault_name,
-            &self.vault_root,
-            &self.instance_id,
-        )?;
-        let _initial_mutation_lease = match self.acquire_mutation_lease("watch_vault_initial") {
-            Ok(lease) => {
-                // nw-744 (3): `brain remove` sets the stop flag while it still
-                // holds the write gate. Startup can already be blocked on this
-                // lease; once the gate is released the vault is gone, and
-                // publishing or upserting would recreate it. The batch path
-                // checks this inside `try_acquire_batch_lease`. This lease is
-                // acquired directly, so the same check has to happen here,
-                // before publication or `ensure_vault`.
-                if self.stop_flag.load(Ordering::Acquire) {
-                    tracing::info!(
-                        "BrainWatcher startup refused because the watcher is stopping; exiting"
-                    );
+        // A resumed subscription already owns a registered vault. Defer
+        // publication to its replay: publishing an unchanged vault row here
+        // could clear a marker from the interrupted batch before replaying it.
+        if !recovering {
+            // An empty name keeps a registered vault's own name; later batches
+            // resolve it the same way in the refresh route.
+            let vault_name = crate::vault_registration::effective_vault_name(
+                store,
+                &v_uid,
+                &self.vault_name,
+                &self.vault_root,
+            );
+            // nw-608: before publishing the Vault node below.
+            crate::vault_registration::refuse_new_local_vault(
+                store,
+                &v_uid,
+                &vault_name,
+                &self.vault_root,
+                &self.instance_id,
+            )?;
+            let _initial_mutation_lease = match self.acquire_mutation_lease("watch_vault_initial") {
+                Ok(lease) => {
+                    // nw-744 (3): `brain remove` sets the stop flag while it still
+                    // holds the write gate. Startup can already be blocked on this
+                    // lease; once the gate is released the vault is gone, and
+                    // publishing or upserting would recreate it. The batch path
+                    // checks this inside `try_acquire_batch_lease`. This lease is
+                    // acquired directly, so the same check has to happen here,
+                    // before publication or `ensure_vault`.
+                    if self.stop_flag.load(Ordering::Acquire) {
+                        tracing::info!(
+                            "BrainWatcher startup refused because the watcher is stopping; exiting"
+                        );
+                        return Ok(());
+                    }
+                    lease
+                }
+                Err(error) if error.downcast_ref::<WatchMutationRefused>().is_some() => {
+                    tracing::info!("BrainWatcher startup refused during shutdown; exiting");
                     return Ok(());
                 }
-                lease
-            }
-            Err(error) if error.downcast_ref::<WatchMutationRefused>().is_some() => {
-                tracing::info!("BrainWatcher startup refused during shutdown; exiting");
-                return Ok(());
-            }
-            Err(error) => return Err(error.context("acquire brain watcher startup lease")),
-        };
-        let initial_publication = self.establish_graph_publication_with_io(
-            &store,
-            &crate::index::FileSystemIndexEpilogueIo,
-            &[],
-        )?;
-        let ensure_result = ensure_vault(
-            &store,
-            &v_uid,
-            &self.vault_root,
-            &self.instance_id,
-            &vault_name,
-        );
-        let initial_finalization = self.finalize_graph_publication_with_io(
-            initial_publication,
-            &crate::index::FileSystemIndexEpilogueIo,
-        );
-        match (ensure_result, initial_finalization) {
-            (Ok(()), Ok(())) => {
-                if let Some(ref cb) = on_change {
-                    cb();
+                Err(error) => return Err(error.context("acquire brain watcher startup lease")),
+            };
+            // Admission and filesystem subscription may have raced an unmount.
+            // Recheck before writing anything under the startup mutation lease.
+            self.require_subscription_root(recovering)?;
+            let initial_publication = self.establish_graph_publication_with_io(
+                store,
+                &crate::index::FileSystemIndexEpilogueIo,
+                &[],
+            )?;
+            let ensure_result = ensure_vault(
+                store,
+                &v_uid,
+                &self.vault_root,
+                &self.instance_id,
+                &vault_name,
+            );
+            let initial_finalization = self.finalize_graph_publication_with_io(
+                initial_publication,
+                &crate::index::FileSystemIndexEpilogueIo,
+            );
+            match (ensure_result, initial_finalization) {
+                (Ok(()), Ok(())) => {
+                    if let Some(cb) = on_change {
+                        cb();
+                    }
+                }
+                (Err(error), Ok(())) => return Err(error),
+                (Ok(()), Err(error)) => return Err(error.into()),
+                (Err(error), Err(finalization)) => {
+                    return Err(error.context(format!(
+                        "Vault upsert also failed mandatory publication: {finalization}"
+                    )));
                 }
             }
-            (Err(error), Ok(())) => return Err(error),
-            (Ok(()), Err(error)) => return Err(error.into()),
-            (Err(error), Err(finalization)) => {
-                return Err(error.context(format!(
-                    "Vault upsert also failed mandatory publication: {finalization}"
-                )));
-            }
+            drop(_initial_mutation_lease);
         }
-        drop(_initial_mutation_lease);
 
         if self.stop_flag.load(Ordering::Acquire) {
             anyhow::bail!("brain watcher stopped during startup");
@@ -1282,21 +1478,26 @@ impl BrainWatcher {
         // disk. A failure does not stop live watching (the supervisor would
         // only restart into the same failure): it is disclosed in the
         // skipped-notes status and retried from the loop below with backoff.
+        // Debt may include notes whose text already landed. A drift scan
+        // alone cannot see their unfinished links, so replay those paths too.
+        let owed = store
+            .db_path()
+            .map(|db| crate::index_md::vault_owed_note_paths(db, &self.vault_root))
+            .unwrap_or_default();
+        if recovering {
+            self.require_replayable_inventory(store, &v_uid, &owed)?;
+        }
         let mut pending = match self.attempt_reconciliation(
-            &store,
+            store,
             tantivy.as_deref(),
             &v_uid,
-            &on_change,
+            on_change,
             None,
-            // nw-668: notes a previous run still owed (their text landed,
-            // their code links did not) — invisible to the drift below.
-            store
-                .db_path()
-                .map(|db| crate::index_md::vault_owed_note_paths(db, &self.vault_root))
-                .unwrap_or_default(),
+            owed,
             0,
         ) {
             Ok(pending) => pending,
+            Err(error) if is_vault_root_loss(&error) => return Err(error),
             Err(error) => {
                 tracing::info!(
                     "BrainWatcher startup reconciliation refused during shutdown; exiting: {error:#}"
@@ -1304,6 +1505,11 @@ impl BrainWatcher {
                 return Ok(());
             }
         };
+        self.require_subscription_root(recovering)?;
+        if self.stop_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        on_ready();
         if let Some(ready) = self.ready_callback.take() {
             ready();
         }
@@ -1348,16 +1554,19 @@ impl BrainWatcher {
             // the receive timeout tick and a busy one between batches.
             if let Some(owed) = pending.take_if(|owed| Instant::now() >= owed.next_attempt) {
                 match self.attempt_reconciliation(
-                    &store,
+                    store,
                     tantivy.as_deref(),
                     &v_uid,
-                    &on_change,
+                    on_change,
                     owed.paths,
                     owed.also_replay,
                     owed.failures,
                 ) {
                     Ok(next) => pending = next,
                     Err(error) if error.downcast_ref::<WatchPolicyChanged>().is_some() => {}
+                    Err(error) if is_vault_root_loss(&error) => {
+                        return Err(error);
+                    }
                     Err(_) => return Ok(()),
                 }
             }
@@ -1374,9 +1583,9 @@ impl BrainWatcher {
                     // cannot be reached (a parent refuses search) keeps it
                     // running; its batches are owed until it answers again.
                     if matches!(self.vault_root_state(), VaultRootState::Gone) {
-                        tracing::error!(
+                        tracing::warn!(
                             vault = %self.vault_root.display(),
-                            "vault root no longer exists; watcher exiting"
+                            "vault root is no longer available; ending the filesystem subscription"
                         );
                         return Err(VaultRootGone {
                             root: self.vault_root.clone(),
@@ -1386,7 +1595,7 @@ impl BrainWatcher {
                     tree.absorb_errors(&[err]);
                     if tree.unwatchable() != subscribed_unwatchable.as_slice() {
                         subscribed_unwatchable = tree.unwatchable().to_vec();
-                        self.disclose_unwatchable_dirs(&store, &subscribed_unwatchable, true);
+                        self.disclose_unwatchable_dirs(store, &subscribed_unwatchable, true);
                     }
                     continue;
                 }
@@ -1398,9 +1607,9 @@ impl BrainWatcher {
                     // at most every 250 ms. nw-0rmg: an unreachable root is
                     // not a gone one; the watcher keeps running.
                     if matches!(self.vault_root_state(), VaultRootState::Gone) {
-                        tracing::error!(
+                        tracing::warn!(
                             vault = %self.vault_root.display(),
-                            "vault root vanished during watch; exiting"
+                            "vault root vanished during watch; ending the filesystem subscription"
                         );
                         return Err(VaultRootGone {
                             root: self.vault_root.clone(),
@@ -1429,31 +1638,30 @@ impl BrainWatcher {
             batch.extend(adopted);
             if tree.unwatchable() != subscribed_unwatchable.as_slice() {
                 subscribed_unwatchable = tree.unwatchable().to_vec();
-                self.disclose_unwatchable_dirs(&store, &subscribed_unwatchable, true);
+                self.disclose_unwatchable_dirs(store, &subscribed_unwatchable, true);
             }
             let replay_paths = batch.clone();
-            let processed =
-                self.process_batch(&store, tantivy.as_deref(), &v_uid, batch, &on_change);
+            let processed = self.process_batch(store, tantivy.as_deref(), &v_uid, batch, on_change);
             // Backstop: a graph batch's own merge already carries the current
             // unwatchable rows (no vault walk), so this is a no-op write-skip
             // there; it covers batches that took no graph path. Quiet: it was
             // logged when the set changed.
             if !subscribed_unwatchable.is_empty() {
-                self.disclose_unwatchable_dirs(&store, &subscribed_unwatchable, false);
+                self.disclose_unwatchable_dirs(store, &subscribed_unwatchable, false);
             }
             match processed {
                 Ok(None) => {}
                 // nw-668: committed text, missing code links — owed, disclosed
                 // and retried on the reconciliation backoff, not just logged.
                 Ok(Some(debt)) => {
-                    pending = Some(self.owe_sidecar_retry(&store, pending.take(), debt))
+                    pending = Some(self.owe_sidecar_retry(store, pending.take(), debt))
                 }
                 Err(error) if error.downcast_ref::<WatchMutationRefused>().is_some() => {
                     return Ok(());
                 }
                 Err(error) if error.downcast_ref::<WatchPolicyChanged>().is_some() => {
                     tracing::info!("BrainWatcher replanning after an ignore policy change");
-                    pending = Some(self.owe_policy_replay(&store, pending.take(), replay_paths));
+                    pending = Some(self.owe_policy_replay(store, pending.take(), replay_paths));
                 }
                 Err(error) => return Err(error),
             }
@@ -1572,6 +1780,7 @@ impl BrainWatcher {
         // write-gate re-acquire cannot AB-BA deadlock with `index_repo`.
         let publication = if graph_batch {
             let _lease = self.try_acquire_batch_lease(true, "watch_vault_batch")?;
+            self.require_subscription_root(false)?;
             // Establish the fail-closed marker before the prepared batch can
             // commit some notes and then fail during a later transaction. It
             // stays established across the whole per-path loop below (crash
@@ -1632,6 +1841,7 @@ impl BrainWatcher {
                 &self.ignore_set,
                 self.note_limits,
                 &self.unwatchable_rows(),
+                &|| !self.pin_root_identity || self.pinned_vault_root_matches(),
                 &|| self.try_acquire_batch_lease(true, "watch_vault_batch"),
             );
             phase_timings.refresh_watched_paths_ms =
@@ -1846,7 +2056,7 @@ impl BrainWatcher {
     /// nw-653: one reconciliation attempt. `Ok(None)` means the graph now
     /// matches disk and any disclosed debt was cleared; `Ok(Some(_))` means it
     /// failed, was disclosed in the skipped-notes status, and is owed a retry.
-    /// `Err` only for a shutdown refusal, which ends the watcher.
+    /// `Err` only for a shutdown refusal or a lost root.
     #[allow(clippy::too_many_arguments)]
     fn attempt_reconciliation(
         &self,
@@ -1858,6 +2068,7 @@ impl BrainWatcher {
         also_replay: Vec<PathBuf>,
         failures: u32,
     ) -> Result<Option<PendingReconciliation>, anyhow::Error> {
+        self.require_subscription_root(false)?;
         let drift = match known {
             Some(paths) => Ok(paths),
             None => crate::index_md::vault_startup_drift(
@@ -1894,6 +2105,7 @@ impl BrainWatcher {
             paths.dedup();
             paths
         });
+        self.require_subscription_root(false)?;
         // nw-668: a replay whose text landed but whose code links did not is
         // disclosed as owed links, not as a failed startup reconciliation.
         let mut link_failure = false;
@@ -1942,7 +2154,10 @@ impl BrainWatcher {
                         );
                         return Ok(None);
                     }
-                    Err(error) if error.downcast_ref::<WatchMutationRefused>().is_some() => {
+                    Err(error)
+                        if error.downcast_ref::<WatchMutationRefused>().is_some()
+                            || is_vault_root_loss(&error) =>
+                    {
                         return Err(error);
                     }
                     Err(error) => (Some(paths), error),
@@ -5235,6 +5450,171 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn vault_root_loss_after_a_note_commit_keeps_the_marker_until_replay() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = serial_watcher_test();
+        let (dir, root, _db_dir, db_path, store, v_uid, watcher) =
+            root_state_fixture(&[("a.md", "# A\n"), ("b.md", "# B\n")]);
+        let moved = dir.path().join("moved");
+        let marker = crate::sidecar_path(&db_path, ".index-dirty");
+        let paths = vec![root.join("a.md"), root.join("b.md")];
+        fs::write(&paths[0], "# A\n\nNew contents after edit.\n").unwrap();
+        fs::write(&paths[1], "# B\n\nNew contents after edit.\n").unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let factory: WatchMutationLeaseFactory = Arc::new({
+            let root = root.clone();
+            let moved = moved.clone();
+            move |label| {
+                // First lose the root as the second note requests its lease.
+                // On the first recovery attempt lose it before any write.
+                if label == "watch_vault_batch"
+                    && matches!(calls.fetch_add(1, Ordering::SeqCst), 2 | 4)
+                {
+                    fs::rename(&root, &moved).unwrap();
+                }
+                Ok(Box::new(()))
+            }
+        });
+        let mut watcher = watcher.with_mutation_lease_factory(factory);
+        watcher.pin_root_identity = true;
+        let error = watcher
+            .process_batch(&store, None, &v_uid, paths.clone(), &None)
+            .unwrap_err();
+
+        assert!(
+            error
+                .downcast_ref::<VaultRootLostDuringPublication>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert!(is_vault_root_loss(&error));
+        assert!(store.is_index_publication_dirty());
+        assert!(store.index_publication_lease_is_unowned());
+        assert!(marker.exists());
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&db_path, &root),
+            paths
+        );
+        let edited_sections = || {
+            store
+                .list_sections_by_vault(&v_uid)
+                .unwrap()
+                .into_iter()
+                .filter(|section| section.text_content.contains("New contents after edit"))
+                .count()
+        };
+        assert_eq!(edited_sections(), 1, "fixture must commit exactly one note");
+
+        fs::rename(&moved, &root).unwrap();
+        let replay_error = watcher
+            .run_inner(&store, &None, true, || {
+                panic!("interrupted replay is not ready")
+            })
+            .unwrap_err();
+        assert!(replay_error.downcast_ref::<VaultRootGone>().is_some());
+        assert!(store.is_index_publication_dirty());
+        assert!(store.index_publication_lease_is_unowned());
+        assert!(
+            marker.exists(),
+            "a refused replay must preserve the older dirty marker"
+        );
+        assert_eq!(edited_sections(), 1);
+
+        fs::rename(&moved, &root).unwrap();
+        let stop = watcher.shutdown_handle();
+        watcher
+            .run_inner(&store, &None, true, || stop.stop())
+            .unwrap();
+        assert_eq!(edited_sections(), 2);
+        assert!(crate::index_md::vault_owed_note_paths(&db_path, &root).is_empty());
+        assert!(!store.is_index_publication_dirty());
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_recovery_preserves_excluded_debt_until_policy_inventory_publishes() {
+        let _guard = serial_watcher_test();
+        let (_dir, root, _db_dir, db_path, store, v_uid, mut watcher) = root_state_fixture(&[
+            ("a.md", "# A\n"),
+            ("b.md", "# B\n"),
+            ("keep.md", "# Keep\n"),
+        ]);
+        watcher.pin_root_identity = true;
+        let paths = vec![root.join("a.md"), root.join("b.md")];
+        crate::index_md::record_vault_wikilink_debt(Some(&db_path), &root, &paths);
+        let io = crate::index::FileSystemIndexEpilogueIo;
+        drop(
+            watcher
+                .establish_graph_publication_with_io(&store, &io, &[])
+                .unwrap(),
+        );
+
+        fs::write(root.join(".brainignore"), "a.md\nb.md\n").unwrap();
+        assert!(watcher.reload_ignore_policy().unwrap());
+        let error = watcher
+            .run_inner(&store, &None, true, || panic!("unpublished recovery"))
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<VaultReplayNeedsPolicyRefresh>()
+                .is_some()
+        );
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&db_path, &root),
+            paths
+        );
+        assert!(store.is_index_publication_dirty());
+
+        // The generic publication repair only republishes ranks and the
+        // generation over the existing graph. The vault inventory is still old.
+        let repair = watcher
+            .establish_graph_publication_with_io(&store, &io, &[])
+            .unwrap();
+        watcher
+            .finalize_graph_publication_with_io(repair, &io)
+            .unwrap();
+        let error = watcher
+            .run_inner(&store, &None, true, || panic!("stale inventory"))
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<VaultReplayNeedsPolicyRefresh>()
+                .is_some()
+        );
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&db_path, &root),
+            paths
+        );
+        assert!(!store.is_index_publication_dirty());
+
+        let reader = crate::index_md::filesystem_vault_reader(&root, watcher.note_limits)
+            .strict_enumeration();
+        let vault = store.lookup_vault(&v_uid).unwrap();
+        crate::index_md::refresh_registered_markdown_policy(
+            &reader,
+            &store,
+            &vault,
+            &[],
+            || Ok(()),
+        )
+        .unwrap();
+        let stop = watcher.shutdown_handle();
+        watcher
+            .run_inner(&store, &None, true, || stop.stop())
+            .unwrap();
+
+        let notes = store.list_notes(Some(&v_uid)).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].file_path, "keep.md");
+        assert!(crate::index_md::vault_owed_note_paths(&db_path, &root).is_empty());
+        assert!(!store.is_index_publication_dirty());
+    }
+
     /// nw-0rmg counterweight: the watch route is exempt from nw-287's
     /// empty-scan guard so that a vault whose last note really is deleted
     /// goes to zero. The root check must not take that away.
@@ -7326,6 +7706,7 @@ mod tests {
                 &watcher.ignore_set,
                 watcher.note_limits,
                 &[],
+                &|| true,
                 &lease,
             );
             // Under CI load the holder thread can be scheduled late enough

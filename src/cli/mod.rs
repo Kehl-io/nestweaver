@@ -8,6 +8,8 @@ pub(crate) mod backup;
 pub(crate) mod brain;
 pub(crate) mod brain_render;
 pub(crate) mod contracts;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod daemon_descriptors;
 pub(crate) mod daemon_rpc;
 pub(crate) mod embed;
 pub(crate) mod eval;

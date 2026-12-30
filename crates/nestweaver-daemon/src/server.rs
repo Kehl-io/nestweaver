@@ -2140,6 +2140,7 @@ pub struct WatcherRegistration {
     target: String,
     started: std::time::Instant,
     started_unix_seconds: u64,
+    vault_root_probe_at: Option<Instant>,
 }
 
 fn watcher_status(state: &DaemonState) -> Option<nestweaver_proto::WatcherStatus> {
@@ -2381,6 +2382,36 @@ fn disclose_watcher_failure(value: &mut serde_json::Value, failure: Option<&str>
         "kind": "watcher_exited",
         "warning": failure,
         "action": action,
+    });
+    match value
+        .get_mut("warnings")
+        .and_then(|warnings| warnings.as_array_mut())
+    {
+        Some(warnings) => warnings.push(warning),
+        None => value["warnings"] = serde_json::json!([warning]),
+    }
+}
+
+/// A paused watcher still owns its registration and resumes from startup
+/// drift. Keep its live warning with the registration so stop and replacement
+/// cannot leak it into the next watcher.
+fn disclose_vault_root_recovery(value: &mut serde_json::Value, state: &DaemonState) {
+    let probe = state.watcher_stop.lock().ok().and_then(|slot| {
+        let registered = slot.as_ref()?;
+        Some((registered.target.clone(), registered.vault_root_probe_at?))
+    });
+    let Some((target, next_probe)) = probe else {
+        return;
+    };
+    let remaining = next_probe.saturating_duration_since(Instant::now());
+    let retry_after_seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+    let warning = serde_json::json!({
+        "kind": "vault_watcher_waiting_for_root",
+        "target": target,
+        "retry_after_seconds": retry_after_seconds,
+        "warning": format!(
+            "vault watcher paused for {target}: waiting for the original vault directory and any pending inventory publication; next recovery check in {retry_after_seconds}s. If a verified replacement mount has a different directory identity, stop the watch session and start it again."
+        ),
     });
     match value
         .get_mut("warnings")
@@ -5449,7 +5480,8 @@ fn register_watcher(
         owner_pid,
         kind: "unknown".to_string(),
         target: String::new(),
-        started: std::time::Instant::now(),
+        started: Instant::now(),
+        vault_root_probe_at: None,
         started_unix_seconds: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -9857,7 +9889,14 @@ impl NestWeaverDaemon for DaemonService {
                 );
 
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    watcher.run_with_store(store, on_change)
+                    watcher.run_with_vault_root_recovery(store, on_change, &vault_path, |probe| {
+                        if let Ok(mut slot) = state.watcher_stop.lock()
+                            && let Some(registered) =
+                                slot.as_mut().filter(|watcher| watcher.id == watcher_id)
+                        {
+                            registered.vault_root_probe_at = probe;
+                        }
+                    })
                 }));
 
                 let startup_error = match &result {
@@ -12498,6 +12537,7 @@ impl NestWeaverDaemon for DaemonService {
                 watcher_failure_message(&self.state).as_deref(),
                 &watcher_failure_action(&self.state),
             );
+            disclose_vault_root_recovery(&mut value, &self.state);
             disclose_manifest_recovery(&mut value, &self.state.manifest_recovery.status());
             value["last_watcher_failure"] = last_watcher_failure_json(&self.state);
             value["watcher_pid"] =
@@ -41721,6 +41761,152 @@ external_model = "unavailable-test-model"
             "first post-acknowledgement edit was missed"
         );
         assert!(state.watcher_tasks.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vault_watch_resumes_only_the_returned_root_and_stops_during_backoff() {
+        let state = test_state_with_writer();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("vault");
+        let moved = root.with_file_name("moved");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("seed.md"), "# Seed\n").unwrap();
+        let service = DaemonService::new(state.clone());
+        let response = service
+            .watch_vault(Request::new(WatchVaultRequest {
+                vault_path: root.to_string_lossy().into_owned(),
+                vault_name: "notes".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(response.ok, "{}", response.message);
+        let id = response.watcher_id;
+        let stop = state
+            .watcher_stop
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .handle
+            .clone();
+        let mut cleanup = PendingVaultWatch {
+            state: state.clone(),
+            id,
+            stop,
+            armed: true,
+        };
+
+        let pause_warning = async || {
+            let status = service
+                .brain_status_json(Request::new(JsonRequest {
+                    args_json: "{}".into(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let value: serde_json::Value = serde_json::from_str(&status.result_json).unwrap();
+            value["warnings"].as_array().and_then(|warnings| {
+                warnings
+                    .iter()
+                    .find(|warning| warning["kind"] == "vault_watcher_waiting_for_root")
+                    .cloned()
+            })
+        };
+        let wait_for_pause = async || {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(warning) = pause_warning().await {
+                        break warning;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the daemon must disclose its paused subscription")
+        };
+
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let warning = wait_for_pause().await;
+        assert_eq!(warning["target"].as_str(), root.to_str());
+        assert!(
+            warning["retry_after_seconds"]
+                .as_u64()
+                .is_some_and(|seconds| seconds <= 5)
+        );
+        assert_eq!(watcher_status(&state).unwrap().id, id);
+        assert!(state.write_gate.holder_snapshot().is_none());
+
+        // A new, nonempty directory at the old path is still the wrong
+        // vault. Leave it there across a probe to exercise the identity check.
+        std::fs::write(root.join("foreign.md"), "# Foreign\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if pause_warning().await.is_some_and(|warning| {
+                    warning["retry_after_seconds"]
+                        .as_u64()
+                        .is_some_and(|seconds| seconds > 5)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("a different directory must not be adopted on retry");
+        let notes = state.store.list_notes(None).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].file_path, "seed.md");
+
+        // Edits made while absent exist before the new subscription. Only
+        // restart's drift reconciliation can discover this file.
+        std::fs::write(moved.join("absent.md"), "# During absence\n").unwrap();
+        std::fs::remove_file(root.join("foreign.md")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&moved, &root).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pause_warning().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the returned vault must resume under the same registration");
+        assert_eq!(watcher_status(&state).unwrap().id, id);
+        let notes = state.store.list_notes(None).unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().any(|note| note.file_path == "absent.md"));
+
+        std::fs::write(root.join("live.md"), "# Live\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if state
+                    .store
+                    .list_notes(None)
+                    .unwrap()
+                    .iter()
+                    .any(|note| note.file_path == "live.md")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the reattached subscription must receive a new edit");
+
+        std::fs::rename(&root, &moved).unwrap();
+        wait_for_pause().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stop_and_drain_watcher(&state, id))
+                .await
+                .expect("stop must interrupt the root probe backoff")
+        );
+        cleanup.armed = false;
+        assert!(watcher_status(&state).is_none());
+        assert!(pause_warning().await.is_none());
     }
 
     /// nw-744 (3): `brain remove` must stop the vault watcher. Leaving it
