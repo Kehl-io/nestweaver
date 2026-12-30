@@ -78,6 +78,30 @@ fn require_background_root(
     Ok(())
 }
 
+/// A direct rename away and back can restore the admitted inode. Its
+/// change time still invalidates an inventory prepared across that interval.
+#[cfg(unix)]
+fn watched_root_change_time(
+    path: &Path,
+    watched: Option<WatchedRoot>,
+) -> anyhow::Result<Option<(i64, i64)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    if watched.is_none() {
+        return Ok(None);
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(Some((meta.ctime(), meta.ctime_nsec())))
+}
+
+#[cfg(not(unix))]
+fn watched_root_change_time(
+    _path: &Path,
+    _watched: Option<WatchedRoot>,
+) -> anyhow::Result<Option<(i64, i64)>> {
+    Ok(None)
+}
+
 /// The data instance derivation records are stamped and validated with.
 ///
 /// nw-693: the LIVE identity, never the boot snapshot. A config-less daemon
@@ -618,11 +642,13 @@ fn reconcile_policy_named(
     vault_uid: &str,
     expected: Option<WatchedRoot>,
 ) -> anyhow::Result<()> {
-    let (vault, coverage, admission) = {
+    let (vault, coverage, admission, root_change_time) = {
         let _gate = state.write_gate.blocking_lock("vault_policy_prepare");
         anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
         let vault = state.store.lookup_vault(vault_uid)?;
-        require_background_root(state, Path::new(&vault.root_path), expected)?;
+        let root = Path::new(&vault.root_path);
+        require_background_root(state, root, expected)?;
+        let root_change_time = watched_root_change_time(root, expected)?;
         let identity = state
             .store
             .publication_identity()?
@@ -667,7 +693,7 @@ fn reconcile_policy_named(
         records.vaults.insert(vault.uid.clone(), record);
         persist(state, &identity, &records)?;
         let admission = establish_search_reconciliation_debt(state, "vault_policy")?;
-        (vault, coverage, admission)
+        (vault, coverage, admission, root_change_time)
     };
     let progress = InProgressGuard::begin(state, &vault);
     progress.phase("reconciling ignore policy");
@@ -688,7 +714,14 @@ fn reconcile_policy_named(
                 || {
                     let gate = state.write_gate.blocking_lock("vault_policy_write");
                     anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
-                    require_background_root(state, Path::new(&vault.root_path), expected)?;
+                    #[cfg(test)]
+                    tests::observe_phase(&state.db_path, "policy write admission");
+                    let root = Path::new(&vault.root_path);
+                    require_background_root(state, root, expected)?;
+                    anyhow::ensure!(
+                        watched_root_change_time(root, expected)? == root_change_time,
+                        "vault root changed during policy inventory; retrying"
+                    );
                     // A remove admitted during the off-gate scan must stay removed.
                     state.store.lookup_vault(&vault.uid)?;
                     Ok(gate)

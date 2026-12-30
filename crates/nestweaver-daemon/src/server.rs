@@ -24275,6 +24275,48 @@ repos = ["alpha"]
         );
         std::fs::write(root.join("Live.md"), "# Live\n").unwrap();
         assert!(eventually(|| note_paths().contains("Live.md")).await);
+
+        // Present the same policy bytes on a foreign directory during the
+        // inventory walk, then restore the original inode before admission.
+        let stable = note_paths();
+        let foreign = root.with_file_name("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        let policy = "Drop.md\n# changed policy\n";
+        std::fs::write(root.join(".brainignore"), policy).unwrap();
+        std::fs::write(foreign.join(".brainignore"), policy).unwrap();
+        std::fs::write(foreign.join("Foreign.md"), "# Foreign inventory\n").unwrap();
+        let worker = state.clone();
+        let worker_uid = uid.clone();
+        let hook_root = root.clone();
+        let hook_moved = moved.clone();
+        let observed = tokio::task::spawn_blocking(move || {
+            struct ClearPolicyPhaseHook;
+            impl Drop for ClearPolicyPhaseHook {
+                fn drop(&mut self) {
+                    vault_derivation::tests::set_phase_hook(None);
+                }
+            }
+            let _clear = ClearPolicyPhaseHook;
+            vault_derivation::tests::set_phase_hook(Some(Box::new(move |phase| match phase {
+                "reconciling ignore policy" => {
+                    std::thread::sleep(Duration::from_millis(25));
+                    std::fs::rename(&hook_root, &hook_moved).unwrap();
+                    std::fs::rename(&foreign, &hook_root).unwrap();
+                }
+                "policy write admission" => {
+                    std::fs::rename(&hook_root, &foreign).unwrap();
+                    std::fs::rename(&hook_moved, &hook_root).unwrap();
+                }
+                _ => {}
+            })));
+            vault_derivation::migrate_background(&worker, &worker_uid)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(format!("{observed:#}").contains("vault root changed during policy inventory"));
+        assert_eq!(note_paths(), stable);
+        assert!(state.store.index_publication_lease_is_unowned());
         assert!(stop_and_drain_watcher(&state, id).await);
         cleanup.armed = false;
 
