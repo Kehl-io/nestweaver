@@ -1917,10 +1917,8 @@ pub fn parse_source(path: &Path, source: &str) -> Result<ParsedFile, ParseError>
         .then(|| rewrite_type_star_exports(source))
         .flatten();
     let sqlite_recovery = (lang == Language::Sql && original_tree.root_node().has_error())
-        .then(|| mask_sqlite_trigger_blocks(&original_tree, source))
-        .flatten()
-        .and_then(|rewritten| parser.parse(&rewritten, None))
-        .filter(|tree| !tree.root_node().has_error());
+        .then(|| recover_sqlite_trigger_tree(&mut parser, &original_tree, source))
+        .flatten();
     let recovered_sqlite_tail = sqlite_recovery.is_some();
     let tree = if let Some(recovered) = sqlite_recovery {
         recovered
@@ -3088,10 +3086,31 @@ fn trigger_error_node(node: tree_sitter::Node<'_>) -> bool {
             .any(|child| child.kind() == "keyword_trigger")
 }
 
-/// Parse the ordinary SQL around complete SQLite trigger blocks separately
-/// from their unsupported bodies without changing source offsets.
-fn mask_sqlite_trigger_blocks(tree: &tree_sitter::Tree, source: &str) -> Option<Vec<u8>> {
-    let mut masked = None;
+/// Parse ordinary SQL around complete SQLite trigger blocks with the same
+/// byte offsets. One error node can cover several later triggers, so retry
+/// after masking each visible error region. Bound full-file parse work even
+/// when a file contains a long series of such triggers.
+fn recover_sqlite_trigger_tree(
+    parser: &mut tree_sitter::Parser,
+    original: &tree_sitter::Tree,
+    source: &str,
+) -> Option<tree_sitter::Tree> {
+    const MAX_RECOVERY_PASSES: usize = 8;
+    let mut masked = source.as_bytes().to_vec();
+    let mut repaired = None;
+    for _ in 0..MAX_RECOVERY_PASSES {
+        mask_sqlite_trigger_blocks(repaired.as_ref().unwrap_or(original), &mut masked)?;
+        let tree = parser.parse(&masked, None)?;
+        if !tree.root_node().has_error() {
+            return Some(tree);
+        }
+        repaired = Some(tree);
+    }
+    None
+}
+
+fn mask_sqlite_trigger_blocks(tree: &tree_sitter::Tree, masked: &mut [u8]) -> Option<()> {
+    let mut changed = false;
     let root = tree.root_node();
     let mut cursor = root.walk();
     for error in root
@@ -3099,15 +3118,21 @@ fn mask_sqlite_trigger_blocks(tree: &tree_sitter::Tree, source: &str) -> Option<
         .filter(|node| trigger_error_node(*node))
     {
         let start = error.start_byte();
-        let len = sqlite_trigger_end(&source.as_bytes()[start..error.end_byte()])?;
-        let bytes = masked.get_or_insert_with(|| source.as_bytes().to_vec());
-        for byte in &mut bytes[start..start + len] {
+        let len = sqlite_trigger_end(&masked[start..error.end_byte()])?;
+        for byte in &mut masked[start..start + len] {
             if !matches!(*byte, b'\n' | b'\r') {
                 *byte = b' ';
             }
         }
+        changed = true;
     }
-    masked
+    changed.then_some(())
+}
+
+fn is_ordinary_sql_ddl(token: &[u8]) -> bool {
+    [b"create".as_slice(), b"alter", b"drop"]
+        .iter()
+        .any(|keyword| token.eq_ignore_ascii_case(keyword))
 }
 
 fn sqlite_trigger_end(source: &[u8]) -> Option<usize> {
@@ -3127,7 +3152,7 @@ fn sqlite_trigger_end(source: &[u8]) -> Option<usize> {
         if token.eq_ignore_ascii_case(b"begin") {
             break;
         }
-        if token == b";" {
+        if token == b";" || is_ordinary_sql_ddl(token) {
             return None;
         }
     }
@@ -3149,7 +3174,17 @@ fn sqlite_trigger_end(source: &[u8]) -> Option<usize> {
         {
             return None;
         }
-        while tokens.next()? != b";" {}
+        loop {
+            let token = tokens.next()?;
+            if token == b";" {
+                break;
+            }
+            // A missing separator can attach DDL to this token stream.
+            // Refuse that ambiguous boundary rather than erasing the DDL.
+            if is_ordinary_sql_ddl(token) {
+                return None;
+            }
+        }
         let before_end = tokens.rest;
         if tokens.next()?.eq_ignore_ascii_case(b"end") && tokens.next()? == b";" {
             return Some(source.len() - tokens.rest.len());

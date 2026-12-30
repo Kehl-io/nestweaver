@@ -414,6 +414,50 @@ END; CREATE TABLE "tail" (id INTEGER);
 }
 
 #[test]
+fn sqlite_recovery_retains_declarations_between_multiple_triggers() {
+    let source = "CREATE TABLE a (id integer);\n\
+        CREATE TRIGGER tr1 AFTER INSERT ON a BEGIN UPDATE a SET id = 2; END;\n\
+        CREATE TABLE middle (id integer);\n\
+        CREATE TRIGGER tr2 AFTER INSERT ON middle BEGIN UPDATE middle SET id = 2; END;\n\
+        CREATE TABLE tail (id integer);";
+    let parsed = parse_source(Path::new("multiple.sql"), source).unwrap();
+    let declarations: Vec<_> = parsed
+        .symbols
+        .iter()
+        .map(|symbol| (symbol.name.as_str(), symbol.start_line))
+        .collect();
+    assert_eq!(declarations, [("a", 1), ("middle", 3), ("tail", 5)]);
+    assert!(parsed.has_syntax_errors);
+    assert!(
+        parsed
+            .partial_parse_reason
+            .as_deref()
+            .unwrap()
+            .contains("surrounding")
+    );
+}
+
+#[test]
+fn sqlite_recovery_refuses_ddl_after_a_missing_trigger_statement_separator() {
+    let source = "CREATE TABLE a (id integer);\n\
+        CREATE TRIGGER tr1 AFTER INSERT ON a BEGIN\n\
+        UPDATE a SET id = 2\n\
+        CREATE TABLE between_stmts (id integer);\n\
+        END;\n\
+        CREATE TABLE tail (id integer);";
+    let parsed = parse_source(Path::new("malformed.sql"), source).unwrap();
+    assert!(parsed.has_syntax_errors);
+    assert!(parsed.symbols.iter().any(|symbol| symbol.name == "a"));
+    assert!(
+        parsed
+            .partial_parse_reason
+            .as_deref()
+            .unwrap()
+            .contains("may omit later")
+    );
+}
+
+#[test]
 fn objective_c_superclasses_and_categories_do_not_become_classes() {
     let parsed = parse_fixture("objc/inherit_category.m");
     assert!(
