@@ -3899,6 +3899,39 @@ fn build_daemon_permission_source(
     }
 }
 
+fn unrestricted_authz_notice(
+    has_server_credentials: bool,
+    policy_enabled: bool,
+    read_only: bool,
+) -> Option<&'static str> {
+    match (has_server_credentials, policy_enabled, read_only) {
+        (true, false, true) => Some(
+            "Authenticated replica has no enabled [authz] rules. Repository, project and vault reads are unrestricted by policy. Start the replica with the intended --config and [authz] rules.",
+        ),
+        (true, false, false) => Some(
+            "Authenticated server has no enabled [authz] rules. Repository, project and vault reads are unrestricted by policy. Start the server with the intended --config and [authz] rules.",
+        ),
+        _ => None,
+    }
+}
+
+fn startup_authz_notice(line: &str) {
+    tracing::warn!("{line}");
+    eprintln!("[daemon] warning: {line}");
+}
+
+#[cfg(test)]
+#[test]
+fn unrestricted_authz_notice_distinguishes_authenticated_server_and_replica() {
+    for (read_only, role) in [(false, "server"), (true, "replica")] {
+        let notice = unrestricted_authz_notice(true, false, read_only).unwrap();
+        assert!(notice.contains(role));
+        assert!(notice.contains("Repository, project and vault reads are unrestricted by policy"));
+        assert!(unrestricted_authz_notice(true, true, read_only).is_none());
+    }
+    assert!(unrestricted_authz_notice(false, false, false).is_none());
+}
+
 /// Say once, at start, that `[authz]` rules do not grant vaults. A server
 /// with an enabled policy and at least one vault hides every vault from the
 /// query token, and an operator who wrote a rule for a vault path deserves to
@@ -3918,12 +3951,17 @@ fn log_vault_policy_notice(
     let patterns = instance_cfg
         .and_then(|config| config.authz.as_ref())
         .map(|authz| authz.rules.values().flatten().map(String::as_str));
-    for line in nestweaver_engine::authz::vault_policy_notice(
+    let mut lines = nestweaver_engine::authz::vault_policy_notice(
         true,
         &vaults,
         patterns.into_iter().flatten(),
         &repos,
-    ) {
+    )
+    .into_iter();
+    if let Some(summary) = lines.next() {
+        startup_authz_notice(&summary);
+    }
+    for line in lines {
         tracing::warn!("{line}");
     }
 }
@@ -5807,6 +5845,9 @@ impl DaemonService {
                 }
             };
 
+            let warn_on_registration = state.server_mode && state.permission_source.is_enabled();
+            let vault_uid = nestweaver_schema::vault_uid(&instance_id, &resolved.to_string_lossy());
+            let mut newly_registered = false;
             let index_result = run_full_vault_refresh_with_bridge_debt(
                 &state,
                 &format!("full index of vault {}", vault_path.display()),
@@ -5821,12 +5862,18 @@ impl DaemonService {
                         note_limits,
                         Some(cancel.as_ref()),
                         || {
-                            acquire_search_mutation_gate_cancellable(
+                            let gate = acquire_search_mutation_gate_cancellable(
                                 &state,
                                 "index_vault",
                                 &mut search_admission,
                                 &cancel,
-                            )
+                            )?;
+                            newly_registered = warn_on_registration
+                                && matches!(
+                                    state.store.lookup_vault(&vault_uid),
+                                    Err(nestweaver_store::StoreError::NotFound)
+                                );
+                            Ok(gate)
                         },
                     )
                 },
@@ -5871,6 +5918,11 @@ impl DaemonService {
 
             match index_result {
                 Ok(result) => {
+                    if newly_registered {
+                        tracing::warn!(
+                            "[authz] registered a new vault. Vault content is available to the admin token only."
+                        );
+                    }
                     let skipped_files = index_skip_details(&result.index.skipped);
                     // nw-585: indexed without frontmatter -- disclosed, but
                     // not a skip and not a coverage gap.
@@ -18317,6 +18369,16 @@ pub async fn run_server(
     // than assuming.
     let permission_started = std::time::Instant::now();
     let permission_source = build_daemon_permission_source(instance_cfg.as_ref());
+    let has_server_credentials = server_opts
+        .as_ref()
+        .is_some_and(|opts| opts.auth_token.is_some() || opts.admin_token.is_some());
+    if let Some(line) = unrestricted_authz_notice(
+        has_server_credentials,
+        permission_source.is_enabled(),
+        read_only,
+    ) {
+        startup_authz_notice(line);
+    }
     log_vault_policy_notice(&store, instance_cfg.as_ref(), permission_source.as_ref());
     let permission_source_ms = permission_started.elapsed().as_millis() as u64;
     let embedding_probe_started = std::time::Instant::now();

@@ -560,14 +560,20 @@ Responses to these callers carry `_meta.index_compatibility.vault_scope:
 "withheld"`; `index_compatibility.scope` says which repositories the
 compatibility lists cover, and `vault_scope` says vault content was out of
 scope. While a watcher batch is publishing, the response still says so but
-lists no note paths (`in_flight_note_paths_withheld: true`). The daemon logs a
-warning at start when the policy is enabled and the server holds a vault, and
-`nestweaver config validate` prints an advisory for a rule pattern that matches
-a vault but no repository. The notice is logged once, at daemon start, and
-`config validate` sees only the vaults declared in the config; a vault added
-later is withheld from restricted callers by the same rule all the same. Until per-vault grants exist, serve a vault that a
-restricted token must read from a separate server instance, and start replicas
-with the same `--config`.
+lists no note paths (`in_flight_note_paths_withheld: true`).
+
+Authenticated server and replica startups warn on stderr and in the daemon log
+when no authorization rules are enabled. Use the intended `--config` on the
+server and its replicas. The daemon loads the effective authorization rules at
+startup. A config reload that changes those rules is refused and logged, so
+apply rule changes by restarting the daemon.
+
+When rules are enabled and the server holds vaults, startup diagnostics explain
+that vault reads are admin-only. The server also logs this scope when a new vault
+is registered. `nestweaver config validate` checks vault declarations in the
+config and points out rule patterns that match a declared vault without matching
+a repository. To serve a vault to callers with restricted tokens, use a separate
+server instance.
 
 The loopback web UI (`nestweaver ui`) is outside this boundary: it binds
 `127.0.0.1`, is started by the administrator and carries no principal identity,

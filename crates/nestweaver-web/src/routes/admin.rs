@@ -1267,8 +1267,9 @@ async fn reload_config_owned(
                     || next_project_authz.is_some_and(|rules| rules != &startup_authz_project_rules)
                     || (next_project_authz.is_none() && !startup_authz_project_rules.is_empty())
                 {
-                    return Err((StatusCode::CONFLICT,
-                        "authorization changes require a daemon restart; reload was not applied".to_string()));
+                    let message = "authorization changes require a daemon restart; reload was not applied";
+                    tracing::warn!(%message, "configuration reload retained the daemon's startup authorization policy");
+                    return Err((StatusCode::CONFLICT, message.to_string()));
                 }
                 for warning in &warnings {
                     tracing::warn!(
