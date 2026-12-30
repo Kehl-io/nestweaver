@@ -24389,10 +24389,12 @@ repos = ["alpha"]
             .unwrap_err();
             assert!(format!("{observed:#}").contains("vault root changed during policy inventory"));
             assert_eq!(note_paths(), stable);
-            assert!(state.store.index_publication_lease_is_unowned());
         }
         assert!(stop_and_drain_watcher(&state, id).await);
         cleanup.armed = false;
+        // Root renames can trigger legitimate watcher publication. Check for
+        // leaked ownership only after that independent worker has drained.
+        assert!(state.store.index_publication_lease_is_unowned());
 
         std::fs::rename(&root, &moved).unwrap();
         std::fs::create_dir(&root).unwrap();
