@@ -24395,16 +24395,34 @@ repos = ["alpha"]
         // Root renames can trigger legitimate watcher publication. Check for
         // leaked ownership only after that independent worker has drained.
         assert!(state.store.index_publication_lease_is_unowned());
+    }
 
-        std::fs::rename(&root, &moved).unwrap();
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_index_admits_replacement_vault_root() {
+        let state = test_state_with_writer();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("Original.md"), "# Original\n").unwrap();
+        let original = index_vault_via_rpc(&state, &root).await;
+        let terminal = original.last().unwrap();
+        assert_eq!(terminal.phase, Phase::Done as i32, "{}", terminal.message);
+
+        std::fs::rename(&root, root.with_file_name("moved")).unwrap();
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("Operator.md"), "# Deliberately admitted\n").unwrap();
         let indexed = index_vault_via_rpc(&state, &root).await;
-        assert_eq!(indexed.last().unwrap().phase, Phase::Done as i32);
-        assert_eq!(
-            note_paths(),
-            ["Operator.md".to_string()].into_iter().collect()
-        );
+        let terminal = indexed.last().unwrap();
+        assert_eq!(terminal.phase, Phase::Done as i32, "{}", terminal.message);
+        let note_paths = state
+            .store
+            .list_notes(None)
+            .unwrap()
+            .into_iter()
+            .map(|note| note.file_path)
+            .collect::<Vec<_>>();
+        assert_eq!(note_paths, ["Operator.md"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
