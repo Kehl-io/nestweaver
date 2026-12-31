@@ -240,6 +240,17 @@ fn invalid_tool_arguments_status(message: impl Into<String>) -> Status {
 }
 
 fn dispatch_err_to_status_unbounded(tool_name: &str, e: anyhow::Error) -> Status {
+    if let Some(refusal) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<nestweaver_mcp::tools::ImpactResolverRefusal>())
+    {
+        let details = serde_json::to_vec(refusal.payload()).unwrap_or_default();
+        return Status::with_details(
+            tonic::Code::FailedPrecondition,
+            refusal.to_string(),
+            details.into(),
+        );
+    }
     if e.chain().any(|cause| {
         cause.is::<nestweaver_mcp::tools::RepositoryScopeRefused>()
             || cause.is::<nestweaver_mcp::tools::VaultScopeRefused>()

@@ -28557,7 +28557,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     Err(error) if error_is_unresolved_repo_filter(&error) => {
                         return Ok((report_unresolved_repo_filter(&error, json), None));
                     }
-                    other => other?,
+                    Err(error) => {
+                        let Some(refusal) = impact_resolver_refusal(&error) else {
+                            return Err(error);
+                        };
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&refusal)?);
+                        } else if let Some(note) = refusal["note"].as_str() {
+                            eprintln!("{note}");
+                        }
+                        return Ok((EXIT_NOT_FOUND, None));
+                    }
+                    Ok(answer) => answer,
                 };
                 if let Some(value) = answer {
                     // nw-451: unwrap a two-tier envelope BEFORE anything reads

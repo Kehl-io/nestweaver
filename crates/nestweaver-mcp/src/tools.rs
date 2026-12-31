@@ -15178,19 +15178,17 @@ fn tool_brain_impact(
     // see was indexed by an incompatible resolver generation. Hidden stale
     // repositories are filtered first so their UIDs/count cannot leak into an
     // otherwise healthy restricted response.
-    let mut resolver_stale_repos =
-        nestweaver_engine::resolver_generation::incompatible_repos_for_store(store)?;
-    resolver_stale_repos.retain(|repo_uid| repo_is_visible(repo_uid, visible));
-    if !resolver_stale_repos.is_empty() {
-        // A tool error is deliberate here. Existing CLI consumers treat every
-        // unknown success status as an ordinary empty impact set; returning a
-        // degraded success envelope would therefore print a confident "No
-        // impact found". Erroring preserves fail-closed semantics on every
-        // transport until all clients understand a structured refusal.
-        anyhow::bail!(
-            "brain_impact refused: {}",
-            nestweaver_engine::resolver_generation::incompatibility_message(&resolver_stale_repos)
-        );
+    if store.db_path().is_some()
+        && let Some(refusal) = resolver_generation_refusal(store, visible, None)?
+    {
+        return Err(ImpactResolverRefusal::new(
+            refusal,
+            matches!(
+                visible,
+                Some(nestweaver_engine::authz::VisibleRepos::Only(_))
+            ),
+        )
+        .into());
     }
 
     // Resolve with an explicit status so the CLI can honor the not-found/ambiguous exit-code
@@ -26264,6 +26262,56 @@ fn resolver_generation_refusal_in(
     } else {
         refusal
     })
+}
+
+/// A stale resolver verdict remains a tool error for existing MCP clients.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ImpactResolverRefusal {
+    message: String,
+    payload: Value,
+}
+
+impl ImpactResolverRefusal {
+    fn new(
+        refusal: nestweaver_engine::resolver_generation::DeadCodeRefusal,
+        restricted: bool,
+    ) -> Self {
+        let nestweaver_engine::resolver_generation::DeadCodeRefusal::OutdatedResolver {
+            repos, ..
+        } = &refusal;
+        let visible_stale = repos
+            .iter()
+            .map(|repo| repo.uid.clone())
+            .collect::<Vec<_>>();
+        let message = format!(
+            "brain_impact refused: {}",
+            nestweaver_engine::resolver_generation::incompatibility_message(&visible_stale)
+        );
+        let mut payload = refusal.payload();
+        payload["status"] = json!("refused");
+        if restricted {
+            if let Some(remedies) = payload["remedies"].as_array_mut() {
+                for remedy in remedies {
+                    remedy["path"] = Value::Null;
+                    remedy["command"] = Value::Null;
+                }
+            }
+            payload["note"] = json!(
+                "Impact refused: repository resolver generations are outdated. Ask the owning instance to re-index the affected repositories."
+            );
+        } else {
+            payload["note"] = json!(format!(
+                "Impact refused: {}",
+                refusal.edge_analysis_message()
+            ));
+        }
+        Self { message, payload }
+    }
+
+    pub fn payload(&self) -> &Value {
+        &self.payload
+    }
 }
 
 /// Why `affected_tests` refuses a generation-stale graph instead of answering

@@ -568,6 +568,34 @@ fn try_hybrid_json_rpc_checked_inner(
     }
 }
 
+pub(crate) fn impact_resolver_refusal(error: &anyhow::Error) -> Option<serde_json::Value> {
+    let mut payload = error.chain().find_map(|cause| {
+        let status = cause.downcast_ref::<tonic::Status>()?;
+        if status.code() != tonic::Code::FailedPrecondition {
+            return None;
+        }
+        let payload: serde_json::Value = serde_json::from_slice(status.details()).ok()?;
+        (payload["status"] == "refused" && payload["reason"] == "outdated_resolver")
+            .then_some(payload)
+    })?;
+    match error.downcast_ref::<QueryDatabaseIdentity>() {
+        Some(QueryDatabaseIdentity::Local(db, _)) => {
+            nestweaver_engine::resolver_generation::point_payload_remedies_at_database(
+                &mut payload,
+                db,
+            );
+        }
+        _ => {
+            // An upstream's working trees are not local repair targets.
+            payload["remedies"] = serde_json::json!([]);
+            payload["note"] = serde_json::json!(
+                "Impact refused: repository resolver generations are outdated. Re-index the affected repositories on the owning instance."
+            );
+        }
+    }
+    Some(payload)
+}
+
 /// A daemon RPC that must stay on THIS machine: the local daemon or nothing.
 ///
 /// nw-690 review (B1): [`try_hybrid_json_rpc_checked`] routes by the
@@ -1891,6 +1919,45 @@ mod replica_existing_read_tests {
                 let _ = std::fs::remove_dir_all(self.socket.parent().unwrap());
             }
         }
+    }
+
+    #[test]
+    fn impact_stale_refusal_only_points_local_repairs_at_the_local_database() {
+        let payload = serde_json::json!({
+            "status": "refused",
+            "reason": "outdated_resolver",
+            "note": "nestweaver index --repo='/tmp/checkout' --force",
+            "remedies": [{
+                "path": "/tmp/checkout",
+                "command": "nestweaver index --repo='/tmp/checkout' --force"
+            }]
+        });
+        let status = tonic::Status::with_details(
+            tonic::Code::FailedPrecondition,
+            "stale resolver",
+            serde_json::to_vec(&payload).unwrap().into(),
+        );
+        let db = std::path::PathBuf::from("/tmp/a brain.lbug");
+        let local = anyhow::Error::new(status.clone())
+            .context(QueryDatabaseIdentity::Local(db, "test".to_string()));
+        let local = impact_resolver_refusal(&local).unwrap();
+        assert!(
+            local["remedies"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("a brain.lbug")
+        );
+        assert!(!local["note"].as_str().unwrap().contains("<path>"));
+
+        let remote = impact_resolver_refusal(&anyhow::Error::new(status)).unwrap();
+        assert_eq!(remote["remedies"], serde_json::json!([]));
+        assert!(!remote.to_string().contains("/tmp/checkout"));
+        assert!(
+            impact_resolver_refusal(&anyhow::Error::new(tonic::Status::failed_precondition(
+                "unrelated failure"
+            )))
+            .is_none()
+        );
     }
 
     #[test]
