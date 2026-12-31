@@ -15287,7 +15287,7 @@ mod duplicate_vault_name_tests {
             let row = &status["reconciliation_pending_notes"][0];
             let command = row["recovery_command"].as_str().unwrap();
             assert!(command.starts_with("nestweaver brain add '"), "{command}");
-            assert!(command.contains("my vault'"), "{command}");
+            assert!(command.contains("my vault/vault'"), "{command}");
         }
         index_markdown_directory(&root, &db, "default", "v").unwrap();
         assert_eq!(
