@@ -26299,6 +26299,20 @@ repos = ["alpha"]
             .insert_repo(&test_repo(repo, url, None))
             .unwrap();
         let symbol_uid = seed_manifest_and_embedding(&state, repo, "visible_scope_fixture");
+        let file_uid = "file:scope-fixture:src/lib.rs";
+        state
+            .store
+            .insert_file(&nestweaver_schema::File {
+                uid: file_uid.to_string(),
+                path: "src/lib.rs".to_string(),
+                repo_uid: repo.to_string(),
+                content_hash: "fixture".to_string(),
+            })
+            .unwrap();
+        state
+            .store
+            .insert_file_symbol_edge(file_uid, &symbol_uid)
+            .unwrap();
         nestweaver_engine::resolver_generation::record_strict(&state.db_path, repo).unwrap();
         Arc::get_mut(&mut state).unwrap().permission_source = Arc::new(
             StaticConfigPermissionSource::new(std::collections::HashMap::from([(
