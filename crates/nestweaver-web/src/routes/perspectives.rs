@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
+use crate::routes::saved_sidecar;
 use crate::state::AppState;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -23,23 +24,11 @@ fn perspectives_path(db_path: &Path) -> PathBuf {
 }
 
 fn read_perspectives(db_path: &Path) -> Result<Vec<Perspective>, ApiError> {
-    let path = perspectives_path(db_path);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let data = std::fs::read_to_string(&path)
-        .map_err(|e| ApiError::internal(format!("failed to read perspectives: {e}")))?;
-    let perspectives: Vec<Perspective> = serde_json::from_str(&data)?;
-    Ok(perspectives)
+    Ok(saved_sidecar::read(&perspectives_path(db_path))?.unwrap_or_default())
 }
 
 fn write_perspectives(db_path: &Path, perspectives: &[Perspective]) -> Result<(), ApiError> {
-    let path = perspectives_path(db_path);
-    let data = serde_json::to_string_pretty(perspectives)
-        .map_err(|e| ApiError::internal(format!("failed to serialize perspectives: {e}")))?;
-    std::fs::write(&path, data)
-        .map_err(|e| ApiError::internal(format!("failed to write perspectives: {e}")))?;
-    Ok(())
+    saved_sidecar::write(&perspectives_path(db_path), perspectives)
 }
 
 pub async fn list(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {

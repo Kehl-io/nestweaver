@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::ApiError;
+use crate::routes::saved_sidecar;
 use crate::state::AppState;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -30,41 +31,17 @@ fn canvas_file(db_path: &Path, id: &str) -> PathBuf {
 }
 
 pub async fn list(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
-    let dir = canvases_dir(&state.db_path);
-    if !dir.exists() {
-        return Ok(Json(json!([])).into_response());
-    }
-
-    let mut items = Vec::new();
-    let entries = std::fs::read_dir(&dir)
-        .map_err(|e| ApiError::internal(format!("failed to read canvases dir: {e}")))?;
-
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| ApiError::internal(format!("failed to read dir entry: {e}")))?;
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let data = std::fs::read_to_string(&path)
-                .map_err(|e| ApiError::internal(format!("failed to read canvas: {e}")))?;
-            let canvas: Canvas = serde_json::from_str(&data)?;
-            let metadata = std::fs::metadata(&path)
-                .map_err(|e| ApiError::internal(format!("failed to read metadata: {e}")))?;
-            let modified_at = metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            items.push(json!({
+    saved_sidecar::list(
+        &canvases_dir(&state.db_path),
+        |canvas: Canvas, modified_at| {
+            json!({
                 "id": canvas.id,
                 "name": canvas.name,
                 "element_count": canvas.elements.len(),
                 "modified_at": modified_at,
-            }));
-        }
-    }
-
-    Ok(Json(items).into_response())
+            })
+        },
+    )
 }
 
 pub async fn get(
@@ -75,12 +52,8 @@ pub async fn get(
         return Err(ApiError::bad_request("invalid id format"));
     }
     let path = canvas_file(&state.db_path, &id);
-    if !path.exists() {
-        return Err(ApiError::not_found(format!("canvas {id} not found")));
-    }
-    let data = std::fs::read_to_string(&path)
-        .map_err(|e| ApiError::internal(format!("failed to read canvas: {e}")))?;
-    let canvas: Canvas = serde_json::from_str(&data)?;
+    let canvas: Canvas = saved_sidecar::read(&path)?
+        .ok_or_else(|| ApiError::not_found(format!("canvas {id} not found")))?;
     Ok(Json(canvas).into_response())
 }
 
@@ -110,10 +83,7 @@ pub async fn create(
     };
 
     let path = canvas_file(&state.db_path, &canvas.id);
-    let data = serde_json::to_string_pretty(&canvas)
-        .map_err(|e| ApiError::internal(format!("failed to serialize canvas: {e}")))?;
-    std::fs::write(&path, data)
-        .map_err(|e| ApiError::internal(format!("failed to write canvas: {e}")))?;
+    saved_sidecar::write(&path, &canvas)?;
 
     Ok(Json(canvas).into_response())
 }
@@ -137,10 +107,7 @@ pub async fn update(
     if !path.exists() {
         return Err(ApiError::not_found(format!("canvas {id} not found")));
     }
-    let data = serde_json::to_string_pretty(&canvas)
-        .map_err(|e| ApiError::internal(format!("failed to serialize canvas: {e}")))?;
-    std::fs::write(&path, data)
-        .map_err(|e| ApiError::internal(format!("failed to write canvas: {e}")))?;
+    saved_sidecar::write(&path, &canvas)?;
     Ok(Json(canvas).into_response())
 }
 
