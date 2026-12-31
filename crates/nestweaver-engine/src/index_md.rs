@@ -481,7 +481,11 @@ pub(crate) fn vault_startup_drift(
     // (only a NotFound stat infers a deletion); the caller discloses the
     // directory (nw-666), so a platform whose watcher subscribes at the root
     // still says why the notes beneath it are frozen.
-    let unreadable = unreadable_dirs(&reader);
+    let unreadable = reader
+        .skipped_dirs()
+        .into_iter()
+        .filter(|row| crate::content_reader::is_unreadable_reason(&row.reason))
+        .collect();
     for rel_path in files {
         if !is_eligible_vault_note(&rel_path, &reader, ignore_set) {
             continue;
@@ -534,7 +538,7 @@ pub(crate) fn vault_startup_drift(
 #[derive(Debug, Default)]
 pub(crate) struct VaultStartupDrift {
     pub(crate) paths: Vec<PathBuf>,
-    pub(crate) unreadable: Vec<PathBuf>,
+    pub(crate) unreadable: Vec<crate::content_reader::SkippedDir>,
 }
 
 /// Cap on per-file size to avoid pathological inputs (e.g. multi-MB log dumps
@@ -1335,6 +1339,9 @@ pub(crate) fn disclose_unwatchable_vault_dirs(
                 !file
                     .reason
                     .starts_with("vault watcher: inotify watch limit reached")
+                    && !file
+                        .reason
+                        .starts_with("vault watcher could not watch directory (")
                     && !rows.iter().any(|row| row.path == file.path)
             });
             entry.extend(rows.iter().cloned());
@@ -1368,21 +1375,21 @@ const STARTUP_UNREADABLE_PREFIX: &str = "could not read directory at startup";
 /// `.brainignore` wins, as it does for the walk.
 pub(crate) fn startup_unreadable_dir_rows(
     ignore_set: &GlobSet,
-    unreadable: &[PathBuf],
+    unreadable: &[crate::content_reader::SkippedDir],
 ) -> Vec<SkippedFile> {
     unreadable
         .iter()
         .filter_map(|dir| {
-            let rel = dir.to_string_lossy().into_owned();
-            let rel = if rel.is_empty() { ".".to_string() } else { rel };
-            if rel != "." && brainignore_covers_dir(&rel, ignore_set) {
+            let rel = if dir.path.is_empty() { "." } else { &dir.path };
+            let detail = dir.detail.as_deref().unwrap_or("operating system error");
+            if rel != "." && brainignore_covers_dir(rel, ignore_set) {
                 return None;
             }
             Some(SkippedFile::new(
-                rel,
+                rel.to_string(),
                 SkipReasonCode::ReadError,
                 format!(
-                    "{STARTUP_UNREADABLE_PREFIX}: permission denied; notes under it were kept as last indexed"
+                    "{STARTUP_UNREADABLE_PREFIX}: {detail}; notes under it were kept as last indexed"
                 ),
             ))
         })
@@ -9231,7 +9238,9 @@ mod tests {
             crate::index_limits::NoteLimits::default(),
         )
         .unwrap();
-        assert_eq!(drift.unreadable, vec![PathBuf::from("locked")]);
+        assert_eq!(drift.unreadable.len(), 1);
+        assert_eq!(drift.unreadable[0].path, "locked");
+        assert!(drift.unreadable[0].detail.is_some());
         assert!(
             !drift.paths.contains(&root.join("locked/b.md")),
             "no deletion may be inferred: {:?}",
