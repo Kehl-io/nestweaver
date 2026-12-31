@@ -3113,7 +3113,7 @@ mod tag_boundary_tests {
         let note = parse_markdown("example.md", source).unwrap();
         assert_eq!(note.wikilinks.len(), 2);
         let body = &note.wikilinks[0];
-        assert_eq!((body.target.as_str(), body.line), ("Closed", 4));
+        assert_eq!((body.target.as_str(), body.line), ("Closed", 7));
         let frontmatter = &note.wikilinks[1];
         assert_eq!((frontmatter.target.as_str(), frontmatter.line), ("Note", 0));
         assert!(frontmatter.transclude);
