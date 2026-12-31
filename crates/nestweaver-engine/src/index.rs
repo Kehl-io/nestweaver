@@ -6572,11 +6572,24 @@ where
         let Some(lease) = store.try_acquire_index_publication_lease()? else {
             return Err(BackgroundIndexInputsChanged("another publication is active").into());
         };
-        if store.graph_generation() != background.graph_generation
-            || store.index_publication_revision() != background.publication_revision.wrapping_add(1)
-            || store.lookup_repo(&r_uid)?.is_none()
+        let observed_generation = store.graph_generation();
+        let observed_revision = store.index_publication_revision();
+        let expected_revision = background.publication_revision.wrapping_add(1);
+        if observed_generation != background.graph_generation
+            || observed_revision != expected_revision
         {
+            tracing::debug!(
+                repo_uid = %r_uid,
+                expected_generation = background.graph_generation,
+                observed_generation,
+                expected_revision,
+                observed_revision,
+                "automatic reindex publication snapshot changed"
+            );
             return Err(BackgroundIndexInputsChanged("graph changed during preparation").into());
+        }
+        if store.lookup_repo(&r_uid)?.is_none() {
+            return Err(BackgroundIndexInputsChanged("repository is no longer indexed").into());
         }
         (background.validate_claim)()?;
         if directory_provenance_before_scan.is_some()

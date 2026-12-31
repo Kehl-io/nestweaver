@@ -1,7 +1,8 @@
 //! Daemon-owned Markdown link derivation records and admission.
 use super::{
     ConnectionGuard, DaemonState, IndexedSearchMutation, establish_search_reconciliation_debt,
-    finish_search_reconciliation_with_proof, run_full_vault_refresh_with_bridge_debt,
+    establish_search_reconciliation_debt_after, finish_search_reconciliation_with_proof,
+    run_full_vault_refresh_with_bridge_debt,
 };
 use nestweaver_engine::index_limits::NoteLimits;
 use nestweaver_engine::index_md::MarkdownRefreshResult;
@@ -31,6 +32,75 @@ fn extra_ignore(_state: &DaemonState) -> Vec<String> {
 
 fn cancelled(state: &DaemonState) -> bool {
     state.shutdown_started.load(Ordering::SeqCst)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WatchedRoot {
+    registration_id: u64,
+    identity: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+enum DerivationRoot {
+    Explicit,
+    Background(Option<WatchedRoot>),
+}
+
+fn watched_root(state: &DaemonState, path: &Path) -> anyhow::Result<Option<WatchedRoot>> {
+    let slot = state
+        .watcher_stop
+        .lock()
+        .map_err(|_| anyhow::anyhow!("vault watcher registration lock poisoned"))?;
+    Ok(slot.as_ref().and_then(|registration| {
+        let root = registration
+            .vault_root
+            .as_ref()
+            .filter(|root| root.path.as_path() == path)?;
+        Some(WatchedRoot {
+            registration_id: registration.id,
+            identity: root.identity,
+        })
+    }))
+}
+
+fn require_background_root(
+    state: &DaemonState,
+    path: &Path,
+    expected: Option<WatchedRoot>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        watched_root(state, path)? == expected
+            && expected.is_none_or(|root| {
+                (!cfg!(unix) || root.identity.is_some())
+                    && nestweaver_engine::watcher::matches_vault_watch_root(path, root.identity)
+            }),
+        "vault {path:?} changed from its admitted watcher root; waiting for the original directory"
+    );
+    Ok(())
+}
+
+/// A direct rename away and back can restore the admitted inode. Its
+/// change time still invalidates an inventory prepared across that interval.
+#[cfg(unix)]
+fn watched_root_change_time(
+    path: &Path,
+    watched: Option<WatchedRoot>,
+) -> anyhow::Result<Option<(i64, i64)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    if watched.is_none() {
+        return Ok(None);
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(Some((meta.ctime(), meta.ctime_nsec())))
+}
+
+#[cfg(not(unix))]
+fn watched_root_change_time(
+    _path: &Path,
+    _watched: Option<WatchedRoot>,
+) -> anyhow::Result<Option<(i64, i64)>> {
+    Ok(None)
 }
 
 /// The data instance derivation records are stamped and validated with.
@@ -436,7 +506,16 @@ fn migrate_vault(
     max_note_bytes: u64,
     default_scope: CoverageScope,
     gate_held: bool,
+    derivation_root: DerivationRoot,
 ) -> anyhow::Result<()> {
+    let root = Path::new(&vault.root_path);
+    let check_background_root = || {
+        if let DerivationRoot::Background(expected) = derivation_root {
+            require_background_root(state, root, expected)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    check_background_root()?;
     if cancelled(state) {
         anyhow::bail!("vault derivation cancelled");
     }
@@ -491,7 +570,7 @@ fn migrate_vault(
                 &reader,
                 &state.store,
                 vault,
-                || cancelled(state),
+                || cancelled(state) || check_background_root().is_err(),
             )
         },
     );
@@ -509,6 +588,7 @@ fn migrate_vault(
             return Err(error);
         }
     };
+    check_background_root()?;
     progress.phase("reconciling search");
     let mutation = IndexedSearchMutation::Unknown;
     finish_search_reconciliation_with_proof(
@@ -558,11 +638,18 @@ fn policy_reconciliation_needed(
     })
 }
 
-fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Result<()> {
-    let (vault, coverage, admission) = {
+fn reconcile_policy_named(
+    state: &DaemonState,
+    vault_uid: &str,
+    expected: Option<WatchedRoot>,
+) -> anyhow::Result<()> {
+    let (vault, coverage, mut admission, root_change_time) = {
         let _gate = state.write_gate.blocking_lock("vault_policy_prepare");
         anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
         let vault = state.store.lookup_vault(vault_uid)?;
+        let root = Path::new(&vault.root_path);
+        require_background_root(state, root, expected)?;
+        let root_change_time = watched_root_change_time(root, expected)?;
         let identity = state
             .store
             .publication_identity()?
@@ -607,7 +694,7 @@ fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Resul
         records.vaults.insert(vault.uid.clone(), record);
         persist(state, &identity, &records)?;
         let admission = establish_search_reconciliation_debt(state, "vault_policy")?;
-        (vault, coverage, admission)
+        (vault, coverage, admission, root_change_time)
     };
     let progress = InProgressGuard::begin(state, &vault);
     progress.phase("reconciling ignore policy");
@@ -628,8 +715,24 @@ fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Resul
                 || {
                     let gate = state.write_gate.blocking_lock("vault_policy_write");
                     anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
+                    #[cfg(test)]
+                    tests::observe_phase(&state.db_path, "policy write admission");
+                    let root = Path::new(&vault.root_path);
+                    require_background_root(state, root, expected)?;
+                    anyhow::ensure!(
+                        watched_root_change_time(root, expected)? == root_change_time,
+                        "vault root changed during policy inventory; retrying"
+                    );
                     // A remove admitted during the off-gate scan must stay removed.
                     state.store.lookup_vault(&vault.uid)?;
+                    // Search recovery can consume preflight debt while this scan
+                    // is off-gate. Re-establish debt on every actual write
+                    // admission, including reacquisition after publication yield.
+                    admission = establish_search_reconciliation_debt_after(
+                        state,
+                        "vault_policy",
+                        Some(admission),
+                    )?;
                     Ok(gate)
                 },
             )
@@ -640,6 +743,7 @@ fn reconcile_policy_named(state: &DaemonState, vault_uid: &str) -> anyhow::Resul
     let _gate = state.write_gate.blocking_lock("vault_policy_postflight");
     let finish = (|| {
         let result = result?;
+        require_background_root(state, Path::new(&vault.root_path), expected)?;
         anyhow::ensure!(
             coverage
                 == coverage_identity(
@@ -733,6 +837,7 @@ pub(super) fn ensure_current(
                 max_note_bytes,
                 CoverageScope::FullRegisteredPolicy,
                 false,
+                DerivationRoot::Explicit,
             )
         }
         Err(error) => {
@@ -1031,13 +1136,16 @@ pub(super) fn inspect_next(state: &DaemonState) -> anyhow::Result<Option<String>
             .store
             .list_vaults(None)?
             .into_iter()
-            .next()
+            .find(|vault| eligible_background_root(state, vault))
             .map(|vault| vault.uid));
     }
     let records = load_or_empty(state, &identity)?;
     let extra = extra_ignore(state);
     let max_note_bytes = note_limits(state).max_note_bytes();
     for vault in state.store.list_vaults(None)? {
+        if !eligible_background_root(state, &vault) {
+            continue;
+        }
         let Ok(source) = filesystem_source(Path::new(&vault.root_path)) else {
             continue;
         };
@@ -1067,9 +1175,19 @@ pub(super) fn inspect_next(state: &DaemonState) -> anyhow::Result<Option<String>
     Ok(None)
 }
 
+fn eligible_background_root(state: &DaemonState, vault: &Vault) -> bool {
+    let path = Path::new(&vault.root_path);
+    watched_root(state, path)
+        .and_then(|watched| require_background_root(state, path, watched))
+        .is_ok()
+}
+
 pub(super) fn migrate_background(state: &DaemonState, vault_uid: &str) -> anyhow::Result<()> {
     let gate = state.write_gate.blocking_lock("vault_derivation");
     let vault = state.store.lookup_vault(vault_uid)?;
+    let root = Path::new(&vault.root_path);
+    let expected = watched_root(state, root)?;
+    require_background_root(state, root, expected)?;
     let identity = state
         .store
         .publication_identity()?
@@ -1101,20 +1219,21 @@ pub(super) fn migrate_background(state: &DaemonState, vault_uid: &str) -> anyhow
         // Full refresh may yield to a watcher that owns publication. Never
         // wait for that publication while retaining the daemon write gate.
         drop(gate);
-        return reconcile_policy_named(state, vault_uid);
+        return reconcile_policy_named(state, vault_uid, expected);
     }
-    migrate_named_with_gate(state, vault_uid, true)
+    migrate_named_with_gate(state, vault_uid, true, DerivationRoot::Background(expected))
 }
 
 #[cfg(test)]
 pub(super) fn migrate_named(state: &DaemonState, vault_uid: &str) -> anyhow::Result<()> {
-    migrate_named_with_gate(state, vault_uid, false)
+    migrate_named_with_gate(state, vault_uid, false, DerivationRoot::Explicit)
 }
 
 fn migrate_named_with_gate(
     state: &DaemonState,
     vault_uid: &str,
     gate_held: bool,
+    derivation_root: DerivationRoot,
 ) -> anyhow::Result<()> {
     let vault = state
         .store
@@ -1156,6 +1275,7 @@ fn migrate_named_with_gate(
                 max_note_bytes,
                 CoverageScope::LegacyIndexedInventory,
                 gate_held,
+                derivation_root,
             )
         }
         Err(error) => Err(error.into()),

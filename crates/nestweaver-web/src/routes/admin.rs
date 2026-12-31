@@ -1253,22 +1253,16 @@ async fn reload_config_owned(
     let runtime_repos = state.runtime_repo_configs.clone();
     let enqueue_debt = state.reload_enqueue_debt.clone();
     let runtime_retrieval_weights = state.runtime_retrieval_weights.clone();
-    let startup_authz_rules = state.startup_authz_rules.clone();
-    let startup_authz_project_rules = state.startup_authz_project_rules.clone();
+    let startup_authz = state.startup_authz.clone();
     let write_gate = state.write_gate.clone();
     let (message, reloaded_cfg) = tokio::task::spawn_blocking(move || {
         let _guard = write_gate.as_ref().map(|gate| gate.blocking_lock("config_reload"));
         match nestweaver_engine::InstanceConfig::from_file_validated(&path) {
             Ok((cfg, warnings)) => {
-                let next_authz = cfg.authz.as_ref().map(|authz| &authz.rules);
-                let next_project_authz = cfg.authz.as_ref().map(|authz| &authz.project_rules);
-                if next_authz.is_some_and(|rules| rules != &startup_authz_rules)
-                    || (next_authz.is_none() && !startup_authz_rules.is_empty())
-                    || next_project_authz.is_some_and(|rules| rules != &startup_authz_project_rules)
-                    || (next_project_authz.is_none() && !startup_authz_project_rules.is_empty())
-                {
-                    return Err((StatusCode::CONFLICT,
-                        "authorization changes require a daemon restart; reload was not applied".to_string()));
+                if cfg.authz.as_ref().unwrap_or(&Default::default()) != &startup_authz {
+                    let message = "authorization changes require a daemon restart; reload was not applied";
+                    tracing::warn!(%message, "configuration reload retained the daemon's startup authorization policy");
+                    return Err((StatusCode::CONFLICT, message.to_string()));
                 }
                 for warning in &warnings {
                     tracing::warn!(
@@ -2418,8 +2412,7 @@ mod tests {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token,
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -2837,8 +2830,7 @@ url = "https://github.com/example/existing"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3408,6 +3400,19 @@ url = "https://example.com/org/kept"
         assert_eq!(*state.runtime_repo_configs.read().unwrap(), before);
     }
 
+    #[tokio::test]
+    async fn reload_refuses_loopback_ui_authorization_override_change() {
+        let (state, config_path) = state_with_config("");
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[authz]\nallow_unrestricted_loopback_ui = true\n"),
+        )
+        .unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("authorization changes require a daemon restart"));
+    }
+
     /// nw-932: a settings-only change whose enqueue failed is retried by the
     /// next reload even though the config file is unchanged, and a third
     /// identical reload does not queue it again.
@@ -3808,8 +3813,7 @@ credential_method = "ssh"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3971,8 +3975,7 @@ credential_method = "ssh"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),

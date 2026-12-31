@@ -213,8 +213,8 @@ built before LadybugDB 0.21 needs the
 
 After installing, validate your instance config with the new binary, and run
 `nestweaver stale-check` with your database and config. Force-index each
-repository marked `outdated_resolver` to move to resolver generation 31 and
-parsed cache 25, including repositories indexed successfully by 12.4.0. The
+repository marked `outdated_resolver` to move to resolver generation 32 and
+parsed cache 26, including repositories indexed successfully by 12.4.5. The
 daemon re-derives eligible vaults for Markdown derivation 7. Refresh any vault
 still reported as needing it.
 

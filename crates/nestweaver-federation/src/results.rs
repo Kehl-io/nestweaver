@@ -1322,6 +1322,9 @@ pub fn reply_usable_for(tool: &str, params: &Value, reply: &Value) -> bool {
     let array_at = |key: &str| reply.get(key).is_some_and(Value::is_array);
     match tool {
         "regex_search" | "brain_search" => array_at("results"),
+        // The direct SearchSymbols RPC returns a bare array. A routed
+        // server can wrap the same rows under results with provenance.
+        "search_symbols" => reply.is_array() || array_at("results"),
         "brain_context" | "project_context" => array_at("connected"),
         // Every `brain_status_json` document carries a numeric `repo_count`.
         "brain_status" => reply.get("repo_count").is_some_and(Value::is_number),

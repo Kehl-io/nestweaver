@@ -129,6 +129,13 @@ fn dir_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
+/// Check the same canonical path and directory identity admitted by a vault watcher.
+pub fn matches_vault_watch_root(root: &Path, identity: Option<(u64, u64)>) -> bool {
+    std::fs::symlink_metadata(root)
+        .is_ok_and(|meta| meta.is_dir() && dir_identity(&meta) == identity)
+        && root.canonicalize().is_ok_and(|canonical| canonical == root)
+}
+
 /// Manifest filenames whose changes should trigger a manifest cache refresh.
 const MANIFEST_FILES: &[&str] = &[
     "package.json",
@@ -1241,12 +1248,17 @@ impl BrainWatcher {
         Ok(())
     }
 
+    /// Directory identity captured when constructing this watcher.
+    pub fn admitted_root_identity(&self) -> Option<(u64, u64)> {
+        *self
+            .root_identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn pinned_vault_root_matches(&self) -> bool {
-        matches!(self.vault_root_state(), VaultRootState::Present)
-            && self
-                .vault_root
-                .canonicalize()
-                .is_ok_and(|canonical| canonical == self.vault_root)
+        let identity = self.admitted_root_identity();
+        (!cfg!(unix) || identity.is_some()) && matches_vault_watch_root(&self.vault_root, identity)
     }
 
     fn returned_vault_root_ready(&self) -> bool {

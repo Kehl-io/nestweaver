@@ -964,6 +964,61 @@ fn mcp_jsonrpc_envelope_validation_matches_direct_and_daemon_modes() {
     );
 }
 
+fn write_ui_authorization_config(dir: &Path, config: &Path, table: &str) {
+    std::fs::write(
+        config,
+        format!(
+            r#"
+instance_id = "ui-authorization-fixture"
+repos = []
+
+[snapshot_storage]
+backend = "local"
+path = "{}"
+
+[workspace]
+backend = "local"
+path = "{}"
+
+[inference]
+endpoint = "http://127.0.0.1:11434"
+embedding_model = "unused"
+summary_model = "unused"
+
+[git]
+credential_method = "gh"
+
+[authz.{table}]
+fixture = []
+"#,
+            dir.join("snapshots").display(),
+            dir.join("workspace").display(),
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn direct_ui_refuses_repository_or_project_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("instance.toml");
+    let db = dir.path().join("brain.lbug");
+    for table in ["rules", "project_rules"] {
+        write_ui_authorization_config(dir.path(), &config, table);
+        no_daemon_cmd()
+            .args(["ui", "--no-open", "--db"])
+            .arg(&db)
+            .arg("--config")
+            .arg(&config)
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .failure()
+            .stderr(contains("The loopback web UI cannot start"))
+            .stderr(contains("allow_unrestricted_loopback_ui"));
+        assert!(!db.exists(), "the UI must refuse before opening the store");
+    }
+}
+
 #[test]
 fn direct_mcp_fails_closed_on_config_and_exposes_only_read_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -2548,6 +2603,53 @@ fn ui_survives_daemon_outage_and_recovers() {
     assert!(
         ui.is_alive(),
         "the UI process must still be the original one (no restart)"
+    );
+}
+
+#[test]
+fn ui_outage_ends_when_replacement_enables_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    let db_path = dir.path().join("test.lbug");
+    write_test_repo(&repo_dir);
+    create_db(&repo_dir, &db_path);
+
+    let _guard = DaemonGuard::new(&db_path);
+    start_daemon(&db_path);
+
+    let port = free_port();
+    let stderr_path = dir.path().join("ui-stderr.log");
+    let mut ui = spawn_ui(&db_path, port, std::fs::File::create(&stderr_path).unwrap());
+    assert!(wait_until(Duration::from_secs(60), || matches!(
+        ui_http_get(port, "/api/v1/health"),
+        Some((200, _))
+    )));
+
+    sigkill_daemon(&db_path);
+    assert!(wait_until(Duration::from_secs(30), || matches!(
+        ui_http_get(port, "/"),
+        Some((503, _))
+    )));
+
+    let config = dir.path().join("replacement.toml");
+    write_ui_authorization_config(dir.path(), &config, "project_rules");
+    daemon_action_cmd(&db_path, "start")
+        .arg("--config")
+        .arg(&config)
+        .assert()
+        .success();
+
+    assert!(wait_until(Duration::from_secs(20), || ui
+        .0
+        .try_wait()
+        .unwrap()
+        .is_some()));
+    assert!(!ui.0.try_wait().unwrap().unwrap().success());
+    assert!(ui_http_get(port, "/").is_none());
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        stderr.contains("allow_unrestricted_loopback_ui"),
+        "{stderr}"
     );
 }
 

@@ -15152,6 +15152,30 @@ fn served_ui_port(response: &nestweaver_proto::ServeUiResponse) -> anyhow::Resul
     Ok(port)
 }
 
+fn ui_authorization_refused(response: &nestweaver_proto::ServeUiResponse) -> bool {
+    !response.ok && response.error == nestweaver_engine::authz::LOOPBACK_UI_AUTHORIZATION_REFUSED
+}
+
+fn ensure_standalone_ui_authorized(
+    db: &Path,
+    explicit_config: Option<&Path>,
+) -> anyhow::Result<()> {
+    let config = nestweaver_client::RestartConfig::for_automatic_cold_start(db, explicit_config)?;
+    if let Some(path) = config.as_path() {
+        let cfg = nestweaver_engine::InstanceConfig::from_file(path)
+            .with_context(|| format!("loading UI config {}", path.display()))?;
+        if let Some(authz) = cfg.authz.as_ref()
+            && let Some(message) = nestweaver_engine::authz::loopback_ui_refusal(
+                &authz.build_permission_source(),
+                Some(authz),
+            )
+        {
+            anyhow::bail!("{message}");
+        }
+    }
+    Ok(())
+}
+
 /// Issue `serve_ui` with a bounded wait (see [`UI_SERVE_RPC_TIMEOUT`]).
 /// `open_browser` is always false — a supervision retry must never pop
 /// windows. `watch`/`watch_repo_path` mirror the startup request.
@@ -15365,9 +15389,9 @@ fn supervise_ui_daemon(
     // distinct port, not on every poll.
     let mut mismatch_logged_for: Option<u16> = None;
 
-    loop {
+    let result = loop {
         match ctrlc_rx.recv_timeout(UI_DAEMON_POLL_INTERVAL) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Ok(daemon_up),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
 
@@ -15409,6 +15433,9 @@ fn supervise_ui_daemon(
                                         "daemon now serves UI on port {actual}, but this session supervises {port}; reopen the reported endpoint"
                                     );
                                     tracing::info!(port, "serve_ui re-issued: {}", resp.message)
+                                }
+                                Ok(resp) if ui_authorization_refused(&resp) => {
+                                    break Err(anyhow::anyhow!("{}", resp.message));
                                 }
                                 Ok(resp) => tracing::error!(
                                     port,
@@ -15488,6 +15515,9 @@ fn supervise_ui_daemon(
                 // on this probe: the "already running" arm would otherwise
                 // start a duplicate watcher on every poll.
                 match ui_serve_request(rt, &mut candidate, port, false, watch_repo_path) {
+                    Ok(resp) if ui_authorization_refused(&resp) => {
+                        break Err(anyhow::anyhow!("{}", resp.message));
+                    }
                     Ok(resp)
                         if resp.ok && resp.message.starts_with("UI server already running") =>
                     {
@@ -15555,6 +15585,9 @@ fn supervise_ui_daemon(
                                 mismatch_logged_for = None;
                                 daemon_up = true;
                             }
+                            Ok(resp) if ui_authorization_refused(&resp) => {
+                                break Err(anyhow::anyhow!("{}", resp.message));
+                            }
                             Ok(resp) => {
                                 tracing::error!(
                                     port,
@@ -15617,12 +15650,12 @@ fn supervise_ui_daemon(
                 degraded = Some(DegradedUiServer::spawn(rt, port));
             }
         }
-    }
+    };
 
     if let Some(active) = degraded.take() {
         let _ = active.shutdown(rt);
     }
-    Ok(daemon_up)
+    result
 }
 
 /// Which PID, if any, `daemon stop` is allowed to signal.
@@ -27209,6 +27242,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 }
             }
             if !daemon_ok {
+                ensure_standalone_ui_authorized(&db_path, config.as_deref())?;
+
                 let port = if port == 0 { 3000 } else { port };
                 // Fallback: run the UI server directly (no daemon).
                 let tantivy_path = tantivy_sidecar_path_for(&db_path);
