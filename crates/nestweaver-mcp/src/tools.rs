@@ -40804,6 +40804,70 @@ mod vault_visibility_coverage_tests {
         }
     }
 
+    #[test]
+    fn simultaneous_searches_do_not_share_a_flight_across_vault_scope() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (_dir, _guard, store) = vault_store_on_disk(true);
+        let db = current_db_path(&store).unwrap();
+        let restricted = only_alpha();
+        let query = "brain_search";
+        let args = json!({"query": "orion"});
+        let flight_key = |visible| {
+            (
+                db.clone(),
+                response_cache_key(query, &args, &db, None, visible),
+                store.graph_generation(),
+                whole_db_scope_digest(&db),
+            )
+        };
+        let bound = Duration::from_secs(10);
+        for first in [None, Some(&restricted)] {
+            let second = if first.is_none() {
+                Some(&restricted)
+            } else {
+                None
+            };
+            let left_key = flight_key(first);
+            let right_key = flight_key(second);
+            let (entered, wait_for_enter) = mpsc::channel();
+            let (release, wait_for_release) = mpsc::channel();
+            let (finished, wait_for_finished) = mpsc::channel();
+            std::thread::scope(|threads| {
+                let args = &args;
+                let store = &store;
+                let leader = threads.spawn(move || {
+                    coalesce_in_flight(left_key, None, || {
+                        entered.send(()).unwrap();
+                        wait_for_release.recv_timeout(bound)?;
+                        dispatch_uncached(store, None, query, args.clone(), None, None, first)
+                    })
+                });
+                wait_for_enter.recv_timeout(bound).unwrap();
+                let other = threads.spawn(move || {
+                    let value = coalesce_in_flight(right_key, None, || {
+                        dispatch_uncached(store, None, query, args.clone(), None, None, second)
+                    });
+                    finished.send(()).unwrap();
+                    value
+                });
+                let independent = wait_for_finished.recv_timeout(bound);
+                release.send(()).unwrap();
+                let left = leader.join().unwrap().unwrap();
+                let right = other.join().unwrap().unwrap();
+                independent.expect("a request in the other vault scope must not join this flight");
+                let (admin, scoped) = if first.is_none() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                assert!(leaked(&admin.to_string(), &json!({})).is_some(), "{admin}");
+                assert!(leaked(&scoped.to_string(), args).is_none(), "{scoped}");
+            });
+        }
+    }
+
     // ── 6. Truthful `_meta` ─────────────────────────────────────────────
 
     #[test]
