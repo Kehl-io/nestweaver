@@ -233,7 +233,7 @@ pub async fn brain_context(
 }
 
 fn brain_context_response(
-    state: &AppState,
+    state: &Arc<AppState>,
     body: &BrainContextRequest,
     timing: &ReadTiming,
 ) -> Result<Response, ApiError> {
