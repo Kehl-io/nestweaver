@@ -721,8 +721,14 @@ impl TantivyIndex {
         Ok(count)
     }
 
+    /// This handle no longer represents the live index after it installed a
+    /// replacement schema. Open a new handle to use the replacement.
+    pub fn is_reopen_required(&self) -> bool {
+        self.migration_completed.load(Ordering::Acquire)
+    }
+
     fn ensure_reopen_not_required(&self) -> Result<(), TantivyError> {
-        if self.migration_completed.load(Ordering::Acquire) {
+        if self.is_reopen_required() {
             Err(TantivyError::IndexReopenRequired)
         } else {
             Ok(())
@@ -3280,7 +3286,9 @@ mod tests {
 
         let legacy = TantivyIndex::open_or_create(dir.path()).unwrap();
         assert_eq!(legacy.search("payment", 10).unwrap().len(), 1);
+        assert!(!legacy.is_reopen_required());
         assert_eq!(legacy.reindex_from_store(&store).unwrap(), 3);
+        assert!(legacy.is_reopen_required());
 
         macro_rules! assert_reopen_required {
             ($operation:expr) => {

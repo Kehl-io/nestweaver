@@ -7936,6 +7936,7 @@ fn reconcile_search_with_debt_owner(
                 .is_some_and(|generation| generation == state.store.graph_generation())
                 && mutation != IndexedSearchMutation::Unchanged
                 && let SearchIndexReconciliation::Available(writer) = reconciliation
+                && !writer.is_reopen_required()
                 && matches!(load_search_reconciliation_debt(&state.db_path), Ok(None))
                 && !state.store.is_index_publication_dirty()
             {
@@ -8009,6 +8010,9 @@ fn search_rebuild_covers_generation(
     else {
         return false;
     };
+    if current.is_reopen_required() {
+        return false;
+    }
     let proof = state
         .search
         .last_full_rebuild
