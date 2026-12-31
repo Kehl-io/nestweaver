@@ -26294,10 +26294,9 @@ repos = ["alpha"]
         let mut state = test_state_with_writer();
         let repo = "repo:scope-fixture";
         let url = "https://github.com/fixture/scope.git";
-        state
-            .store
-            .insert_repo(&test_repo(repo, url, None))
-            .unwrap();
+        let mut indexed_repo = test_repo(repo, url, None);
+        indexed_repo.instance_id.clone_from(&state.data_instance_id);
+        state.store.insert_repo(&indexed_repo).unwrap();
         let symbol_uid = seed_manifest_and_embedding(&state, repo, "visible_scope_fixture");
         let file_uid = "file:scope-fixture:src/lib.rs";
         state
