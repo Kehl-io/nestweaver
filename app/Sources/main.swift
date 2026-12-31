@@ -14,25 +14,47 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var port = 9377
     var databaseSelection: DatabaseSelection?
 
-    private static let socketDir = NSHomeDirectory() + "/.local/state/nestweaver"
-
-    private func isDaemonSocketPresent() -> Bool {
-        guard let dirs = try? FileManager.default.contentsOfDirectory(atPath: Self.socketDir) else { return false }
-        return dirs.contains { FileManager.default.fileExists(atPath: Self.socketDir + "/" + $0 + "/daemon.sock") }
+    private var bundledCLI: URL {
+        URL(fileURLWithPath: Bundle.main.bundlePath + "/Contents/MacOS/nestweaver-cli")
     }
 
-    private func waitForDaemonSocket(timeout: Int = 100, then handler: @escaping () -> Void) {
+    private func startOrAttach(selection: DatabaseSelection) {
+        let cli = bundledCLI
         DispatchQueue.global().async { [weak self] in
-            guard let self = self else { return }
-            var found = false
-            for _ in 0..<timeout {
-                if self.isDaemonSocketPresent() { found = true; break }
-                Thread.sleep(forTimeInterval: 0.1)
-            }
+            let attached = SelectedDaemonProbe.isReady(selection: selection, binary: cli)
             DispatchQueue.main.async {
-                if found {
-                    handler()
+                guard let self = self, !self.isQuitting else { return }
+                if attached {
+                    self.startWebUI(selection: selection, runningStatus: "Running (external daemon)")
                 } else {
+                    self.startDaemon(selection: selection)
+                    self.waitForSelectedDaemon(selection: selection)
+                }
+            }
+        }
+    }
+
+    private func waitForSelectedDaemon(selection: DatabaseSelection) {
+        let cli = bundledCLI
+        DispatchQueue.global().async { [weak self] in
+            let deadline = DispatchTime.now() + 10
+            var ready = false
+            while DispatchTime.now() < deadline {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let remaining = deadline.uptimeNanoseconds > now
+                    ? Double(deadline.uptimeNanoseconds - now) / 1_000_000_000 : 0
+                ready = SelectedDaemonProbe.isReady(
+                    selection: selection, binary: cli, timeout: min(remaining, 2))
+                if ready { break }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            let found = ready
+            DispatchQueue.main.async {
+                guard let self = self, !self.isQuitting else { return }
+                if found {
+                    self.startWebUI(selection: selection)
+                    self.scheduleHealthyReset(for: self.daemonProcess)
+                } else if self.statusMenuItem?.title == "Status: Starting…" {
                     self.updateStatus("Failed to start")
                 }
             }
@@ -63,16 +85,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         setupMenuBar()
 
-        if isDaemonSocketPresent() {
-            startWebUI(selection: selection, runningStatus: "Running (external daemon)")
-        } else {
-            startDaemon(selection: selection)
-            waitForDaemonSocket { [weak self] in
-                guard let self = self else { return }
-                self.startWebUI(selection: selection)
-                self.scheduleHealthyReset(for: self.daemonProcess)
-            }
-        }
+        startOrAttach(selection: selection)
     }
 
     func setupMenuBar() {
@@ -131,7 +144,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func startDaemon(selection: DatabaseSelection) {
-        let binaryPath = Bundle.main.bundlePath + "/Contents/MacOS/nestweaver-cli"
+        let cli = bundledCLI
 
         // Start the daemon as a launchd Aqua LaunchAgent (`daemon start`), NOT as an NSTask
         // child (`daemon run`). candle's Metal shader compilation needs MTLCompilerService,
@@ -143,7 +156,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // the app re-attaches via the external-daemon path on next launch.
         DispatchQueue.global().async { [weak self] in
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: binaryPath)
+            process.executableURL = cli
             process.arguments = selection.daemonArguments
             var environment = ProcessInfo.processInfo.environment
             // One line per diagnostic, so the alert below shows the whole
@@ -196,9 +209,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if let old = uiProcess, old.isRunning {
             kill(old.processIdentifier, SIGTERM)
         }
-        let binaryPath = Bundle.main.bundlePath + "/Contents/MacOS/nestweaver-cli"
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: binaryPath)
+        process.executableURL = bundledCLI
         process.arguments = selection.uiArguments(port: port)
         process.environment = ProcessInfo.processInfo.environment
         let readiness = UIChildReadiness()

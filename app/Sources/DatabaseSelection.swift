@@ -13,8 +13,49 @@ struct DatabaseSelection {
         ["daemon", "--db", databasePath, "start"] + configArguments
     }
 
+    var daemonStatusArguments: [String] {
+        // Status resolves the logical path, including CURRENT, through the
+        // CLI's read-only endpoint identity check. It does not take --config.
+        ["daemon", "--db", databasePath, "status", "--json"]
+    }
+
     func uiArguments(port: Int) -> [String] {
         ["ui", "--port", String(port), "--no-open", "--db", databasePath] + configArguments
+    }
+}
+
+/// The CLI already owns socket discovery, daemon liveness, and database
+/// identity. Reusing its status probe also covers launchd/XDG fallback paths.
+enum SelectedDaemonProbe {
+    static func isReady(selection: DatabaseSelection, binary: URL,
+                        timeout: TimeInterval = 2) -> Bool {
+        let child = Process()
+        child.executableURL = binary
+        child.arguments = selection.daemonStatusArguments
+        let stdout = Pipe()
+        child.standardOutput = stdout
+        child.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        child.terminationHandler = { _ in exited.signal() }
+        do {
+            try child.run()
+        } catch {
+            return false
+        }
+        stdout.fileHandleForWriting.closeFile()
+        guard exited.wait(timeout: .now() + timeout) == .success else {
+            if child.isRunning { child.terminate() }
+            return false
+        }
+        guard child.terminationReason == .exit, child.terminationStatus == 0,
+              let report = try? JSONDecoder().decode(Status.self, from: stdout.fileHandleForReading.readDataToEndOfFile())
+              else { return false }
+        return report.state == "running" && report.evidence == "kernel_socket_peer"
+    }
+
+    private struct Status: Decodable {
+        let state: String
+        let evidence: String
     }
 }
 
