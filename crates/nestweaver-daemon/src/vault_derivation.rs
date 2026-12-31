@@ -1071,36 +1071,6 @@ pub(super) fn status_overlay(state: &DaemonState, value: &mut serde_json::Value)
             })
         })
         .collect();
-    let initial_add_required: Vec<_> = if let Some(vaults) = value
-        .get("vaults")
-        .and_then(serde_json::Value::as_array)
-        .filter(|_| !state.read_only)
-    {
-        let registered = vaults
-            .iter()
-            .filter_map(|vault| vault.get("uid").and_then(serde_json::Value::as_str))
-            .collect::<std::collections::HashSet<_>>();
-        let active_uid = in_progress
-            .get("vault_uid")
-            .and_then(serde_json::Value::as_str);
-        records
-            .vaults
-            .values()
-            .filter(|record| {
-                record.phase != DerivationPhase::Current
-                    && active_uid != Some(record.vault_uid.as_str())
-                    && !registered.contains(record.vault_uid.as_str())
-            })
-            .map(|record| {
-                serde_json::json!({
-                    "vault_uid": record.vault_uid,
-                    "root_path": record.source.canonical_root,
-                })
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
     if let serde_json::Value::Object(object) = value {
         object.insert(
             "vault_derivation".to_string(),
@@ -1108,7 +1078,6 @@ pub(super) fn status_overlay(state: &DaemonState, value: &mut serde_json::Value)
                 "expected_version": markdown_derivation::DERIVATION_VERSION,
                 "pending_or_blocked_vaults": pending,
                 "blocked_vaults": blocked,
-                "initial_add_required": initial_add_required,
                 "in_progress": in_progress,
                 "read_only": state.read_only,
             }),

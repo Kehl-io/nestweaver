@@ -4518,27 +4518,13 @@ pub(crate) fn vault_derivation_status_lines(status: &serde_json::Value) -> Vec<S
             text("root_path")
         ));
     }
-    let initial_add = derivation
-        .and_then(|derivation| derivation.get("initial_add_required"))
-        .and_then(serde_json::Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    for vault in initial_add {
-        if let Some(root) = vault.get("root_path").and_then(serde_json::Value::as_str) {
-            lines.push(format!(
-                "Vault add still pending: {root}. To retry, run nestweaver brain add {}.",
-                nestweaver_engine::shell_quote(root)
-            ));
-        }
-    }
     let Some(blocked) = derivation
         .and_then(|derivation| derivation.get("blocked_vaults"))
         .and_then(|blocked| blocked.as_array())
     else {
         return lines;
     };
-    lines.extend(blocked.iter().filter(|vault| {
-        !initial_add.iter().any(|pending| pending["vault_uid"] == vault["vault_uid"])
-    }).map(|vault| {
+    lines.extend(blocked.iter().map(|vault| {
         let root = vault
             .get("root_path")
             .and_then(|v| v.as_str())
@@ -4559,21 +4545,6 @@ pub(crate) fn vault_derivation_status_lines(status: &serde_json::Value) -> Vec<S
 #[cfg(test)]
 mod vault_derivation_status_tests {
     use super::{daemon_runtime_status_lines, vault_derivation_status_lines};
-
-    #[test]
-    fn an_unregistered_pending_vault_recommends_add_without_refresh() {
-        let status = serde_json::json!({"vault_derivation": {
-            "initial_add_required": [{"vault_uid":"pending","root_path":"/tmp/my vault"}],
-            "blocked_vaults": [
-                {"vault_uid":"pending","root_path":"/tmp/my vault"},
-                {"vault_uid":"registered","root_path":"/tmp/known"}
-            ],
-        }});
-        let lines = vault_derivation_status_lines(&status);
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains("brain add '/tmp/my vault'"), "{lines:?}");
-        assert!(lines[1].contains("brain refresh /tmp/known"), "{lines:?}");
-    }
 
     /// 12.1.1 review: manifest recovery and the last watcher failure reach
     /// the text output, not only `--json`.

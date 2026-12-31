@@ -1654,8 +1654,7 @@ pub(crate) fn record_vault_index_interrupted(db_path: Option<&Path>, vault_root:
     let path = vault_root.to_string_lossy().into_owned();
     let reason = format!(
         "{WATCH_RECONCILIATION_PENDING_REASON}: {VAULT_INDEX_INTERRUPTED_MARKER}; the graph may \
-         predate the notes on disk while search already shows their new text. Run \
-         `nestweaver brain refresh {path}`"
+         predate the notes on disk while search already shows their new text."
     );
     update_skipped_notes_sidecar(db_path, |mut sidecar| {
         let owed = sidecar
@@ -2253,6 +2252,52 @@ pub fn skipped_notes_status_json_for_store(
     db_path: Option<&Path>,
 ) -> (serde_json::Value, serde_json::Value) {
     let (mut skipped, near) = skipped_notes_status_json(db_path);
+    if let Some(rows) = skipped["reconciliation_pending_notes"].as_array_mut()
+        && rows.iter().any(|row| {
+            row["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(VAULT_INDEX_INTERRUPTED_MARKER))
+        })
+    {
+        let vaults = (!store.is_snapshot_replica())
+            .then(|| store.list_vaults(None).ok())
+            .flatten();
+        for row in rows {
+            let Some((root, _)) = row["path"]
+                .as_str()
+                .zip(row["reason"].as_str())
+                .filter(|(_, reason)| reason.contains(VAULT_INDEX_INTERRUPTED_MARKER))
+            else {
+                continue;
+            };
+            let recovery = vaults.as_ref().map(|registered| {
+                let operation = if registered.iter().any(|vault| vault.root_path == root) {
+                    "refresh"
+                } else {
+                    "add"
+                };
+                let database = db_path
+                    .map(|db| format!(" {}", crate::shell_flag("db", &db.to_string_lossy())))
+                    .unwrap_or_default();
+                format!(
+                    "nestweaver brain {operation} {}{database}",
+                    crate::shell_quote(root)
+                )
+            });
+            let message = match recovery.as_deref() {
+                Some(command) => format!(
+                    "{VAULT_INDEX_INTERRUPTED_MARKER}. Verify daemon status and run {command} if still pending."
+                ),
+                None => format!(
+                    "{VAULT_INDEX_INTERRUPTED_MARKER}. Check the owning instance before retrying."
+                ),
+            };
+            row["reason"] = serde_json::json!(message);
+            if let Some(command) = recovery {
+                row["recovery_command"] = serde_json::json!(command);
+            }
+        }
+    }
     if let Some(path) = db_path {
         match crate::lossy_notes::load_if_present(path) {
             Ok(Some(records)) if !records.matches_store(store) => {
@@ -15230,6 +15275,27 @@ mod duplicate_vault_name_tests {
         );
     }
 
+    #[test]
+    fn interrupted_first_vault_index_reports_add_and_clears_after_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vault_at(&dir.path().join("my vault"), "fixture");
+        let db = dir.path().join("test.lbug");
+        {
+            let store = GraphStore::open_or_create(&db).unwrap();
+            record_vault_index_interrupted(Some(&db), &root);
+            let (status, _) = skipped_notes_status_json_for_store(&store, Some(&db));
+            let row = &status["reconciliation_pending_notes"][0];
+            let command = row["recovery_command"].as_str().unwrap();
+            assert!(command.starts_with("nestweaver brain add '"), "{command}");
+            assert!(command.contains("my vault'"), "{command}");
+        }
+        index_markdown_directory(&root, &db, "default", "v").unwrap();
+        assert_eq!(
+            skipped_notes_status_json(Some(&db)).0["reconciliation_pending"],
+            0
+        );
+    }
+
     /// QA: a full vault index killed after its scan (before its one graph
     /// transaction committed) left the graph at its old state while search,
     /// rebuilt from the bodies on disk, showed the new text, and `brain
@@ -15248,11 +15314,14 @@ mod duplicate_vault_name_tests {
         // What a process killed between the scan and the commit leaves.
         record_vault_index_interrupted(Some(&db), &root);
         assert_eq!(pending(), 1);
-        let notes = skipped_notes_status_json(Some(&db)).0["reconciliation_pending_notes"].clone();
-        assert!(
-            notes.to_string().contains("brain refresh"),
-            "the disclosure names the remedy: {notes}"
-        );
+        {
+            let store = GraphStore::open_or_create(&db).unwrap();
+            let notes = skipped_notes_status_json_for_store(&store, Some(&db)).0["reconciliation_pending_notes"].clone();
+            assert!(
+                notes.to_string().contains("brain refresh"),
+                "the disclosure names the remedy: {notes}"
+            );
+        }
 
         index_markdown_directory(&root, &db, "default", "v").unwrap();
         assert_eq!(pending(), 0, "a full index that lands retires the row");
