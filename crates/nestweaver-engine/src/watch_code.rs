@@ -1139,7 +1139,7 @@ impl CodeWatcher {
                                 self.repo_root.display()
                             ));
                         }
-                        continue;
+                        tree.retry_unwatchable_on_idle(Instant::now(), &self.stop_flag)
                     }
                     WatchReceive::Disconnected => {
                         tracing::warn!("code debouncer disconnected; exiting");
@@ -1160,6 +1160,9 @@ impl CodeWatcher {
             if tree.unwatchable() != subscribed_unwatchable.as_slice() {
                 subscribed_unwatchable = tree.unwatchable().to_vec();
                 self.sync_unwatched_dirs(&repo_url, &subscribed_unwatchable, false);
+            }
+            if batch.is_empty() {
+                continue;
             }
             // nw-808: `.git` is not source. A commit that changes no indexable
             // file only updates HEAD and refs, so it must still be able to

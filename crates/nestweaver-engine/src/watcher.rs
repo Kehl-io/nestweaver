@@ -1628,7 +1628,7 @@ impl BrainWatcher {
                         }
                         .into());
                     }
-                    continue;
+                    tree.retry_unwatchable_on_idle(Instant::now(), &self.stop_flag)
                 }
                 WatchReceive::Disconnected => {
                     tracing::warn!("debouncer disconnected; exiting");
@@ -1651,6 +1651,9 @@ impl BrainWatcher {
             if tree.unwatchable() != subscribed_unwatchable.as_slice() {
                 subscribed_unwatchable = tree.unwatchable().to_vec();
                 self.disclose_unwatchable_dirs(store, &subscribed_unwatchable, true);
+            }
+            if batch.is_empty() {
+                continue;
             }
             let replay_paths = batch.clone();
             let processed = self.process_batch(store, tantivy.as_deref(), &v_uid, batch, on_change);
