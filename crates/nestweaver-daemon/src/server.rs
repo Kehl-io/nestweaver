@@ -7803,13 +7803,33 @@ fn finish_search_reconciliation_with_proof(
     } else {
         mutation
     };
+    reconcile_search_with_debt_owner(
+        state,
+        &reconciliation,
+        mutation,
+        operation,
+        admission.owner,
+        gate_held,
+    )
+}
+
+/// Both mutation postflight and debt recovery settle the marker they observed.
+/// Only callers holding the write gate can certify the rebuilt generation.
+fn reconcile_search_with_debt_owner(
+    state: &DaemonState,
+    reconciliation: &SearchIndexReconciliation,
+    mutation: IndexedSearchMutation,
+    operation: &str,
+    debt_owner: u64,
+    gate_held: bool,
+) -> Result<(), anyhow::Error> {
     let proof_generation = (gate_held && !state.store.is_index_publication_dirty())
         .then(|| state.store.graph_generation());
-    match reconcile_search_index(&reconciliation, &state.store, mutation, operation) {
+    match reconcile_search_index(reconciliation, &state.store, mutation, operation) {
         Ok(()) => {
             #[cfg(test)]
             if mutation != IndexedSearchMutation::Unchanged
-                && matches!(&reconciliation, SearchIndexReconciliation::Available(_))
+                && matches!(reconciliation, SearchIndexReconciliation::Available(_))
                 && let Some(hook) = state
                     .vault_search_interleave_test_hook
                     .lock()
@@ -7818,11 +7838,11 @@ fn finish_search_reconciliation_with_proof(
             {
                 hook.successful_rebuilds.fetch_add(1, Ordering::SeqCst);
             }
-            clear_owned_search_debt(&state.db_path, admission.owner)?;
+            clear_owned_search_debt(&state.db_path, debt_owner)?;
             if proof_generation
                 .is_some_and(|generation| generation == state.store.graph_generation())
                 && mutation != IndexedSearchMutation::Unchanged
-                && let SearchIndexReconciliation::Available(writer) = &reconciliation
+                && let SearchIndexReconciliation::Available(writer) = reconciliation
                 && matches!(load_search_reconciliation_debt(&state.db_path), Ok(None))
                 && !state.store.is_index_publication_dirty()
             {
@@ -7832,7 +7852,7 @@ fn finish_search_reconciliation_with_proof(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(SearchRebuildProof {
                     generation: state.store.graph_generation(),
-                    owner: admission.owner,
+                    owner: debt_owner,
                     writer: Arc::downgrade(writer),
                 });
             }
@@ -7860,13 +7880,40 @@ fn later_full_search_rebuild_covers_vault_write(
     admission: SearchDebtAdmission,
     cancelled: bool,
 ) -> bool {
-    if cancelled
+    !cancelled
+        && search_rebuild_covers_generation(state, state.store.graph_generation(), |owner| {
+            owner > admission.owner
+        })
+}
+
+/// A changed policy refresh carries the exact generation it published under
+/// the write gate. Recovery of its own marker can certify that generation.
+fn search_rebuild_covers_policy_write(
+    state: &DaemonState,
+    admission: SearchDebtAdmission,
+    publication: &nestweaver_engine::manifest::GraphMutationPublicationOutcome,
+) -> bool {
+    !publication.is_degraded()
+        && publication.generation_after > publication.generation_before
+        && search_rebuild_covers_generation(state, publication.generation_after, |owner| {
+            owner >= admission.owner
+        })
+}
+
+fn search_rebuild_covers_generation(
+    state: &DaemonState,
+    generation: u64,
+    owner_covers_write: impl FnOnce(u64) -> bool,
+) -> bool {
+    if state.store.graph_generation() != generation
         || state.store.is_index_publication_dirty()
         || !matches!(load_search_reconciliation_debt(&state.db_path), Ok(None))
     {
         return false;
     }
-    let SearchIndexReconciliation::Available(current) = state.search_reconciliation() else {
+    let SearchIndexReconciliation::Available(current) =
+        state.search.current_snapshot().reconciliation
+    else {
         return false;
     };
     let proof = state
@@ -7875,8 +7922,8 @@ fn later_full_search_rebuild_covers_vault_write(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     proof.as_ref().is_some_and(|proof| {
-        proof.owner > admission.owner
-            && proof.generation == state.store.graph_generation()
+        proof.generation == generation
+            && owner_covers_write(proof.owner)
             && proof
                 .writer
                 .upgrade()
@@ -7918,24 +7965,14 @@ fn reconcile_pending_search_debt(
     let Some(debt) = load_search_reconciliation_debt(&state.db_path)? else {
         return Ok(());
     };
-    match reconcile_search_index(
+    reconcile_search_with_debt_owner(
+        state,
         &reconciliation,
-        &state.store,
         IndexedSearchMutation::Unknown,
         operation,
-    ) {
-        Ok(()) => clear_owned_search_debt(&state.db_path, debt.owner),
-        Err(error) => {
-            if let Err(marker_error) =
-                record_search_reconciliation_failure(state, operation, &error)
-            {
-                return Err(anyhow::anyhow!(
-                    "{error:#}; additionally failed to update durable search-reconciliation debt: {marker_error:#}"
-                ));
-            }
-            Err(error)
-        }
-    }
+        debt.owner,
+        true,
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24439,6 +24476,8 @@ repos = ["alpha"]
                 .unwrap()
                 .is_none()
         );
+        let hook = Arc::new(VaultSearchInterleaveTestHook::default());
+        *state.vault_search_interleave_test_hook.lock().unwrap() = Some(Arc::clone(&hook));
         let uid = state.store.list_vaults(None).unwrap().remove(0).uid;
         std::fs::write(root.join(".brainignore"), "Drop.md\n").unwrap();
         let worker = state.clone();
@@ -24499,6 +24538,19 @@ repos = ["alpha"]
         .unwrap();
 
         assert!(observed.load(Ordering::SeqCst));
+        assert_eq!(
+            hook.successful_rebuilds.load(Ordering::SeqCst),
+            2,
+            "preflight recovery and policy postflight repair different generations"
+        );
+        assert!(
+            state
+                .tantivy()
+                .unwrap()
+                .search("Drop", 10)
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             load_search_reconciliation_debt(&state.db_path)
                 .unwrap()
@@ -24508,6 +24560,147 @@ repos = ["alpha"]
             vault_derivation_record(&state).phase,
             nestweaver_engine::markdown_derivation::DerivationPhase::Current
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn policy_search_postflight_reuses_only_postcommit_recovery() {
+        for read_after_commit in [true, false] {
+            let state = test_state_with_writer();
+            let vault = tempfile::tempdir().unwrap();
+            let root = vault.path().canonicalize().unwrap();
+            std::fs::write(root.join("Keep.md"), "# Keep\n\nquartzoriginal\n").unwrap();
+            std::fs::write(root.join("Exclude.md"), "# Exclude\n\nzirconexcluded\n").unwrap();
+            std::fs::write(root.join("Delete.md"), "# Delete\n\ntourmalinedeleted\n").unwrap();
+            let indexed = index_vault_via_rpc(&state, &root).await;
+            assert_eq!(indexed.last().unwrap().phase, Phase::Done as i32);
+
+            let original_generation = state.store.graph_generation();
+            let uid = state.store.list_vaults(None).unwrap().remove(0).uid;
+            let inherited = establish_search_reconciliation_debt(&state, "earlier_mutation")
+                .expect("fixture establishes inherited debt");
+            std::fs::write(root.join(".brainignore"), "Exclude.md\n").unwrap();
+            std::fs::write(root.join("Keep.md"), "# Keep\n\nberylupdated\n").unwrap();
+            std::fs::remove_file(root.join("Delete.md")).unwrap();
+
+            let hook = Arc::new(VaultSearchInterleaveTestHook::default());
+            *state.vault_search_interleave_test_hook.lock().unwrap() = Some(hook.clone());
+            let worker = state.clone();
+            let phase_hook = hook.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                struct ResetPhaseHook;
+                impl Drop for ResetPhaseHook {
+                    fn drop(&mut self) {
+                        vault_derivation::tests::set_phase_hook(None);
+                    }
+                }
+                let _reset = ResetPhaseHook;
+                vault_derivation::tests::set_phase_hook(Some(Box::new(move |phase| {
+                    if phase == "policy refresh returned" {
+                        phase_hook.reached.store(true, Ordering::SeqCst);
+                        let released = phase_hook.release.0.lock().unwrap();
+                        let (released, _) = phase_hook
+                            .release
+                            .1
+                            .wait_timeout_while(released, Duration::from_secs(20), |done| !*done)
+                            .unwrap();
+                        assert!(
+                            *released,
+                            "policy recovery fixture did not release the worker"
+                        );
+                    }
+                })));
+                vault_derivation::migrate_background(&worker, &uid)
+            });
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !hook.reached.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("policy must pause after graph commit and before its postflight");
+
+            let committed_generation = state.store.graph_generation();
+            assert!(committed_generation > original_generation);
+            let debt = load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .expect("a committed policy must have a write-boundary marker");
+            assert_eq!(debt.operation, "vault_policy");
+            assert!(debt.owner > inherited.owner);
+            state.search.attach_recovery_context(&state);
+            if read_after_commit {
+                assert!(state.tantivy().is_some());
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while state.search.recovery_in_flight.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("read-triggered recovery must finish before policy postflight");
+                assert_eq!(hook.successful_rebuilds.load(Ordering::SeqCst), 1);
+                let proof = state.search.last_full_rebuild.lock().unwrap();
+                let proof = proof.as_ref().expect("a clean recovery must record proof");
+                assert_eq!(proof.generation, committed_generation);
+                assert_eq!(proof.owner, debt.owner);
+            }
+
+            *hook.release.0.lock().unwrap() = true;
+            hook.release.1.notify_all();
+            tokio::time::timeout(Duration::from_secs(20), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while state.search.recovery_in_flight.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("any recovery queued behind policy postflight must finish");
+            assert_eq!(hook.successful_rebuilds.load(Ordering::SeqCst), 1);
+            assert!(
+                load_search_reconciliation_debt(&state.db_path)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                vault_derivation_record(&state).phase,
+                nestweaver_engine::markdown_derivation::DerivationPhase::Current
+            );
+            let paths: Vec<_> = state
+                .store
+                .list_notes(None)
+                .unwrap()
+                .into_iter()
+                .map(|note| note.file_path)
+                .collect();
+            assert_eq!(paths, ["Keep.md"]);
+
+            let writer = state.tantivy().unwrap();
+            let projection = || {
+                [
+                    "quartzoriginal",
+                    "berylupdated",
+                    "zirconexcluded",
+                    "tourmalinedeleted",
+                ]
+                .map(|term| {
+                    let mut hits: Vec<_> = writer
+                        .search(term, 10)
+                        .unwrap()
+                        .into_iter()
+                        .map(|hit| (hit.uid, hit.kind, hit.note_uid, hit.score.to_bits()))
+                        .collect();
+                    hits.sort();
+                    hits
+                })
+            };
+            let actual = projection();
+            assert!(actual[0].is_empty() && actual[2].is_empty() && actual[3].is_empty());
+            assert!(!actual[1].is_empty());
+            writer.reindex_from_store(&state.store).unwrap();
+            assert_eq!(actual, projection(), "search matches a forced full rebuild");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
