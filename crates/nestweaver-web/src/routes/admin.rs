@@ -300,6 +300,12 @@ pub struct MessageResponse {
 
 // ── Repo management ────────────────────────────────────────────────────
 
+fn effective_admin_repo_name(repo: &nestweaver_schema::Repo) -> String {
+    repo.name.clone().unwrap_or_else(|| {
+        nestweaver_schema::repo_name(&repo.url).unwrap_or_else(|| repo.url.clone())
+    })
+}
+
 /// GET /admin/api/repos — list repos with status and freshness.
 pub async fn list_repos(
     _auth: AdminAuth,
@@ -340,9 +346,7 @@ pub async fn list_repos(
                             "symbol count exceeds i64".to_string(),
                         )
                     })?;
-                let name = r.name.clone().unwrap_or_else(|| {
-                    nestweaver_schema::repo_name(&r.url).unwrap_or_else(|| r.url.clone())
-                });
+                let name = effective_admin_repo_name(&r);
                 Ok(RepoInfo {
                     id: r.uid,
                     url: r.url,
@@ -639,9 +643,10 @@ fn internal<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> (StatusCode, 
 /// Resolve `{id}` of `DELETE /admin/api/repos/{id}` to ONE repo (nw-878).
 ///
 /// `id` is the graph uid, or — for any repo, indexed or not — its canonical
-/// URL (what the job queue and the dead-letter listing report) or its config
-/// `name`. An id naming more than
-/// one distinct repo (duplicate name, or a name equal to another repo's URL) is a 409 listing the candidates rather than a guess. Store,
+/// URL (what the job queue and the dead-letter listing report), config
+/// name, or the effective name shown for an indexed repo. An id naming more
+/// than one distinct repo (duplicate name, or a name equal to another repo's
+/// URL) is a 409 listing the candidates rather than a guess. Store,
 /// config and queue errors are 500s: only a clean "no such repo anywhere" is
 /// 404.
 fn resolve_removal_target(
@@ -700,15 +705,15 @@ fn resolve_removal_target(
             }
         }
     }
-    // The id is a config/graph name. A name that also matches a different
-    // repo's URL (or another repo's name) is ambiguous, not shadowed.
+    // The id is a configured or displayed name. A name that also matches a
+    // different repo's URL (or another repo's name) is ambiguous, not shadowed.
     for r in &config_repos {
         if r.name.as_deref() == Some(id) {
             remember(&mut by_url, &r.url);
         }
     }
     for r in &graph_repos {
-        if r.name.as_deref() == Some(id) {
+        if effective_admin_repo_name(r) == id {
             remember(&mut by_url, &r.url);
         }
     }
@@ -724,7 +729,7 @@ fn resolve_removal_target(
         return Err((
             StatusCode::CONFLICT,
             format!(
-                "repo id {id} is ambiguous; delete by URL instead: {}",
+                "repo id {id} is ambiguous; delete by an exact UID or unambiguous URL: {}",
                 all.join(", ")
             ),
         ));
@@ -2979,6 +2984,7 @@ credential_method = "ssh"
 
     async fn call(state: &Arc<AdminState>, method: &str, uri: &str) -> (StatusCode, String) {
         let app = Router::new()
+            .route("/admin/api/repos", get(list_repos))
             .route("/admin/api/repos/{id}", delete(remove_repo))
             .route("/admin/api/config/reload", post(reload_config))
             .with_state(Arc::clone(state));
@@ -3710,6 +3716,110 @@ url = "https://example.com/org/by-url.git"
         assert!(state.daemon_store.list_repos(None).unwrap().is_empty());
         let cfg = nestweaver_engine::InstanceConfig::from_file(&config_path).unwrap();
         assert!(cfg.repos.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_repo_uses_displayed_fallback_names_without_guessing() {
+        use nestweaver_engine::jobs::{JobStatus, JobTrigger, canonical_repo_id};
+        use nestweaver_schema::repo_uid;
+
+        let unique = "https://example.com/one/unique";
+        let first = "https://example.com/one/shared";
+        let second = "https://example.com/two/shared";
+        let repos = [unique, first, second];
+        let config = repos
+            .iter()
+            .map(|url| format!("[[repos]]\nurl = \"{url}\"\n"))
+            .collect::<String>();
+        let (state, config_path) = state_with_indexed(&config, &repos);
+        let queue = queue_for(&state);
+        for url in repos {
+            queue
+                .upsert(&canonical_repo_id(url), url, JobTrigger::Poll, None)
+                .unwrap();
+        }
+
+        let (status, body) = call(&state, "GET", "/admin/api/repos").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let displayed: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert!(
+            displayed
+                .iter()
+                .any(|repo| repo["url"] == unique && repo["name"] == "unique")
+        );
+        assert_eq!(
+            displayed
+                .iter()
+                .filter(|repo| repo["name"] == "shared")
+                .count(),
+            2
+        );
+
+        for (name, expected) in [
+            ("shared", StatusCode::CONFLICT),
+            ("missing", StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = call(&state, "DELETE", &format!("/admin/api/repos/{name}")).await;
+            assert_eq!(status, expected, "{body}");
+            for url in repos {
+                assert!(
+                    state
+                        .daemon_store
+                        .lookup_repo(&repo_uid("test", url))
+                        .unwrap()
+                        .is_some()
+                );
+                let job = queue
+                    .job_for_repo(&canonical_repo_id(url))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(job.status, JobStatus::Pending);
+            }
+            assert_eq!(
+                nestweaver_engine::InstanceConfig::from_file(&config_path)
+                    .unwrap()
+                    .repos
+                    .len(),
+                3
+            );
+        }
+
+        let (status, body) = call(&state, "DELETE", "/admin/api/repos/unique").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let uid = repo_uid("test", first);
+        let (status, body) = call(&state, "DELETE", &format!("/admin/api/repos/{uid}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for url in [unique, first] {
+            assert!(
+                state
+                    .daemon_store
+                    .lookup_repo(&repo_uid("test", url))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                queue
+                    .job_for_repo(&canonical_repo_id(url))
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                JobStatus::Cancelled
+            );
+        }
+        let graph = state.daemon_store.list_repos(None).unwrap();
+        assert_eq!(graph.len(), 1);
+        assert_eq!(graph[0].url, second);
+        let config = nestweaver_engine::InstanceConfig::from_file(&config_path).unwrap();
+        assert_eq!(config.repos.len(), 1);
+        assert_eq!(config.repos[0].url, second);
+        assert_eq!(
+            queue
+                .job_for_repo(&canonical_repo_id(second))
+                .unwrap()
+                .unwrap()
+                .status,
+            JobStatus::Pending
+        );
     }
 
     /// nw-878: an id naming two repos (duplicate name, or a name equal to
