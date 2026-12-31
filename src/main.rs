@@ -493,6 +493,12 @@ fn daemon_route_model_override_is_honored(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The connection to the indexing daemon was interrupted before completion could be confirmed. Check daemon status, then retry the original command if the work is still pending."
+)]
+struct IndexProgressConnectionInterrupted(#[source] nestweaver_proto::IndexProgressStreamError);
+
 // ── Daemon index-stream phases ────────────────────────────────────────────────
 /// Drain one daemon index stream with the shared fail-closed terminal-state
 /// classifier while letting each CLI command preserve its progress rendering.
@@ -505,7 +511,15 @@ where
 {
     nestweaver_proto::consume_index_progress(stream, on_progress)
         .await
-        .map_err(Into::into)
+        .map_err(|error| {
+            if let nestweaver_proto::IndexProgressStreamError::Transport(status) = &error
+                && (status.code() == tonic::Code::Unavailable
+                    || std::error::Error::source(status).is_some())
+            {
+                return IndexProgressConnectionInterrupted(error).into();
+            }
+            error.into()
+        })
 }
 
 // ── Rich diagnostics ─────────────────────────────────────────────────────────
@@ -44448,9 +44462,28 @@ mod daemon_index_phase_tests {
             |_| {},
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(transport.contains("connection reset"));
+        .unwrap_err();
+        assert!(
+            transport
+                .to_string()
+                .starts_with("The connection to the indexing daemon")
+        );
+        assert!(
+            transport
+                .chain()
+                .any(|cause| cause.to_string().contains("connection reset"))
+        );
+
+        let server_error = consume_cli_index_progress(
+            tonic::codegen::tokio_stream::iter(vec![Err(tonic::Status::permission_denied(
+                "not allowed",
+            ))]),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(!server_error.is::<IndexProgressConnectionInterrupted>());
+        assert!(server_error.to_string().contains("not allowed"));
 
         let mut forwarded = Vec::new();
         let malformed = consume_cli_index_progress(
