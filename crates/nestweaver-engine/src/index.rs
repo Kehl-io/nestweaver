@@ -26908,11 +26908,14 @@ module.exports = { check, plain };\n";
                     store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
                     "before"
                 );
+                // Send the follow-up while its older claim still owns the
+                // slot. Sending it after a failed finish would coalesce with
+                // the queued generation and retain that generation's backoff.
+                queue.enqueue(&uid, "test", &repo).unwrap();
                 queue.finish(&claim, false).unwrap();
                 let peer = queue.claim_next().unwrap().unwrap();
                 assert_eq!(peer.repo_uid, "second");
                 queue.finish(&peer, true).unwrap();
-                queue.enqueue(&uid, "test", &repo).unwrap();
             } else {
                 assert!(!result.unwrap().publication_deferred);
                 assert_eq!(validated.load(Ordering::Relaxed), 2);
