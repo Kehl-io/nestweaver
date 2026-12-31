@@ -12060,6 +12060,17 @@ fn clusters_cache_is_gated_on_graph_generation_not_just_resolution() {
         "a genuine cache hit must disclose `cached: true` in the JSON payload: {hit_payload}"
     );
 
+    // A sidecar stamped for this graph by an older clustering implementation
+    // still has valid IDs for readers, but cannot satisfy the compute cache.
+    let sidecar = nestweaver_engine::sidecar_path(&db_path, ".clusters.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("algorithm_version");
+    std::fs::write(&sidecar, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let old_algorithm = nw662_json(&["clusters", "--json", "--resolution", "1.0"], &db_path);
+    assert_eq!(old_algorithm["graph_generation"], serde_json::json!(5));
+    assert_eq!(old_algorithm["cached"], serde_json::json!(false));
+
     // Advance the graph generation (simulating a reindex) WITHOUT touching
     // resolution or the sidecar file directly.
     std::fs::write(&generation_path, "6").unwrap();

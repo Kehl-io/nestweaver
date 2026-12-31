@@ -195,9 +195,9 @@ use nestweaver_engine::{
     generate_cursor_rule_with_rules, generate_guide_with_tools, generate_summaries,
     index_markdown_directory_since_with_ignore_and_write_lease_and_note_limits,
     index_markdown_directory_with_ignore_and_deletion_count_and_write_lease_and_note_limits,
-    list_repos, list_services, load_alias_sidecar, load_clusters, load_clusters_with_generation,
-    lookup_symbol, record_last_indexed_at, render_text, save_clusters, save_cochange_sidecar,
-    save_summaries, search_symbols, suggest_links,
+    list_repos, list_services, load_alias_sidecar, load_clusters, lookup_symbol,
+    record_last_indexed_at, render_text, save_clusters, save_cochange_sidecar, save_summaries,
+    search_symbols, suggest_links,
 };
 use nestweaver_schema::{DEFAULT_DRAIN_CEILING_SECS, Symbol};
 use nestweaver_store::{GraphStore, QueryIntent, TantivyIndex};
@@ -4355,7 +4355,7 @@ impl ClusterStaleDisclosure {
             |g| format!("generation {g}"),
         );
         format!(
-            "Note: the clusters sidecar was computed at {generation}, not the current graph; \
+            "Note: the clusters sidecar computed at {generation} is stale; \
              cluster ids are the stored ones. Run `nestweaver clusters` to refresh."
         )
     }
@@ -24912,14 +24912,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             let effective_resolution =
                 resolution.unwrap_or_else(|| nestweaver_engine::default_cluster_resolution(&store));
 
-            let cached = load_clusters_with_generation(&db_path).ok().flatten();
-            let cache_is_fresh = !staleness.rankings_stale
-                && cached.as_ref().is_some_and(|(cached_output, generation)| {
-                    (cached_output.resolution - effective_resolution).abs() < f64::EPSILON
-                        && *generation == Some(current_generation)
-                });
-
-            if cache_is_fresh && let Some((cached_output, _)) = cached {
+            let cached = nestweaver_engine::load_clusters_checked(&db_path, current_generation)
+                .ok()
+                .flatten();
+            if !staleness.rankings_stale
+                && let Some((cached_output, None)) = cached
+                && (cached_output.resolution - effective_resolution).abs() < f64::EPSILON
+            {
                 out.status(&format!(
                     "Using cached clusters (resolution={effective_resolution}, generation={current_generation}) from sidecar."
                 ));
