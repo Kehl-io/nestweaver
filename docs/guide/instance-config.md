@@ -596,8 +596,8 @@ administrator with `--admin-token`.
 ```toml
 [authz.rules]
 # Replace the placeholder with the value configured for --auth-token.
-# Repository globs match the repository URL or UID.
-"example-query-token" = ["github.com/acme/frontend*", "github.com/acme/design-*"]
+# Match the stored repository URL, including its scheme, or the repository UID.
+"example-query-token" = ["https://github.com/acme/frontend*", "https://github.com/acme/design-*"]
 
 [authz.project_rules]
 # Use the same query token. Admins can find exact project UIDs with
