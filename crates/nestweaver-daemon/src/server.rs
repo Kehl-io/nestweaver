@@ -124,6 +124,53 @@ fn bound_status_details(details: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Keep resolver refusals classifiable while retaining only entire commands.
+fn bounded_impact_refusal_details(payload: &serde_json::Value) -> Vec<u8> {
+    let full = serde_json::to_vec(payload).unwrap_or_default();
+    if full.len() <= MAX_STATUS_DETAILS_BYTES {
+        return full;
+    }
+    let remedies = payload["remedies"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let note = "Impact refused: repository resolver generations are outdated. Run stale-check for the full list before repairing or contacting the owning instance.";
+    let render = |rows: &[serde_json::Value]| {
+        let repo_uids: Vec<_> = rows.iter().filter_map(|row| row["uid"].as_str()).collect();
+        let mut text = note.to_string();
+        for command in rows.iter().filter_map(|row| row["command"].as_str()) {
+            text.push_str("\n  ");
+            text.push_str(command);
+        }
+        serde_json::to_vec(&serde_json::json!({
+            "status": "refused",
+            "refused": true,
+            "reason": "outdated_resolver",
+            "resolver_stale": true,
+            "resolver_stale_repos": repo_uids,
+            "needs_reindex": true,
+            "remedies": rows,
+            "omitted_remedies": remedies.len() - rows.len(),
+            "note": text,
+        }))
+        .unwrap_or_default()
+    };
+    let mut kept = Vec::new();
+    let mut bytes = render(&[]);
+    for row in remedies {
+        kept.push(row.clone());
+        let candidate = render(&kept);
+        if candidate.len() > MAX_STATUS_DETAILS_BYTES {
+            kept.pop();
+        } else {
+            bytes = candidate;
+        }
+        if kept.len() >= 16 {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Transport backstop for [`bound_status`]: a status built by any handler (not
 /// only the tool dispatch) cannot carry an oversized `grpc-message` /
 /// `grpc-status-details-bin` HEADER.
@@ -244,7 +291,7 @@ fn dispatch_err_to_status_unbounded(tool_name: &str, e: anyhow::Error) -> Status
         .chain()
         .find_map(|cause| cause.downcast_ref::<nestweaver_mcp::tools::ImpactResolverRefusal>())
     {
-        let details = serde_json::to_vec(refusal.payload()).unwrap_or_default();
+        let details = bounded_impact_refusal_details(refusal.payload());
         return Status::with_details(
             tonic::Code::FailedPrecondition,
             refusal.to_string(),
@@ -642,6 +689,41 @@ fn list_contracts_impl(
 
 #[cfg(test)]
 mod dispatch_err_to_status_tests {
+
+    #[test]
+    fn oversized_impact_resolver_refusal_keeps_complete_commands_and_reason() {
+        let remedies: Vec<_> = (0..50)
+            .map(|index| {
+                let path = format!("/tmp/repo-{index}-{}", "x".repeat(85));
+                serde_json::json!({
+                    "uid": format!("repo:{index}"),
+                    "path": path,
+                    "command": format!("nestweaver index --repo={path} --force"),
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({"remedies": remedies});
+        let details = bounded_impact_refusal_details(&payload);
+        assert!(details.len() <= MAX_STATUS_DETAILS_BYTES);
+        let decoded: serde_json::Value = serde_json::from_slice(&details).unwrap();
+        assert_eq!(decoded["reason"], "outdated_resolver");
+        let retained = decoded["remedies"].as_array().unwrap();
+        assert!(!retained.is_empty());
+        assert_eq!(
+            retained.len() as u64 + decoded["omitted_remedies"].as_u64().unwrap(),
+            50
+        );
+        for row in retained {
+            assert!(payload["remedies"].as_array().unwrap().contains(row));
+            assert!(
+                decoded["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains(row["command"].as_str().unwrap())
+            );
+        }
+    }
+
     use super::*;
 
     /// nw-443: the daemon is the only place that can turn the engine's typed
