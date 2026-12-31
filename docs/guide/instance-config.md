@@ -587,16 +587,22 @@ true` under `[authz]` in the instance config. This opt-in defaults to false and
 takes effect after a daemon restart. RPC and MCP requests still enforce the
 configured authorization rules.
 
+The server accepts one query token, configured with `--auth-token`. Use that
+same token as the key in both rule tables when granting repository and project
+access to the query caller. Adding more keys to either table creates no
+additional authenticated callers. Configure the separately privileged
+administrator with `--admin-token`.
+
 ```toml
 [authz.rules]
-# query token -> list of repo globs it may see (matched against Repo.url / uid)
-"team-frontend-token" = ["github.com/acme/frontend*", "github.com/acme/design-*"]
-"team-backend-token"  = ["github.com/acme/backend*"]
+# Replace the placeholder with the value configured for --auth-token.
+# Repository globs match the repository URL or UID.
+"example-query-token" = ["github.com/acme/frontend*", "github.com/acme/design-*"]
 
 [authz.project_rules]
-# query token -> exact project UIDs; format: proj:{instance}:{name_hash}
-# obtain the actual UID with admin `nestweaver list-projects --json`
-"team-frontend-token" = ["proj:default:0123456789ab"]
+# Use the same query token. Admins can find exact project UIDs with
+# nestweaver list-projects --json.
+"example-query-token" = ["proj:default:0123456789ab"]
 ```
 
 Each tool declares whether it can enforce repository visibility or must refuse
