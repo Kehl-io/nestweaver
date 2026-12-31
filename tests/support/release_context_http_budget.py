@@ -133,10 +133,19 @@ def diagnose_tiny_repo(fixture, port):
 
 def assert_phase_evidence(fixture):
     state = Path(fixture.env["XDG_STATE_HOME"])
-    logs = "\n".join(path.read_text() for path in sorted(state.rglob("daemon.log.*")))
-    graph_logs = [line for line in logs.splitlines()
-                  if "nestweaver_web::read_timing" in line
-                  or "nestweaver_store::impact_timing" in line]
+    # The file subscriber writes asynchronously. Wait for the final marker
+    # while the daemon is alive, since cleanup removes its ephemeral logs.
+    deadline = time.monotonic() + 3
+    while True:
+        logs = "\n".join(path.read_text() for path in sorted(state.rglob("daemon.log.*")))
+        graph_logs = [line for line in logs.splitlines()
+                      if "nestweaver_web::read_timing" in line
+                      or "nestweaver_store::impact_timing" in line]
+        if sum("web graph read complete" in line for line in graph_logs) >= 6:
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
     (fixture.root / "web-read-phases.log").write_text("\n".join(graph_logs) + "\n")
     all_phases = "\n".join(graph_logs)
     for route in ("brain_context", "impact"):
@@ -222,6 +231,7 @@ def main():
                                                            allowed_timeout="context_timeout")
                         if status == 200:
                             assert_capped_response(payload)
+                    assert_phase_evidence(fixture)
                 else:
                     hub, hub_seconds = run_case(fixture, port, "hub", "Note000")
                     tagged, tag_seconds = run_case(fixture, port, "tag", "#bench/beta")
@@ -247,8 +257,6 @@ def main():
                 fixture.record(kind="owned_ui_stopped", pid=ui.pid, exit_code=ui.returncode)
                 if ui.returncode not in (0, -signal.SIGTERM):
                     raise RuntimeError(f"owned UI exited with {ui.returncode}; inspect {ui_log_path}")
-    if args.diagnose:
-        assert_phase_evidence(fixture)
     print("release_context_http_budget: PASS", flush=True)
 
 
