@@ -3,6 +3,15 @@ import Foundation
 /// A nonce on this child's stdout proves successful bind/daemon attachment.
 /// HTTP health alone could belong to an unrelated process occupying the port.
 final class UIChildReadiness {
+    struct Termination {
+        let pid: Int32
+        let mode: String?
+        let port: Int?
+        let reason: Process.TerminationReason
+        let status: Int32
+        let wasReady: Bool
+    }
+
     private let lock = NSLock()
     private var stderr = Data()
     private var stdout = Data()
@@ -23,7 +32,8 @@ final class UIChildReadiness {
 
     func launch(_ process: Process, timeout: TimeInterval = 15,
                 probe: @escaping (Int) -> Bool, onReady: @escaping (Int) -> Void,
-                onFailure: @escaping (String) -> Void) throws {
+                onFailure: @escaping (String) -> Void,
+                onTermination: @escaping (Termination) -> Void = { _ in }) throws {
         let token = UUID().uuidString
         var environment = process.environment ?? ProcessInfo.processInfo.environment
         environment["NESTWEAVER_LAUNCHER_READY_TOKEN"] = token
@@ -66,11 +76,16 @@ final class UIChildReadiness {
         process.terminationHandler = { child in
             _ = drained.wait(timeout: .now() + 1)
             self.lock.lock()
-            let attached = child.terminationReason == .exit && child.terminationStatus == 0
-                && self.announcedMode == .attached && self.announcedPort != nil
+            let receipt = Termination(
+                pid: child.processIdentifier, mode: self.announcedMode?.rawValue,
+                port: self.announcedPort, reason: child.terminationReason,
+                status: child.terminationStatus, wasReady: self.ready)
+            let attached = receipt.reason == .exit && receipt.status == 0
+                && self.announcedMode == .attached && receipt.port != nil
             self.lock.unlock()
+            onTermination(receipt)
             // A successful attachment to an already-running daemon UI exits 0.
-            if !attached { self.failure("Web UI exited (status \(child.terminationStatus))", onFailure) }
+            if !attached { self.failure("Web UI exited (status \(receipt.status))", onFailure) }
         }
         do { try process.run() }
         catch {

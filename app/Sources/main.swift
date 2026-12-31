@@ -1,6 +1,9 @@
 import AppKit
+import OSLog
 
 class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let uiLog = Logger(
+        subsystem: "io.kehl.nestweaver", category: "ui-child")
     var statusItem: NSStatusItem!
     var statusMenuItem: NSMenuItem?
     var daemonProcess: Process?
@@ -226,6 +229,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                               readiness.permitsReady(process)
                               else { return }
                         self.port = actualPort
+                        Self.uiLog.notice("Web UI ready: launcher=\(ProcessInfo.processInfo.processIdentifier) child=\(process.processIdentifier) port=\(actualPort)")
                         self.openWebUI()
                         self.updateStatus(runningStatus)
                     }
@@ -236,6 +240,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         self.updateStatus("Web UI failed")
                         FileHandle.standardError.write(Data((diagnostic + "\n").utf8))
                     }
+                }, onTermination: { receipt in
+                    // No command arguments, readiness nonce, or child output
+                    // in the OS log. The process mode and exit classify the
+                    // expected helper exit separately from serving UI loss.
+                    let mode = receipt.mode ?? "unannounced"
+                    let port = receipt.port ?? 0
+                    let cause = receipt.reason == .exit ? "exit" : "signal"
+                    Self.uiLog.notice("Web UI child terminated: launcher=\(ProcessInfo.processInfo.processIdentifier) child=\(receipt.pid) mode=\(mode, privacy: .public) port=\(port) reason=\(cause, privacy: .public) status=\(receipt.status) ready=\(receipt.wasReady)")
                 })
             childPids.append(process.processIdentifier)
         } catch {
