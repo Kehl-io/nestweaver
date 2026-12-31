@@ -3333,7 +3333,23 @@ mod tests {
         );
         assert!(startup[0].reason.contains("Input/output error"));
         assert!(!startup[0].reason.contains("permission denied"));
+        let old_startup = crate::index_md::startup_unreadable_dir_rows(
+            &GlobSet::empty(),
+            &[crate::content_reader::SkippedDir {
+                path: "recovered".to_string(),
+                reason: crate::content_reader::UNREADABLE_DIR_REASON.into(),
+                matched_pattern: None,
+                detail: Some("permission denied".into()),
+            }],
+        );
+        crate::index_md::disclose_startup_unreadable_dirs(Some(&db), &root, &old_startup);
         crate::index_md::disclose_startup_unreadable_dirs(Some(&db), &root, &startup);
+        assert!(
+            crate::index_md::load_skipped_notes_sidecar(&db)
+                .merged_skipped()
+                .iter()
+                .any(|row| row.path == "recovered" && row.reason.contains("Input/output error"))
+        );
         *watcher.startup_unreadable_rows.lock().unwrap() = startup;
         watcher.retire_recovered_startup_rows(&store, &[missing_links]);
         assert_eq!(watcher.startup_unreadable_rows.lock().unwrap().len(), 1);

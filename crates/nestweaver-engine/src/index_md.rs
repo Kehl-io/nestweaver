@@ -1418,7 +1418,9 @@ pub(crate) fn disclose_startup_unreadable_dirs(
             let before = entry.len();
             entry.retain(|file| {
                 !file.reason.starts_with(STARTUP_UNREADABLE_PREFIX)
-                    || rows.iter().any(|row| row.path == file.path)
+                    || rows
+                        .iter()
+                        .any(|row| row.path == file.path && row.reason == file.reason)
             });
             let mut changed = entry.len() != before;
             for row in rows {
