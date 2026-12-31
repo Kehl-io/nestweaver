@@ -4,6 +4,7 @@ pub mod federation;
 pub mod gaps_cache;
 pub mod hardening;
 pub mod rank_events;
+mod read_timing;
 pub mod routes;
 pub mod state;
 
