@@ -1666,6 +1666,13 @@ The admin API is mounted on the MCP HTTP server (`:9379`) under `/admin/api/` an
 | `/admin/api/status` | GET | Server status — what `nestweaver server status` reads |
 | `/admin/api/metrics` | GET | Prometheus metrics, admin-token-gated (the same series as `/metrics`, so a single scrape target works on either port) |
 
+The admin status and queue endpoints report pending and running jobs from
+SQLite, even while workers are drained. Queue depth is pending plus running.
+Both endpoints return HTTP 503 if the queue cannot be read. Repository
+freshness uses the last recorded commits-behind observation.
+`writer_operation` on admin status identifies the current write-gate
+operation when one is held; a claimed job can still be waiting for the gate.
+
 `GET /admin` issues a permanent redirect to `/admin/api/status`.
 
 The OAuth 2.0 Device Authorization Grant (RFC 8628) flow is mounted at `/auth`

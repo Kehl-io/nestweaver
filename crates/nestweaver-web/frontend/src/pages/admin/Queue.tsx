@@ -30,12 +30,19 @@ export function Queue() {
   const [queue, setQueue] = useState<QueueState | null>(null);
   const [drain, setDrain] = useState<DrainStatus | null>(null);
   const [error, setError] = useState("");
+  const [queueError, setQueueError] = useState("");
 
   const load = useCallback(() => {
     api
       .get<QueueState>("/queue")
-      .then(setQueue)
-      .catch((e) => setError(e.message));
+      .then((value) => {
+        setQueue(value);
+        setQueueError("");
+      })
+      .catch((e) => {
+        setQueue(null);
+        setQueueError(e.message);
+      });
     api
       .get<DrainStatus>("/drain/status")
       .then(setDrain)
@@ -95,9 +102,9 @@ export function Queue() {
         </div>
       </div>
 
-      {error && (
+      {(error || queueError) && (
         <div className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400">
-          {error}
+          {error || queueError}
         </div>
       )}
 
