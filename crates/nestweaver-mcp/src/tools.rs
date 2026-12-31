@@ -6081,12 +6081,16 @@ struct SharedFlightError {
     message: String,
     #[source]
     repo_filter: Option<nestweaver_engine::node_scope::RepoFilterUnresolved>,
+    impact_refusal: Option<ImpactResolverRefusal>,
 }
 
 impl SharedFlightError {
     fn capture(error: &anyhow::Error) -> Self {
         Self {
             message: format!("{error:#}"),
+            impact_refusal: error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ImpactResolverRefusal>().cloned()),
             repo_filter: error.chain().find_map(|cause| {
                 cause
                     .downcast_ref::<nestweaver_engine::node_scope::RepoFilterUnresolved>()
@@ -6145,6 +6149,7 @@ impl Drop for FlightLeader {
             *result = Some(Err(SharedFlightError {
                 message: "in-flight leader dropped before producing a result".to_string(),
                 repo_filter: None,
+                impact_refusal: None,
             }));
         }
         drop(result);
@@ -6193,7 +6198,10 @@ fn coalesce_in_flight(
             if let Some(res) = &*result {
                 return match res {
                     Ok(value) => Ok(value.clone()),
-                    Err(error) => Err(anyhow::Error::new(error.clone())),
+                    Err(error) => match &error.impact_refusal {
+                        Some(refusal) => Err(anyhow::Error::new(refusal.clone())),
+                        None => Err(anyhow::Error::new(error.clone())),
+                    },
                 };
             }
             if cancel.is_some() {
@@ -26265,7 +26273,7 @@ fn resolver_generation_refusal_in(
 }
 
 /// A stale resolver verdict remains a tool error for existing MCP clients.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct ImpactResolverRefusal {
     message: String,
