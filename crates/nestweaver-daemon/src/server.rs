@@ -26283,6 +26283,73 @@ repos = ["alpha"]
         vault_derivation::admit_tool(&state, "backlinks").unwrap();
     }
 
+    #[tokio::test]
+    async fn restricted_code_impact_stays_available_during_vault_derivation_debt() {
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
+
+        let mut state = test_state_with_writer();
+        let repo = "repo:scope-fixture";
+        let url = "https://github.com/fixture/scope.git";
+        state
+            .store
+            .insert_repo(&test_repo(repo, url, None))
+            .unwrap();
+        seed_manifest_and_embedding(&state, repo, "visible_scope_fixture");
+        nestweaver_engine::resolver_generation::record_strict(&state.db_path, repo).unwrap();
+        Arc::get_mut(&mut state).unwrap().permission_source = Arc::new(
+            StaticConfigPermissionSource::new(std::collections::HashMap::from([(
+                "scoped-test-principal".to_string(),
+                vec![url.to_string()],
+            )])),
+        );
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::write(root.join("Private fixture.md"), "# Private fixture\n").unwrap();
+        let progress = index_vault_via_rpc(&state, &root).await;
+        assert_eq!(progress.last().unwrap().phase, Phase::Done as i32);
+        let service = DaemonService::new(Arc::clone(&state));
+        let args = r#"{"symbol":"visible_scope_fixture"}"#;
+        let mut restricted = tonic::Extensions::new();
+        restricted.insert(Identity::Token("scoped-test-principal".to_string()));
+        let mut admin = tonic::Extensions::new();
+        admin.insert(Identity::Admin);
+
+        let before = service
+            .dispatch_json_tool("brain_impact", args, &restricted)
+            .await
+            .unwrap()
+            .into_inner()
+            .result_json;
+        let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+        assert!(
+            before["status"] != "not_found" && before["reason"] != "repo_index_incomplete",
+            "{before}"
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        block_vault_derivation(&state, now + 3_600);
+
+        let result = service
+            .dispatch_json_tool("brain_impact", args, &restricted)
+            .await
+            .unwrap()
+            .into_inner()
+            .result_json;
+        assert!(!result.contains("Private fixture"));
+        let after: serde_json::Value = serde_json::from_str(&result).unwrap();
+        for key in ["status", "symbol", "impact_nodes"] {
+            assert_eq!(before[key], after[key], "{key}");
+        }
+
+        let blocked = service
+            .dispatch_json_tool("backlinks", r#"{"title":"Private fixture"}"#, &admin)
+            .await
+            .unwrap_err();
+        assert!(blocked.message().contains("SourceBlocked"), "{blocked}");
+    }
+
     /// Blocked used to be terminal: admission reported it non-retryable, so
     /// neither the background loop nor RefreshVaultSince ever migrated it
     /// again, even after the source recovered.
