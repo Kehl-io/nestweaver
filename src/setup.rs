@@ -181,29 +181,48 @@ fn refuse_directory_escape(base: &Path, relative: &Path) -> Result<(), anyhow::E
     let mut current = base.to_path_buf();
     // Include the final file: following an external dotfiles link is a write
     // outside the project just as following a directory link is.
-    for component in relative.components() {
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
         current.push(component);
         let Ok(metadata) = std::fs::symlink_metadata(&current) else {
-            // Absent: everything below it will be created inside `current`'s
-            // already-checked parent.
+            // Absent: everything below it will be created inside its checked parent.
             return Ok(());
         };
-        if !metadata.file_type().is_symlink() {
-            continue;
+        let expects_directory = components.peek().is_some();
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            let inside = current
+                .canonicalize()
+                .is_ok_and(|resolved| resolved.starts_with(&canonical_base));
+            if !inside {
+                let expected = if expects_directory {
+                    "directory"
+                } else {
+                    "file"
+                };
+                anyhow::bail!(
+                    "{} is a symbolic link that leads outside the project ({}). NestWeaver \
+                     changed nothing for this tool: it will not create directories or write \
+                     files outside {} through a link. Replace the link with a {expected}, or \
+                     add the registration by hand.",
+                    current.display(),
+                    std::fs::read_link(&current)
+                        .map_or_else(|_| "unresolvable".to_string(), |t| t.display().to_string()),
+                    base.display(),
+                );
+            }
         }
-        let inside = current
-            .canonicalize()
-            .is_ok_and(|resolved| resolved.starts_with(&canonical_base));
-        if !inside {
+        if expects_directory
+            && !(file_type.is_dir() || (file_type.is_symlink() && current.is_dir()))
+        {
+            let reason = if file_type.is_file() || (file_type.is_symlink() && current.is_file()) {
+                "is a file"
+            } else {
+                "is not a directory"
+            };
             anyhow::bail!(
-                "{} is a symbolic link that leads outside the project ({}). NestWeaver \
-                 changed nothing for this tool: it will not create directories or write \
-                 files outside {} through a link. Replace the link with a directory, or \
-                 add the registration by hand.",
-                current.display(),
-                std::fs::read_link(&current)
-                    .map_or_else(|_| "unresolvable".to_string(), |t| t.display().to_string()),
-                base.display(),
+                "{} {reason}. Setup needs a directory at this path. Move it aside, then run setup again.",
+                current.display()
             );
         }
     }
@@ -3606,6 +3625,32 @@ mod integration_fix_tests {
         }
     }
 
+    #[test]
+    fn setup_reports_the_file_blocking_a_config_directory() {
+        for (tool, blocked_relative) in [
+            ("cursor", ".cursor"),
+            ("cursor", ".cursor/rules"),
+            ("devin", ".devin"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path();
+            let blocked = base.join(blocked_relative);
+            std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            std::fs::write(&blocked, "keep").unwrap();
+            let db = base.join("test.lbug");
+            let ctx = test_ctx(&db, base);
+            let error = configure_tool(tool, &ctx, &mut Items::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("{} is a file", blocked.display())),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(blocked).unwrap(), "keep");
+            assert!(!base.join(".cursor/mcp.json").exists());
+        }
+    }
+
     /// A repository can ship `.continue -> <somewhere outside>`; following it
     /// made setup create directories and write files outside the project.
     #[test]
@@ -3661,7 +3706,12 @@ mod integration_fix_tests {
         let db = tmp.path().join("t.lbug");
         let error =
             configure_tool("claude-code", &test_ctx(&db, &project), &mut Items::new()).unwrap_err();
-        assert!(error.to_string().contains("outside the project"));
+        let message = error.to_string();
+        assert!(message.contains("outside the project"), "{message}");
+        assert!(
+            message.contains("Replace the link with a file"),
+            "{message}"
+        );
         assert_eq!(std::fs::read_to_string(&external).unwrap(), "{}");
         assert!(!project.join(".claude").exists());
         std::fs::remove_file(project.join(".mcp.json")).unwrap();

@@ -316,7 +316,19 @@ pub fn read_json_config(path: &Path, remedy: &str) -> Result<JsonConfig, anyhow:
     let source = resolve_for_write(path, remedy)?;
     let raw = std::fs::read_to_string(&source)
         .with_context(|| format!("read {}. NestWeaver changed nothing.", source.display()))?;
-    let stripped = strip_jsonc_comments(&raw);
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if raw
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return Ok(JsonConfig {
+            existed: true,
+            is_symlink: probe.is_symlink,
+            has_comments: false,
+            value: serde_json::json!({}),
+        });
+    }
+    let stripped = strip_jsonc_comments(raw);
     let has_comments = stripped != raw;
 
     // `serde_json::Error`'s Display already ends in "at line L column C", and
@@ -560,6 +572,29 @@ mod tests {
         assert!(!config.existed);
         assert!(!config.is_symlink);
         assert_eq!(config.value, serde_json::json!({}));
+    }
+
+    #[test]
+    fn blank_config_and_initial_bom_preserve_config_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for source in ["", " \t\n\r", "\u{feff} \t\n"] {
+            std::fs::write(&path, source).unwrap();
+            let config = read_json_config(&path, "setup").unwrap();
+            assert!(config.existed);
+            assert_eq!(config.value, serde_json::json!({}));
+        }
+        std::fs::write(
+            &path,
+            "\u{feff}{\"mcpServers\":{\"keep\":{\"command\":\"x\"}}}",
+        )
+        .unwrap();
+        let config = read_json_config(&path, "setup").unwrap();
+        assert_eq!(config.value["mcpServers"]["keep"]["command"], "x");
+        assert!(!config.has_comments);
+
+        std::fs::write(&path, "// existing user comment\n").unwrap();
+        assert!(read_json_config(&path, "setup").is_err());
     }
 
     #[test]
