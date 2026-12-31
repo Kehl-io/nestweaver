@@ -1045,14 +1045,7 @@ pub(crate) fn dispatch_hybrid_mcp_request(
         "initialize" => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "nestweaver-brain",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-            }
+            "result": nestweaver_mcp::initialize_result(),
         }),
         "notifications/initialized" | "initialized" => serde_json::json!({
             "jsonrpc": "2.0", "id": id, "result": null
