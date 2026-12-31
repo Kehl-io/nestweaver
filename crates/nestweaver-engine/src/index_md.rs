@@ -1559,6 +1559,7 @@ pub(crate) fn disclose_unreachable_vault_root(
 /// whole debt (a replay that described all of it); otherwise the rows for
 /// `paths` are replaced and every other row, e.g. an owed startup replay's,
 /// is kept.
+#[cfg(test)]
 pub(crate) fn record_vault_link_debt(
     db_path: Option<&Path>,
     vault_root: &Path,
