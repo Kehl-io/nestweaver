@@ -15,6 +15,13 @@ Each scenario runs against an isolated daemon the fixture owns:
                  The daemon must exit within its post-drain grace, leave no
                  pidfile or socket, and say in its log how many connections it
                  stopped waiting for.
+  silent-network-client
+                 The same bound through an ephemeral loopback TCP gRPC
+                 listener. Observe its HTTP/2 SETTINGS before requesting stop,
+                 and identify the network drain branch in the daemon log.
+  closing-network-client
+                 A TCP peer that completes the same handshake and disconnects
+                 promptly. Shutdown must not rely on the long grace timer.
   silent-client-second-signal
                  The same client, with a 60 s grace. After the drain a second
                  SIGTERM ends the wait at once and the daemon exits promptly.
@@ -200,6 +207,68 @@ def silent_client(fixture):
     assert count >= 1, log
 
 
+
+class NetworkDaemon(IsolatedDaemon):
+    def spawn_owned_child(self, command):
+        self.port_file = self.root / "ports"
+        super().spawn_owned_child([
+            *command, "--server", "--bind", "127.0.0.1:0",
+            "--port-file", str(self.port_file),
+        ])
+
+    def start(self):
+        super().start()
+        ports = [int(p) for p in self.port_file.read_text().splitlines()]
+        assert len(ports) == 2 and all(0 < port < 65536 for port in ports), ports
+        self.grpc_port, self.mcp_port = ports
+        assert self.grpc_port != self.mcp_port, ports
+        return self
+
+
+def read_exact(peer, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = peer.recv(size - len(data))
+        assert chunk, "TCP gRPC closed before sending its settings"
+        data.extend(chunk)
+    return data
+
+
+def network_client(fixture, hold_until_stop):
+    address = ("127.0.0.1", fixture.grpc_port)
+    with LogTail(fixture) as tail:
+        with socket.create_connection(address, timeout=5) as peer:
+            peer.sendall(HTTP2_PREFACE)
+            header = read_exact(peer, 9)
+            size = int.from_bytes(header[:3], "big")
+            assert header[3:] == b"\x04\x00\x00\x00\x00\x00" and size <= 16384, header
+            read_exact(peer, size)
+            fixture.record(kind="accepted_tcp_grpc_peer", port=fixture.grpc_port,
+                           daemon_pid=fixture.child.pid, held=hold_until_stop)
+            if hold_until_stop:
+                # Leave the established peer connected and silent while
+                # shutdown awaits its network task.
+                elapsed = bounded_stop(fixture)
+        if not hold_until_stop:
+            elapsed = bounded_stop(fixture)
+
+    log = tail.text()
+    network_lines = [line for line in log.splitlines() if "TCP gRPC" in line]
+    assert any("draining public network server" in line for line in network_lines), log
+    gave_up = any(GAVE_UP_ON_CLIENTS in line for line in network_lines)
+    assert gave_up == hold_until_stop, log
+    assert elapsed < (STOP_EXPECTED_SECONDS if hold_until_stop else QUICK_STOP_SECONDS), elapsed
+    assert fixture.child.returncode == 0
+    assert not fixture.socket_path.exists() and not fixture.pidfile.exists()
+    status = fixture.run("daemon", "--db", fixture.db, "status", "--json")
+    assert json.loads(status.stdout)["state"] == "not_running", status.stdout
+    for port in [fixture.grpc_port, fixture.mcp_port]:
+        with socket.socket() as closed:
+            closed.settimeout(1)
+            assert closed.connect_ex(("127.0.0.1", port)) != 0, port
+    fixture.record(kind="network_shutdown", elapsed_seconds=elapsed,
+                   waited_for_bound=gave_up, daemon_pid=fixture.child.pid)
+
 def accepting(fixture):
     try:
         with socket.socket(socket.AF_UNIX) as probe:
@@ -312,18 +381,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--scenario", required=True, choices=[
-        "mcp-heartbeat", "silent-client", "silent-client-second-signal", "heartbeat-purpose"])
+        "mcp-heartbeat", "silent-client", "silent-client-second-signal", "heartbeat-purpose",
+        "silent-network-client", "closing-network-client"])
     args = parser.parse_args()
-    fixture = IsolatedDaemon(args.binary)
-    long_grace = args.scenario in ("mcp-heartbeat", "silent-client-second-signal")
+    network = args.scenario in ("silent-network-client", "closing-network-client")
+    fixture = NetworkDaemon(args.binary) if network else IsolatedDaemon(args.binary)
+    long_grace = args.scenario in ("mcp-heartbeat", "silent-client-second-signal", "closing-network-client")
     fixture.env["NESTWEAVER_TEST_CONNECTION_GRACE_MS"] = LONG_GRACE_MS if long_grace else "1000"
     if args.scenario == "heartbeat-purpose":
         with_idle_timeout(fixture, IDLE_SECONDS)
     with fixture:
         fixture.bootstrap()
-        {"mcp-heartbeat": mcp_heartbeat, "silent-client": silent_client,
-         "silent-client-second-signal": silent_client_second_signal,
-         "heartbeat-purpose": heartbeat_purpose}[args.scenario](fixture)
+        if network:
+            network_client(fixture, args.scenario == "silent-network-client")
+        else:
+            {"mcp-heartbeat": mcp_heartbeat, "silent-client": silent_client,
+             "silent-client-second-signal": silent_client_second_signal,
+             "heartbeat-purpose": heartbeat_purpose}[args.scenario](fixture)
     return 0
 
 
