@@ -26298,7 +26298,7 @@ repos = ["alpha"]
             .store
             .insert_repo(&test_repo(repo, url, None))
             .unwrap();
-        seed_manifest_and_embedding(&state, repo, "visible_scope_fixture");
+        let symbol_uid = seed_manifest_and_embedding(&state, repo, "visible_scope_fixture");
         nestweaver_engine::resolver_generation::record_strict(&state.db_path, repo).unwrap();
         Arc::get_mut(&mut state).unwrap().permission_source = Arc::new(
             StaticConfigPermissionSource::new(std::collections::HashMap::from([(
@@ -26325,10 +26325,8 @@ repos = ["alpha"]
             .into_inner()
             .result_json;
         let before: serde_json::Value = serde_json::from_str(&before).unwrap();
-        assert!(
-            before["status"] != "not_found" && before["reason"] != "repo_index_incomplete",
-            "{before}"
-        );
+        assert_eq!(before["status"], "ok", "{before}");
+        assert_eq!(before["target"], symbol_uid, "{before}");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -26343,7 +26341,7 @@ repos = ["alpha"]
             .result_json;
         assert!(!result.contains("Private fixture"));
         let after: serde_json::Value = serde_json::from_str(&result).unwrap();
-        for key in ["status", "symbol", "impact_nodes"] {
+        for key in ["status", "target", "impact_nodes"] {
             assert_eq!(before[key], after[key], "{key}");
         }
 
