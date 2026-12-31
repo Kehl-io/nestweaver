@@ -523,7 +523,7 @@ def hybrid_cases(upstream):
         )
         assert completed.returncode == 0, completed.returncode
         responses = {frame["id"]: frame for frame in map(json.loads, completed.stdout.splitlines())}
-        assert responses[1]["result"]["instructions"]
+        assert responses[1]["result"]["protocolVersion"] == "2024-11-05"
 
         def payload(identifier):
             result = responses[identifier]["result"]
