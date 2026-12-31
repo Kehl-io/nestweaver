@@ -129,7 +129,8 @@ mod tests {
             let valid = json!({
                 "id": "ok", "name": "Good", "elements": [], "connections": [], "sections": [], "slides": []
             });
-            write(&folder.join("ok.json"), &valid).unwrap();
+            write(&folder.join("ok.json"), &valid)
+                .unwrap_or_else(|error| panic!("seed saved view: {}", error.message));
             std::fs::write(folder.join("broken.json"), b"{").unwrap();
             let response = app
                 .clone()
