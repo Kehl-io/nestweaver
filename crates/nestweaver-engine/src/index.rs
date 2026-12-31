@@ -5964,7 +5964,7 @@ where
             Ok(proof) => proof,
             Err(error) if background.is_some() => {
                 tracing::warn!(repo_uid = %r_uid, error = %format_args!("{error:#}"), "deferred automatic index until shared Git exclude is readable");
-                return Err(BackgroundIndexInputsChanged(
+                return Err(BackgroundIndexInputsChanged::Other(
                     "shared Git exclude could not be read safely",
                 )
                 .into());
