@@ -1944,7 +1944,8 @@ fn open_lbug_with_recovery(
             } => {
                 tracing::warn!(
                     database = %path.display(), rollback = %snapshot.display(), bytes,
-                    "the first LadybugDB 0.23 checkpoint upgrades the database to format 53; restore this rollback copy before opening with an older NestWeaver"
+                    target_format = crate::storage_upgrade::TARGET_FORMAT,
+                    "the first writable LadybugDB checkpoint upgrades the storage format; use an old-binary backup to downgrade"
                 );
             }
             SnapshotOutcome::Skipped { reason } => {
@@ -11008,7 +11009,7 @@ mod wal_recovery_arm_tests {
         assert!(store.count_symbols().unwrap() > 0);
         drop(store);
         assert_eq!(std::fs::read(&db).unwrap(), original);
-        assert!(!db.with_added_extension("pre-format-53").exists());
+        assert!(!db.with_added_extension("pre-format-55").exists());
     }
 
     #[test]
@@ -11046,7 +11047,7 @@ mod wal_recovery_arm_tests {
         let store = GraphStore::open_with_authority(&path, &lease).unwrap();
         let symbols = store.count_symbols().unwrap();
         assert!(symbols > 0, "fixture symbol rows remain readable");
-        let copied = dir.path().join("upgrade.lbug.pre-format-53");
+        let copied = dir.path().join("upgrade.lbug.pre-format-55");
         assert_eq!(std::fs::read(copied.join("upgrade.lbug")).unwrap(), graph);
         assert_eq!(std::fs::read(copied.join("upgrade.lbug.wal")).unwrap(), wal);
         let conn = store.conn().unwrap();
@@ -11061,7 +11062,7 @@ mod wal_recovery_arm_tests {
         drop(store);
         assert_eq!(
             crate::storage_upgrade::read_storage_version(&path, &lease).unwrap(),
-            Some(53)
+            Some(crate::storage_upgrade::TARGET_FORMAT)
         );
     }
 

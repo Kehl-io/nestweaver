@@ -13,7 +13,7 @@ spec.loader.exec_module(module)
 
 class OpenSSLSource(unittest.TestCase):
     def test_vendored_openssl_matches_ladybug_major_requirement(self):
-        # LadybugDB 0.23.1 rejects OpenSSL major versions other than 3 at
+        # LadybugDB 0.24.1 rejects OpenSSL major versions other than 3 at
         # CMake configure time. Its release build consumes Cargo's vendored
         # OpenSSL, even when the ordinary CI runner has system OpenSSL 3.
         lockfile = Path(__file__).resolve().parents[1] / 'Cargo.lock'

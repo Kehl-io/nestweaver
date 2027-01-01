@@ -3825,7 +3825,7 @@ mod tests {
             }
         }
         eprintln!(
-            "lbug 0.23.1: {observed} pattern-scan display rows across six checkpoint cycles, {scan_mismatches} unhydrated mismatches, 0 after PK repair"
+            "LadybugDB: {observed} pattern-scan display rows across six checkpoint cycles, {scan_mismatches} unhydrated mismatches, 0 after PK repair"
         );
     }
 

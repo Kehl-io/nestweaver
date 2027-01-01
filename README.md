@@ -199,12 +199,12 @@ with that binary. Keep the archive outside the database directory.
 nestweaver backup save <file> --db <db> --config <config>
 ```
 
-NestWeaver 12.4.0 introduced LadybugDB 0.23.1. When upgrading from format 49,
-the first writable checkpoint moves the database to format 53. To roll back,
+Builds using LadybugDB 0.24.1 upgrade eligible databases to format 55 on
+the first writable checkpoint. NestWeaver 12.4.6 uses format 53. To roll back,
 stop the new daemon and use the version that created the backup to run
 `nestweaver backup restore <file> --data-dir <fresh-dir>`. Verify the restored
 database before pointing clients at it. See the
-[storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-023-upgrade)
+[storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-024-upgrade)
 for the automatic engine recovery copy.
 
 After installing, validate the instance config with the new binary and run
