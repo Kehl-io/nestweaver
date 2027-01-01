@@ -5,6 +5,13 @@
 ## [12.4.6](https://github.com/Kehl-io/nestweaver/compare/v12.4.5...v12.4.6) (2027-01-01)
 
 
+### Upgrade notes
+
+- Before installing, stop the existing daemon and editor/agent clients, then run `nestweaver backup save <file> --db <db> --config <config>` with the old binary. Keep the archive outside the database directory. LadybugDB 0.23.1 and storage format 53 are unchanged from 12.4.5. To roll back, stop the new daemon and restore the archive into a fresh directory with the old binary using `nestweaver backup restore <file> --data-dir <fresh-dir>`.
+- Resolver generation 33 and parsed cache 26 require reindexing repositories marked `outdated_resolver`. Validate the instance configuration, then run `nestweaver stale-check --db <db> --config <config>` and reindex each reported repository with `nestweaver index --repo <path> --db <db> --config <config> --force`. Inspect `unverifiable` entries before indexing. Upgrade read-only snapshot replicas before or together with their origin.
+- Markdown derivation remains at 7. If a vault still needs a refresh, use `nestweaver brain refresh <vault> --db <db> --config <config>`. Verify repository and vault reads and update any pinned client binary paths before reconnecting.
+- When repository or project authorization rules are configured, the local web UI now refuses to start by default. Use an authorized CLI or MCP client. On a trusted machine, an operator can explicitly set `authz.allow_unrestricted_loopback_ui = true` to serve the unrestricted local UI.
+
 ### Bug Fixes
 
 * **brain:** confirm saved perspective deletion ([69efd34](https://github.com/Kehl-io/nestweaver/commit/69efd348e5b29d0accd90096952103f76620ede0))
