@@ -2674,6 +2674,14 @@ top 2 body
     }
 
     #[test]
+    fn heading_preserves_inline_code_after_an_unmatched_backtick_run() {
+        let note =
+            parse_markdown("commands.md", "# Type ``` first, then `x` or `a*b*c`\n").unwrap();
+        assert_eq!(note.title, "Type ``` first, then x or a*b*c");
+        assert_eq!(note.headings[0].text, note.title);
+    }
+
+    #[test]
     fn markdown_urls_keep_original_bytes_and_distinguish_literal_wikilinks() {
         let note = parse_markdown(
             "source.md",

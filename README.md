@@ -210,9 +210,9 @@ for the automatic engine recovery copy.
 After installing, validate the instance config with the new binary and run
 `nestweaver stale-check` with the same database and config. Force-index
 repositories marked `OLD-RESOLVER` (`outdated_resolver` in JSON) to move to
-resolver generation 33 and parsed cache 26. This also applies to repositories
-that successfully indexed with 12.4.5. The daemon re-derives eligible
-vaults for Markdown derivation 7. Run `nestweaver brain refresh <vault>` for
+resolver generation 34 and parsed cache 27 on builds containing the PHP, C#,
+and Swift grammar updates. Tagged 12.4.6 builds use generation 33 and cache 26.
+The updated daemon re-derives eligible vaults for Markdown derivation 8. Run `nestweaver brain refresh <vault>` for
 any vault that still reports stale derivation.
 
 Update editors or services pinned to the old binary, then restart clients

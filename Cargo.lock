@@ -1520,7 +1520,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tinytemplate",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -3263,7 +3263,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "same-file",
- "walkdir 2.5.1",
+ "walkdir",
  "winapi-util",
 ]
 
@@ -3443,7 +3443,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.30",
- "walkdir 2.5.1",
+ "walkdir",
  "windows-link 0.2.1",
 ]
 
@@ -3608,9 +3608,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lbug"
-version = "0.24.1"
+version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49b9e16e050aace886686d44491ea086d76738d9092940fe4197e09f783d0594"
+checksum = "5ff2e8d286d37de0587741e3b4fb7e24092781c72e6154dacb65d76500dd3eb6"
 dependencies = [
  "cmake",
  "cxx",
@@ -4240,7 +4240,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
- "walkdir 3.1.1",
+ "walkdir",
  "wiremock",
  "x509-parser",
 ]
@@ -4531,7 +4531,7 @@ dependencies = [
  "notify-types",
  "objc2-core-foundation",
  "objc2-core-services",
- "walkdir 2.5.1",
+ "walkdir",
  "windows-sys 0.101.0",
  "xxhash-rust",
 ]
@@ -4793,18 +4793,18 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openssl-src"
-version = "400.1.1+4.1.1"
+version = "300.6.1+3.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7dbf75536463b8819db223632b7feac23407bdb4297487b19973883726e4de"
+checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.119"
+version = "0.9.118"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
+checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
 dependencies = [
  "cc",
  "libc",
@@ -5826,7 +5826,7 @@ checksum = "e98f580cf7a2863aeb6827800283f52cbe6fb3f3bb7c1843783f903c16dcb8ad"
 dependencies = [
  "rust-embed-impl",
  "rust-embed-utils",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -5841,7 +5841,7 @@ dependencies = [
  "rust-embed-utils",
  "shellexpand",
  "syn 2.0.119",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -5851,7 +5851,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
  "sha2 0.11.3",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -6626,7 +6626,7 @@ dependencies = [
  "enum-as-inner",
  "libc",
  "thiserror 1.0.69",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -8022,18 +8022,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "walkdir"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
-dependencies = [
- "cc",
- "libc",
- "same-file",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

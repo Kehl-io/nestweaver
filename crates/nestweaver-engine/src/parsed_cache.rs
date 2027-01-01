@@ -91,7 +91,8 @@ use serde::{Deserialize, Serialize};
 ///      discard facts from the earlier grammars.
 /// 26 — Recover declarations and references around supported SQLite trigger
 ///      boundaries; discard facts from the original error-recovery tree.
-const CACHE_VERSION: u32 = 26;
+/// 27 — Reparse facts captured by the previous PHP, C#, and Swift grammars.
+const CACHE_VERSION: u32 = 27;
 
 /// A log larger than this (and than the base) is folded into the base.
 const LOG_COMPACT_MIN_BYTES: u64 = 64 * 1024 * 1024;

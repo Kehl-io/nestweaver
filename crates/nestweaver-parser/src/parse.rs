@@ -16657,6 +16657,20 @@ fn main() {
     }
 
     #[test]
+    fn csharp_async_parameter_is_accepted_in_call_arguments() {
+        let source = "class C { void M(int async, int x) { F(async); G(x, async); } }";
+        let parsed = parse_source(Path::new("test.cs"), source).unwrap();
+        assert!(!parsed.has_syntax_errors);
+        let calls: Vec<_> = parsed
+            .references
+            .iter()
+            .filter(|reference| reference.kind == ReferenceKind::Call)
+            .map(|reference| reference.name.as_str())
+            .collect();
+        assert_eq!(calls, ["F", "G"]);
+    }
+
+    #[test]
     fn ast_extracts_csharp_method_return() {
         let source = "class Foo { string GetName() { return \"\"; } }";
         let parsed = parse_source(Path::new("test.cs"), source).unwrap();
@@ -16678,6 +16692,19 @@ fn main() {
                 .any(|b| b.var_name == "name" && b.type_name == "String"),
             "expected String binding: {:?}",
             parsed.type_bindings
+        );
+    }
+
+    #[test]
+    fn php_captures_calls_inside_exit_with_trailing_commas() {
+        let source = "<?php\nexit(\n    report($message,),\n);\n";
+        let parsed = parse_source(Path::new("test.php"), source).unwrap();
+        assert!(!parsed.has_syntax_errors);
+        assert!(
+            parsed.references.iter().any(|reference| {
+                reference.kind == ReferenceKind::Call && reference.name == "report"
+            }),
+            "expected the report call inside exit"
         );
     }
 

@@ -415,7 +415,9 @@ use std::path::Path;
 /// 33 — nw-1038: same-package call guesses with equally ranked files keep
 ///      one edge, disclose ambiguity, and carry lower confidence. The parser
 ///      facts are unchanged; force reindex to publish the new edge evidence.
-pub const RESOLVER_GENERATION: u32 = 33;
+/// 34 — PHP, C#, and Swift grammar updates change captured code facts.
+///      Cache 27 reparses unchanged files before republishing the graph.
+pub const RESOLVER_GENERATION: u32 = 34;
 
 /// An unrecorded repo reads as generation 0, so the current generation must
 /// stay above it — otherwise the pre-fix data this module exists to flag would
