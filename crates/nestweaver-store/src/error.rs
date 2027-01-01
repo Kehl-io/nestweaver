@@ -611,6 +611,12 @@ pub fn classify_engine_corruption(message: &str) -> Option<CorruptionKind> {
     if classify_transient_condition(message).is_some() {
         return None;
     }
+    // LadybugDB 0.24's deserializer uses this bounds check for both graph
+    // data and WAL records. Only an explicit replay error identifies the WAL.
+    if lower.contains("corrupted data: read a length of ") && !lower.contains("cannot replay wal ")
+    {
+        return Some(CorruptionKind::Unclassified);
+    }
     // The engine has at least TWO phrasings for an unreadable log and they do
     // not share a word order:
     //
@@ -1217,6 +1223,17 @@ mod corruption_classification_tests {
             (
                 "database error: basic_string",
                 CorruptionKind::EngineAssertion,
+            ),
+            (
+                "failed to open database at /tmp/walnut/code.lbug: Runtime exception: \
+                 Corrupted data: read a length of 18446744073709551615 at offset 516112, \
+                 but only 217072 bytes remain.",
+                CorruptionKind::Unclassified,
+            ),
+            (
+                "Cannot replay WAL /tmp/code.lbug.wal: Error: Runtime exception: \
+                 Corrupted data: read a length of 90 at offset 80, but only 32 bytes remain.",
+                CorruptionKind::WalUnreadable,
             ),
             (
                 "Couldn't replay shadow pages under read-only mode.",
