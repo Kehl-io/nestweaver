@@ -298,10 +298,22 @@ pub(crate) enum DebtKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DebtSettlement {
+enum DebtSettlement<'a> {
     Live,
     Replay,
-    MixedReplay,
+    /// Sorted paths excluded from this replay by its readability check.
+    MixedReplay(&'a [PathBuf]),
+}
+
+impl DebtSettlement<'_> {
+    fn was_deferred(self, path: &Path) -> bool {
+        match self {
+            Self::MixedReplay(paths) => paths
+                .binary_search_by(|candidate| candidate.as_path().cmp(path))
+                .is_ok(),
+            Self::Live | Self::Replay => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1805,7 +1817,7 @@ impl BrainWatcher {
         v_uid: &str,
         batch: Vec<PathBuf>,
         on_change: &Option<Box<dyn Fn() + Send>>,
-        settlement: DebtSettlement,
+        settlement: DebtSettlement<'_>,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         // nw-0rmg: classify the root before any planning or write, and before
         // the policy check (which reads `.brainignore` under the root and
@@ -1969,8 +1981,12 @@ impl BrainWatcher {
                 Ok(refresh) => {
                     // nw-666: notes retained without a refresh stay owed, so
                     // the replay does not clear their debt as landed.
-                    if !refresh.not_landed.is_empty() {
-                        let mut paths = refresh.not_landed;
+                    let mut paths = refresh.not_landed;
+                    // A refreshed note can pull a deferred wikilink source
+                    // back into planning. Its existing retry and reason still
+                    // apply, even when we rediscover it while publishing a peer.
+                    paths.retain(|path| !settlement.was_deferred(path));
+                    if !paths.is_empty() {
                         paths.sort();
                         paths.dedup();
                         refresh_debt = Some(SidecarDebt {
@@ -1995,6 +2011,7 @@ impl BrainWatcher {
                             &self.vault_root,
                         ));
                     }
+                    paths.retain(|path| !settlement.was_deferred(path));
                     paths.sort();
                     paths.dedup();
                     refresh_debt = Some(SidecarDebt {
@@ -2117,16 +2134,21 @@ impl BrainWatcher {
                 // A successful mixed replay settles the notes it actually processed,
                 // even when there was no code-link chunk to flush. Persist settlement
                 // after mandatory publication, leaving deferred paths and reasons intact.
-                if settlement == DebtSettlement::MixedReplay
+                if matches!(settlement, DebtSettlement::MixedReplay(_))
                     && batch_failures.is_empty()
                     && refresh_debt.is_none()
                     && sidecar_debt.is_none()
                     && let Some(db_path) = store.db_path()
                 {
+                    let settled: Vec<_> = graph_paths
+                        .iter()
+                        .filter(|path| !settlement.was_deferred(path))
+                        .cloned()
+                        .collect();
                     crate::index_md::clear_vault_reconciliation_paths(
                         db_path,
                         &self.vault_root,
-                        &graph_paths,
+                        &settled,
                     );
                 }
 
@@ -2299,7 +2321,7 @@ impl BrainWatcher {
                     if deferred.is_empty() {
                         DebtSettlement::Replay
                     } else {
-                        DebtSettlement::MixedReplay
+                        DebtSettlement::MixedReplay(&deferred)
                     },
                 ) {
                     Ok(Some(debt)) => {
@@ -2580,7 +2602,7 @@ impl BrainWatcher {
         note_tags: &HashMap<String, Vec<String>>,
         sources: &HashMap<PathBuf, String>,
         timings: &mut BatchPhaseTimings,
-        settlement: DebtSettlement,
+        settlement: DebtSettlement<'_>,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         let setup_started = Instant::now();
         let mut targets = Vec::with_capacity(paths.len());
@@ -2619,7 +2641,7 @@ impl BrainWatcher {
         timings.sidecar_scan_ms += setup_started.elapsed().as_millis() as u64;
 
         // Mixed replay settles debt only after mandatory publication.
-        let settlement_db = if settlement == DebtSettlement::MixedReplay {
+        let settlement_db = if matches!(settlement, DebtSettlement::MixedReplay(_)) {
             None
         } else {
             store.db_path()
