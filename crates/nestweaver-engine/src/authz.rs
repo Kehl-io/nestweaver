@@ -123,6 +123,20 @@ pub trait PermissionSource: Send + Sync {
     }
 }
 
+/// Machine-readable ServeUi refusal for active repository or project authorization.
+pub const LOOPBACK_UI_AUTHORIZATION_REFUSED: &str = "authorization_policy_enabled";
+
+/// Consistent guidance for CLI and daemon startup refusals.
+pub fn loopback_ui_refusal(
+    source: &dyn PermissionSource,
+    config: Option<&crate::config::AuthzConfig>,
+) -> Option<&'static str> {
+    (source.is_enabled() && !config.is_some_and(|authz| authz.allow_unrestricted_loopback_ui))
+        .then_some(
+            "The loopback web UI cannot start because this instance has repository or project authorization rules. The UI serves data without checking those rules. Use an authorized CLI or MCP client. To deliberately allow unrestricted loopback access, set allow_unrestricted_loopback_ui = true under [authz] in the instance config and restart the daemon if running.",
+        )
+}
+
 /// The projects whose metadata an identity may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VisibleProjects {
@@ -370,6 +384,11 @@ pub fn redact_blast_radius_for_visibility(
             detail = %notification.message,
             "redacting blast-radius notification detail for a restricted response"
         );
+        // The cluster coverage severity also depends on the unredacted
+        // membership set. Preserve the pre-coverage advisory for this route.
+        if notification.descriptor == "clusters-stale" {
+            notification.level = crate::blast_radius::NotificationLevel::Note;
+        }
         notification.message =
             "blast-radius analysis details withheld by repository visibility policy".to_string();
     }
@@ -1292,6 +1311,12 @@ mod tests {
             descriptor: "store.impact-failed".to_string(),
         }];
 
+        result.notifications.push(Notification {
+            level: NotificationLevel::Warning,
+            message: "cluster data is stale; 2 affected symbols missing".to_string(),
+            descriptor: "clusters-stale".to_string(),
+        });
+
         redact_blast_radius_for_visibility(&mut result, &only(&["repo:a"]), &sample_repos());
 
         let notification = &result.notifications[0];
@@ -1301,10 +1326,12 @@ mod tests {
             notification.message,
             "blast-radius analysis details withheld by repository visibility policy"
         );
+        assert_eq!(result.notifications[1].level, NotificationLevel::Note);
         let json = serde_json::to_string(&result).unwrap();
         assert!(!json.contains("HiddenTarget"));
         assert!(!json.contains("hidden/private.rs"));
         assert!(!json.contains("raw-store-secret"));
+        assert!(!json.contains("2 affected symbols missing"));
 
         let sarif = crate::blast_radius_sarif::blast_radius_to_sarif(&result, "test");
         let sarif_json = serde_json::to_string(&sarif).unwrap();

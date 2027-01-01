@@ -4,7 +4,7 @@ use super::{
 use anyhow::{Context, ensure};
 use nestweaver_engine::git_cmd::{LOCAL_GIT_POLL_TIMEOUT, LOCAL_GIT_VALIDATION_TIMEOUT};
 use nestweaver_engine::index::{
-    BackgroundIndexInputsChanged, IndexOptions, index_directory_in_background,
+    BackgroundIndexInputsChanged, IndexOptions, index_directory_in_background_with_retry,
 };
 use nestweaver_engine::jobs::{LocalIndexClaim, LocalIndexQueue};
 use nestweaver_schema::Repo;
@@ -527,7 +527,9 @@ fn run_next(
         return Ok(false);
     };
     let repo_uid = &claim.repo_uid;
+    let started = Instant::now();
     let outcome = index_claim(state, queue, &claim);
+    let attempt_ms = started.elapsed().as_millis() as u64;
     let complete = matches!(
         &outcome,
         Ok(ClaimOutcome::Published | ClaimOutcome::Discarded)
@@ -558,7 +560,13 @@ fn run_next(
         Ok(ClaimOutcome::Discarded) => tracing::debug!(repo_uid, "local reindex claim discarded"),
         Ok(ClaimOutcome::Pending) => tracing::debug!(repo_uid, "local reindex remains pending"),
         Err(error) if error.is::<BackgroundIndexInputsChanged>() => {
-            tracing::debug!(repo_uid, %error, "local reindex inputs changed; queued retry");
+            tracing::debug!(
+                repo_uid,
+                generation = claim.generation,
+                attempt_ms,
+                %error,
+                "local reindex inputs changed; queued retry"
+            );
         }
         Err(error) => {
             tracing::warn!(repo_uid, %error, "local reindex remains pending after failure")
@@ -680,13 +688,19 @@ fn index_claim(
     };
     tracing::info!(repo_uid = %claim.repo_uid, generation = claim.generation, %head, "local reindex preparation started");
     let old_generation = state.store.graph_generation();
-    let result = index_directory_in_background(
+    let retry_slot_available = || {
+        queue
+            .try_lock()
+            .is_ok_and(|queue| queue.can_retry_inline(claim).unwrap_or(false))
+    };
+    let result = index_directory_in_background_with_retry(
         &state.store,
         &claim.root,
         &state.db_path,
         &opts,
         Some(&state.shutdown_started),
         &validate,
+        &retry_slot_available,
     );
     if result
         .as_ref()

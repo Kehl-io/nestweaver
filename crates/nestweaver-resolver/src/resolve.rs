@@ -2126,15 +2126,40 @@ fn resolve_single_reference(
             })
             .collect();
         // nw-963: an exact-language candidate beats a cross-language one; path order breaks ties.
-        same_pkg.sort_by_key(|(path, _)| {
-            (
-                nestweaver_parser::detect_language(std::path::Path::new(path)) != Some(language),
-                *path,
-            )
-        });
-        if let Some((candidate_file, sym)) = same_pkg.into_iter().next() {
+        let is_compatible_only = |path: &str| {
+            nestweaver_parser::detect_language(std::path::Path::new(path)) != Some(language)
+        };
+        same_pkg.sort_by_key(|(path, _)| (is_compatible_only(path), *path));
+        if let Some((candidate_file, sym)) = same_pkg.first().copied() {
             let target_uid = sym.uid(repo_uid, candidate_file);
-            let confidence = confidence_score(MatchType::SamePackageFallback, language);
+            let candidate_file_count = if edge_type == EdgeType::Calls {
+                let winning_rank = is_compatible_only(candidate_file);
+                // Equal-path overloads are adjacent after sorting. Only files
+                // at the winning language rank count toward ambiguity.
+                same_pkg
+                    .chunk_by(|(left, _), (right, _)| left == right)
+                    .take_while(|file| is_compatible_only(file[0].0) == winning_rank)
+                    .count()
+            } else {
+                1
+            };
+            let (kind, confidence, note) = if candidate_file_count > 1 {
+                // Keep the deterministic edge at the default dead-code
+                // traversal floor, while disclosing the same-package guess.
+                (
+                    "same_package_ambiguous",
+                    0.30,
+                    Some(format!(
+                        "{candidate_file_count} equally ranked candidate files"
+                    )),
+                )
+            } else {
+                (
+                    "same_package",
+                    confidence_score(MatchType::SamePackageFallback, language),
+                    None,
+                )
+            };
             return Some(ResolvedEdge {
                 source_uid,
                 target_uid,
@@ -2142,9 +2167,9 @@ fn resolve_single_reference(
                 confidence,
                 link_type: None,
                 evidence: vec![EdgeEvidence {
-                    kind: "same_package".to_string(),
+                    kind: kind.to_string(),
                     weight: confidence,
-                    note: None,
+                    note,
                 }],
             });
         }
@@ -4939,21 +4964,22 @@ fn find_enclosing_symbol_at<'a>(
 /// the foreign symbol in their own language, so a name-only cross-language
 /// bind there is mostly coincidence.
 pub(crate) fn languages_compatible(a: Language, b: Language) -> bool {
-    fn family(language: Language) -> Language {
-        match language {
-            Language::JavaScript
-            | Language::TypeScript
-            | Language::Vue
-            | Language::Svelte
-            | Language::Astro => Language::JavaScript,
-            Language::C | Language::Cpp | Language::ObjectiveC | Language::Swift => Language::Cpp,
-            Language::Java | Language::Kotlin | Language::Scala | Language::Groovy => {
-                Language::Java
-            }
-            other => other,
-        }
+    same_package_language_family(a) == same_package_language_family(b)
+}
+
+/// Canonical language family for scheduling same-package re-resolution.
+/// Package and exact-language precedence are still checked by the resolver.
+pub fn same_package_language_family(language: Language) -> Language {
+    match language {
+        Language::JavaScript
+        | Language::TypeScript
+        | Language::Vue
+        | Language::Svelte
+        | Language::Astro => Language::JavaScript,
+        Language::C | Language::Cpp | Language::ObjectiveC | Language::Swift => Language::Cpp,
+        Language::Java | Language::Kotlin | Language::Scala | Language::Groovy => Language::Java,
+        other => other,
     }
-    family(a) == family(b)
 }
 
 /// Find the enclosing symbol: the innermost symbol whose span contains the
@@ -5595,6 +5621,57 @@ mod tests {
             symbol_uid("repo:test:abc", "src/b.swift", "helper", 3),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn same_package_fallback_discloses_tied_candidate_files() {
+        for (language, caller_file, first_file, second_file) in [
+            (Language::Python, "src/z.py", "src/a.py", "src/b.py"),
+            (Language::TypeScript, "src/z.ts", "src/a.js", "src/b.js"),
+        ] {
+            let mut caller = make_symbol("caller", 10);
+            caller.end_line = 40;
+            let mut files = vec![
+                (
+                    caller_file.to_string(),
+                    vec![caller],
+                    vec![make_ref("helper", ReferenceKind::Call, 20)],
+                ),
+                (
+                    first_file.to_string(),
+                    vec![make_symbol("helper", 3), make_symbol("helper", 5)],
+                    vec![],
+                ),
+                (
+                    second_file.to_string(),
+                    vec![make_symbol("helper", 7)],
+                    vec![],
+                ),
+            ];
+            for _ in 0..2 {
+                let edges = resolve_references(&files, language, "repo:test:abc");
+                let calls = resolved_calls(&edges);
+                assert_eq!(calls.len(), 1, "{edges:?}");
+                let call = calls[0];
+                assert_eq!(
+                    call.target_uid,
+                    symbol_uid("repo:test:abc", first_file, "helper", 3)
+                );
+                assert_eq!(call.confidence, 0.30);
+                assert_eq!(call.evidence[0].weight, call.confidence);
+                assert_eq!(call.evidence[0].kind, "same_package_ambiguous");
+                assert_eq!(
+                    call.evidence[0].note.as_deref(),
+                    Some("2 equally ranked candidate files")
+                );
+                files.reverse();
+            }
+            files.pop();
+            let edges = resolve_references(&files, language, "repo:test:abc");
+            let calls = resolved_calls(&edges);
+            assert_eq!(calls.len(), 1, "{edges:?}");
+            assert_eq!(calls[0].evidence[0].kind, "same_package");
+        }
     }
 
     #[test]

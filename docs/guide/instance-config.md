@@ -560,29 +560,49 @@ Responses to these callers carry `_meta.index_compatibility.vault_scope:
 "withheld"`; `index_compatibility.scope` says which repositories the
 compatibility lists cover, and `vault_scope` says vault content was out of
 scope. While a watcher batch is publishing, the response still says so but
-lists no note paths (`in_flight_note_paths_withheld: true`). The daemon logs a
-warning at start when the policy is enabled and the server holds a vault, and
-`nestweaver config validate` prints an advisory for a rule pattern that matches
-a vault but no repository. The notice is logged once, at daemon start, and
-`config validate` sees only the vaults declared in the config; a vault added
-later is withheld from restricted callers by the same rule all the same. Until per-vault grants exist, serve a vault that a
-restricted token must read from a separate server instance, and start replicas
-with the same `--config`.
+lists no note paths (`in_flight_note_paths_withheld: true`).
 
-The loopback web UI (`nestweaver ui`) is outside this boundary: it binds
-`127.0.0.1`, is started by the administrator and carries no principal identity,
-for repositories, projects, and vaults.
+Authenticated server and replica startups warn on stderr and in the daemon log
+when no authorization rules are enabled. Use the intended `--config` on the
+server and its replicas. The daemon loads the effective authorization rules at
+startup. A config reload that changes those rules is refused and logged, so
+apply rule changes by restarting the daemon.
+
+When rules are enabled and the server holds vaults, startup diagnostics explain
+that vault reads are admin-only. The server also logs this scope when a new vault
+is registered. `nestweaver config validate` checks vault declarations in the
+config and points out rule patterns that match a declared vault without matching
+a repository. To serve a vault to callers with restricted tokens, use a separate
+server instance.
+
+The loopback web UI (`nestweaver ui`) binds `127.0.0.1` and serves requests
+without a caller identity. The standalone UI and daemon `ServeUi` refuse to
+start when either authorization rule table has entries. Use an authorized CLI
+or MCP client for access under those rules. Instances with no rule entries can
+start the UI as usual, including instances with role tokens alone.
+
+On a trusted machine where every loopback client may read all repositories,
+projects, and vaults served by the UI, set `allow_unrestricted_loopback_ui =
+true` under `[authz]` in the instance config. This opt-in defaults to false and
+takes effect after a daemon restart. RPC and MCP requests still enforce the
+configured authorization rules.
+
+The server accepts one query token, configured with `--auth-token`. Use that
+same token as the key in both rule tables when granting repository and project
+access to the query caller. Adding more keys to either table creates no
+additional authenticated callers. Configure the separately privileged
+administrator with `--admin-token`.
 
 ```toml
 [authz.rules]
-# query token -> list of repo globs it may see (matched against Repo.url / uid)
-"team-frontend-token" = ["github.com/acme/frontend*", "github.com/acme/design-*"]
-"team-backend-token"  = ["github.com/acme/backend*"]
+# Replace the placeholder with the value configured for --auth-token.
+# Match the stored repository URL, including its scheme, or the repository UID.
+"example-query-token" = ["https://github.com/acme/frontend*", "https://github.com/acme/design-*"]
 
 [authz.project_rules]
-# query token -> exact project UIDs; format: proj:{instance}:{name_hash}
-# obtain the actual UID with admin `nestweaver list-projects --json`
-"team-frontend-token" = ["proj:default:0123456789ab"]
+# Use the same query token. Admins can find exact project UIDs with
+# nestweaver list-projects --json.
+"example-query-token" = ["proj:default:0123456789ab"]
 ```
 
 Each tool declares whether it can enforce repository visibility or must refuse

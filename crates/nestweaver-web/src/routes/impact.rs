@@ -10,7 +10,7 @@ use nestweaver_store::ImpactNode;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
-use crate::rank_events::with_rank_event;
+use crate::read_timing::ReadTiming;
 use crate::routes::workspaces::{self, P1Meta, P1Provenance, ResolvedWorkspace, WorkspaceKind};
 use crate::state::AppState;
 
@@ -82,28 +82,44 @@ pub async fn impact(
     Path(uid): Path<String>,
     Query(params): Query<ImpactParams>,
 ) -> Result<Response, ApiError> {
+    let timing = ReadTiming::new("impact");
+    let response = impact_with_timing(state, uid, params, &timing).await;
+    timing.finish(response)
+}
+
+async fn impact_with_timing(
+    state: Arc<AppState>,
+    uid: String,
+    params: ImpactParams,
+    timing: &ReadTiming,
+) -> Result<Response, ApiError> {
     let state2 = state.clone();
     let uid2 = uid.clone();
     let params2 = params.clone();
-    let local = with_rank_event(&state, move || {
-        impact_read_boundary(
-            &state2.store,
-            std::time::Instant::now() + super::context::CONTEXT_READ_BUDGET,
-            || impact_response(&state2, &uid2, &params2),
-        )
-    })
-    .await;
+    let local = timing
+        .blocking(&state, move |timing| {
+            let deadline = std::time::Instant::now() + super::context::CONTEXT_READ_BUDGET;
+            let timing = timing.within_budget(deadline);
+            timing.measure("read", || {
+                impact_read_boundary(&state2.store, deadline, || {
+                    impact_response(&state2, &uid2, &params2, &timing)
+                })
+            })
+        })
+        .await;
     let Some(fed) = state.federation.get().filter(|f| f.is_configured()) else {
-        return Ok(Json(local?).into_response());
+        let local = local?;
+        return Ok(timing.measure("serialize", || Json(local).into_response()));
     };
     let selected =
         workspaces::workspace_param(params.workspace.as_deref(), params.scope.as_deref());
     if selected.is_some_and(|id| id != "all") {
-        return Ok(Json(local?).into_response());
+        let local = local?;
+        return Ok(timing.measure("serialize", || Json(local).into_response()));
     }
     let local_available = local.is_ok();
     let mut value = match local {
-        Ok(local) => serde_json::to_value(local)?,
+        Ok(local) => timing.measure("prepare_federated_payload", || serde_json::to_value(local))?,
         Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => {
             let workspace = workspaces::resolve_workspace(&state.store, Some("all"))?;
             let meta = workspaces::p1_meta_for_result_set(
@@ -240,7 +256,7 @@ pub async fn impact(
     if available && let Some(provenance) = value["_meta"]["provenance"].as_array_mut() {
         provenance.push(serde_json::json!({"source":impact["org_wide_impact"]["source_server"],"detail":"org-wide reverse impact; freshness unknown"}));
     }
-    Ok(Json(value).into_response())
+    Ok(timing.measure("serialize", || Json(value).into_response()))
 }
 
 fn impact_read_boundary<T>(
@@ -262,20 +278,22 @@ fn impact_response(
     state: &Arc<AppState>,
     uid: &str,
     params: &ImpactParams,
+    timing: &ReadTiming,
 ) -> Result<ImpactResponse, ApiError> {
     let confidence = params.confidence.unwrap_or(0.3).clamp(0.0, 1.0);
     let depth = params.depth.unwrap_or(3).min(20);
     let limit = params.limit.unwrap_or(250).clamp(1, 1000);
-    let workspace = workspaces::resolve_workspace(
-        &state.store,
-        workspaces::workspace_param(params.workspace.as_deref(), params.scope.as_deref()),
-    )?;
+    let workspace = timing.measure("workspace_resolution", || {
+        workspaces::resolve_workspace(
+            &state.store,
+            workspaces::workspace_param(params.workspace.as_deref(), params.scope.as_deref()),
+        )
+    })?;
 
     // Nonexistent symbols are a 404 regardless of scope; the vault
     // unsupported envelope is reserved for symbols that exist.
-    let target = state
-        .store
-        .lookup_symbol(uid)
+    let target = timing
+        .measure("target_lookup", || state.store.lookup_symbol(uid))
         .map_err(|error| match error {
             nestweaver_store::StoreError::NotFound => {
                 ApiError::not_found(format!("symbol '{uid}' not found"))
@@ -287,20 +305,26 @@ fn impact_response(
         return Ok(unsupported_workspace_response(&workspace, limit));
     }
 
-    let Some(scope) = ImpactScope::resolve(state, &workspace)? else {
+    let Some(scope) = timing.measure("scope_membership", || {
+        ImpactScope::resolve(state, &workspace)
+    })?
+    else {
         return Ok(unsupported_workspace_response(&workspace, limit));
     };
     if !scope.contains(&target) {
         return Ok(out_of_scope_response(&workspace, &target, limit));
     }
 
-    let impact_nodes: Vec<ImpactNode> = state
-        .store
-        .impact(uid, depth, confidence)?
+    let impact_nodes: Vec<ImpactNode> = timing
+        .measure("reverse_traversal", || {
+            state.store.impact(uid, depth, confidence)
+        })?
         .into_iter()
         .filter(|node| scope.contains_impact_node(node))
         .collect();
-    let affected_tests = scoped_affected_tests(state, &scope, &target)?;
+    let affected_tests = timing.measure("affected_tests", || {
+        scoped_affected_tests(state, &scope, &target)
+    })?;
     let total_node_count = impact_nodes.len() + 1;
     let returned_impact_nodes: Vec<ImpactNode> = impact_nodes
         .iter()
@@ -308,7 +332,7 @@ fn impact_response(
         .cloned()
         .collect();
     let returned_count = returned_impact_nodes.len() + 1;
-    let stale = target_repo_is_stale(state, &target)?;
+    let stale = timing.measure("repo_freshness", || target_repo_is_stale(state, &target))?;
     let result_state = if total_node_count > returned_count {
         "truncated"
     } else if impact_nodes.is_empty() {
@@ -339,7 +363,9 @@ fn impact_response(
     let mut nodes = Vec::with_capacity(returned_count);
     nodes.push(target_graph_node(&target));
     nodes.extend(returned_impact_nodes.iter().map(impact_graph_node));
-    let edges = build_layered_edges(state, &target.uid, &returned_impact_nodes, confidence)?;
+    let edges = timing.measure("layer_edges", || {
+        build_layered_edges(state, &target.uid, &returned_impact_nodes, confidence)
+    })?;
     let states = ImpactStates {
         tier: "local-only",
         local: "available",

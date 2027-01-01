@@ -711,8 +711,8 @@ fn push_wikilinks_from_line(
         };
         // Find the matching `]]`.
         let Some(end) = find_close(bytes, start) else {
-            col = start;
-            continue;
+            // No later opener on this line can have a closer either.
+            break;
         };
         let inside = &line_text[start..end];
         // Newlines inside an unclosed wikilink? Skip.
@@ -802,9 +802,27 @@ fn extract_wikilinks(sections: &[RawSection]) -> Vec<RawWikilink> {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    // A failed search may inspect the whole remaining line. Test its work
+    // bound without depending on timings or waiting for a quadratic hang.
+    static UNCLOSED_WIKILINK_SCAN_BUDGET: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Find the first `]]` at or after `from` in `bytes`. Returns the index of
 /// the first `]`. Stops at newlines (wikilinks are single-line).
 fn find_close(bytes: &[u8], from: usize) -> Option<usize> {
+    #[cfg(test)]
+    UNCLOSED_WIKILINK_SCAN_BUDGET.with(|budget| {
+        if let Some(remaining) = budget.get() {
+            budget.set(Some(
+                remaining
+                    .checked_sub(bytes.len() - from)
+                    .expect("close searches scanned beyond one unterminated line"),
+            ));
+        }
+    });
     let mut i = from;
     while i + 1 < bytes.len() {
         if bytes[i] == b'\n' {
@@ -3034,6 +3052,74 @@ mod tag_boundary_tests {
         assert_eq!(blanked.len(), closed.len());
         assert!(blanked.starts_with("    ],"));
         assert!(!blanked.contains('1'));
+    }
+
+    // The former delimiter walk retried every later opener after a failed
+    // close search. Reuse the unchanged payload parser on each matched span.
+    fn extract_by_rescanning(line: &str, section: usize, number: u32) -> Vec<RawWikilink> {
+        let mut cursor = 0;
+        let mut links = Vec::new();
+        while let Some(offset) = line[cursor..].find("[[") {
+            let opener = cursor + offset;
+            let start = if opener > cursor && line.as_bytes()[opener - 1] == b'!' {
+                opener - 1
+            } else {
+                opener
+            };
+            if let Some(closer) = find_close(line.as_bytes(), opener + 2) {
+                push_wikilinks_from_line(&line[start..closer + 2], section, number, &mut links);
+                cursor = closer + 2;
+            } else {
+                cursor = opener + 2;
+            }
+        }
+        links
+    }
+
+    #[test]
+    fn wikilink_extraction_matches_the_rescanning_oracle() {
+        let pieces = [
+            "[[", "]]", "[", "]", "!", "a", "é", " ", "#h", "|", "vault:", r"\|",
+        ];
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    for d in pieces {
+                        let input = format!("{a}{b}{c}{d}");
+                        let expected = extract_by_rescanning(&input, 4, 17);
+                        let mut actual = Vec::new();
+                        push_wikilinks_from_line(&input, 4, 17, &mut actual);
+                        assert_eq!(
+                            serde_json::to_value(&actual).unwrap(),
+                            serde_json::to_value(&expected).unwrap(),
+                            "{input:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wikilink_extraction_uses_one_scan_for_a_long_unclosed_line() {
+        let line = "[[".repeat(200_000);
+        UNCLOSED_WIKILINK_SCAN_BUDGET.with(|budget| budget.set(Some(line.len())));
+        let mut actual = Vec::new();
+        push_wikilinks_from_line(&line, 0, 1, &mut actual);
+        UNCLOSED_WIKILINK_SCAN_BUDGET.with(|budget| budget.set(None));
+        assert!(actual.is_empty());
+
+        let source = "---\nrelated: \"![[other:Note#Heading|Alias]] [[open\"\n---\n\n# Title\n[[open\n]] [[Closed]]";
+        let note = parse_markdown("example.md", source).unwrap();
+        assert_eq!(note.wikilinks.len(), 2);
+        let body = &note.wikilinks[0];
+        assert_eq!((body.target.as_str(), body.line), ("Closed", 7));
+        let frontmatter = &note.wikilinks[1];
+        assert_eq!((frontmatter.target.as_str(), frontmatter.line), ("Note", 0));
+        assert!(frontmatter.transclude);
+        assert_eq!(frontmatter.vault_prefix.as_deref(), Some("other"));
+        assert_eq!(frontmatter.heading_anchor.as_deref(), Some("Heading"));
+        assert_eq!(frontmatter.display.as_deref(), Some("Alias"));
     }
 
     /// nw-167: `](#anchor)` is a markdown in-page link, and `(#F5F5F5)` is a

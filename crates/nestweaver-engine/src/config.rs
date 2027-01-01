@@ -631,7 +631,7 @@ impl Default for CacheConfig {
 /// [`VisibleRepos::All`](crate::authz::VisibleRepos::All) and unrestricted
 /// project metadata — the historical single-trust-domain behavior. Add either
 /// kind of rule and the policy is *enabled*: it fails closed for unknown tokens.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthzConfig {
     /// token -> repo glob patterns (matched against `Repo.url` and `Repo.uid`).
@@ -642,6 +642,9 @@ pub struct AuthzConfig {
     /// separate entry in `rules`.
     #[serde(default)]
     pub project_rules: HashMap<String, Vec<String>>,
+    /// Explicit opt-in to a loopback UI whose requests carry no identity.
+    #[serde(default)]
+    pub allow_unrestricted_loopback_ui: bool,
 }
 
 impl AuthzConfig {

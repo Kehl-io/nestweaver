@@ -195,9 +195,9 @@ use nestweaver_engine::{
     generate_cursor_rule_with_rules, generate_guide_with_tools, generate_summaries,
     index_markdown_directory_since_with_ignore_and_write_lease_and_note_limits,
     index_markdown_directory_with_ignore_and_deletion_count_and_write_lease_and_note_limits,
-    list_repos, list_services, load_alias_sidecar, load_clusters, load_clusters_with_generation,
-    lookup_symbol, record_last_indexed_at, render_text, save_clusters, save_cochange_sidecar,
-    save_summaries, search_symbols, suggest_links,
+    list_repos, list_services, load_alias_sidecar, load_clusters, lookup_symbol,
+    record_last_indexed_at, render_text, save_clusters, save_cochange_sidecar, save_summaries,
+    search_symbols, suggest_links,
 };
 use nestweaver_schema::{DEFAULT_DRAIN_CEILING_SECS, Symbol};
 use nestweaver_store::{GraphStore, QueryIntent, TantivyIndex};
@@ -493,6 +493,12 @@ fn daemon_route_model_override_is_honored(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The connection to the indexing daemon was interrupted before completion could be confirmed. Check daemon status, then retry the original command if the work is still pending."
+)]
+struct IndexProgressConnectionInterrupted(#[source] nestweaver_proto::IndexProgressStreamError);
+
 // ── Daemon index-stream phases ────────────────────────────────────────────────
 /// Drain one daemon index stream with the shared fail-closed terminal-state
 /// classifier while letting each CLI command preserve its progress rendering.
@@ -505,7 +511,15 @@ where
 {
     nestweaver_proto::consume_index_progress(stream, on_progress)
         .await
-        .map_err(Into::into)
+        .map_err(|error| {
+            if let nestweaver_proto::IndexProgressStreamError::Transport(status) = &error
+                && (status.code() == tonic::Code::Unavailable
+                    || std::error::Error::source(status).is_some())
+            {
+                return IndexProgressConnectionInterrupted(error).into();
+            }
+            error.into()
+        })
 }
 
 // ── Rich diagnostics ─────────────────────────────────────────────────────────
@@ -4341,7 +4355,7 @@ impl ClusterStaleDisclosure {
             |g| format!("generation {g}"),
         );
         format!(
-            "Note: the clusters sidecar was computed at {generation}, not the current graph; \
+            "Note: the clusters sidecar computed at {generation} is stale; \
              cluster ids are the stored ones. Run `nestweaver clusters` to refresh."
         )
     }
@@ -15152,6 +15166,30 @@ fn served_ui_port(response: &nestweaver_proto::ServeUiResponse) -> anyhow::Resul
     Ok(port)
 }
 
+fn ui_authorization_refused(response: &nestweaver_proto::ServeUiResponse) -> bool {
+    !response.ok && response.error == nestweaver_engine::authz::LOOPBACK_UI_AUTHORIZATION_REFUSED
+}
+
+fn ensure_standalone_ui_authorized(
+    db: &Path,
+    explicit_config: Option<&Path>,
+) -> anyhow::Result<()> {
+    let config = nestweaver_client::RestartConfig::for_automatic_cold_start(db, explicit_config)?;
+    if let Some(path) = config.as_path() {
+        let cfg = nestweaver_engine::InstanceConfig::from_file(path)
+            .with_context(|| format!("loading UI config {}", path.display()))?;
+        if let Some(authz) = cfg.authz.as_ref()
+            && let Some(message) = nestweaver_engine::authz::loopback_ui_refusal(
+                &authz.build_permission_source(),
+                Some(authz),
+            )
+        {
+            anyhow::bail!("{message}");
+        }
+    }
+    Ok(())
+}
+
 /// Issue `serve_ui` with a bounded wait (see [`UI_SERVE_RPC_TIMEOUT`]).
 /// `open_browser` is always false — a supervision retry must never pop
 /// windows. `watch`/`watch_repo_path` mirror the startup request.
@@ -15365,9 +15403,9 @@ fn supervise_ui_daemon(
     // distinct port, not on every poll.
     let mut mismatch_logged_for: Option<u16> = None;
 
-    loop {
+    let result = loop {
         match ctrlc_rx.recv_timeout(UI_DAEMON_POLL_INTERVAL) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Ok(daemon_up),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
 
@@ -15409,6 +15447,9 @@ fn supervise_ui_daemon(
                                         "daemon now serves UI on port {actual}, but this session supervises {port}; reopen the reported endpoint"
                                     );
                                     tracing::info!(port, "serve_ui re-issued: {}", resp.message)
+                                }
+                                Ok(resp) if ui_authorization_refused(&resp) => {
+                                    break Err(anyhow::anyhow!("{}", resp.message));
                                 }
                                 Ok(resp) => tracing::error!(
                                     port,
@@ -15488,6 +15529,9 @@ fn supervise_ui_daemon(
                 // on this probe: the "already running" arm would otherwise
                 // start a duplicate watcher on every poll.
                 match ui_serve_request(rt, &mut candidate, port, false, watch_repo_path) {
+                    Ok(resp) if ui_authorization_refused(&resp) => {
+                        break Err(anyhow::anyhow!("{}", resp.message));
+                    }
                     Ok(resp)
                         if resp.ok && resp.message.starts_with("UI server already running") =>
                     {
@@ -15555,6 +15599,9 @@ fn supervise_ui_daemon(
                                 mismatch_logged_for = None;
                                 daemon_up = true;
                             }
+                            Ok(resp) if ui_authorization_refused(&resp) => {
+                                break Err(anyhow::anyhow!("{}", resp.message));
+                            }
                             Ok(resp) => {
                                 tracing::error!(
                                     port,
@@ -15617,12 +15664,12 @@ fn supervise_ui_daemon(
                 degraded = Some(DegradedUiServer::spawn(rt, port));
             }
         }
-    }
+    };
 
     if let Some(active) = degraded.take() {
         let _ = active.shutdown(rt);
     }
-    Ok(daemon_up)
+    result
 }
 
 /// Which PID, if any, `daemon stop` is allowed to signal.
@@ -16752,16 +16799,20 @@ fn acquire_daemon_start_spawn_lock(
     inherited_fd: Option<std::ffi::OsString>,
 ) -> anyhow::Result<Option<nestweaver_client::autostart::SpawnLock>> {
     if let Some(inherited_fd) = inherited_fd {
-        let inherited_fd = inherited_fd
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("inherited parent spawnlock FD is not valid UTF-8"))?
-            .parse::<std::os::fd::RawFd>()
-            .context("inherited parent spawnlock FD is not an integer")?;
+        let inherited_fd = parse_parent_spawn_lock_fd(&inherited_fd)?;
         nestweaver_client::autostart::SpawnLock::inherit_parent_handoff(db_path, inherited_fd)
             .map(Some)
     } else {
         nestweaver_client::autostart::SpawnLock::acquire(db_path).map(Some)
     }
+}
+
+fn parse_parent_spawn_lock_fd(value: &std::ffi::OsStr) -> anyhow::Result<std::os::fd::RawFd> {
+    value
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("inherited parent spawnlock FD is not valid UTF-8"))?
+        .parse()
+        .context("inherited parent spawnlock FD is not an integer")
 }
 
 async fn start_and_verify_restarted_daemon(
@@ -19763,6 +19814,29 @@ fn main() {
             ..
         }
     );
+    let is_daemon_start = matches!(
+        &cli.command,
+        Commands::Daemon {
+            action: DaemonAction::Start { .. },
+            ..
+        }
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if is_daemon_start || is_daemon_run {
+        // Retain the candidate for the normal spawn-lock validation. A bad
+        // value still fails at that validation with the usual diagnostic.
+        let handoff = std::env::var_os(nestweaver_client::autostart::PARENT_SPAWN_LOCK_FD_ENV)
+            .and_then(|value| parse_parent_spawn_lock_fd(&value).ok());
+        // SAFETY: parsing CLI arguments has not created a runtime, started
+        // threads, or retained descriptors beyond the standard streams.
+        if let Err(error) = unsafe { cli::daemon_descriptors::close_inherited_descriptors(handoff) }
+        {
+            let _ = write_stderr(format_args!(
+                "could not close inherited daemon descriptors: {error}"
+            ));
+            process::exit(EXIT_ERROR);
+        }
+    }
     // A3. `daemon start` needs the same exemption on Linux, where it does NOT
     // re-exec `daemon run`: it forks in-process with daemonize2 and calls
     // `run_server` in the child (see the `cfg(not(target_os = "macos"))` start
@@ -19784,16 +19858,7 @@ fn main() {
     // re-derives the same socket path and re-emits both into the daemon log,
     // and every arm below reinstalls the parent's subscriber the moment the
     // fork decision is known. It is still a behavior change on this command.
-    #[cfg(not(target_os = "macos"))]
-    let forks_into_daemon = matches!(
-        &cli.command,
-        Commands::Daemon {
-            action: DaemonAction::Start { .. },
-            ..
-        }
-    );
-    #[cfg(target_os = "macos")]
-    let forks_into_daemon = false;
+    let forks_into_daemon = cfg!(not(target_os = "macos")) && is_daemon_start;
     CLI_NO_COLOR.store(
         cli.no_color || cli.plain,
         std::sync::atomic::Ordering::Relaxed,
@@ -24847,14 +24912,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             let effective_resolution =
                 resolution.unwrap_or_else(|| nestweaver_engine::default_cluster_resolution(&store));
 
-            let cached = load_clusters_with_generation(&db_path).ok().flatten();
-            let cache_is_fresh = !staleness.rankings_stale
-                && cached.as_ref().is_some_and(|(cached_output, generation)| {
-                    (cached_output.resolution - effective_resolution).abs() < f64::EPSILON
-                        && *generation == Some(current_generation)
-                });
-
-            if cache_is_fresh && let Some((cached_output, _)) = cached {
+            let cached = nestweaver_engine::load_clusters_checked(&db_path, current_generation)
+                .ok()
+                .flatten();
+            if !staleness.rankings_stale
+                && let Some((cached_output, None)) = cached
+                && (cached_output.resolution - effective_resolution).abs() < f64::EPSILON
+            {
                 out.status(&format!(
                     "Using cached clusters (resolution={effective_resolution}, generation={current_generation}) from sidecar."
                 ));
@@ -27191,6 +27255,8 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                 }
             }
             if !daemon_ok {
+                ensure_standalone_ui_authorized(&db_path, config.as_deref())?;
+
                 let port = if port == 0 { 3000 } else { port };
                 // Fallback: run the UI server directly (no daemon).
                 let tantivy_path = tantivy_sidecar_path_for(&db_path);
@@ -28504,7 +28570,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     Err(error) if error_is_unresolved_repo_filter(&error) => {
                         return Ok((report_unresolved_repo_filter(&error, json), None));
                     }
-                    other => other?,
+                    Err(error) => {
+                        let Some(refusal) = impact_resolver_refusal(&error) else {
+                            return Err(error);
+                        };
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&refusal)?);
+                        } else if let Some(note) = refusal["note"].as_str() {
+                            eprintln!("{note}");
+                        }
+                        return Ok((EXIT_NOT_FOUND, None));
+                    }
+                    Ok(answer) => answer,
                 };
                 if let Some(value) = answer {
                     // nw-451: unwrap a two-tier envelope BEFORE anything reads
@@ -43165,6 +43242,7 @@ mod server_status_tests {
                 stale: 1,
                 dead_letter: 0,
             },
+            writer_operation: None,
             db_size_bytes: 0,
             symbols: SymbolStats { total: 8192 },
             queue: QueueStats {
@@ -44384,9 +44462,28 @@ mod daemon_index_phase_tests {
             |_| {},
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(transport.contains("connection reset"));
+        .unwrap_err();
+        assert!(
+            transport
+                .to_string()
+                .starts_with("The connection to the indexing daemon")
+        );
+        assert!(
+            transport
+                .chain()
+                .any(|cause| cause.to_string().contains("connection reset"))
+        );
+
+        let server_error = consume_cli_index_progress(
+            tonic::codegen::tokio_stream::iter(vec![Err(tonic::Status::permission_denied(
+                "not allowed",
+            ))]),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(!server_error.is::<IndexProgressConnectionInterrupted>());
+        assert!(server_error.to_string().contains("not allowed"));
 
         let mut forwarded = Vec::new();
         let malformed = consume_cli_index_progress(

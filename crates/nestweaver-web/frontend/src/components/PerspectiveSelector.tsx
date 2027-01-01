@@ -11,11 +11,12 @@ export function PerspectiveSelector() {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [newName, setNewName] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const deleteTrigger = useRef<HTMLButtonElement>(null);
+  const confirmingRow = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
-  // Where focus lands once a deleted row has left the DOM: a perspective id
-  // (its restore button) or null (the Perspectives toggle).
-  const [focusAfterDelete, setFocusAfterDelete] = useState<{ id: string | null } | null>(null);
   // nw-1013: a read-only snapshot replica refuses every perspective write,
   // so its Save and Delete controls are disabled and say why.
   const readOnly = useReadOnlyReplica();
@@ -58,6 +59,7 @@ export function PerspectiveSelector() {
         setOpen(false);
         setSaving(false);
         setNewName("");
+        setConfirmDeleteId(null);
       }
     }
     document.addEventListener("mousedown", handleClickOutside);
@@ -85,22 +87,15 @@ export function PerspectiveSelector() {
   useHotkeys("escape", (e) => {
     if (!open) return;
     e.preventDefault();
+    if (confirmDeleteId !== null && deletingId === null) {
+      cancelDelete();
+      return;
+    }
+    setConfirmDeleteId(null);
     setOpen(false);
     setSaving(false);
     setNewName("");
   });
-
-  // The deleted row's buttons are gone after the list updates, so focus would
-  // fall to <body>; hand it to the neighbouring row, else the toggle.
-  useEffect(() => {
-    if (!focusAfterDelete) return;
-    const { id } = focusAfterDelete;
-    setFocusAfterDelete(null);
-    const target = id
-      ? containerRef.current?.querySelector<HTMLElement>(`[data-restore-id="${CSS.escape(id)}"]`)
-      : null;
-    (target ?? toggleRef.current)?.focus();
-  }, [focusAfterDelete]);
 
   const activePerspective = perspectives.find(
     (p) => p.id === activePerspectiveId,
@@ -129,6 +124,7 @@ export function PerspectiveSelector() {
     }
 
     setActivePerspectiveId(p.id);
+    setConfirmDeleteId(null);
     setOpen(false);
   }
 
@@ -140,11 +136,19 @@ export function PerspectiveSelector() {
     });
   }
 
+  function cancelDelete() {
+    setConfirmDeleteId(null);
+    deleteTrigger.current?.focus();
+  }
+
   async function deletePerspective(id: string) {
+    if (deletingId !== null || confirmDeleteId !== id) return;
     if (readOnly) {
       notifyReadOnly("Delete failed");
+      cancelDelete();
       return;
     }
+    setDeletingId(id);
     try {
       try {
         await api.deletePerspective(id);
@@ -157,11 +161,15 @@ export function PerspectiveSelector() {
       const current = useStore.getState();
       const index = current.perspectives.findIndex((p) => p.id === id);
       const remaining = current.perspectives.filter((p) => p.id !== id);
-      setPerspectives(remaining);
-      if (index >= 0) {
+      // Move focus before removing the row, only if the user is still in it.
+      if (index >= 0 && confirmingRow.current?.contains(document.activeElement)) {
         const neighbour = remaining[index] ?? remaining[index - 1];
-        setFocusAfterDelete({ id: neighbour?.id ?? null });
+        const target = neighbour && containerRef.current?.querySelector<HTMLElement>(
+          `[data-restore-id="${CSS.escape(neighbour.id)}"]`,
+        );
+        (target ?? toggleRef.current)?.focus();
       }
+      setPerspectives(remaining);
       if (current.activePerspectiveId === id) {
         setActivePerspectiveId(null);
       }
@@ -171,6 +179,12 @@ export function PerspectiveSelector() {
         title: "Delete failed",
         message: error instanceof Error ? error.message : "Failed to delete perspective",
       });
+      if (confirmingRow.current?.contains(document.activeElement)) {
+        deleteTrigger.current?.focus();
+      }
+    } finally {
+      setDeletingId(null);
+      setConfirmDeleteId(null);
     }
   }
 
@@ -214,7 +228,10 @@ export function PerspectiveSelector() {
       <button
         ref={toggleRef}
         type="button"
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          setConfirmDeleteId(null);
+          setOpen(!open);
+        }}
         className="shrink-0 rounded border border-[var(--color-border)] bg-[var(--color-surface-alt)] px-2 py-1.5 text-xs outline-none hover:bg-[var(--color-surface)]"
       >
         <span className="hidden sm:inline">
@@ -232,32 +249,79 @@ export function PerspectiveSelector() {
           )}
 
           {perspectives.map((p) => (
-            <div
-              key={p.id}
-              className="group flex items-center hover:bg-[var(--color-surface-alt)]"
-            >
-              <button
-                type="button"
-                onClick={() => restorePerspective(p)}
-                data-restore-id={p.id}
-                className="flex-1 px-3 py-1.5 text-left text-sm"
-              >
-                {p.name}
-              </button>
-              <button
-                type="button"
-                onClick={() => deletePerspective(p.id)}
-                aria-disabled={readOnly}
-                aria-label={
-                  readOnly
-                    ? `Delete perspective ${p.name}, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}`
-                    : `Delete perspective ${p.name}`
-                }
-                className="mr-1 flex min-h-7 min-w-7 items-center justify-center px-2 text-sm text-[var(--color-text-muted)] hover:text-red-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:text-[var(--color-text-muted)]"
-                title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : "Delete perspective"}
-              >
-                <span aria-hidden="true">×</span>
-              </button>
+            <div key={p.id} ref={confirmDeleteId === p.id ? confirmingRow : undefined}>
+              <div className="flex items-center hover:bg-[var(--color-surface-alt)]">
+                <button
+                  type="button"
+                  onClick={() => restorePerspective(p)}
+                  data-restore-id={p.id}
+                  className="min-w-0 flex-1 break-words px-3 py-1.5 text-left text-sm"
+                >
+                  {p.name}
+                </button>
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    if (readOnly) {
+                      notifyReadOnly("Delete failed");
+                      return;
+                    }
+                    if (deletingId !== null) return;
+                    deleteTrigger.current = event.currentTarget;
+                    setConfirmDeleteId(p.id);
+                  }}
+                  aria-disabled={readOnly || deletingId !== null}
+                  aria-expanded={confirmDeleteId === p.id}
+                  aria-label={
+                    readOnly
+                      ? `Delete perspective ${p.name}, unavailable: ${READ_ONLY_PERSPECTIVE_MESSAGE}`
+                      : `Delete perspective ${p.name}`
+                  }
+                  className="mr-1 flex min-h-7 min-w-7 items-center justify-center px-2 text-sm text-[var(--color-text-muted)] hover:text-red-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:text-[var(--color-text-muted)]"
+                  title={readOnly ? READ_ONLY_PERSPECTIVE_MESSAGE : "Delete perspective"}
+                >
+                  <span aria-hidden="true">×</span>
+                </button>
+              </div>
+              {confirmDeleteId === p.id && (
+                <div
+                  role="group"
+                  aria-label={`Delete perspective ${p.name}?`}
+                  onBlur={(event) => {
+                    if (
+                      deletingId === null &&
+                      !event.currentTarget.contains(event.relatedTarget as Node | null)
+                    ) {
+                      setConfirmDeleteId(null);
+                    }
+                  }}
+                  className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--color-border)] px-3 py-2 text-xs"
+                >
+                  <span className="mr-auto break-words">
+                    Delete {p.name}?
+                  </span>
+                  <button
+                    type="button"
+                    autoFocus
+                    aria-disabled={deletingId !== null}
+                    onClick={() => {
+                      if (deletingId === null) cancelDelete();
+                    }}
+                    className="min-h-7 rounded border border-[var(--color-border)] px-2 aria-disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    aria-disabled={readOnly || deletingId !== null}
+                    aria-label={`Confirm delete perspective ${p.name}`}
+                    onClick={() => deletePerspective(p.id)}
+                    className="min-h-7 rounded border border-red-400 px-2 text-red-400 aria-disabled:opacity-50"
+                  >
+                    {deletingId === p.id ? "Deleting…" : "Delete"}
+                  </button>
+                </div>
+              )}
             </div>
           ))}
 

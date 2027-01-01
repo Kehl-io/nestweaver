@@ -964,6 +964,61 @@ fn mcp_jsonrpc_envelope_validation_matches_direct_and_daemon_modes() {
     );
 }
 
+fn write_ui_authorization_config(dir: &Path, config: &Path, table: &str) {
+    std::fs::write(
+        config,
+        format!(
+            r#"
+instance_id = "ui-authorization-fixture"
+repos = []
+
+[snapshot_storage]
+backend = "local"
+path = "{}"
+
+[workspace]
+backend = "local"
+path = "{}"
+
+[inference]
+endpoint = "http://127.0.0.1:11434"
+embedding_model = "unused"
+summary_model = "unused"
+
+[git]
+credential_method = "gh"
+
+[authz.{table}]
+fixture = []
+"#,
+            dir.join("snapshots").display(),
+            dir.join("workspace").display(),
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn direct_ui_refuses_repository_or_project_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("instance.toml");
+    let db = dir.path().join("brain.lbug");
+    for table in ["rules", "project_rules"] {
+        write_ui_authorization_config(dir.path(), &config, table);
+        no_daemon_cmd()
+            .args(["ui", "--no-open", "--db"])
+            .arg(&db)
+            .arg("--config")
+            .arg(&config)
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .failure()
+            .stderr(contains("The loopback web UI cannot start"))
+            .stderr(contains("allow_unrestricted_loopback_ui"));
+        assert!(!db.exists(), "the UI must refuse before opening the store");
+    }
+}
+
 #[test]
 fn direct_mcp_fails_closed_on_config_and_exposes_only_read_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -1252,6 +1307,70 @@ fn autostart_accepts_a_database_name_that_starts_with_a_dash() {
     assert!(
         work.join("-dash.lbug").exists(),
         "the database must be created in the working directory"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn daemon_autostart_does_not_keep_the_callers_writer_open() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    let db_path = dir.path().join("test.lbug");
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    write_test_repo(&repo_dir);
+    create_db(&repo_dir, &db_path);
+    let _guard = IsolatedDaemonGuard::new(&db_path, &home);
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    let mut autostart = StdCommand::new(bin_path());
+    autostart
+        .args(["stale-check", "--db"])
+        .arg(&db_path)
+        .env_remove("NESTWEAVER_NO_DAEMON");
+    // SAFETY: fcntl is async-signal-safe. Set inheritance in the child only
+    // so the test runner's parallel commands never acquire the writer.
+    unsafe {
+        autostart.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 || libc::fcntl(fd, libc::F_DUPFD, 64) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut autostart = Command::from_std(autostart);
+    isolate_nestweaver_cmd(&mut autostart, &home);
+    autostart
+        .env("NESTWEAVER_EPHEMERAL_IDLE_TIMEOUT_SECS", "60")
+        .assert()
+        .success();
+    drop(writer);
+
+    let mut readiness = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll receives one initialized entry and a bounded timeout.
+    assert_eq!(
+        unsafe { libc::poll(&mut readiness, 1, 5_000) },
+        1,
+        "the caller must see EOF before daemon stop"
+    );
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+
+    let mut status = daemon_action_cmd(&db_path, "status");
+    isolate_nestweaver_cmd(&mut status, &home);
+    let status = status.arg("--json").assert().success();
+    let status: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(
+        status["state"], "running",
+        "daemon must still serve: {status}"
     );
 }
 
@@ -2484,6 +2603,53 @@ fn ui_survives_daemon_outage_and_recovers() {
     assert!(
         ui.is_alive(),
         "the UI process must still be the original one (no restart)"
+    );
+}
+
+#[test]
+fn ui_outage_ends_when_replacement_enables_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    let db_path = dir.path().join("test.lbug");
+    write_test_repo(&repo_dir);
+    create_db(&repo_dir, &db_path);
+
+    let _guard = DaemonGuard::new(&db_path);
+    start_daemon(&db_path);
+
+    let port = free_port();
+    let stderr_path = dir.path().join("ui-stderr.log");
+    let mut ui = spawn_ui(&db_path, port, std::fs::File::create(&stderr_path).unwrap());
+    assert!(wait_until(Duration::from_secs(60), || matches!(
+        ui_http_get(port, "/api/v1/health"),
+        Some((200, _))
+    )));
+
+    sigkill_daemon(&db_path);
+    assert!(wait_until(Duration::from_secs(30), || matches!(
+        ui_http_get(port, "/"),
+        Some((503, _))
+    )));
+
+    let config = dir.path().join("replacement.toml");
+    write_ui_authorization_config(dir.path(), &config, "project_rules");
+    daemon_action_cmd(&db_path, "start")
+        .arg("--config")
+        .arg(&config)
+        .assert()
+        .success();
+
+    assert!(wait_until(Duration::from_secs(20), || ui
+        .0
+        .try_wait()
+        .unwrap()
+        .is_some()));
+    assert!(!ui.0.try_wait().unwrap().unwrap().success());
+    assert!(ui_http_get(port, "/").is_none());
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        stderr.contains("allow_unrestricted_loopback_ui"),
+        "{stderr}"
     );
 }
 

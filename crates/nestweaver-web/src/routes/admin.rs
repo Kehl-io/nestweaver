@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::state::{AdminState, PendingDevice};
-use nestweaver_engine::jobs::JobQueue;
+use nestweaver_engine::jobs::{JobQueue, QueueDepth, RunningJobInfo};
 use std::sync::Mutex;
 
 /// Shutdown-visible admission for an admin mutation.
@@ -232,7 +232,7 @@ pub struct QueueInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by_priority: Option<std::collections::HashMap<String, u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub running: Option<Vec<serde_json::Value>>,
+    pub running: Option<Vec<RunningJobInfo>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,6 +285,8 @@ pub struct AdminStatus {
     /// Size of the brain database file in bytes. Used by the frontend
     /// Overview dashboard to display the database size.
     pub db_size_bytes: u64,
+    /// Current write-gate holder, independent of the queued/claimed jobs.
+    pub writer_operation: Option<String>,
     // Nested shapes expected by the React admin dashboard.
     pub repos: RepoStats,
     pub symbols: SymbolStats,
@@ -299,6 +301,12 @@ pub struct MessageResponse {
 }
 
 // ── Repo management ────────────────────────────────────────────────────
+
+fn effective_admin_repo_name(repo: &nestweaver_schema::Repo) -> String {
+    repo.name.clone().unwrap_or_else(|| {
+        nestweaver_schema::repo_name(&repo.url).unwrap_or_else(|| repo.url.clone())
+    })
+}
 
 /// GET /admin/api/repos — list repos with status and freshness.
 pub async fn list_repos(
@@ -340,9 +348,7 @@ pub async fn list_repos(
                             "symbol count exceeds i64".to_string(),
                         )
                     })?;
-                let name = r.name.clone().unwrap_or_else(|| {
-                    nestweaver_schema::repo_name(&r.url).unwrap_or_else(|| r.url.clone())
-                });
+                let name = effective_admin_repo_name(&r);
                 Ok(RepoInfo {
                     id: r.uid,
                     url: r.url,
@@ -639,9 +645,10 @@ fn internal<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> (StatusCode, 
 /// Resolve `{id}` of `DELETE /admin/api/repos/{id}` to ONE repo (nw-878).
 ///
 /// `id` is the graph uid, or — for any repo, indexed or not — its canonical
-/// URL (what the job queue and the dead-letter listing report) or its config
-/// `name`. An id naming more than
-/// one distinct repo (duplicate name, or a name equal to another repo's URL) is a 409 listing the candidates rather than a guess. Store,
+/// URL (what the job queue and the dead-letter listing report), config
+/// name, or the effective name shown for an indexed repo. An id naming more
+/// than one distinct repo (duplicate name, or a name equal to another repo's
+/// URL) is a 409 listing the candidates rather than a guess. Store,
 /// config and queue errors are 500s: only a clean "no such repo anywhere" is
 /// 404.
 fn resolve_removal_target(
@@ -700,15 +707,15 @@ fn resolve_removal_target(
             }
         }
     }
-    // The id is a config/graph name. A name that also matches a different
-    // repo's URL (or another repo's name) is ambiguous, not shadowed.
+    // The id is a configured or displayed name. A name that also matches a
+    // different repo's URL (or another repo's name) is ambiguous, not shadowed.
     for r in &config_repos {
         if r.name.as_deref() == Some(id) {
             remember(&mut by_url, &r.url);
         }
     }
     for r in &graph_repos {
-        if r.name.as_deref() == Some(id) {
+        if effective_admin_repo_name(r) == id {
             remember(&mut by_url, &r.url);
         }
     }
@@ -724,7 +731,7 @@ fn resolve_removal_target(
         return Err((
             StatusCode::CONFLICT,
             format!(
-                "repo id {id} is ambiguous; delete by URL instead: {}",
+                "repo id {id} is ambiguous; delete by an exact UID or unambiguous URL: {}",
                 all.join(", ")
             ),
         ));
@@ -966,45 +973,41 @@ fn configured_branch_for_repo(
 
 // ── Queue management ───────────────────────────────────────────────────
 
-/// GET /admin/api/queue — queue state.
-pub async fn get_queue(_auth: AdminAuth, State(state): State<Arc<AdminState>>) -> Json<QueueInfo> {
-    let depth = state.indexing_queue_depth.load(Ordering::Relaxed);
-    let drained = state.drained.load(Ordering::Relaxed);
-
-    // Read actual running jobs and pending count from the SQLite job queue.
-    // Show pending jobs regardless of drain state so operators can see what
-    // is waiting to be processed.
+async fn admin_queue_snapshot(
+    state: &AdminState,
+) -> Result<(QueueDepth, Vec<RunningJobInfo>), (StatusCode, String)> {
     let db_path = state.db_path.clone();
     let job_queue = state.job_queue.clone();
-    let (running_jobs, pending_count): (Option<Vec<serde_json::Value>>, Option<i64>) =
-        tokio::task::spawn_blocking(move || match acquire_job_queue(&job_queue, &db_path) {
-            Ok(q) => {
-                let running = q.running_jobs().ok().map(|jobs| {
-                    jobs.into_iter()
-                        .map(|j| {
-                            serde_json::json!({
-                                "repo": j.repo,
-                                "started_at": j.started_at,
-                                "duration_s": j.duration_s,
-                            })
-                        })
-                        .collect()
-                });
-                let pending = q.queue_depth().ok().map(|d| d.pending);
-                (running, pending)
-            }
-            Err(_) => (None, None),
-        })
-        .await
-        .unwrap_or((None, None));
-
-    Json(QueueInfo {
-        depth,
-        drained,
-        pending: pending_count,
-        by_priority: None,
-        running: running_jobs,
+    let result = tokio::task::spawn_blocking(move || {
+        let handle = acquire_job_queue(&job_queue, &db_path)?;
+        handle.queue_snapshot().map_err(anyhow::Error::from)
     })
+    .await;
+    match result {
+        Ok(Ok(snapshot)) => Ok(snapshot),
+        failure => {
+            tracing::warn!(error = ?failure, "admin index job queue unavailable");
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "index job queue is unavailable".to_string(),
+            ))
+        }
+    }
+}
+
+/// GET /admin/api/queue — queue state.
+pub async fn get_queue(
+    _auth: AdminAuth,
+    State(state): State<Arc<AdminState>>,
+) -> Result<Json<QueueInfo>, (StatusCode, String)> {
+    let (depth, running) = admin_queue_snapshot(&state).await?;
+    Ok(Json(QueueInfo {
+        depth: depth.active_count(),
+        drained: state.drained.load(Ordering::Relaxed),
+        pending: Some(depth.pending),
+        by_priority: None,
+        running: Some(running),
+    }))
 }
 
 // ── Drain/Resume ───────────────────────────────────────────────────────
@@ -1253,22 +1256,16 @@ async fn reload_config_owned(
     let runtime_repos = state.runtime_repo_configs.clone();
     let enqueue_debt = state.reload_enqueue_debt.clone();
     let runtime_retrieval_weights = state.runtime_retrieval_weights.clone();
-    let startup_authz_rules = state.startup_authz_rules.clone();
-    let startup_authz_project_rules = state.startup_authz_project_rules.clone();
+    let startup_authz = state.startup_authz.clone();
     let write_gate = state.write_gate.clone();
     let (message, reloaded_cfg) = tokio::task::spawn_blocking(move || {
         let _guard = write_gate.as_ref().map(|gate| gate.blocking_lock("config_reload"));
         match nestweaver_engine::InstanceConfig::from_file_validated(&path) {
             Ok((cfg, warnings)) => {
-                let next_authz = cfg.authz.as_ref().map(|authz| &authz.rules);
-                let next_project_authz = cfg.authz.as_ref().map(|authz| &authz.project_rules);
-                if next_authz.is_some_and(|rules| rules != &startup_authz_rules)
-                    || (next_authz.is_none() && !startup_authz_rules.is_empty())
-                    || next_project_authz.is_some_and(|rules| rules != &startup_authz_project_rules)
-                    || (next_project_authz.is_none() && !startup_authz_project_rules.is_empty())
-                {
-                    return Err((StatusCode::CONFLICT,
-                        "authorization changes require a daemon restart; reload was not applied".to_string()));
+                if cfg.authz.as_ref().unwrap_or(&Default::default()) != &startup_authz {
+                    let message = "authorization changes require a daemon restart; reload was not applied";
+                    tracing::warn!(%message, "configuration reload retained the daemon's startup authorization policy");
+                    return Err((StatusCode::CONFLICT, message.to_string()));
                 }
                 for warning in &warnings {
                     tracing::warn!(
@@ -1623,71 +1620,69 @@ async fn reload_config_owned(
 pub async fn get_status(
     _auth: AdminAuth,
     State(state): State<Arc<AdminState>>,
-) -> Json<AdminStatus> {
+) -> Result<Json<AdminStatus>, (StatusCode, String)> {
     let store = state.daemon_store.clone();
-    let (repo_count, symbol_count) = tokio::task::spawn_blocking(move || {
-        let repos = store.list_repos(None).map(|r| r.len()).unwrap_or(0);
-        let symbols = store.count_symbols().unwrap_or(0);
-        (repos, symbols)
-    })
-    .await
-    .unwrap_or((0, 0));
-
-    // Count pending/running/dead-letter entries from the job queue. The
-    // persisted queue is the operator-facing source of truth, especially while
-    // workers are drained and the atomic worker-depth hint is zero.
-    let db_path = state.db_path.clone();
-    let job_queue = state.job_queue.clone();
-    let (pending_count, dead_letter_count, running_count) =
-        tokio::task::spawn_blocking(move || {
-            let queue = acquire_job_queue(&job_queue, &db_path).ok();
-            let depth = queue.as_ref().and_then(|q| q.queue_depth().ok());
-            let dead = depth.as_ref().map(|d| d.dead_letter as usize).unwrap_or(0);
-            let running = depth.as_ref().map(|d| d.running as u32).unwrap_or(0);
-            let pending = depth.as_ref().map(|d| d.pending as u32);
-            (pending, dead, running)
-        })
-        .await
-        .unwrap_or((None, 0, 0));
-
-    let queue_depth =
-        pending_count.unwrap_or_else(|| state.indexing_queue_depth.load(Ordering::Relaxed));
+    let repo_state = tokio::task::spawn_blocking(move || {
+        let repos = store.list_repos(None)?;
+        let indexed = repos.iter().filter(|repo| !repo.indexed_sha.is_empty());
+        let indexed_count = indexed.clone().count();
+        let stale_count = indexed
+            .filter(|repo| repo.staleness_commits_behind > 0)
+            .count();
+        Ok::<_, nestweaver_store::StoreError>((
+            repos.len(),
+            indexed_count,
+            stale_count,
+            store.count_symbols()?,
+        ))
+    });
+    let (queue, repo_state) = tokio::join!(admin_queue_snapshot(&state), repo_state);
+    let (depth, _) = queue?;
+    let (repo_count, indexed_count, stale_count, symbol_count) = repo_state
+        .map_err(internal("read server status task"))?
+        .map_err(internal("read server status"))?;
+    let writer_operation = state
+        .write_gate
+        .as_ref()
+        .and_then(|gate| gate.holder_snapshot())
+        .map(|(operation, _)| operation);
 
     let db_size_bytes = std::fs::metadata(&state.db_path)
         .map(|m| m.len())
         .unwrap_or(0);
 
-    Json(AdminStatus {
+    Ok(Json(AdminStatus {
         instance_id: state.instance_id.clone(),
         uptime_seconds: state.start_time.elapsed().as_secs(),
         server_mode: true,
         repo_count,
         active_reads: state.active_reads.load(Ordering::Relaxed),
         active_writes: state.active_writes.load(Ordering::Relaxed),
-        queue_depth,
+        queue_depth: depth.active_count(),
         drained: state.drained.load(Ordering::Relaxed),
         version: env!("CARGO_PKG_VERSION").to_string(),
         db_size_bytes,
+        writer_operation,
         repos: RepoStats {
             total: repo_count,
-            indexed: repo_count,
-            stale: 0,
-            dead_letter: dead_letter_count,
+            indexed: indexed_count,
+            stale: stale_count,
+            dead_letter: depth.dead_letter as usize,
         },
         symbols: SymbolStats {
             total: symbol_count,
         },
         queue: QueueStats {
-            pending: queue_depth,
-            running: running_count,
-            dead_letter: dead_letter_count,
+            pending: u32::try_from(depth.pending).unwrap_or(u32::MAX),
+            running: u32::try_from(depth.running).unwrap_or(u32::MAX),
+            dead_letter: depth.dead_letter as usize,
         },
         connections: Connections {
             grpc: state.active_reads.load(Ordering::Relaxed)
                 + state.active_writes.load(Ordering::Relaxed),
             mcp: state.mcp_sessions.load(Ordering::Relaxed),
         },
-    })
+    }))
 }
 
 // ── Device-flow authentication (OAuth 2.0 Device Grant, RFC 8628) ──────
@@ -2418,8 +2413,7 @@ mod tests {
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token,
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -2764,40 +2758,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_uses_persisted_pending_queue_count() {
+    async fn admin_queue_and_status_agree_on_persisted_work_and_unavailability() {
         let state = test_admin_state();
-        let jobs_path = nestweaver_engine::sidecar_path(&state.db_path, ".jobs.sqlite");
-        let queue = nestweaver_engine::jobs::JobQueue::open(&jobs_path).unwrap();
+        state.drained.store(true, Ordering::Relaxed);
+        state.indexing_queue_depth.store(29, Ordering::Relaxed);
+        let queue = queue_for(&state);
+        for id in ["repo-a", "repo-b"] {
+            queue
+                .upsert(
+                    id,
+                    &format!("file:///tmp/{id}"),
+                    nestweaver_engine::jobs::JobTrigger::Webhook,
+                    None,
+                )
+                .unwrap();
+        }
+
+        async fn verify(state: &Arc<AdminState>, pending: i64, running: i64) {
+            let (status, body) = call(state, "GET", "/admin/api/status").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let overview: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let (status, body) = call(state, "GET", "/admin/api/queue").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let queue: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(overview["queue_depth"], pending + running);
+            assert_eq!(overview["queue"]["pending"], pending);
+            assert_eq!(overview["queue"]["running"], running);
+            assert_eq!(queue["depth"], pending + running);
+            assert_eq!(queue["pending"], pending);
+            assert_eq!(
+                queue["running"].as_array().unwrap().len(),
+                usize::try_from(running).unwrap()
+            );
+            assert_eq!(queue["drained"], true);
+            assert_eq!(overview["writer_operation"], serde_json::Value::Null);
+        }
+
+        verify(&state, 2, 0).await;
+        let first = queue.claim_next(0).unwrap().unwrap();
+        verify(&state, 1, 1).await;
         queue
-            .upsert(
-                "repo-a",
-                "file:///tmp/repo-a",
-                nestweaver_engine::jobs::JobTrigger::Webhook,
-                None,
-            )
+            .complete(first.id, &first.repo_id, first.claimed_by.as_deref())
             .unwrap();
+        verify(&state, 1, 0).await;
+        let second = queue.claim_next(0).unwrap().unwrap();
+        queue
+            .complete(second.id, &second.repo_id, second.claimed_by.as_deref())
+            .unwrap();
+        verify(&state, 0, 0).await;
 
-        let app = Router::new()
-            .route("/admin/api/status", get(get_status))
-            .with_state(state);
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/api/status")
-                    .header("Authorization", "Bearer test-admin-token")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        drop(queue);
+        break_job_queue(&state);
+        for route in ["/admin/api/status", "/admin/api/queue"] {
+            let (status, body) = call(&state, "GET", route).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains("index job queue is unavailable"), "{body}");
+        }
+        repair_job_queue(&state);
+        verify(&state, 0, 0).await;
+    }
 
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(status["queue_depth"], 1);
-        assert_eq!(status["queue"]["pending"], 1);
+    #[tokio::test]
+    async fn admin_status_reports_repository_freshness_and_actual_gate_owner() {
+        let mut state = test_admin_state();
+        let gate = nestweaver_engine::WriteGate::new();
+        Arc::get_mut(&mut state).unwrap().write_gate = Some(gate.clone());
+        for (id, sha, behind) in [
+            ("fresh", "sha-a", 0),
+            ("stale", "sha-b", 3),
+            ("unindexed", "", 0),
+        ] {
+            state
+                .daemon_store
+                .insert_repo(&nestweaver_schema::Repo {
+                    uid: format!("repo:test:{id}"),
+                    url: format!("https://example.test/org/{id}"),
+                    indexed_sha: sha.to_string(),
+                    staleness_commits_behind: behind,
+                    instance_id: "test".to_string(),
+                    name: None,
+                    root_path: None,
+                })
+                .unwrap();
+        }
+        let lease = gate.lock("fixture_publication").await;
+        let (status, body) = call(&state, "GET", "/admin/api/status").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["repos"]["total"], 3);
+        assert_eq!(response["repos"]["indexed"], 2);
+        assert_eq!(response["repos"]["stale"], 1);
+        assert_eq!(response["writer_operation"], "fixture_publication");
+        drop(lease);
+        let (_, body) = call(&state, "GET", "/admin/api/status").await;
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["writer_operation"], serde_json::Value::Null);
     }
 
     #[tokio::test]
@@ -2837,8 +2892,7 @@ url = "https://github.com/example/existing"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -2987,6 +3041,9 @@ credential_method = "ssh"
 
     async fn call(state: &Arc<AdminState>, method: &str, uri: &str) -> (StatusCode, String) {
         let app = Router::new()
+            .route("/admin/api/repos", get(list_repos))
+            .route("/admin/api/queue", get(get_queue))
+            .route("/admin/api/status", get(get_status))
             .route("/admin/api/repos/{id}", delete(remove_repo))
             .route("/admin/api/config/reload", post(reload_config))
             .with_state(Arc::clone(state));
@@ -3408,6 +3465,19 @@ url = "https://example.com/org/kept"
         assert_eq!(*state.runtime_repo_configs.read().unwrap(), before);
     }
 
+    #[tokio::test]
+    async fn reload_refuses_loopback_ui_authorization_override_change() {
+        let (state, config_path) = state_with_config("");
+        std::fs::write(
+            &config_path,
+            format!("{CONFIG_HEAD}\n[authz]\nallow_unrestricted_loopback_ui = true\n"),
+        )
+        .unwrap();
+        let (status, body) = call(&state, "POST", "/admin/api/config/reload").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("authorization changes require a daemon restart"));
+    }
+
     /// nw-932: a settings-only change whose enqueue failed is retried by the
     /// next reload even though the config file is unchanged, and a third
     /// identical reload does not queue it again.
@@ -3707,6 +3777,110 @@ url = "https://example.com/org/by-url.git"
         assert!(cfg.repos.is_empty());
     }
 
+    #[tokio::test]
+    async fn remove_repo_uses_displayed_fallback_names_without_guessing() {
+        use nestweaver_engine::jobs::{JobStatus, JobTrigger, canonical_repo_id};
+        use nestweaver_schema::repo_uid;
+
+        let unique = "https://example.com/one/unique";
+        let first = "https://example.com/one/shared";
+        let second = "https://example.com/two/shared";
+        let repos = [unique, first, second];
+        let config = repos
+            .iter()
+            .map(|url| format!("[[repos]]\nurl = \"{url}\"\n"))
+            .collect::<String>();
+        let (state, config_path) = state_with_indexed(&config, &repos);
+        let queue = queue_for(&state);
+        for url in repos {
+            queue
+                .upsert(&canonical_repo_id(url), url, JobTrigger::Poll, None)
+                .unwrap();
+        }
+
+        let (status, body) = call(&state, "GET", "/admin/api/repos").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let displayed: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert!(
+            displayed
+                .iter()
+                .any(|repo| repo["url"] == unique && repo["name"] == "unique")
+        );
+        assert_eq!(
+            displayed
+                .iter()
+                .filter(|repo| repo["name"] == "shared")
+                .count(),
+            2
+        );
+
+        for (name, expected) in [
+            ("shared", StatusCode::CONFLICT),
+            ("missing", StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = call(&state, "DELETE", &format!("/admin/api/repos/{name}")).await;
+            assert_eq!(status, expected, "{body}");
+            for url in repos {
+                assert!(
+                    state
+                        .daemon_store
+                        .lookup_repo(&repo_uid("test", url))
+                        .unwrap()
+                        .is_some()
+                );
+                let job = queue
+                    .job_for_repo(&canonical_repo_id(url))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(job.status, JobStatus::Pending);
+            }
+            assert_eq!(
+                nestweaver_engine::InstanceConfig::from_file(&config_path)
+                    .unwrap()
+                    .repos
+                    .len(),
+                3
+            );
+        }
+
+        let (status, body) = call(&state, "DELETE", "/admin/api/repos/unique").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let uid = repo_uid("test", first);
+        let (status, body) = call(&state, "DELETE", &format!("/admin/api/repos/{uid}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for url in [unique, first] {
+            assert!(
+                state
+                    .daemon_store
+                    .lookup_repo(&repo_uid("test", url))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                queue
+                    .job_for_repo(&canonical_repo_id(url))
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                JobStatus::Cancelled
+            );
+        }
+        let graph = state.daemon_store.list_repos(None).unwrap();
+        assert_eq!(graph.len(), 1);
+        assert_eq!(graph[0].url, second);
+        let config = nestweaver_engine::InstanceConfig::from_file(&config_path).unwrap();
+        assert_eq!(config.repos.len(), 1);
+        assert_eq!(config.repos[0].url, second);
+        assert_eq!(
+            queue
+                .job_for_repo(&canonical_repo_id(second))
+                .unwrap()
+                .unwrap()
+                .status,
+            JobStatus::Pending
+        );
+    }
+
     /// nw-878: an id naming two repos (duplicate name, or a name equal to
     /// another repo's URL) is a 409 listing candidates; nothing is removed.
     #[tokio::test]
@@ -3808,8 +3982,7 @@ credential_method = "ssh"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -3971,8 +4144,7 @@ credential_method = "ssh"
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: Some("test-query-token".to_string()),
             device_flow: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),

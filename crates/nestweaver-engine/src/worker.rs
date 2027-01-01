@@ -442,7 +442,7 @@ impl WorkerPool {
                     && let Ok(depth) = q.queue_depth()
                 {
                     st.queue_depth
-                        .store((depth.pending + depth.running) as u32, Ordering::Relaxed);
+                        .store(depth.active_count(), Ordering::Relaxed);
                 }
                 let claimed = q.claim_next(2); // 2s debounce
                 // No job claimed: release the provisional increment before
@@ -697,7 +697,7 @@ impl WorkerPool {
                     let remaining_in_flight = st.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
                     let q = queue.lock().unwrap_or_else(|e| e.into_inner());
                     if let Ok(depth) = q.queue_depth() {
-                        let total = (depth.pending + depth.running) as u32;
+                        let total = depth.active_count();
                         st.queue_depth
                             .store(total.max(remaining_in_flight), Ordering::Relaxed);
                         if total == 0 && remaining_in_flight == 0 {

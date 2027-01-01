@@ -198,6 +198,12 @@ impl LocalIndexQueue {
         )
     }
 
+    /// An immediate retry may hold the dispatch slot only while this claim
+    /// is current and no newer request is waiting.
+    pub fn can_retry_inline(&self, claim: &LocalIndexClaim) -> rusqlite::Result<bool> {
+        Ok(self.is_current(claim)? && self.depth()?.pending == 0)
+    }
+
     /// One statement relinquishes the claim and records the last completed
     /// generation. An update received during the claim remains pending even
     /// if the daemon stops immediately after this statement. Failed work

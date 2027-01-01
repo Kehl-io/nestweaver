@@ -1088,25 +1088,49 @@ pub fn analyze_blast_radius(
         match load_clusters_checked(db, store.graph_generation()) {
             Ok(Some((clustering, staleness))) => {
                 affected_clusters = compute_affected_clusters(&clustering, &all_affected_uids);
-                // nw-662: the sidecar's ids and membership are served as
-                // stored, but the cluster-count risk boost was computed from
-                // an older graph. Disclosed as a Note and, like the
-                // `clusters-not-computed` note below, WITHOUT escalating
-                // status, so `gate_state` is unchanged.
+                // Preserve stored ids and the existing gate. Missing real
+                // symbols make the stale cluster-count signal less useful.
                 if let Some(stale) = staleness {
-                    let sidecar = stale
-                        .sidecar_generation
-                        .map_or_else(|| "unknown".to_string(), |g| g.to_string());
-                    // Informational on purpose: the graph generation moves on
-                    // every watcher batch, so on a live repository this holds
-                    // on most calls and a warning would be noise.
-                    notifications.push(Notification {
-                        level: NotificationLevel::Note,
-                        message: format!(
-                            "cluster data is stale (sidecar generation {sidecar}, graph \
-                             generation {}) — cluster-based risk may be out of date; run \
-                             `nestweaver clusters` to refresh it",
+                    let covered: HashSet<_> = clustering
+                        .communities
+                        .iter()
+                        .flat_map(|community| &community.members)
+                        .map(|member| member.uid.as_str())
+                        .collect();
+                    let missing = all_affected_uids
+                        .iter()
+                        .copied()
+                        .filter(|uid| {
+                            !covered.contains(uid)
+                                && !lookup_map
+                                    .get(*uid)
+                                    .is_some_and(|symbol| symbol.is_module_owner())
+                        })
+                        .count();
+                    let reason = if stale.sidecar_generation == Some(stale.current_generation) {
+                        "clustering algorithm version is missing or different".to_string()
+                    } else {
+                        let sidecar = stale
+                            .sidecar_generation
+                            .map_or_else(|| "unknown".to_string(), |g| g.to_string());
+                        format!(
+                            "sidecar generation {sidecar}, graph generation {}",
                             stale.current_generation
+                        )
+                    };
+                    let (level, coverage) = if missing == 0 {
+                        (NotificationLevel::Note, String::new())
+                    } else {
+                        (
+                            NotificationLevel::Warning,
+                            format!("; {missing} affected symbol(s) missing from the sidecar"),
+                        )
+                    };
+                    notifications.push(Notification {
+                        level,
+                        message: format!(
+                            "cluster data is stale ({reason}{coverage}) — cluster-based risk may \
+                             be out of date; run `nestweaver clusters` to refresh it"
                         ),
                         descriptor: "clusters-stale".to_string(),
                     });
@@ -4382,6 +4406,21 @@ mod tests {
                 evidence: vec![],
             })
             .unwrap();
+        let mut owner = mk("module-owner", "src/dep.rs");
+        owner.kind = SymbolKind::Module;
+        owner.name = nestweaver_schema::MODULE_OWNER_NAME.into();
+        owner.entry_point_kind = Some(nestweaver_schema::EntryPointKind::ModuleInit);
+        store.insert_symbol(&owner).unwrap();
+        store
+            .insert_edge(&ResolvedEdge {
+                source_uid: owner.uid,
+                target_uid: "target".to_string(),
+                edge_type: EdgeType::Calls,
+                confidence: 0.9,
+                link_type: None,
+                evidence: vec![],
+            })
+            .unwrap();
         let clustering = ClusteringOutput {
             resolution: 1.0,
             modularity: 0.5,
@@ -4447,6 +4486,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![41],
             "stale data is still used, with its stored ids"
+        );
+
+        // A real symbol missing from that same partition makes the
+        // notification a warning without escalating graph status or its gate.
+        let mut incomplete = clustering.clone();
+        incomplete.communities[0].members.pop();
+        incomplete.communities[0].member_count = 1;
+        save_clusters(
+            &db_path,
+            &incomplete,
+            store.graph_generation().saturating_sub(1),
+        )
+        .unwrap();
+        let stale_incomplete = run();
+        let warning = stale_incomplete
+            .notifications
+            .iter()
+            .find(|n| n.descriptor == "clusters-stale")
+            .unwrap();
+        assert_eq!(warning.level, NotificationLevel::Warning);
+        assert!(warning.message.contains("1 affected symbol(s) missing"));
+        assert!(warning.message.contains(" — cluster-based risk"));
+        assert_eq!(stale_incomplete.status, fresh.status);
+        assert_eq!(stale_incomplete.gate_state, fresh.gate_state);
+        let sarif = crate::blast_radius_sarif::blast_radius_to_sarif(&stale_incomplete, "test");
+        let notes = sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+            .as_array()
+            .unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note["descriptor"]["id"] == "clusters-stale"
+                    && note["level"] == "warning")
         );
 
         // A legacy sidecar (no generation marker) is stale too, reported as

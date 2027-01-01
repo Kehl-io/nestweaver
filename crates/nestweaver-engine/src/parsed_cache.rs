@@ -89,7 +89,9 @@ use serde::{Deserialize, Serialize};
 ///      scopes change parser facts; discard earlier facts.
 /// 25 — C# 0.25 and Scala 0.26.15 change declaration and call captures;
 ///      discard facts from the earlier grammars.
-const CACHE_VERSION: u32 = 25;
+/// 26 — Recover declarations and references around supported SQLite trigger
+///      boundaries; discard facts from the original error-recovery tree.
+const CACHE_VERSION: u32 = 26;
 
 /// A log larger than this (and than the base) is folded into the base.
 const LOG_COMPACT_MIN_BYTES: u64 = 64 * 1024 * 1024;

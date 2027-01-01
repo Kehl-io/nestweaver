@@ -33,6 +33,7 @@ pub struct ServerGuard {
     #[allow(dead_code)]
     db_path: PathBuf,
     stderr_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_tail: Arc<Mutex<String>>,
     graceful_on_drop: bool,
 }
 
@@ -192,6 +193,11 @@ impl ServerGuard {
     }
 
     /// Return the full gRPC address, e.g. `http://127.0.0.1:12345`.
+    #[allow(dead_code)]
+    pub fn stderr_tail(&self) -> String {
+        self.stderr_tail.lock().unwrap().clone()
+    }
+
     pub fn grpc_addr(&self) -> String {
         format!("http://127.0.0.1:{}", self.grpc_port())
     }
@@ -332,6 +338,7 @@ impl ServerGuard {
             port_file: port_file.clone(),
             db_path: db_path.to_path_buf(),
             stderr_thread,
+            stderr_tail: Arc::clone(&stderr_tail),
             graceful_on_drop,
         };
 

@@ -538,10 +538,41 @@ async fn server_auth_rejects_unauthenticated() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let guard = helpers::server_guard::ServerGuard::start_with_auth(
-        &db_path,
-        "test-secret-token-0123456789abcdef",
-    );
+    let guard = helpers::server_guard::ServerGuard::start_with_auth(&db_path, HYBRID_TOKEN);
+
+    // An authenticated server still starts without policy, with diagnostics
+    // in both destinations. The token remains an authentication input only.
+    let notice = "Authenticated server has no enabled [authz] rules";
+    let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db_path);
+    let logs = nestweaver_daemon::lifecycle::log_dir(&instance_id);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let stderr = guard.stderr_tail();
+        let log = std::fs::read_dir(&logs)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("daemon.log")
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect::<String>();
+        if stderr.contains(notice) && log.contains(notice) {
+            assert_eq!(stderr.matches(notice).count(), 1);
+            assert_eq!(log.matches(notice).count(), 1);
+            assert!(!stderr.contains(HYBRID_TOKEN));
+            assert!(!log.contains(HYBRID_TOKEN));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected unrestricted authorization notice on stderr and in the daemon log"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 
     // Connect without a bearer token — should be rejected.
     let channel = tonic::transport::Channel::from_shared(guard.grpc_addr())

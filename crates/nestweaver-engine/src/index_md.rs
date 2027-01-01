@@ -481,7 +481,11 @@ pub(crate) fn vault_startup_drift(
     // (only a NotFound stat infers a deletion); the caller discloses the
     // directory (nw-666), so a platform whose watcher subscribes at the root
     // still says why the notes beneath it are frozen.
-    let unreadable = unreadable_dirs(&reader);
+    let unreadable = reader
+        .skipped_dirs()
+        .into_iter()
+        .filter(|row| crate::content_reader::is_unreadable_reason(&row.reason))
+        .collect();
     for rel_path in files {
         if !is_eligible_vault_note(&rel_path, &reader, ignore_set) {
             continue;
@@ -534,7 +538,7 @@ pub(crate) fn vault_startup_drift(
 #[derive(Debug, Default)]
 pub(crate) struct VaultStartupDrift {
     pub(crate) paths: Vec<PathBuf>,
-    pub(crate) unreadable: Vec<PathBuf>,
+    pub(crate) unreadable: Vec<crate::content_reader::SkippedDir>,
 }
 
 /// Cap on per-file size to avoid pathological inputs (e.g. multi-MB log dumps
@@ -1335,6 +1339,9 @@ pub(crate) fn disclose_unwatchable_vault_dirs(
                 !file
                     .reason
                     .starts_with("vault watcher: inotify watch limit reached")
+                    && !file
+                        .reason
+                        .starts_with("vault watcher could not watch directory (")
                     && !rows.iter().any(|row| row.path == file.path)
             });
             entry.extend(rows.iter().cloned());
@@ -1368,21 +1375,21 @@ const STARTUP_UNREADABLE_PREFIX: &str = "could not read directory at startup";
 /// `.brainignore` wins, as it does for the walk.
 pub(crate) fn startup_unreadable_dir_rows(
     ignore_set: &GlobSet,
-    unreadable: &[PathBuf],
+    unreadable: &[crate::content_reader::SkippedDir],
 ) -> Vec<SkippedFile> {
     unreadable
         .iter()
         .filter_map(|dir| {
-            let rel = dir.to_string_lossy().into_owned();
-            let rel = if rel.is_empty() { ".".to_string() } else { rel };
-            if rel != "." && brainignore_covers_dir(&rel, ignore_set) {
+            let rel = if dir.path.is_empty() { "." } else { &dir.path };
+            let detail = dir.detail.as_deref().unwrap_or("operating system error");
+            if rel != "." && brainignore_covers_dir(rel, ignore_set) {
                 return None;
             }
             Some(SkippedFile::new(
-                rel,
+                rel.to_string(),
                 SkipReasonCode::ReadError,
                 format!(
-                    "{STARTUP_UNREADABLE_PREFIX}: permission denied; notes under it were kept as last indexed"
+                    "{STARTUP_UNREADABLE_PREFIX}: {detail}; notes under it were kept as last indexed"
                 ),
             ))
         })
@@ -1411,7 +1418,9 @@ pub(crate) fn disclose_startup_unreadable_dirs(
             let before = entry.len();
             entry.retain(|file| {
                 !file.reason.starts_with(STARTUP_UNREADABLE_PREFIX)
-                    || rows.iter().any(|row| row.path == file.path)
+                    || rows
+                        .iter()
+                        .any(|row| row.path == file.path && row.reason == file.reason)
             });
             let mut changed = entry.len() != before;
             for row in rows {
@@ -1550,6 +1559,7 @@ pub(crate) fn disclose_unreachable_vault_root(
 /// whole debt (a replay that described all of it); otherwise the rows for
 /// `paths` are replaced and every other row, e.g. an owed startup replay's,
 /// is kept.
+#[cfg(test)]
 pub(crate) fn record_vault_link_debt(
     db_path: Option<&Path>,
     vault_root: &Path,
@@ -1647,8 +1657,7 @@ pub(crate) fn record_vault_index_interrupted(db_path: Option<&Path>, vault_root:
     let path = vault_root.to_string_lossy().into_owned();
     let reason = format!(
         "{WATCH_RECONCILIATION_PENDING_REASON}: {VAULT_INDEX_INTERRUPTED_MARKER}; the graph may \
-         predate the notes on disk while search already shows their new text. Run \
-         `nestweaver brain refresh {path}`"
+         predate the notes on disk while search already shows their new text."
     );
     update_skipped_notes_sidecar(db_path, |mut sidecar| {
         let owed = sidecar
@@ -1897,35 +1906,36 @@ fn replace_reconciliation_debt(db_path: &Path, key: String, mut owed: Vec<Skippe
 /// deleted — so a "could not read" or owed entry does not outlive the
 /// problem until the next restart. Other entries, and other roots, stay.
 pub(crate) fn clear_code_reconciliation_paths(db_path: &Path, repo_root: &Path, paths: &[PathBuf]) {
-    clear_reconciliation_paths(db_path, code_watch_key(repo_root), paths);
+    if !paths.is_empty() {
+        clear_reconciliation_paths(db_path, code_watch_key(repo_root), |owed| {
+            paths.iter().any(|landed| owed.starts_with(landed))
+        });
+    }
 }
 
-/// nw-668: the vault twin of [`clear_code_reconciliation_paths`] — drop
-/// `vault_root`'s owed entries for `paths` once a batch has landed them
-/// (text AND code links), so a disclosure does not outlive the problem until
-/// the scheduled retry. The vault-root entry (an uncomputable drift) is never
-/// under a note path, so it stays.
+/// Settle exactly the notes whose text and code links landed. A path ending
+/// in `.md` can also be a directory. Its own settlement cannot settle a note
+/// below it, and the vault-root entry records a separate drift failure.
 pub(crate) fn clear_vault_reconciliation_paths(
     db_path: &Path,
     vault_root: &Path,
     paths: &[PathBuf],
 ) {
-    clear_reconciliation_paths(db_path, vault_root.to_string_lossy().into_owned(), paths);
-}
-
-/// One implementation behind both watchers' clears.
-fn clear_reconciliation_paths(db_path: &Path, key: String, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
+    let landed: HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+    clear_reconciliation_paths(db_path, vault_root.to_string_lossy().into_owned(), |owed| {
+        owed != vault_root && landed.contains(owed)
+    });
+}
+
+/// One implementation behind both watchers' clears.
+fn clear_reconciliation_paths(db_path: &Path, key: String, matches: impl Fn(&Path) -> bool) {
     update_skipped_notes_sidecar(db_path, |mut sidecar| {
         let entries = sidecar.reconciliation_pending.get_mut(&key)?;
         let before = entries.len();
-        entries.retain(|file| {
-            !paths
-                .iter()
-                .any(|path| Path::new(&file.path).starts_with(path))
-        });
+        entries.retain(|file| !matches(Path::new(&file.path)));
         if entries.len() == before {
             return None;
         }
@@ -2246,6 +2256,52 @@ pub fn skipped_notes_status_json_for_store(
     db_path: Option<&Path>,
 ) -> (serde_json::Value, serde_json::Value) {
     let (mut skipped, near) = skipped_notes_status_json(db_path);
+    if let Some(rows) = skipped["reconciliation_pending_notes"].as_array_mut()
+        && rows.iter().any(|row| {
+            row["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(VAULT_INDEX_INTERRUPTED_MARKER))
+        })
+    {
+        let vaults = (!store.is_snapshot_replica())
+            .then(|| store.list_vaults(None).ok())
+            .flatten();
+        for row in rows {
+            let Some((root, _)) = row["path"]
+                .as_str()
+                .zip(row["reason"].as_str())
+                .filter(|(_, reason)| reason.contains(VAULT_INDEX_INTERRUPTED_MARKER))
+            else {
+                continue;
+            };
+            let recovery = vaults.as_ref().map(|registered| {
+                let operation = if registered.iter().any(|vault| vault.root_path == root) {
+                    "refresh"
+                } else {
+                    "add"
+                };
+                let database = db_path
+                    .map(|db| format!(" {}", crate::shell_flag("db", &db.to_string_lossy())))
+                    .unwrap_or_default();
+                format!(
+                    "nestweaver brain {operation} {}{database}",
+                    crate::shell_quote(root)
+                )
+            });
+            let message = match recovery.as_deref() {
+                Some(command) => format!(
+                    "{VAULT_INDEX_INTERRUPTED_MARKER}. Verify daemon status and run {command} if still pending."
+                ),
+                None => format!(
+                    "{VAULT_INDEX_INTERRUPTED_MARKER}. Check the owning instance before retrying."
+                ),
+            };
+            row["reason"] = serde_json::json!(message);
+            if let Some(command) = recovery {
+                row["recovery_command"] = serde_json::json!(command);
+            }
+        }
+    }
     if let Some(path) = db_path {
         match crate::lossy_notes::load_if_present(path) {
             Ok(Some(records)) if !records.matches_store(store) => {
@@ -3277,9 +3333,16 @@ pub(crate) fn refresh_watched_paths(
     ignore_set: &GlobSet,
     note_limits: crate::index_limits::NoteLimits,
     unwatchable: &[SkippedFile],
+    admitted_root_matches: &dyn Fn() -> bool,
     lease: &WatchLeaseAcquirer<'_>,
 ) -> Result<WatchedRefresh, anyhow::Error> {
     let root_identity = watched_root_identity(vault_root);
+    if !admitted_root_matches() {
+        return Err(crate::watcher::VaultRootGone {
+            root: vault_root.to_path_buf(),
+        }
+        .into());
+    }
     let v_uid = vault_uid(instance_id, &vault_root.to_string_lossy());
     let mut not_landed = Vec::new();
     let mut files: HashSet<PathBuf> = store
@@ -3451,19 +3514,31 @@ pub(crate) fn refresh_watched_paths(
     // caller cannot release a possibly changed publication as unchanged.
     let attempted = std::cell::Cell::new(false);
     let checked_lease = || {
-        let guard = lease()?;
-        if root_identity.is_none() || watched_root_identity(vault_root) != root_identity {
+        let guard = lease();
+        if matches!(&guard, Err(error)
+            if error.downcast_ref::<crate::watcher::WatchMutationRefused>().is_some())
+        {
+            return guard;
+        }
+        // The caller's lease factory also checks ignore policy. A root loss
+        // can make that check fail before it returns the guard; retain the
+        // root-loss reason even then, except when shutdown already won.
+        if root_identity.is_none()
+            || watched_root_identity(vault_root) != root_identity
+            || !admitted_root_matches()
+        {
             if attempted.get() {
-                anyhow::bail!(
-                    "vault root changed during watched publication: {}",
-                    vault_root.display()
-                );
+                return Err(crate::watcher::VaultRootLostDuringPublication {
+                    root: vault_root.to_path_buf(),
+                }
+                .into());
             }
             return Err(crate::watcher::VaultRootGone {
                 root: vault_root.to_path_buf(),
             }
             .into());
         }
+        let guard = guard?;
         attempted.set(true);
         Ok(guard)
     };
@@ -9212,7 +9287,9 @@ mod tests {
             crate::index_limits::NoteLimits::default(),
         )
         .unwrap();
-        assert_eq!(drift.unreadable, vec![PathBuf::from("locked")]);
+        assert_eq!(drift.unreadable.len(), 1);
+        assert_eq!(drift.unreadable[0].path, "locked");
+        assert!(drift.unreadable[0].detail.is_some());
         assert!(
             !drift.paths.contains(&root.join("locked/b.md")),
             "no deletion may be inferred: {:?}",
@@ -9239,6 +9316,7 @@ mod tests {
             &GlobSet::empty(),
             crate::index_limits::NoteLimits::default(),
             unwatchable,
+            &|| true,
             &lease,
         )
     }
@@ -9828,6 +9906,7 @@ mod tests {
             &GlobSet::empty(),
             crate::index_limits::NoteLimits::default(),
             &[],
+            &|| true,
             &lease,
         )
         .expect("an unstat-able note must not fail the batch");
@@ -14968,6 +15047,32 @@ mod watch_reconciliation_disclosure_tests {
         );
     }
 
+    #[test]
+    fn vault_reconciliation_settlement_preserves_root_and_descendant_debt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("brain.lbug");
+        let root = dir.path().join("vault");
+        let landed = root.join("former-note.md");
+        let nested = landed.join("still-owed.md");
+        record_vault_reconciliation_debt(
+            Some(&db_path),
+            &root,
+            &[root.clone(), landed.clone(), nested.clone()],
+            Some("earlier collision"),
+        );
+
+        clear_vault_reconciliation_paths(&db_path, &root, &[root.clone(), landed]);
+
+        let sidecar = load_skipped_notes_sidecar(&db_path);
+        let rows = &sidecar.reconciliation_pending[root.to_string_lossy().as_ref()];
+        let owed: Vec<_> = rows.iter().map(|row| Path::new(&row.path)).collect();
+        assert_eq!(owed, vec![root.as_path(), nested.as_path()]);
+        assert!(
+            rows.iter()
+                .all(|row| row.reason.contains("earlier collision"))
+        );
+    }
+
     /// nw-p8p1: status listed skipped rows as bare paths (no vault, no
     /// reason, so not the remedy the row carries), and an owed note twice:
     /// once mirrored into the skipped list, once under pending.
@@ -15200,6 +15305,27 @@ mod duplicate_vault_name_tests {
         );
     }
 
+    #[test]
+    fn interrupted_first_vault_index_reports_add_and_clears_after_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vault_at(&dir.path().join("my vault"), "fixture");
+        let db = dir.path().join("test.lbug");
+        {
+            let store = GraphStore::open_or_create(&db).unwrap();
+            record_vault_index_interrupted(Some(&db), &root);
+            let (status, _) = skipped_notes_status_json_for_store(&store, Some(&db));
+            let row = &status["reconciliation_pending_notes"][0];
+            let command = row["recovery_command"].as_str().unwrap();
+            assert!(command.starts_with("nestweaver brain add '"), "{command}");
+            assert!(command.contains("my vault/vault'"), "{command}");
+        }
+        index_markdown_directory(&root, &db, "default", "v").unwrap();
+        assert_eq!(
+            skipped_notes_status_json(Some(&db)).0["reconciliation_pending"],
+            0
+        );
+    }
+
     /// QA: a full vault index killed after its scan (before its one graph
     /// transaction committed) left the graph at its old state while search,
     /// rebuilt from the bodies on disk, showed the new text, and `brain
@@ -15218,11 +15344,14 @@ mod duplicate_vault_name_tests {
         // What a process killed between the scan and the commit leaves.
         record_vault_index_interrupted(Some(&db), &root);
         assert_eq!(pending(), 1);
-        let notes = skipped_notes_status_json(Some(&db)).0["reconciliation_pending_notes"].clone();
-        assert!(
-            notes.to_string().contains("brain refresh"),
-            "the disclosure names the remedy: {notes}"
-        );
+        {
+            let store = GraphStore::open_or_create(&db).unwrap();
+            let notes = skipped_notes_status_json_for_store(&store, Some(&db)).0["reconciliation_pending_notes"].clone();
+            assert!(
+                notes.to_string().contains("brain refresh"),
+                "the disclosure names the remedy: {notes}"
+            );
+        }
 
         index_markdown_directory(&root, &db, "default", "v").unwrap();
         assert_eq!(pending(), 0, "a full index that lands retires the row");

@@ -6081,12 +6081,16 @@ struct SharedFlightError {
     message: String,
     #[source]
     repo_filter: Option<nestweaver_engine::node_scope::RepoFilterUnresolved>,
+    impact_refusal: Option<ImpactResolverRefusal>,
 }
 
 impl SharedFlightError {
     fn capture(error: &anyhow::Error) -> Self {
         Self {
             message: format!("{error:#}"),
+            impact_refusal: error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ImpactResolverRefusal>().cloned()),
             repo_filter: error.chain().find_map(|cause| {
                 cause
                     .downcast_ref::<nestweaver_engine::node_scope::RepoFilterUnresolved>()
@@ -6145,6 +6149,7 @@ impl Drop for FlightLeader {
             *result = Some(Err(SharedFlightError {
                 message: "in-flight leader dropped before producing a result".to_string(),
                 repo_filter: None,
+                impact_refusal: None,
             }));
         }
         drop(result);
@@ -6193,7 +6198,10 @@ fn coalesce_in_flight(
             if let Some(res) = &*result {
                 return match res {
                     Ok(value) => Ok(value.clone()),
-                    Err(error) => Err(anyhow::Error::new(error.clone())),
+                    Err(error) => match &error.impact_refusal {
+                        Some(refusal) => Err(anyhow::Error::new(refusal.clone())),
+                        None => Err(anyhow::Error::new(error.clone())),
+                    },
                 };
             }
             if cancel.is_some() {
@@ -15178,19 +15186,17 @@ fn tool_brain_impact(
     // see was indexed by an incompatible resolver generation. Hidden stale
     // repositories are filtered first so their UIDs/count cannot leak into an
     // otherwise healthy restricted response.
-    let mut resolver_stale_repos =
-        nestweaver_engine::resolver_generation::incompatible_repos_for_store(store)?;
-    resolver_stale_repos.retain(|repo_uid| repo_is_visible(repo_uid, visible));
-    if !resolver_stale_repos.is_empty() {
-        // A tool error is deliberate here. Existing CLI consumers treat every
-        // unknown success status as an ordinary empty impact set; returning a
-        // degraded success envelope would therefore print a confident "No
-        // impact found". Erroring preserves fail-closed semantics on every
-        // transport until all clients understand a structured refusal.
-        anyhow::bail!(
-            "brain_impact refused: {}",
-            nestweaver_engine::resolver_generation::incompatibility_message(&resolver_stale_repos)
-        );
+    if store.db_path().is_some()
+        && let Some(refusal) = resolver_generation_refusal(store, visible, None)?
+    {
+        return Err(ImpactResolverRefusal::new(
+            refusal,
+            matches!(
+                visible,
+                Some(nestweaver_engine::authz::VisibleRepos::Only(_))
+            ),
+        )
+        .into());
     }
 
     // Resolve with an explicit status so the CLI can honor the not-found/ambiguous exit-code
@@ -26264,6 +26270,56 @@ fn resolver_generation_refusal_in(
     } else {
         refusal
     })
+}
+
+/// A stale resolver verdict remains a tool error for existing MCP clients.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ImpactResolverRefusal {
+    message: String,
+    payload: Value,
+}
+
+impl ImpactResolverRefusal {
+    fn new(
+        refusal: nestweaver_engine::resolver_generation::DeadCodeRefusal,
+        restricted: bool,
+    ) -> Self {
+        let nestweaver_engine::resolver_generation::DeadCodeRefusal::OutdatedResolver {
+            repos, ..
+        } = &refusal;
+        let visible_stale = repos
+            .iter()
+            .map(|repo| repo.uid.clone())
+            .collect::<Vec<_>>();
+        let message = format!(
+            "brain_impact refused: {}",
+            nestweaver_engine::resolver_generation::incompatibility_message(&visible_stale)
+        );
+        let mut payload = refusal.payload();
+        payload["status"] = json!("refused");
+        if restricted {
+            if let Some(remedies) = payload["remedies"].as_array_mut() {
+                for remedy in remedies {
+                    remedy["path"] = Value::Null;
+                    remedy["command"] = Value::Null;
+                }
+            }
+            payload["note"] = json!(
+                "Impact refused: repository resolver generations are outdated. Ask the owning instance to re-index the affected repositories."
+            );
+        } else {
+            payload["note"] = json!(format!(
+                "Impact refused: {}",
+                refusal.edge_analysis_message()
+            ));
+        }
+        Self { message, payload }
+    }
+
+    pub fn payload(&self) -> &Value {
+        &self.payload
+    }
 }
 
 /// Why `affected_tests` refuses a generation-stale graph instead of answering
@@ -40745,6 +40801,70 @@ mod vault_visibility_coverage_tests {
                      {restricted_body}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn simultaneous_searches_do_not_share_a_flight_across_vault_scope() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (_dir, _guard, store) = vault_store_on_disk(true);
+        let db = current_db_path(&store).unwrap();
+        let restricted = only_alpha();
+        let query = "brain_search";
+        let args = json!({"query": "orion"});
+        let flight_key = |visible| {
+            (
+                db.clone(),
+                response_cache_key(query, &args, &db, None, visible),
+                store.graph_generation(),
+                whole_db_scope_digest(&db),
+            )
+        };
+        let bound = Duration::from_secs(10);
+        for first in [None, Some(&restricted)] {
+            let second = if first.is_none() {
+                Some(&restricted)
+            } else {
+                None
+            };
+            let left_key = flight_key(first);
+            let right_key = flight_key(second);
+            let (entered, wait_for_enter) = mpsc::channel();
+            let (release, wait_for_release) = mpsc::channel();
+            let (finished, wait_for_finished) = mpsc::channel();
+            std::thread::scope(|threads| {
+                let args = &args;
+                let store = &store;
+                let leader = threads.spawn(move || {
+                    coalesce_in_flight(left_key, None, || {
+                        entered.send(()).unwrap();
+                        wait_for_release.recv_timeout(bound)?;
+                        dispatch_uncached(store, None, query, args.clone(), None, None, first)
+                    })
+                });
+                wait_for_enter.recv_timeout(bound).unwrap();
+                let other = threads.spawn(move || {
+                    let value = coalesce_in_flight(right_key, None, || {
+                        dispatch_uncached(store, None, query, args.clone(), None, None, second)
+                    });
+                    finished.send(()).unwrap();
+                    value
+                });
+                let independent = wait_for_finished.recv_timeout(bound);
+                release.send(()).unwrap();
+                let left = leader.join().unwrap().unwrap();
+                let right = other.join().unwrap().unwrap();
+                independent.expect("a request in the other vault scope must not join this flight");
+                let (admin, scoped) = if first.is_none() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                assert!(leaked(&admin.to_string(), &json!({})).is_some(), "{admin}");
+                assert!(leaked(&scoped.to_string(), args).is_none(), "{scoped}");
+            });
         }
     }
 

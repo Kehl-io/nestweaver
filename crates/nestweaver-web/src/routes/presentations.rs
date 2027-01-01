@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::ApiError;
+use crate::routes::saved_sidecar;
 use crate::state::AppState;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -28,41 +29,17 @@ fn presentation_file(db_path: &Path, id: &str) -> PathBuf {
 }
 
 pub async fn list(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
-    let dir = presentations_dir(&state.db_path);
-    if !dir.exists() {
-        return Ok(Json(json!([])).into_response());
-    }
-
-    let mut items = Vec::new();
-    let entries = std::fs::read_dir(&dir)
-        .map_err(|e| ApiError::internal(format!("failed to read presentations dir: {e}")))?;
-
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| ApiError::internal(format!("failed to read dir entry: {e}")))?;
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let data = std::fs::read_to_string(&path)
-                .map_err(|e| ApiError::internal(format!("failed to read presentation: {e}")))?;
-            let presentation: Presentation = serde_json::from_str(&data)?;
-            let metadata = std::fs::metadata(&path)
-                .map_err(|e| ApiError::internal(format!("failed to read metadata: {e}")))?;
-            let modified_at = metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            items.push(json!({
+    saved_sidecar::list(
+        &presentations_dir(&state.db_path),
+        |presentation: Presentation, modified_at| {
+            json!({
                 "id": presentation.id,
                 "name": presentation.name,
                 "slide_count": presentation.slides.len(),
                 "modified_at": modified_at,
-            }));
-        }
-    }
-
-    Ok(Json(items).into_response())
+            })
+        },
+    )
 }
 
 pub async fn get(
@@ -73,12 +50,8 @@ pub async fn get(
         return Err(ApiError::bad_request("invalid id format"));
     }
     let path = presentation_file(&state.db_path, &id);
-    if !path.exists() {
-        return Err(ApiError::not_found(format!("presentation {id} not found")));
-    }
-    let data = std::fs::read_to_string(&path)
-        .map_err(|e| ApiError::internal(format!("failed to read presentation: {e}")))?;
-    let presentation: Presentation = serde_json::from_str(&data)?;
+    let presentation: Presentation = saved_sidecar::read(&path)?
+        .ok_or_else(|| ApiError::not_found(format!("presentation {id} not found")))?;
     Ok(Json(presentation).into_response())
 }
 
@@ -106,10 +79,7 @@ pub async fn create(
     };
 
     let path = presentation_file(&state.db_path, &presentation.id);
-    let data = serde_json::to_string_pretty(&presentation)
-        .map_err(|e| ApiError::internal(format!("failed to serialize presentation: {e}")))?;
-    std::fs::write(&path, data)
-        .map_err(|e| ApiError::internal(format!("failed to write presentation: {e}")))?;
+    saved_sidecar::write(&path, &presentation)?;
 
     Ok(Json(presentation).into_response())
 }
@@ -133,10 +103,7 @@ pub async fn update(
     if !path.exists() {
         return Err(ApiError::not_found(format!("presentation {id} not found")));
     }
-    let data = serde_json::to_string_pretty(&presentation)
-        .map_err(|e| ApiError::internal(format!("failed to serialize presentation: {e}")))?;
-    std::fs::write(&path, data)
-        .map_err(|e| ApiError::internal(format!("failed to write presentation: {e}")))?;
+    saved_sidecar::write(&path, &presentation)?;
     Ok(Json(presentation).into_response())
 }
 
@@ -168,12 +135,8 @@ pub async fn export_html(
         return Err(ApiError::bad_request("invalid id format"));
     }
     let path = presentation_file(&state.db_path, &id);
-    if !path.exists() {
-        return Err(ApiError::not_found(format!("presentation {id} not found")));
-    }
-    let data = std::fs::read_to_string(&path)
-        .map_err(|e| ApiError::internal(format!("failed to read presentation: {e}")))?;
-    let presentation: Presentation = serde_json::from_str(&data)?;
+    let presentation: Presentation = saved_sidecar::read(&path)?
+        .ok_or_else(|| ApiError::not_found(format!("presentation {id} not found")))?;
     let slides_json = crate::routes::export::json_for_html_script(
         &serde_json::to_string(&presentation.slides)
             .map_err(|e| ApiError::internal(format!("failed to serialize slides: {e}")))?,

@@ -244,6 +244,56 @@ fn supervisor_error_cleans_up(mismatch: bool) {
 }
 
 #[test]
+fn standalone_ui_uses_persisted_authorization_unless_explicit_config_overrides_it() {
+    let _environment = PrivateSupervisorEnvironment::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fixture.lbug");
+    let base = format!(
+        r#"
+instance_id = "ui-authorization-fixture"
+repos = []
+
+[snapshot_storage]
+backend = "local"
+path = "{}"
+
+[workspace]
+backend = "local"
+path = "{}"
+
+[inference]
+endpoint = "http://127.0.0.1:11434"
+embedding_model = "unused"
+summary_model = "unused"
+
+[git]
+credential_method = "gh"
+"#,
+        dir.path().join("snapshots").display(),
+        dir.path().join("workspace").display(),
+    );
+    let restricted = dir.path().join("restricted.toml");
+    let opted_in = dir.path().join("opted-in.toml");
+    let rules = "\n[authz.project_rules]\nfixture = []\n";
+    std::fs::write(&restricted, format!("{base}{rules}")).unwrap();
+    std::fs::write(
+        &opted_in,
+        format!("{base}\n[authz]\nallow_unrestricted_loopback_ui = true\n{rules}"),
+    )
+    .unwrap();
+
+    nestweaver_daemon::lifecycle::write_last_successful_config(&db, &restricted).unwrap();
+    let error = ensure_standalone_ui_authorized(&db, None).unwrap_err();
+    assert!(error.to_string().contains("allow_unrestricted_loopback_ui"));
+    ensure_standalone_ui_authorized(&db, Some(&opted_in)).unwrap();
+    assert!(ensure_standalone_ui_authorized(&db, None).is_err());
+
+    nestweaver_daemon::lifecycle::write_last_successful_config(&db, &opted_in).unwrap();
+    ensure_standalone_ui_authorized(&db, None).unwrap();
+    assert!(ensure_standalone_ui_authorized(&db, Some(&restricted)).is_err());
+}
+
+#[test]
 fn ui_port_parser_accepts_sentinel_and_boundaries_but_not_overflow() {
     // The complete CLI enum needs the same larger stack as existing parser tests.
     std::thread::Builder::new()

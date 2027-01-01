@@ -4,6 +4,7 @@
 //! Keeping validation here prevents a transport from silently dropping a bad
 //! element and then reporting a green result for the smaller list.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -149,8 +150,8 @@ pub const MAX_CHANGED_FILES: usize = 1000;
 /// Maximum UTF-8 byte length of one repository-relative changed-file path.
 pub const MAX_CHANGED_FILE_LEN: usize = 512;
 
-/// Validate and trim changed-file entries while permitting a genuinely empty
-/// diff (used by `affected-tests --base-ref HEAD`).
+/// Validate changed-file entries, normalize leading `./`, and keep each
+/// literal path once in input order. A genuinely empty derived diff is valid.
 pub fn validate_changed_file_entries(changed_files: &[String]) -> Result<Vec<String>> {
     if changed_files.len() > MAX_CHANGED_FILES {
         bail!(
@@ -158,11 +159,15 @@ pub fn validate_changed_file_entries(changed_files: &[String]) -> Result<Vec<Str
             changed_files.len()
         );
     }
-    changed_files
-        .iter()
-        .enumerate()
-        .map(|(index, raw)| validate_changed_file(raw, index))
-        .collect()
+    let mut seen = HashSet::with_capacity(changed_files.len());
+    let mut validated = Vec::with_capacity(changed_files.len());
+    for (index, raw) in changed_files.iter().enumerate() {
+        let path = validate_changed_file(raw, index)?;
+        if seen.insert(path) {
+            validated.push(path.to_string());
+        }
+    }
+    Ok(validated)
 }
 
 /// Validate a user-supplied list that must contain at least one changed file.
@@ -201,8 +206,8 @@ pub fn require_changed_paths(changed_files: &[PathBuf]) -> Result<Vec<PathBuf>> 
         .collect())
 }
 
-fn validate_changed_file(raw: &str, index: usize) -> Result<String> {
-    let value = raw.trim();
+fn validate_changed_file(raw: &str, index: usize) -> Result<&str> {
+    let mut value = raw.trim();
     if value.is_empty() {
         bail!("invalid changed_files[{index}] {raw:?}: path must not be blank or whitespace-only");
     }
@@ -213,6 +218,11 @@ fn validate_changed_file(raw: &str, index: usize) -> Result<String> {
         );
     }
 
+    // Git and the index use slash-delimited repository paths. Strip only
+    // leading current-directory segments, leaving the filename literal.
+    while let Some(relative) = value.strip_prefix("./") {
+        value = relative.trim_start_matches('/');
+    }
     let path = Path::new(value);
     let windows_prefix = value
         .as_bytes()
@@ -236,7 +246,7 @@ fn validate_changed_file(raw: &str, index: usize) -> Result<String> {
         );
     }
 
-    Ok(value.to_string())
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -331,6 +341,28 @@ mod tests {
     }
 
     #[test]
+    fn changed_paths_normalize_dot_prefixes_without_splitting_literal_names() {
+        let input: Vec<_> = [
+            "./src/with space.rs",
+            "src/a,b.rs",
+            "src/with space.rs",
+            "././/src/a,b.rs",
+            "new/not-indexed.rs",
+        ]
+        .map(str::to_string)
+        .into();
+        assert_eq!(
+            require_changed_files(&input).unwrap(),
+            ["src/with space.rs", "src/a,b.rs", "new/not-indexed.rs"]
+        );
+        let path_input: Vec<_> = input.iter().map(PathBuf::from).collect();
+        assert_eq!(
+            require_changed_paths(&path_input).unwrap(),
+            ["src/with space.rs", "src/a,b.rs", "new/not-indexed.rs"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
     fn rejects_empty_blank_mixed_absolute_and_parent_paths_as_a_whole() {
         assert!(require_changed_files(&[]).is_err());
         for (files, invalid_index) in [
@@ -340,6 +372,9 @@ mod tests {
             (vec!["/tmp/lib.rs".to_string()], 0),
             (vec!["../outside.rs".to_string()], 0),
             (vec!["src/../outside.rs".to_string()], 0),
+            (vec!["./../outside.rs".to_string()], 0),
+            (vec!["./C:/outside.rs".to_string()], 0),
+            (vec!["././".to_string()], 0),
             (vec!["C:\\tmp\\lib.rs".to_string()], 0),
         ] {
             let error = require_changed_files(&files).unwrap_err().to_string();

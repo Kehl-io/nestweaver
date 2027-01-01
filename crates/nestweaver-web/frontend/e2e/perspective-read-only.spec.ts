@@ -90,6 +90,7 @@ test("perspectives on a writable server: Save and Delete work", async ({ page })
   const remove = page.getByRole("button", { name: "Delete perspective view-one", exact: true });
   await expect(remove).toBeEnabled();
   await remove.click();
+  await page.getByRole("button", { name: "Confirm delete perspective view-one", exact: true }).click();
   await expect(page.getByRole("button", { name: "view-one", exact: true })).toHaveCount(0);
   expect(writes).toEqual(["POST", "DELETE"]);
 });

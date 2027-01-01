@@ -567,6 +567,33 @@ fn run_impact_walk(
     })
 }
 
+/// Emit only fixed phase names and coarse outcomes. The caller's tracing
+/// span, when present, correlates these nested timings with its request.
+fn measure_impact_phase<T>(
+    phase: &'static str,
+    operation: impl FnOnce() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    const TARGET: &str = "nestweaver_store::impact_timing";
+    if !tracing::enabled!(target: TARGET, tracing::Level::DEBUG) {
+        return operation();
+    }
+    let started = std::time::Instant::now();
+    let result = operation();
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err(StoreError::Cancelled(_)) => "cancelled",
+        Err(_) => "failed",
+    };
+    tracing::debug!(
+        target: TARGET,
+        phase,
+        outcome,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "impact store phase",
+    );
+    result
+}
+
 impl GraphStore {
     /// Build a corruption-checked reverse-adjacency snapshot without selecting
     /// it as the default impact implementation.
@@ -702,7 +729,9 @@ impl GraphStore {
         cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<std::sync::Arc<ImpactSnapshot>>, StoreError> {
         self.cached_impact_snapshot_with_loader(cancel, || {
-            self.load_impact_snapshot_cancellable(cancel)
+            measure_impact_phase("snapshot_load", || {
+                self.load_impact_snapshot_cancellable(cancel)
+            })
         })
     }
 
@@ -1050,19 +1079,23 @@ impl GraphStore {
         allowed_symbols: Option<&HashSet<String>>,
         cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<ImpactResult, StoreError> {
-        match self.cached_impact_snapshot(cancel) {
+        let snapshot =
+            measure_impact_phase("snapshot_lookup", || self.cached_impact_snapshot(cancel));
+        match snapshot {
             Ok(Some(snapshot)) => {
-                return snapshot.impact_bfs(
-                    target_uid,
-                    max_depth,
-                    min_confidence,
-                    structural,
-                    data,
-                    data_max_depth,
-                    min_score,
-                    allowed_symbols,
-                    cancel,
-                );
+                return measure_impact_phase("snapshot_traversal", || {
+                    snapshot.impact_bfs(
+                        target_uid,
+                        max_depth,
+                        min_confidence,
+                        structural,
+                        data,
+                        data_max_depth,
+                        min_score,
+                        allowed_symbols,
+                        cancel,
+                    )
+                });
             }
             Ok(None) => {}
             Err(error @ StoreError::Cancelled(_)) => return Err(error),
@@ -1076,17 +1109,19 @@ impl GraphStore {
                 );
             }
         }
-        self.impact_bfs_live(
-            target_uid,
-            max_depth,
-            min_confidence,
-            structural,
-            data,
-            data_max_depth,
-            min_score,
-            allowed_symbols,
-            cancel,
-        )
+        measure_impact_phase("live_traversal", || {
+            self.impact_bfs_live(
+                target_uid,
+                max_depth,
+                min_confidence,
+                structural,
+                data,
+                data_max_depth,
+                min_score,
+                allowed_symbols,
+                cancel,
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

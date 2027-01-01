@@ -33,8 +33,10 @@ use nestweaver_store::{GraphStore, TantivyIndex};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::protocol::{PROTOCOL_VERSION, error_code};
+use crate::protocol::error_code;
 use crate::tools;
+#[cfg(test)]
+use crate::{SERVER_NAME, protocol::PROTOCOL_VERSION};
 
 /// Declares the mutating-tool table once and projects it into the two shapes
 /// the codebase needs: the flat name list every gate already consults, and the
@@ -116,9 +118,6 @@ pub fn mutating_tool_hints(name: &str) -> Option<(bool, bool)> {
         .find(|(tool, _, _)| *tool == name)
         .map(|(_, destructive, idempotent)| (*destructive, *idempotent))
 }
-
-const SERVER_NAME: &str = "nestweaver-brain";
-const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How long a session can be idle before the sweeper removes it.
 const SESSION_TTL_SECS: u64 = 3600; // 1 hour
@@ -1344,17 +1343,7 @@ async fn handle_mcp(
             let body = json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": SERVER_NAME,
-                        "version": SERVER_VERSION,
-                    },
-                    "instructions": crate::SERVER_INSTRUCTIONS,
-                }
+                "result": crate::initialize_result()
             });
 
             return jsonrpc_http_response(

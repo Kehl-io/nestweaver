@@ -522,6 +522,10 @@ pub fn sidecar_path_for_resolution(db_path: &Path, resolution: f64) -> PathBuf {
     crate::sidecar_path(db_path, &format!(".clusters.{resolution:e}.json"))
 }
 
+/// Bump when the clustering algorithm or its inputs change independently
+/// of graph generation.
+const CLUSTERING_ALGORITHM_VERSION: u32 = 1;
+
 /// On-disk shape of a clusters sidecar file: the [`ClusteringOutput`] plus the
 /// [`GraphStore::graph_generation`](nestweaver_store::GraphStore::graph_generation)
 /// the clustering was computed from.
@@ -542,9 +546,25 @@ struct ClusterSidecarFile {
     output: ClusteringOutput,
     #[serde(default)]
     graph_generation: Option<u64>,
+    #[serde(default)]
+    algorithm_version: Option<u32>,
 }
 
-/// Atomically write `output` (plus its `graph_generation`) as JSON to `path`.
+impl ClusterSidecarFile {
+    fn into_checked(self, current_generation: u64) -> (ClusteringOutput, Option<ClusterStaleness>) {
+        let staleness = if self.algorithm_version == Some(CLUSTERING_ALGORITHM_VERSION) {
+            cluster_sidecar_staleness(self.graph_generation, current_generation)
+        } else {
+            Some(ClusterStaleness {
+                sidecar_generation: self.graph_generation,
+                current_generation,
+            })
+        };
+        (self.output, staleness)
+    }
+}
+
+/// Atomically write `output` and its provenance as JSON to `path`.
 ///
 /// Writes to a process-unique temp file and renames into place, so a
 /// concurrent reader (e.g. `hub_nodes` racing a `clusters` call) never
@@ -557,6 +577,7 @@ fn write_clusters_atomic(
     let file = ClusterSidecarFile {
         output: output.clone(),
         graph_generation,
+        algorithm_version: Some(CLUSTERING_ALGORITHM_VERSION),
     };
     let json =
         serde_json::to_string_pretty(&file).context("failed to serialize clustering output")?;
@@ -620,7 +641,7 @@ fn load_clusters_from(path: &Path) -> Result<Option<ClusterSidecarFile>> {
 /// most recently, at whichever resolution" — the same last-writer-wins
 /// semantics this function has always had, and it does NOT check the graph
 /// generation — callers that care whether the cache is stale relative to the
-/// current graph must use [`load_clusters_with_generation`] instead. Callers
+/// current graph must use [`load_clusters_checked`] instead. Callers
 /// that need a SPECIFIC resolution, immune to a later differently-resolved
 /// run, must use [`load_clusters_for_resolution`] instead.
 pub fn load_clusters(db_path: &Path) -> Result<Option<ClusteringOutput>> {
@@ -671,6 +692,7 @@ pub struct ClusterStaleness {
 }
 
 /// Compare a sidecar's recorded generation with the current graph.
+/// For the complete sidecar verdict, use [`load_clusters_checked`].
 ///
 /// `None` means fresh. A missing recorded generation is stale, not fresh:
 /// unknown provenance is not evidence of freshness (nw-646).
@@ -692,10 +714,7 @@ pub fn load_clusters_checked(
     db_path: &Path,
     current_generation: u64,
 ) -> Result<Option<(ClusteringOutput, Option<ClusterStaleness>)>> {
-    Ok(load_clusters_from(&sidecar_path(db_path))?.map(|f| {
-        let staleness = cluster_sidecar_staleness(f.graph_generation, current_generation);
-        (f.output, staleness)
-    }))
+    Ok(load_clusters_from(&sidecar_path(db_path))?.map(|f| f.into_checked(current_generation)))
 }
 
 /// [`load_clusters_for_resolution`] plus a staleness verdict, as
@@ -706,10 +725,8 @@ pub fn load_clusters_for_resolution_checked(
     current_generation: u64,
 ) -> Result<Option<(ClusteringOutput, Option<ClusterStaleness>)>> {
     Ok(
-        load_clusters_from(&sidecar_path_for_resolution(db_path, resolution))?.map(|f| {
-            let staleness = cluster_sidecar_staleness(f.graph_generation, current_generation);
-            (f.output, staleness)
-        }),
+        load_clusters_from(&sidecar_path_for_resolution(db_path, resolution))?
+            .map(|f| f.into_checked(current_generation)),
     )
 }
 
@@ -1098,6 +1115,34 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn checked_loaders_require_the_current_algorithm_at_the_same_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.lbug");
+        let output = empty_output(0.5);
+        save_clusters(&db_path, &output, 7).unwrap();
+        let (_, fresh) = load_clusters_checked(&db_path, 7).unwrap().unwrap();
+        assert!(fresh.is_none());
+        for algorithm_version in [None, Some(0), Some(CLUSTERING_ALGORITHM_VERSION + 1)] {
+            let old_output = serde_json::to_vec(&ClusterSidecarFile {
+                output: output.clone(),
+                graph_generation: Some(7),
+                algorithm_version,
+            })
+            .unwrap();
+            fs::write(sidecar_path(&db_path), &old_output).unwrap();
+            fs::write(sidecar_path_for_resolution(&db_path, 0.5), &old_output).unwrap();
+            for checked in [
+                load_clusters_checked(&db_path, 7),
+                load_clusters_for_resolution_checked(&db_path, 0.5, 7),
+            ] {
+                let (served, stale) = checked.unwrap().unwrap();
+                assert_eq!(served.modularity, output.modularity);
+                assert_eq!(stale.unwrap().sidecar_generation, Some(7));
+            }
+        }
     }
 
     // ── Task 4.7b (nw-479): `clusters --repo` on the repo-induced subgraph ──

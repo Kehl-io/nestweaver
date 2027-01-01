@@ -427,11 +427,8 @@ pub struct PendingDevice {
 /// Shared state for admin API routes. Provides access to daemon-level
 /// resources (store, queue depth, drain state) that the admin API needs.
 pub struct AdminState {
-    /// Authorization rules in force since daemon startup; changes require restart.
-    pub startup_authz_rules: std::collections::HashMap<String, Vec<String>>,
-    /// Explicit project UID grants in force since daemon startup; changes
-    /// require restart just like repository rules.
-    pub startup_authz_project_rules: std::collections::HashMap<String, Vec<String>>,
+    /// Effective authorization and loopback UI settings, fixed at daemon startup.
+    pub startup_authz: nestweaver_engine::config::AuthzConfig,
     pub runtime_repo_configs: nestweaver_engine::worker::RuntimeRepoConfigs,
     pub runtime_retrieval_weights: nestweaver_engine::config::RuntimeRetrievalWeights,
     /// nw-932: canonical ids of repos whose settings-only reload enqueue

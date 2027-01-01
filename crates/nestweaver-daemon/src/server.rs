@@ -124,6 +124,53 @@ fn bound_status_details(details: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Keep resolver refusals classifiable while retaining only entire commands.
+fn bounded_impact_refusal_details(payload: &serde_json::Value) -> Vec<u8> {
+    let full = serde_json::to_vec(payload).unwrap_or_default();
+    if full.len() <= MAX_STATUS_DETAILS_BYTES {
+        return full;
+    }
+    let remedies = payload["remedies"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let note = "Impact refused: repository resolver generations are outdated. Run stale-check for the full list before repairing or contacting the owning instance.";
+    let render = |rows: &[serde_json::Value]| {
+        let repo_uids: Vec<_> = rows.iter().filter_map(|row| row["uid"].as_str()).collect();
+        let mut text = note.to_string();
+        for command in rows.iter().filter_map(|row| row["command"].as_str()) {
+            text.push_str("\n  ");
+            text.push_str(command);
+        }
+        serde_json::to_vec(&serde_json::json!({
+            "status": "refused",
+            "refused": true,
+            "reason": "outdated_resolver",
+            "resolver_stale": true,
+            "resolver_stale_repos": repo_uids,
+            "needs_reindex": true,
+            "remedies": rows,
+            "omitted_remedies": remedies.len() - rows.len(),
+            "note": text,
+        }))
+        .unwrap_or_default()
+    };
+    let mut kept = Vec::new();
+    let mut bytes = render(&[]);
+    for row in remedies {
+        kept.push(row.clone());
+        let candidate = render(&kept);
+        if candidate.len() > MAX_STATUS_DETAILS_BYTES {
+            kept.pop();
+        } else {
+            bytes = candidate;
+        }
+        if kept.len() >= 16 {
+            break;
+        }
+    }
+    bytes
+}
+
 /// Transport backstop for [`bound_status`]: a status built by any handler (not
 /// only the tool dispatch) cannot carry an oversized `grpc-message` /
 /// `grpc-status-details-bin` HEADER.
@@ -240,6 +287,17 @@ fn invalid_tool_arguments_status(message: impl Into<String>) -> Status {
 }
 
 fn dispatch_err_to_status_unbounded(tool_name: &str, e: anyhow::Error) -> Status {
+    if let Some(refusal) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<nestweaver_mcp::tools::ImpactResolverRefusal>())
+    {
+        let details = bounded_impact_refusal_details(refusal.payload());
+        return Status::with_details(
+            tonic::Code::FailedPrecondition,
+            refusal.to_string(),
+            details.into(),
+        );
+    }
     if e.chain().any(|cause| {
         cause.is::<nestweaver_mcp::tools::RepositoryScopeRefused>()
             || cause.is::<nestweaver_mcp::tools::VaultScopeRefused>()
@@ -631,6 +689,41 @@ fn list_contracts_impl(
 
 #[cfg(test)]
 mod dispatch_err_to_status_tests {
+
+    #[test]
+    fn oversized_impact_resolver_refusal_keeps_complete_commands_and_reason() {
+        let remedies: Vec<_> = (0..50)
+            .map(|index| {
+                let path = format!("/tmp/repo-{index}-{}", "x".repeat(85));
+                serde_json::json!({
+                    "uid": format!("repo:{index}"),
+                    "path": path,
+                    "command": format!("nestweaver index --repo={path} --force"),
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({"remedies": remedies});
+        let details = bounded_impact_refusal_details(&payload);
+        assert!(details.len() <= MAX_STATUS_DETAILS_BYTES);
+        let decoded: serde_json::Value = serde_json::from_slice(&details).unwrap();
+        assert_eq!(decoded["reason"], "outdated_resolver");
+        let retained = decoded["remedies"].as_array().unwrap();
+        assert!(!retained.is_empty());
+        assert_eq!(
+            retained.len() as u64 + decoded["omitted_remedies"].as_u64().unwrap(),
+            50
+        );
+        for row in retained {
+            assert!(payload["remedies"].as_array().unwrap().contains(row));
+            assert!(
+                decoded["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains(row["command"].as_str().unwrap())
+            );
+        }
+    }
+
     use super::*;
 
     /// nw-443: the daemon is the only place that can turn the engine's typed
@@ -2140,6 +2233,13 @@ pub struct WatcherRegistration {
     target: String,
     started: std::time::Instant,
     started_unix_seconds: u64,
+    vault_root_probe_at: Option<Instant>,
+    vault_root: Option<RegisteredVaultRoot>,
+}
+
+struct RegisteredVaultRoot {
+    path: PathBuf,
+    identity: Option<(u64, u64)>,
 }
 
 fn watcher_status(state: &DaemonState) -> Option<nestweaver_proto::WatcherStatus> {
@@ -2381,6 +2481,36 @@ fn disclose_watcher_failure(value: &mut serde_json::Value, failure: Option<&str>
         "kind": "watcher_exited",
         "warning": failure,
         "action": action,
+    });
+    match value
+        .get_mut("warnings")
+        .and_then(|warnings| warnings.as_array_mut())
+    {
+        Some(warnings) => warnings.push(warning),
+        None => value["warnings"] = serde_json::json!([warning]),
+    }
+}
+
+/// A paused watcher still owns its registration and resumes from startup
+/// drift. Keep its live warning with the registration so stop and replacement
+/// cannot leak it into the next watcher.
+fn disclose_vault_root_recovery(value: &mut serde_json::Value, state: &DaemonState) {
+    let probe = state.watcher_stop.lock().ok().and_then(|slot| {
+        let registered = slot.as_ref()?;
+        Some((registered.target.clone(), registered.vault_root_probe_at?))
+    });
+    let Some((target, next_probe)) = probe else {
+        return;
+    };
+    let remaining = next_probe.saturating_duration_since(Instant::now());
+    let retry_after_seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+    let warning = serde_json::json!({
+        "kind": "vault_watcher_waiting_for_root",
+        "target": target,
+        "retry_after_seconds": retry_after_seconds,
+        "warning": format!(
+            "vault watcher paused for {target}: waiting for the original vault directory and any pending inventory publication; next recovery check in {retry_after_seconds}s. If a verified replacement mount has a different directory identity, stop the watch session and start it again."
+        ),
     });
     match value
         .get_mut("warnings")
@@ -3862,6 +3992,39 @@ fn build_daemon_permission_source(
     }
 }
 
+fn unrestricted_authz_notice(
+    has_server_credentials: bool,
+    policy_enabled: bool,
+    read_only: bool,
+) -> Option<&'static str> {
+    match (has_server_credentials, policy_enabled, read_only) {
+        (true, false, true) => Some(
+            "Authenticated replica has no enabled [authz] rules. Repository, project and vault reads are unrestricted by policy. Start the replica with the intended --config and [authz] rules.",
+        ),
+        (true, false, false) => Some(
+            "Authenticated server has no enabled [authz] rules. Repository, project and vault reads are unrestricted by policy. Start the server with the intended --config and [authz] rules.",
+        ),
+        _ => None,
+    }
+}
+
+fn startup_authz_notice(line: &str) {
+    tracing::warn!("{line}");
+    eprintln!("[daemon] warning: {line}");
+}
+
+#[cfg(test)]
+#[test]
+fn unrestricted_authz_notice_distinguishes_authenticated_server_and_replica() {
+    for (read_only, role) in [(false, "server"), (true, "replica")] {
+        let notice = unrestricted_authz_notice(true, false, read_only).unwrap();
+        assert!(notice.contains(role));
+        assert!(notice.contains("Repository, project and vault reads are unrestricted by policy"));
+        assert!(unrestricted_authz_notice(true, true, read_only).is_none());
+    }
+    assert!(unrestricted_authz_notice(false, false, false).is_none());
+}
+
 /// Say once, at start, that `[authz]` rules do not grant vaults. A server
 /// with an enabled policy and at least one vault hides every vault from the
 /// query token, and an operator who wrote a rule for a vault path deserves to
@@ -3881,12 +4044,17 @@ fn log_vault_policy_notice(
     let patterns = instance_cfg
         .and_then(|config| config.authz.as_ref())
         .map(|authz| authz.rules.values().flatten().map(String::as_str));
-    for line in nestweaver_engine::authz::vault_policy_notice(
+    let mut lines = nestweaver_engine::authz::vault_policy_notice(
         true,
         &vaults,
         patterns.into_iter().flatten(),
         &repos,
-    ) {
+    )
+    .into_iter();
+    if let Some(summary) = lines.next() {
+        startup_authz_notice(&summary);
+    }
+    for line in lines {
         tracing::warn!("{line}");
     }
 }
@@ -5401,6 +5569,16 @@ fn register_watcher(
     force: bool,
     owner_pid: Option<i32>,
 ) -> Result<u64, Status> {
+    register_watcher_with_vault_root(state, handle, force, owner_pid, None)
+}
+
+fn register_watcher_with_vault_root(
+    state: &DaemonState,
+    handle: nestweaver_engine::ShutdownHandle,
+    force: bool,
+    owner_pid: Option<i32>,
+    vault_root: Option<RegisteredVaultRoot>,
+) -> Result<u64, Status> {
     let mut guard = state
         .watcher_stop
         .lock()
@@ -5447,9 +5625,18 @@ fn register_watcher(
         id,
         handle,
         owner_pid,
-        kind: "unknown".to_string(),
-        target: String::new(),
-        started: std::time::Instant::now(),
+        kind: if vault_root.is_some() {
+            "vault"
+        } else {
+            "unknown"
+        }
+        .to_string(),
+        target: vault_root
+            .as_ref()
+            .map_or_else(String::new, |root| root.path.display().to_string()),
+        started: Instant::now(),
+        vault_root_probe_at: None,
+        vault_root,
         started_unix_seconds: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -5751,6 +5938,9 @@ impl DaemonService {
                 }
             };
 
+            let warn_on_registration = state.server_mode && state.permission_source.is_enabled();
+            let vault_uid = nestweaver_schema::vault_uid(&instance_id, &resolved.to_string_lossy());
+            let mut newly_registered = false;
             let index_result = run_full_vault_refresh_with_bridge_debt(
                 &state,
                 &format!("full index of vault {}", vault_path.display()),
@@ -5765,12 +5955,18 @@ impl DaemonService {
                         note_limits,
                         Some(cancel.as_ref()),
                         || {
-                            acquire_search_mutation_gate_cancellable(
+                            let gate = acquire_search_mutation_gate_cancellable(
                                 &state,
                                 "index_vault",
                                 &mut search_admission,
                                 &cancel,
-                            )
+                            )?;
+                            newly_registered = warn_on_registration
+                                && matches!(
+                                    state.store.lookup_vault(&vault_uid),
+                                    Err(nestweaver_store::StoreError::NotFound)
+                                );
+                            Ok(gate)
                         },
                     )
                 },
@@ -5815,6 +6011,11 @@ impl DaemonService {
 
             match index_result {
                 Ok(result) => {
+                    if newly_registered {
+                        tracing::warn!(
+                            "[authz] registered a new vault. Vault content is available to the admin token only."
+                        );
+                    }
                     let skipped_files = index_skip_details(&result.index.skipped);
                     // nw-585: indexed without frontmatter -- disclosed, but
                     // not a skip and not a coverage gap.
@@ -7695,13 +7896,33 @@ fn finish_search_reconciliation_with_proof(
     } else {
         mutation
     };
+    reconcile_search_with_debt_owner(
+        state,
+        &reconciliation,
+        mutation,
+        operation,
+        admission.owner,
+        gate_held,
+    )
+}
+
+/// Both mutation postflight and debt recovery settle the marker they observed.
+/// Only callers holding the write gate can certify the rebuilt generation.
+fn reconcile_search_with_debt_owner(
+    state: &DaemonState,
+    reconciliation: &SearchIndexReconciliation,
+    mutation: IndexedSearchMutation,
+    operation: &str,
+    debt_owner: u64,
+    gate_held: bool,
+) -> Result<(), anyhow::Error> {
     let proof_generation = (gate_held && !state.store.is_index_publication_dirty())
         .then(|| state.store.graph_generation());
-    match reconcile_search_index(&reconciliation, &state.store, mutation, operation) {
+    match reconcile_search_index(reconciliation, &state.store, mutation, operation) {
         Ok(()) => {
             #[cfg(test)]
             if mutation != IndexedSearchMutation::Unchanged
-                && matches!(&reconciliation, SearchIndexReconciliation::Available(_))
+                && matches!(reconciliation, SearchIndexReconciliation::Available(_))
                 && let Some(hook) = state
                     .vault_search_interleave_test_hook
                     .lock()
@@ -7710,11 +7931,12 @@ fn finish_search_reconciliation_with_proof(
             {
                 hook.successful_rebuilds.fetch_add(1, Ordering::SeqCst);
             }
-            clear_owned_search_debt(&state.db_path, admission.owner)?;
+            clear_owned_search_debt(&state.db_path, debt_owner)?;
             if proof_generation
                 .is_some_and(|generation| generation == state.store.graph_generation())
                 && mutation != IndexedSearchMutation::Unchanged
-                && let SearchIndexReconciliation::Available(writer) = &reconciliation
+                && let SearchIndexReconciliation::Available(writer) = reconciliation
+                && !writer.is_reopen_required()
                 && matches!(load_search_reconciliation_debt(&state.db_path), Ok(None))
                 && !state.store.is_index_publication_dirty()
             {
@@ -7724,7 +7946,7 @@ fn finish_search_reconciliation_with_proof(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(SearchRebuildProof {
                     generation: state.store.graph_generation(),
-                    owner: admission.owner,
+                    owner: debt_owner,
                     writer: Arc::downgrade(writer),
                 });
             }
@@ -7752,23 +7974,53 @@ fn later_full_search_rebuild_covers_vault_write(
     admission: SearchDebtAdmission,
     cancelled: bool,
 ) -> bool {
-    if cancelled
+    !cancelled
+        && search_rebuild_covers_generation(state, state.store.graph_generation(), |owner| {
+            owner > admission.owner
+        })
+}
+
+/// A changed policy refresh carries the exact generation it published under
+/// the write gate. Recovery of its own marker can certify that generation.
+fn search_rebuild_covers_policy_write(
+    state: &DaemonState,
+    admission: SearchDebtAdmission,
+    publication: &nestweaver_engine::manifest::GraphMutationPublicationOutcome,
+) -> bool {
+    !publication.is_degraded()
+        && publication.generation_after > publication.generation_before
+        && search_rebuild_covers_generation(state, publication.generation_after, |owner| {
+            owner >= admission.owner
+        })
+}
+
+fn search_rebuild_covers_generation(
+    state: &DaemonState,
+    generation: u64,
+    owner_covers_write: impl FnOnce(u64) -> bool,
+) -> bool {
+    if state.store.graph_generation() != generation
         || state.store.is_index_publication_dirty()
         || !matches!(load_search_reconciliation_debt(&state.db_path), Ok(None))
     {
         return false;
     }
-    let SearchIndexReconciliation::Available(current) = state.search_reconciliation() else {
+    let SearchIndexReconciliation::Available(current) =
+        state.search.current_snapshot().reconciliation
+    else {
         return false;
     };
+    if current.is_reopen_required() {
+        return false;
+    }
     let proof = state
         .search
         .last_full_rebuild
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     proof.as_ref().is_some_and(|proof| {
-        proof.owner > admission.owner
-            && proof.generation == state.store.graph_generation()
+        proof.generation == generation
+            && owner_covers_write(proof.owner)
             && proof
                 .writer
                 .upgrade()
@@ -7810,24 +8062,14 @@ fn reconcile_pending_search_debt(
     let Some(debt) = load_search_reconciliation_debt(&state.db_path)? else {
         return Ok(());
     };
-    match reconcile_search_index(
+    reconcile_search_with_debt_owner(
+        state,
         &reconciliation,
-        &state.store,
         IndexedSearchMutation::Unknown,
         operation,
-    ) {
-        Ok(()) => clear_owned_search_debt(&state.db_path, debt.owner),
-        Err(error) => {
-            if let Err(marker_error) =
-                record_search_reconciliation_failure(state, operation, &error)
-            {
-                return Err(anyhow::anyhow!(
-                    "{error:#}; additionally failed to update durable search-reconciliation debt: {marker_error:#}"
-                ));
-            }
-            Err(error)
-        }
-    }
+        debt.owner,
+        true,
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -9820,8 +10062,17 @@ impl NestWeaverDaemon for DaemonService {
             // orphaned by a killed CLI is reclaimed automatically instead of
             // blocking every later vault watch until the daemon restarts. `force`
             // remains the override for an incumbent whose owner is ALIVE.
-            let watcher_id = match register_watcher(&self.state, shutdown_handle, force, owner_pid)
-            {
+            let root = RegisteredVaultRoot {
+                path: vault_path.clone(),
+                identity: watcher.admitted_root_identity(),
+            };
+            let watcher_id = match register_watcher_with_vault_root(
+                &self.state,
+                shutdown_handle,
+                force,
+                owner_pid,
+                Some(root),
+            ) {
                 Ok(id) => id,
                 Err(e) if e.code() == tonic::Code::AlreadyExists => {
                     return Ok(Response::new(WatchVaultResponse {
@@ -9837,7 +10088,6 @@ impl NestWeaverDaemon for DaemonService {
                 }
                 Err(e) => return Err(e),
             };
-            describe_watcher(&self.state, watcher_id, "vault", &vault_path);
             let state = self.state.clone();
             let mutation_factory = daemon_mutation_lease_factory(self.state.clone());
             watcher = watcher.with_mutation_lease_factory(mutation_factory);
@@ -9857,7 +10107,14 @@ impl NestWeaverDaemon for DaemonService {
                 );
 
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    watcher.run_with_store(store, on_change)
+                    watcher.run_with_vault_root_recovery(store, on_change, &vault_path, |probe| {
+                        if let Ok(mut slot) = state.watcher_stop.lock()
+                            && let Some(registered) =
+                                slot.as_mut().filter(|watcher| watcher.id == watcher_id)
+                        {
+                            registered.vault_root_probe_at = probe;
+                        }
+                    })
                 }));
 
                 let startup_error = match &result {
@@ -10211,6 +10468,20 @@ impl NestWeaverDaemon for DaemonService {
         }
         let req = request.into_inner();
         let state = self.state.clone();
+        if let Some(message) = nestweaver_engine::authz::loopback_ui_refusal(
+            state.permission_source.as_ref(),
+            state
+                .instance_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.authz.as_ref()),
+        ) {
+            return Ok(Response::new(ServeUiResponse {
+                ok: false,
+                message: message.to_string(),
+                port: 0,
+                error: nestweaver_engine::authz::LOOPBACK_UI_AUTHORIZATION_REFUSED.to_string(),
+            }));
+        }
         // A replica cannot index: a code watcher against its read-only backing
         // store could only fail every batch (nw-888). Serving the UI itself
         // stays allowed.
@@ -12498,6 +12769,7 @@ impl NestWeaverDaemon for DaemonService {
                 watcher_failure_message(&self.state).as_deref(),
                 &watcher_failure_action(&self.state),
             );
+            disclose_vault_root_recovery(&mut value, &self.state);
             disclose_manifest_recovery(&mut value, &self.state.manifest_recovery.status());
             value["last_watcher_failure"] = last_watcher_failure_json(&self.state);
             value["watcher_pid"] =
@@ -18245,6 +18517,16 @@ pub async fn run_server(
     // than assuming.
     let permission_started = std::time::Instant::now();
     let permission_source = build_daemon_permission_source(instance_cfg.as_ref());
+    let has_server_credentials = server_opts
+        .as_ref()
+        .is_some_and(|opts| opts.auth_token.is_some() || opts.admin_token.is_some());
+    if let Some(line) = unrestricted_authz_notice(
+        has_server_credentials,
+        permission_source.is_enabled(),
+        read_only,
+    ) {
+        startup_authz_notice(line);
+    }
     log_vault_policy_notice(&store, instance_cfg.as_ref(), permission_source.as_ref());
     let permission_source_ms = permission_started.elapsed().as_millis() as u64;
     let embedding_probe_started = std::time::Instant::now();
@@ -19101,17 +19383,10 @@ pub async fn run_server(
                 runtime_repo_configs: runtime_repo_configs.clone(),
                 reload_enqueue_debt: Default::default(),
                 runtime_retrieval_weights: state.runtime_retrieval_weights.clone(),
-                startup_authz_rules: state
+                startup_authz: state
                     .instance_cfg
                     .as_ref()
-                    .and_then(|cfg| cfg.authz.as_ref())
-                    .map(|authz| authz.rules.clone())
-                    .unwrap_or_default(),
-                startup_authz_project_rules: state
-                    .instance_cfg
-                    .as_ref()
-                    .and_then(|cfg| cfg.authz.as_ref())
-                    .map(|authz| authz.project_rules.clone())
+                    .and_then(|cfg| cfg.authz.clone())
                     .unwrap_or_default(),
                 admin_token: admin_tok.clone(),
                 auth_token: opts.auth_token.clone(),
@@ -24073,6 +24348,458 @@ repos = ["alpha"]
         migrator.await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_policy_respects_the_registered_watcher_root() {
+        let state = test_state_with_writer();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("vault");
+        let moved = root.with_file_name("moved");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("Keep.md"), "# Keep\n").unwrap();
+        std::fs::write(root.join("Drop.md"), "# Drop\n").unwrap();
+        let indexed = index_vault_via_rpc(&state, &root).await;
+        assert_eq!(indexed.last().unwrap().phase, Phase::Done as i32);
+        let service = DaemonService::new(state.clone());
+        let watching = service
+            .watch_vault(Request::new(WatchVaultRequest {
+                vault_path: root.display().to_string(),
+                vault_name_defaulted: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(watching.ok, "{}", watching.message);
+        let id = watching.watcher_id;
+        let stop = state
+            .watcher_stop
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .handle
+            .clone();
+        let mut cleanup = PendingVaultWatch {
+            state: state.clone(),
+            id,
+            stop,
+            armed: true,
+        };
+        let uid = state.store.list_vaults(None).unwrap().remove(0).uid;
+        let note_paths = || {
+            state
+                .store
+                .list_notes(Some(&uid))
+                .unwrap()
+                .into_iter()
+                .map(|note| note.file_path)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let original = note_paths();
+
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(".brainignore"), "*.md\n").unwrap();
+        assert!(
+            eventually(|| {
+                state
+                    .watcher_stop
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|watcher| watcher.vault_root_probe_at.is_some())
+            })
+            .await
+        );
+        assert!(vault_derivation::inspect_next(&state).unwrap().is_none());
+        let check_background = async || {
+            let worker = state.clone();
+            let uid = uid.clone();
+            tokio::task::spawn_blocking(move || vault_derivation::migrate_background(&worker, &uid))
+                .await
+                .unwrap()
+                .unwrap_err()
+        };
+        assert!(
+            check_background()
+                .await
+                .to_string()
+                .contains("admitted watcher root")
+        );
+        assert_eq!(note_paths(), original);
+        std::fs::write(root.join("Foreign.md"), "# Foreign\n").unwrap();
+        std::fs::write(root.join(".brainignore"), "Drop.md\n").unwrap();
+        assert!(vault_derivation::inspect_next(&state).unwrap().is_none());
+        assert!(
+            check_background()
+                .await
+                .to_string()
+                .contains("admitted watcher root")
+        );
+        assert_eq!(note_paths(), original);
+        assert!(!state.store.is_index_publication_dirty());
+        assert!(state.store.index_publication_lease_is_unowned());
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(moved.join("Drift.md"), "# Drift\n").unwrap();
+        std::fs::write(moved.join(".brainignore"), "Drop.md\n").unwrap();
+        std::fs::rename(&moved, &root).unwrap();
+        assert_eq!(
+            vault_derivation::inspect_next(&state).unwrap().as_deref(),
+            Some(uid.as_str())
+        );
+        let worker = state.clone();
+        let worker_uid = uid.clone();
+        tokio::task::spawn_blocking(move || {
+            vault_derivation::migrate_background(&worker, &worker_uid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            eventually(|| {
+                state
+                    .watcher_stop
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|watcher| {
+                        watcher.id == id && watcher.vault_root_probe_at.is_none()
+                    })
+            })
+            .await
+        );
+        assert_eq!(
+            note_paths(),
+            ["Drift.md".to_string(), "Keep.md".to_string()]
+                .into_iter()
+                .collect()
+        );
+        std::fs::write(root.join("Live.md"), "# Live\n").unwrap();
+        assert!(eventually(|| note_paths().contains("Live.md")).await);
+
+        // The stamp counterweight relies on Linux updating the renamed inode's
+        // ctime. Keep the stable replacement and return cases on all Unix hosts.
+        #[cfg(target_os = "linux")]
+        {
+            // Present the same policy bytes on a foreign directory during the
+            // inventory walk, then restore the original inode before admission.
+            let stable = note_paths();
+            let foreign = root.with_file_name("foreign");
+            std::fs::create_dir(&foreign).unwrap();
+            let policy = "Drop.md\n# changed policy\n";
+            std::fs::write(root.join(".brainignore"), policy).unwrap();
+            std::fs::write(foreign.join(".brainignore"), policy).unwrap();
+            std::fs::write(foreign.join("Foreign.md"), "# Foreign inventory\n").unwrap();
+            let worker = state.clone();
+            let worker_uid = uid.clone();
+            let hook_root = root.clone();
+            let hook_moved = moved.clone();
+            let observed = tokio::task::spawn_blocking(move || {
+                struct ClearPolicyPhaseHook;
+                impl Drop for ClearPolicyPhaseHook {
+                    fn drop(&mut self) {
+                        vault_derivation::tests::set_phase_hook(None);
+                    }
+                }
+                let _clear = ClearPolicyPhaseHook;
+                vault_derivation::tests::set_phase_hook(Some(Box::new(move |phase| match phase {
+                    "reconciling ignore policy" => {
+                        std::thread::sleep(Duration::from_millis(25));
+                        std::fs::rename(&hook_root, &hook_moved).unwrap();
+                        std::fs::rename(&foreign, &hook_root).unwrap();
+                    }
+                    "policy write admission" => {
+                        std::fs::rename(&hook_root, &foreign).unwrap();
+                        std::fs::rename(&hook_moved, &hook_root).unwrap();
+                    }
+                    _ => {}
+                })));
+                vault_derivation::migrate_background(&worker, &worker_uid)
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(format!("{observed:#}").contains("vault root changed during policy inventory"));
+            assert_eq!(note_paths(), stable);
+        }
+        assert!(stop_and_drain_watcher(&state, id).await);
+        cleanup.armed = false;
+        // Root renames can trigger legitimate watcher publication. Check for
+        // leaked ownership only after that independent worker has drained.
+        assert!(state.store.index_publication_lease_is_unowned());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_index_admits_replacement_vault_root() {
+        let state = test_state_with_writer();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("Original.md"), "# Original\n").unwrap();
+        let original = index_vault_via_rpc(&state, &root).await;
+        let terminal = original.last().unwrap();
+        assert_eq!(terminal.phase, Phase::Done as i32, "{}", terminal.message);
+
+        std::fs::rename(&root, root.with_file_name("moved")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("Operator.md"), "# Deliberately admitted\n").unwrap();
+        let indexed = index_vault_via_rpc(&state, &root).await;
+        let terminal = indexed.last().unwrap();
+        assert_eq!(terminal.phase, Phase::Done as i32, "{}", terminal.message);
+        let note_paths = state
+            .store
+            .list_notes(None)
+            .unwrap()
+            .into_iter()
+            .map(|note| note.file_path)
+            .collect::<Vec<_>>();
+        assert_eq!(note_paths, ["Operator.md"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn policy_reinstates_search_debt_consumed_before_publication() {
+        let state = test_state_with_writer();
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::write(root.join("Keep.md"), "# Keep\n").unwrap();
+        std::fs::write(root.join("Drop.md"), "# Drop\n").unwrap();
+        let indexed = index_vault_via_rpc(&state, &root).await;
+        assert_eq!(indexed.last().unwrap().phase, Phase::Done as i32);
+        assert!(
+            load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none()
+        );
+        let hook = Arc::new(VaultSearchInterleaveTestHook::default());
+        *state.vault_search_interleave_test_hook.lock().unwrap() = Some(Arc::clone(&hook));
+        let uid = state.store.list_vaults(None).unwrap().remove(0).uid;
+        std::fs::write(root.join(".brainignore"), "Drop.md\n").unwrap();
+        let worker = state.clone();
+        let observed = Arc::new(AtomicBool::new(false));
+        let postflight_observed = observed.clone();
+        tokio::task::spawn_blocking(move || {
+            struct ResetPolicyPhaseHook;
+            impl Drop for ResetPolicyPhaseHook {
+                fn drop(&mut self) {
+                    vault_derivation::tests::set_phase_hook(None);
+                }
+            }
+            let _reset = ResetPolicyPhaseHook;
+            let hook_state = worker.clone();
+            let preflight_owner = std::cell::Cell::new(None);
+            vault_derivation::tests::set_phase_hook(Some(Box::new(move |phase| match phase {
+                "reconciling ignore policy" => {
+                    let _gate = hook_state.write_gate.blocking_lock("search_debt_recovery");
+                    let debt = load_search_reconciliation_debt(&hook_state.db_path)
+                        .unwrap()
+                        .expect("the off-gate scan owes preflight debt");
+                    preflight_owner.set(Some(debt.owner));
+                    let reconciliation = hook_state.search.current_snapshot().reconciliation;
+                    assert!(matches!(
+                        reconciliation,
+                        SearchIndexReconciliation::Available(_)
+                    ));
+                    reconcile_pending_search_debt(
+                        &hook_state,
+                        reconciliation,
+                        "search_writer_recovery",
+                    )
+                    .unwrap();
+                    assert!(
+                        load_search_reconciliation_debt(&hook_state.db_path)
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(hook_state.store.list_notes(None).unwrap().len(), 2);
+                }
+                "policy refresh returned" => {
+                    let notes = hook_state.store.list_notes(None).unwrap();
+                    assert_eq!(notes.len(), 1, "the real policy replacement has committed");
+                    assert_eq!(notes[0].file_path, "Keep.md");
+                    let debt = load_search_reconciliation_debt(&hook_state.db_path)
+                        .unwrap()
+                        .expect("the committed replacement needs durable search debt");
+                    assert_eq!(debt.operation, "vault_policy");
+                    assert!(debt.owner > preflight_owner.get().expect("preflight ran"));
+                    postflight_observed.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            })));
+            vault_derivation::migrate_background(&worker, &uid)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(observed.load(Ordering::SeqCst));
+        assert_eq!(
+            hook.successful_rebuilds.load(Ordering::SeqCst),
+            2,
+            "preflight recovery and policy postflight repair different generations"
+        );
+        assert!(
+            state
+                .tantivy()
+                .unwrap()
+                .search("Drop", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            vault_derivation_record(&state).phase,
+            nestweaver_engine::markdown_derivation::DerivationPhase::Current
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn policy_search_postflight_reuses_only_postcommit_recovery() {
+        for read_after_commit in [true, false] {
+            let state = test_state_with_writer();
+            let vault = tempfile::tempdir().unwrap();
+            let root = vault.path().canonicalize().unwrap();
+            std::fs::write(root.join("Keep.md"), "# Keep\n\nquartzoriginal\n").unwrap();
+            std::fs::write(root.join("Exclude.md"), "# Exclude\n\nzirconexcluded\n").unwrap();
+            std::fs::write(root.join("Delete.md"), "# Delete\n\ntourmalinedeleted\n").unwrap();
+            let indexed = index_vault_via_rpc(&state, &root).await;
+            assert_eq!(indexed.last().unwrap().phase, Phase::Done as i32);
+
+            let original_generation = state.store.graph_generation();
+            let uid = state.store.list_vaults(None).unwrap().remove(0).uid;
+            let inherited = establish_search_reconciliation_debt(&state, "earlier_mutation")
+                .expect("fixture establishes inherited debt");
+            std::fs::write(root.join(".brainignore"), "Exclude.md\n").unwrap();
+            std::fs::write(root.join("Keep.md"), "# Keep\n\nberylupdated\n").unwrap();
+            std::fs::remove_file(root.join("Delete.md")).unwrap();
+
+            let hook = Arc::new(VaultSearchInterleaveTestHook::default());
+            *state.vault_search_interleave_test_hook.lock().unwrap() = Some(hook.clone());
+            let worker = state.clone();
+            let phase_hook = hook.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                struct ResetPhaseHook;
+                impl Drop for ResetPhaseHook {
+                    fn drop(&mut self) {
+                        vault_derivation::tests::set_phase_hook(None);
+                    }
+                }
+                let _reset = ResetPhaseHook;
+                vault_derivation::tests::set_phase_hook(Some(Box::new(move |phase| {
+                    if phase == "policy refresh returned" {
+                        phase_hook.reached.store(true, Ordering::SeqCst);
+                        let released = phase_hook.release.0.lock().unwrap();
+                        let (released, _) = phase_hook
+                            .release
+                            .1
+                            .wait_timeout_while(released, Duration::from_secs(20), |done| !*done)
+                            .unwrap();
+                        assert!(
+                            *released,
+                            "policy recovery fixture did not release the worker"
+                        );
+                    }
+                })));
+                vault_derivation::migrate_background(&worker, &uid)
+            });
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !hook.reached.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("policy must pause after graph commit and before its postflight");
+
+            let committed_generation = state.store.graph_generation();
+            assert!(committed_generation > original_generation);
+            let debt = load_search_reconciliation_debt(&state.db_path)
+                .unwrap()
+                .expect("a committed policy must have a write-boundary marker");
+            assert_eq!(debt.operation, "vault_policy");
+            assert!(debt.owner > inherited.owner);
+            state.search.attach_recovery_context(&state);
+            if read_after_commit {
+                assert!(state.tantivy().is_some());
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while state.search.recovery_in_flight.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("read-triggered recovery must finish before policy postflight");
+                assert_eq!(hook.successful_rebuilds.load(Ordering::SeqCst), 1);
+                let proof = state.search.last_full_rebuild.lock().unwrap();
+                let proof = proof.as_ref().expect("a clean recovery must record proof");
+                assert_eq!(proof.generation, committed_generation);
+                assert_eq!(proof.owner, debt.owner);
+            }
+
+            *hook.release.0.lock().unwrap() = true;
+            hook.release.1.notify_all();
+            tokio::time::timeout(Duration::from_secs(20), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while state.search.recovery_in_flight.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("any recovery queued behind policy postflight must finish");
+            assert_eq!(hook.successful_rebuilds.load(Ordering::SeqCst), 1);
+            assert!(
+                load_search_reconciliation_debt(&state.db_path)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                vault_derivation_record(&state).phase,
+                nestweaver_engine::markdown_derivation::DerivationPhase::Current
+            );
+            let paths: Vec<_> = state
+                .store
+                .list_notes(None)
+                .unwrap()
+                .into_iter()
+                .map(|note| note.file_path)
+                .collect();
+            assert_eq!(paths, ["Keep.md"]);
+
+            let writer = state.tantivy().unwrap();
+            let projection = || {
+                [
+                    "quartzoriginal",
+                    "berylupdated",
+                    "zirconexcluded",
+                    "tourmalinedeleted",
+                ]
+                .map(|term| {
+                    let mut hits: Vec<_> = writer
+                        .search(term, 10)
+                        .unwrap()
+                        .into_iter()
+                        .map(|hit| (hit.uid, hit.kind, hit.note_uid, hit.score.to_bits()))
+                        .collect();
+                    hits.sort();
+                    hits
+                })
+            };
+            let actual = projection();
+            assert!(actual[0].is_empty() && actual[2].is_empty() && actual[3].is_empty());
+            assert!(!actual[1].is_empty());
+            writer.reindex_from_store(&state.store).unwrap();
+            assert_eq!(actual, projection(), "search matches a forced full rebuild");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn policy_inventory_reconciliation_retains_failure_backoff_across_retries() {
         use nestweaver_engine::markdown_derivation::DerivationPhase;
@@ -25558,6 +26285,84 @@ repos = ["alpha"]
             DerivationPhase::Current
         );
         vault_derivation::admit_tool(&state, "backlinks").unwrap();
+    }
+
+    #[tokio::test]
+    async fn restricted_code_impact_stays_available_during_vault_derivation_debt() {
+        use nestweaver_engine::authz::{Identity, StaticConfigPermissionSource};
+
+        let mut state = test_state_with_writer();
+        let repo = "repo:scope-fixture";
+        let url = "https://github.com/fixture/scope.git";
+        let mut indexed_repo = test_repo(repo, url, None);
+        indexed_repo.instance_id.clone_from(&state.data_instance_id);
+        state.store.insert_repo(&indexed_repo).unwrap();
+        let symbol_uid = seed_manifest_and_embedding(&state, repo, "visible_scope_fixture");
+        let file_uid = "file:scope-fixture:src/lib.rs";
+        state
+            .store
+            .insert_file(&nestweaver_schema::File {
+                uid: file_uid.to_string(),
+                path: "src/lib.rs".to_string(),
+                repo_uid: repo.to_string(),
+                content_hash: "fixture".to_string(),
+            })
+            .unwrap();
+        state
+            .store
+            .insert_file_symbol_edge(file_uid, &symbol_uid)
+            .unwrap();
+        nestweaver_engine::resolver_generation::record_strict(&state.db_path, repo).unwrap();
+        Arc::get_mut(&mut state).unwrap().permission_source = Arc::new(
+            StaticConfigPermissionSource::new(std::collections::HashMap::from([(
+                "scoped-test-principal".to_string(),
+                vec![url.to_string()],
+            )])),
+        );
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        std::fs::write(root.join("Private fixture.md"), "# Private fixture\n").unwrap();
+        let progress = index_vault_via_rpc(&state, &root).await;
+        assert_eq!(progress.last().unwrap().phase, Phase::Done as i32);
+        let service = DaemonService::new(Arc::clone(&state));
+        let args = r#"{"symbol":"visible_scope_fixture"}"#;
+        let mut restricted = tonic::Extensions::new();
+        restricted.insert(Identity::Token("scoped-test-principal".to_string()));
+        let mut admin = tonic::Extensions::new();
+        admin.insert(Identity::Admin);
+
+        let before = service
+            .dispatch_json_tool("brain_impact", args, &restricted)
+            .await
+            .unwrap()
+            .into_inner()
+            .result_json;
+        let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+        assert_eq!(before["status"], "ok", "{before}");
+        assert_eq!(before["target"], symbol_uid, "{before}");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        block_vault_derivation(&state, now + 3_600);
+
+        let result = service
+            .dispatch_json_tool("brain_impact", args, &restricted)
+            .await
+            .unwrap()
+            .into_inner()
+            .result_json;
+        assert!(!result.contains("Private fixture"));
+        let after: serde_json::Value = serde_json::from_str(&result).unwrap();
+        for key in ["status", "target", "impact_nodes"] {
+            assert_eq!(before[key], after[key], "{key}");
+        }
+
+        let blocked = service
+            .dispatch_json_tool("backlinks", r#"{"title":"Private fixture"}"#, &admin)
+            .await
+            .unwrap_err();
+        assert!(blocked.message().contains("SourceBlocked"), "{blocked}");
     }
 
     /// Blocked used to be terminal: admission reported it non-retryable, so
@@ -31678,8 +32483,7 @@ repos = ["alpha"]
             runtime_repo_configs: Default::default(),
             reload_enqueue_debt: Default::default(),
             runtime_retrieval_weights: Default::default(),
-            startup_authz_rules: Default::default(),
-            startup_authz_project_rules: Default::default(),
+            startup_authz: Default::default(),
             admin_token: "test-admin-token".to_string(),
             auth_token: None,
             device_flow: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -32445,6 +33249,62 @@ repos = ["alpha"]
                 !String::from_utf8_lossy(&bytes[..count]).contains("graph:updated"),
                 "stopped UI must not retain generation event work"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_ui_requires_explicit_opt_in_when_authorization_is_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance.toml");
+        write_provenance_test_config(&path, dir.path());
+        let base = std::fs::read_to_string(&path).unwrap();
+
+        for (rules, allow_ui, expected) in [
+            ("[authz.rules]\nfixture = []", false, false),
+            ("[authz.project_rules]\nfixture = []", false, false),
+            ("[authz.rules]\nfixture = []", true, true),
+            ("[authz.rules]", false, true),
+        ] {
+            let config = Arc::new(
+                nestweaver_engine::InstanceConfig::from_toml_str(&format!(
+                    "{base}\n[authz]\nallow_unrestricted_loopback_ui = {allow_ui}\n{rules}\n"
+                ))
+                .unwrap(),
+            );
+            let mut state = test_state_with_writer();
+            let daemon = Arc::get_mut(&mut state).unwrap();
+            daemon.permission_source = build_daemon_permission_source(Some(&config));
+            daemon.instance_cfg = Some(config);
+            if rules == "[authz.rules]" {
+                daemon.admin_token = Some("fixture-admin".to_string());
+            }
+            let service = DaemonService::new(state.clone());
+            let port = free_port();
+
+            let mut restricted = admin_serve_ui_request(port);
+            restricted
+                .extensions_mut()
+                .insert(crate::auth::IsAdmin(false));
+            let error = service.serve_ui(restricted).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::PermissionDenied);
+
+            let response = service
+                .serve_ui(admin_serve_ui_request(port))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.ok, expected, "{rules}: {}", response.message);
+            if expected {
+                assert_eq!(response.port, u32::from(port));
+                let mut stop = Request::new(StopUiRequest {});
+                stop.extensions_mut().insert(crate::auth::IsAdmin(true));
+                assert!(service.stop_ui(stop).await.unwrap().into_inner().ok);
+            } else {
+                assert_eq!(response.error, "authorization_policy_enabled");
+                assert_eq!(response.port, 0);
+                assert!(response.message.contains("allow_unrestricted_loopback_ui"));
+                assert!(state.ui_server.lock().unwrap().is_none());
+            }
         }
     }
 
@@ -41721,6 +42581,152 @@ external_model = "unavailable-test-model"
             "first post-acknowledgement edit was missed"
         );
         assert!(state.watcher_tasks.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vault_watch_resumes_only_the_returned_root_and_stops_during_backoff() {
+        let state = test_state_with_writer();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("vault");
+        let moved = root.with_file_name("moved");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("seed.md"), "# Seed\n").unwrap();
+        let service = DaemonService::new(state.clone());
+        let response = service
+            .watch_vault(Request::new(WatchVaultRequest {
+                vault_path: root.to_string_lossy().into_owned(),
+                vault_name: "notes".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(response.ok, "{}", response.message);
+        let id = response.watcher_id;
+        let stop = state
+            .watcher_stop
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .handle
+            .clone();
+        let mut cleanup = PendingVaultWatch {
+            state: state.clone(),
+            id,
+            stop,
+            armed: true,
+        };
+
+        let pause_warning = async || {
+            let status = service
+                .brain_status_json(Request::new(JsonRequest {
+                    args_json: "{}".into(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let value: serde_json::Value = serde_json::from_str(&status.result_json).unwrap();
+            value["warnings"].as_array().and_then(|warnings| {
+                warnings
+                    .iter()
+                    .find(|warning| warning["kind"] == "vault_watcher_waiting_for_root")
+                    .cloned()
+            })
+        };
+        let wait_for_pause = async || {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(warning) = pause_warning().await {
+                        break warning;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the daemon must disclose its paused subscription")
+        };
+
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let warning = wait_for_pause().await;
+        assert_eq!(warning["target"].as_str(), root.to_str());
+        assert!(
+            warning["retry_after_seconds"]
+                .as_u64()
+                .is_some_and(|seconds| seconds <= 5)
+        );
+        assert_eq!(watcher_status(&state).unwrap().id, id);
+        assert!(state.write_gate.holder_snapshot().is_none());
+
+        // A new, nonempty directory at the old path is still the wrong
+        // vault. Leave it there across a probe to exercise the identity check.
+        std::fs::write(root.join("foreign.md"), "# Foreign\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if pause_warning().await.is_some_and(|warning| {
+                    warning["retry_after_seconds"]
+                        .as_u64()
+                        .is_some_and(|seconds| seconds > 5)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("a different directory must not be adopted on retry");
+        let notes = state.store.list_notes(None).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].file_path, "seed.md");
+
+        // Edits made while absent exist before the new subscription. Only
+        // restart's drift reconciliation can discover this file.
+        std::fs::write(moved.join("absent.md"), "# During absence\n").unwrap();
+        std::fs::remove_file(root.join("foreign.md")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&moved, &root).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pause_warning().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the returned vault must resume under the same registration");
+        assert_eq!(watcher_status(&state).unwrap().id, id);
+        let notes = state.store.list_notes(None).unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().any(|note| note.file_path == "absent.md"));
+
+        std::fs::write(root.join("live.md"), "# Live\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if state
+                    .store
+                    .list_notes(None)
+                    .unwrap()
+                    .iter()
+                    .any(|note| note.file_path == "live.md")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the reattached subscription must receive a new edit");
+
+        std::fs::rename(&root, &moved).unwrap();
+        wait_for_pause().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stop_and_drain_watcher(&state, id))
+                .await
+                .expect("stop must interrupt the root probe backoff")
+        );
+        cleanup.armed = false;
+        assert!(watcher_status(&state).is_none());
+        assert!(pause_warning().await.is_none());
     }
 
     /// nw-744 (3): `brain remove` must stop the vault watcher. Leaving it

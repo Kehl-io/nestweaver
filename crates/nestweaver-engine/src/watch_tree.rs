@@ -38,7 +38,8 @@
 //!    [`TreeWatch::adopt_new_dirs`] sees the path in a batch, watches it
 //!    again (the retry notify documents for a repeated `watch`), clears the
 //!    record and returns the files already inside it, which may have been
-//!    written before the watch existed.
+//!    written before the watch existed. An idle watcher also retries a
+//!    bounded subset of recorded directories in case no event was delivered.
 //!
 //! The piecewise strategy below remains for a `watch` that still fails about
 //! a directory below the root (notify 8 behaviour, and the macOS test seam
@@ -56,6 +57,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use notify::{RecursiveMode, Watcher};
 
@@ -73,12 +76,17 @@ pub(crate) struct TreeWatch<W: Watcher> {
     recursive: HashSet<PathBuf>,
     /// Directories that could not be watched, with the error, sorted.
     unwatchable: Vec<(PathBuf, String)>,
+    next_retry: Instant,
+    retry_cursor: Option<PathBuf>,
     /// Test seam: make every RECURSIVE watch fail the way inotify does when
     /// the subtree holds an unreadable directory — FSEvents (macOS) never
     /// fails that way, so without this the fallback is untestable there.
     #[cfg(test)]
     emulate_inotify: bool,
 }
+
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const RETRY_DIRECTORIES_PER_TICK: usize = 8;
 
 pub(crate) const WATCH_LIMIT_DETAIL: &str = "inotify watch limit reached; edits under new directories may not be seen live; raise fs.inotify.max_user_watches and restart the watcher";
 
@@ -124,7 +132,8 @@ fn is_not_found(error: &notify::Error) -> bool {
 
 /// Whether `dir` itself was removed while being watched.
 fn vanished(error: &notify::Error, dir: &Path) -> bool {
-    is_not_found(error) && std::fs::symlink_metadata(dir).is_err()
+    is_not_found(error)
+        && std::fs::symlink_metadata(dir).is_err_and(|error| directory_absent(&error))
 }
 
 /// Whether the failure is below `dir`: named there, or an unnamed
@@ -146,15 +155,30 @@ fn child_dirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+/// Report only definitive absence. Lack of search permission or a transient
+/// device error says nothing about whether the directory still exists.
+fn directory_absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 /// Every regular file under `dir` that can be listed.
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+fn files_under(dir: &Path, stop: Option<&AtomicBool>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return files;
+            }
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => stack.push(entry.path()),
                 Ok(kind) if kind.is_file() => files.push(entry.path()),
@@ -206,6 +230,8 @@ impl<W: Watcher> TreeWatch<W> {
             shallow: HashSet::new(),
             recursive: HashSet::new(),
             unwatchable: Vec::new(),
+            next_retry: Instant::now() + RETRY_INTERVAL,
+            retry_cursor: None,
             #[cfg(test)]
             emulate_inotify: false,
         }
@@ -309,7 +335,7 @@ impl<W: Watcher> TreeWatch<W> {
     /// directory under a non-recursively watched one is left to the
     /// piecewise branch of [`Self::adopt_new_dirs`]. Returns the files
     /// already inside every directory that is watchable again.
-    fn retry_unwatchable(&mut self, batch: &[PathBuf]) -> Vec<PathBuf> {
+    fn retry_unwatchable(&mut self, batch: &[PathBuf], stop: Option<&AtomicBool>) -> Vec<PathBuf> {
         let mut candidates: Vec<PathBuf> = batch
             .iter()
             .filter(|path| self.unwatchable.iter().any(|(dir, _)| dir == *path))
@@ -326,31 +352,38 @@ impl<W: Watcher> TreeWatch<W> {
         candidates.sort();
         candidates.dedup();
         let mut found = Vec::new();
+        let mut root_watch_recovered = None;
         for path in candidates {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                break;
+            }
             let limit = self
                 .unwatchable
                 .iter()
                 .any(|(dir, detail)| dir == &path && detail == WATCH_LIMIT_DETAIL);
-            match std::fs::symlink_metadata(&path) {
-                Err(_) => {
-                    if !limit {
-                        self.forget(&path);
-                    }
-                    continue;
-                }
-                Ok(meta) if !meta.is_dir() => continue,
-                Ok(_) => {}
+            let is_directory = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta.is_dir(),
+                Err(error) if directory_absent(&error) => false,
+                Err(_) => continue,
+            };
+            if !is_directory {
+                self.forget(&path);
+            } else if self.watch(&path, RecursiveMode::Recursive).is_err() {
+                continue;
             }
-            if self.watch(&path, RecursiveMode::Recursive).is_ok()
-                && (!limit
-                    || self
-                        .watch(&self.root.clone(), RecursiveMode::Recursive)
-                        .is_ok())
+            if limit
+                && !*root_watch_recovered.get_or_insert_with(|| {
+                    self.watch(&self.root.clone(), RecursiveMode::Recursive)
+                        .is_ok()
+                })
             {
-                self.unwatchable.retain(|(dir, _)| dir != &path);
+                continue;
+            }
+            self.unwatchable.retain(|(dir, _)| dir != &path);
+            if is_directory {
                 self.recursive.insert(path.clone());
                 tracing::info!(dir = %path.display(), "directory is watchable again");
-                found.extend(files_under(&path));
+                found.extend(files_under(&path, stop));
             }
         }
         found
@@ -453,7 +486,41 @@ impl<W: Watcher> TreeWatch<W> {
     /// Unwatchable directories reported by notify (not the fallback) are
     /// retried the same way: see [`Self::retry_unwatchable`].
     pub(crate) fn adopt_new_dirs(&mut self, batch: &[PathBuf]) -> Vec<PathBuf> {
-        let mut found = self.retry_unwatchable(batch);
+        self.adopt_new_dirs_cancellable(batch, None)
+    }
+
+    /// Revisit a rotating subset of known failures when no change event has
+    /// named them. Healthy trees incur no metadata probes on the idle tick.
+    pub(crate) fn retry_unwatchable_on_idle(
+        &mut self,
+        now: Instant,
+        stop: &AtomicBool,
+    ) -> Vec<PathBuf> {
+        if self.unwatchable.is_empty() || now < self.next_retry || stop.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.next_retry = now + RETRY_INTERVAL;
+        let start = self.retry_cursor.as_ref().map_or(0, |cursor| {
+            self.unwatchable.partition_point(|(path, _)| path <= cursor)
+        });
+        let candidates: Vec<_> = self
+            .unwatchable
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(self.unwatchable.len().min(RETRY_DIRECTORIES_PER_TICK))
+            .map(|(path, _)| path.clone())
+            .collect();
+        self.retry_cursor = candidates.last().cloned();
+        self.adopt_new_dirs_cancellable(&candidates, Some(stop))
+    }
+
+    fn adopt_new_dirs_cancellable(
+        &mut self,
+        batch: &[PathBuf],
+        stop: Option<&AtomicBool>,
+    ) -> Vec<PathBuf> {
+        let mut found = self.retry_unwatchable(batch, stop);
         if self.shallow.is_empty() {
             found.sort();
             found.dedup();
@@ -463,18 +530,27 @@ impl<W: Watcher> TreeWatch<W> {
         paths.sort();
         paths.dedup();
         for path in paths {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                break;
+            }
             if !path
                 .parent()
                 .is_some_and(|parent| self.shallow.contains(parent))
             {
                 continue;
             }
-            let is_dir = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
-            if !is_dir {
-                if std::fs::symlink_metadata(path).is_err() {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
                     self.forget(path);
+                    continue;
                 }
-                continue;
+                Err(error) => {
+                    if directory_absent(&error) {
+                        self.forget(path);
+                    }
+                    continue;
+                }
             }
             let was_unwatchable = self.unwatchable.iter().any(|(dir, _)| dir == path);
             self.forget(path);
@@ -496,7 +572,7 @@ impl<W: Watcher> TreeWatch<W> {
             if was_unwatchable && !self.unwatchable.iter().any(|(dir, _)| dir == path) {
                 tracing::info!(dir = %path.display(), "directory is watchable again");
             }
-            found.extend(files_under(path));
+            found.extend(files_under(path, stop));
         }
         found.sort();
         found.dedup();
@@ -706,6 +782,97 @@ mod tests {
         assert!(tree.adopt_new_dirs(&[root.join("elsewhere.md")]).is_empty());
         assert_eq!(tree.inner.calls.len(), calls);
         assert_eq!(tree.unwatchable().len(), 1);
+    }
+
+    #[test]
+    fn idle_retry_replays_only_recovered_directories_and_retires_absent_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let recovered = root.join("recovered");
+        let regular_file = root.join("regular-file");
+        let missing_parent = root.join("missing/child");
+        let blocked = root.join("still-blocked");
+        std::fs::create_dir(&recovered).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(&regular_file, "replaced directory").unwrap();
+        let note = recovered.join("note.md");
+        std::fs::write(&note, "already present").unwrap();
+
+        let retry_error = |path: &Path| {
+            notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .add_path(path.to_path_buf())
+        };
+        let recorder = Recorder {
+            fail: Some(Box::new({
+                let blocked = blocked.clone();
+                move |path, _| (path == blocked).then(|| retry_error(path))
+            })),
+            ..Recorder::default()
+        };
+        let mut tree = TreeWatch::start(recorder, &root).unwrap();
+        for path in [&recovered, &regular_file, &missing_parent, &blocked] {
+            assert!(tree.record_watch_error(&retry_error(path)));
+        }
+        let stop = AtomicBool::new(true);
+        let now = tree.next_retry;
+        assert!(tree.retry_unwatchable_on_idle(now, &stop).is_empty());
+        assert_eq!(tree.unwatchable().len(), 4);
+
+        stop.store(false, Ordering::Release);
+        assert_eq!(tree.retry_unwatchable_on_idle(now, &stop), vec![note]);
+        assert_eq!(tree.unwatchable().len(), 1);
+        assert_eq!(tree.unwatchable()[0].0, blocked);
+        let calls = tree.inner.calls.len();
+        assert!(tree.retry_unwatchable_on_idle(now, &stop).is_empty());
+        assert_eq!(
+            tree.inner.calls.len(),
+            calls,
+            "cadence bounds failed probes"
+        );
+        assert!(
+            tree.retry_unwatchable_on_idle(now + RETRY_INTERVAL, &stop)
+                .is_empty(),
+            "a recovered file enters replay once"
+        );
+    }
+
+    #[test]
+    fn idle_retry_rotates_past_persistent_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let recorder = Recorder {
+            fail: Some(Box::new(|path, _| {
+                path.file_name()
+                    .filter(|name| name.to_string_lossy().starts_with("blocked-"))
+                    .map(|_| {
+                        notify::Error::io(std::io::Error::from(
+                            std::io::ErrorKind::PermissionDenied,
+                        ))
+                        .add_path(path.to_path_buf())
+                    })
+            })),
+            ..Recorder::default()
+        };
+        let mut tree = TreeWatch::start(recorder, &root).unwrap();
+        for suffix in 0..RETRY_DIRECTORIES_PER_TICK {
+            let blocked = root.join(format!("blocked-{suffix}"));
+            std::fs::create_dir(&blocked).unwrap();
+            tree.unwatchable.push((blocked, "permission denied".into()));
+        }
+        let recovered = root.join("recovered");
+        std::fs::create_dir(&recovered).unwrap();
+        let note = recovered.join("note.md");
+        std::fs::write(&note, "already present").unwrap();
+        tree.unwatchable
+            .push((recovered, "permission denied".into()));
+        let stop = AtomicBool::new(false);
+        let now = tree.next_retry;
+        assert!(tree.retry_unwatchable_on_idle(now, &stop).is_empty());
+        assert_eq!(tree.inner.calls.len(), RETRY_DIRECTORIES_PER_TICK + 1);
+        assert_eq!(
+            tree.retry_unwatchable_on_idle(now + RETRY_INTERVAL, &stop),
+            vec![note]
+        );
     }
 
     /// A directory created under a shallow one is adopted with its files.
