@@ -39,7 +39,12 @@ fn legacy_incremental_refreshes_same_package_evidence_when_non_winner_changes() 
     std::fs::write(repo.join("a.py"), "def helper():\n    return 1\n").unwrap();
     std::fs::write(
         repo.join("caller.py"),
-        "from a import helper as explicit_helper\n\ndef fallback():\n    return helper()\n\ndef exact():\n    return explicit_helper()\n",
+        "def fallback():\n    return helper()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("explicit.py"),
+        "from a import helper as explicit_helper\n\ndef exact():\n    return explicit_helper()\n",
     )
     .unwrap();
 
