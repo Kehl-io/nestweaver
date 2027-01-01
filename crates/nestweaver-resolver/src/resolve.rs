@@ -4964,21 +4964,22 @@ fn find_enclosing_symbol_at<'a>(
 /// the foreign symbol in their own language, so a name-only cross-language
 /// bind there is mostly coincidence.
 pub(crate) fn languages_compatible(a: Language, b: Language) -> bool {
-    fn family(language: Language) -> Language {
-        match language {
-            Language::JavaScript
-            | Language::TypeScript
-            | Language::Vue
-            | Language::Svelte
-            | Language::Astro => Language::JavaScript,
-            Language::C | Language::Cpp | Language::ObjectiveC | Language::Swift => Language::Cpp,
-            Language::Java | Language::Kotlin | Language::Scala | Language::Groovy => {
-                Language::Java
-            }
-            other => other,
-        }
+    same_package_language_family(a) == same_package_language_family(b)
+}
+
+/// Canonical language family for scheduling same-package re-resolution.
+/// Package and exact-language precedence are still checked by the resolver.
+pub fn same_package_language_family(language: Language) -> Language {
+    match language {
+        Language::JavaScript
+        | Language::TypeScript
+        | Language::Vue
+        | Language::Svelte
+        | Language::Astro => Language::JavaScript,
+        Language::C | Language::Cpp | Language::ObjectiveC | Language::Swift => Language::Cpp,
+        Language::Java | Language::Kotlin | Language::Scala | Language::Groovy => Language::Java,
+        other => other,
     }
-    family(a) == family(b)
 }
 
 /// Find the enclosing symbol: the innermost symbol whose span contains the

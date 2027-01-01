@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAdminApi } from "../../hooks/useAdminApi";
 
 interface QueueState {
@@ -29,45 +29,79 @@ export function Queue() {
   const api = useAdminApi();
   const [queue, setQueue] = useState<QueueState | null>(null);
   const [drain, setDrain] = useState<DrainStatus | null>(null);
-  const [error, setError] = useState("");
+  const [drainError, setDrainError] = useState("");
   const [queueError, setQueueError] = useState("");
-
-  const load = useCallback(() => {
-    api
-      .get<QueueState>("/queue")
-      .then((value) => {
-        setQueue(value);
-        setQueueError("");
-      })
-      .catch((e) => {
-        setQueue(null);
-        setQueueError(e.message);
-      });
-    api
-      .get<DrainStatus>("/drain/status")
-      .then(setDrain)
-      .catch((error) => {
-        // drain status is optional on older daemons; degrade silently but observably
-        console.warn("drain status unavailable", error);
-      });
-  }, [api]);
+  const polling = useRef<{ signal: AbortSignal; refreshAfterMutation: () => void } | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let nextPoll = 0;
+    let queuePollFloor = 0;
+    let drainPollFloor = 0;
+
+    function load() {
+      const poll = ++nextPoll;
+      // Apply responses in poll order per endpoint. A slow response can still
+      // make progress while a newer poll is in flight.
+      api.get<QueueState>("/queue", signal).then(
+        (value) => {
+          if (signal.aborted || poll < queuePollFloor) return;
+          queuePollFloor = poll;
+          setQueue(value);
+          setQueueError("");
+        },
+        (error) => {
+          if (signal.aborted || poll < queuePollFloor) return;
+          queuePollFloor = poll;
+          setQueue(null);
+          setQueueError(error.message);
+        },
+      );
+      api.get<DrainStatus>("/drain/status", signal).then(
+        (value) => {
+          if (signal.aborted || poll < drainPollFloor) return;
+          drainPollFloor = poll;
+          setDrain(value);
+        },
+        (error) => {
+          if (signal.aborted || poll < drainPollFloor) return;
+          drainPollFloor = poll;
+          // Older daemons may omit drain status.
+          console.warn("drain status unavailable", error);
+        },
+      );
+    }
+
+    function refreshAfterMutation() {
+      // Earlier polls may have observed the state before the mutation.
+      queuePollFloor = nextPoll + 1;
+      drainPollFloor = nextPoll + 1;
+      load();
+    }
+
+    polling.current = { signal, refreshAfterMutation };
     load();
     const interval = setInterval(load, 5000);
-    return () => clearInterval(interval);
-  }, [load]);
+    return () => {
+      clearInterval(interval);
+      controller.abort();
+      polling.current = null;
+    };
+  }, [api]);
 
   async function toggleDrain() {
+    const session = polling.current;
+    if (!session) return;
+    const { signal, refreshAfterMutation } = session;
+    setDrainError("");
     try {
-      if (drain?.drained) {
-        await api.post("/resume");
-      } else {
-        await api.post("/drain");
+      await api.post(drain?.drained ? "/resume" : "/drain", undefined, signal);
+      if (!signal.aborted) refreshAfterMutation();
+    } catch (error) {
+      if (!signal.aborted) {
+        setDrainError(error instanceof Error ? error.message : "Failed to toggle drain");
       }
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to toggle drain");
     }
   }
 
@@ -102,11 +136,11 @@ export function Queue() {
         </div>
       </div>
 
-      {(error || queueError) && (
-        <div className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400">
-          {error || queueError}
+      {Object.entries({ queue: queueError, drain: drainError }).filter(([, message]) => message).map(([source, message]) => (
+        <div key={source} role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400">
+          {message}
         </div>
-      )}
+      ))}
 
       {queue && (
         <>
@@ -191,7 +225,7 @@ export function Queue() {
         </>
       )}
 
-      {!queue && !error && (
+      {!queue && !queueError && (
         <div className="text-[var(--color-text-muted)]">Loading...</div>
       )}
     </div>

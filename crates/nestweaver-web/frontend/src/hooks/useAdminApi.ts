@@ -10,6 +10,7 @@ export function useAdminApi() {
       const headers = new Headers(init.headers);
       headers.set("Authorization", `Bearer ${token}`);
       const res = await fetch(path, { ...init, headers });
+      init.signal?.throwIfAborted();
       if (res.status === 401) {
         sessionStorage.removeItem("admin_token");
         window.location.href = "/admin/login";
@@ -22,9 +23,10 @@ export function useAdminApi() {
   );
 
   const postJson = useCallback(
-    async <T = unknown>(path: string, body?: unknown): Promise<T> => {
+    async <T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
       const res = await send(path, {
         method: "POST",
+        signal,
         headers: { "Content-Type": "application/json" },
         body: body ? JSON.stringify(body) : undefined,
       });
@@ -34,16 +36,16 @@ export function useAdminApi() {
   );
 
   const get = useCallback(
-    async <T>(path: string): Promise<T> => {
-      const res = await send(`/admin/api${path}`);
+    async <T>(path: string, signal?: AbortSignal): Promise<T> => {
+      const res = await send(`/admin/api${path}`, { signal });
       return res.json();
     },
     [send],
   );
 
   const post = useCallback(
-    <T = unknown>(path: string, body?: unknown): Promise<T> =>
-      postJson<T>(`/admin/api${path}`, body),
+    <T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> =>
+      postJson<T>(`/admin/api${path}`, body, signal),
     [postJson],
   );
 

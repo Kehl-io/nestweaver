@@ -14,11 +14,9 @@ export function PerspectiveSelector() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const deleteTrigger = useRef<HTMLButtonElement>(null);
+  const confirmingRow = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
-  // Where focus lands once a deleted row has left the DOM: a perspective id
-  // (its restore button) or null (the Perspectives toggle).
-  const [focusAfterDelete, setFocusAfterDelete] = useState<{ id: string | null } | null>(null);
   // nw-1013: a read-only snapshot replica refuses every perspective write,
   // so its Save and Delete controls are disabled and say why.
   const readOnly = useReadOnlyReplica();
@@ -99,18 +97,6 @@ export function PerspectiveSelector() {
     setNewName("");
   });
 
-  // The deleted row's buttons are gone after the list updates, so focus would
-  // fall to <body>; hand it to the neighbouring row, else the toggle.
-  useEffect(() => {
-    if (!focusAfterDelete) return;
-    const { id } = focusAfterDelete;
-    setFocusAfterDelete(null);
-    const target = id
-      ? containerRef.current?.querySelector<HTMLElement>(`[data-restore-id="${CSS.escape(id)}"]`)
-      : null;
-    (target ?? toggleRef.current)?.focus();
-  }, [focusAfterDelete]);
-
   const activePerspective = perspectives.find(
     (p) => p.id === activePerspectiveId,
   );
@@ -175,11 +161,15 @@ export function PerspectiveSelector() {
       const current = useStore.getState();
       const index = current.perspectives.findIndex((p) => p.id === id);
       const remaining = current.perspectives.filter((p) => p.id !== id);
-      setPerspectives(remaining);
-      if (index >= 0) {
+      // Move focus before removing the row, only if the user is still in it.
+      if (index >= 0 && confirmingRow.current?.contains(document.activeElement)) {
         const neighbour = remaining[index] ?? remaining[index - 1];
-        setFocusAfterDelete({ id: neighbour?.id ?? null });
+        const target = neighbour && containerRef.current?.querySelector<HTMLElement>(
+          `[data-restore-id="${CSS.escape(neighbour.id)}"]`,
+        );
+        (target ?? toggleRef.current)?.focus();
       }
+      setPerspectives(remaining);
       if (current.activePerspectiveId === id) {
         setActivePerspectiveId(null);
       }
@@ -189,7 +179,7 @@ export function PerspectiveSelector() {
         title: "Delete failed",
         message: error instanceof Error ? error.message : "Failed to delete perspective",
       });
-      if (containerRef.current?.contains(document.activeElement)) {
+      if (confirmingRow.current?.contains(document.activeElement)) {
         deleteTrigger.current?.focus();
       }
     } finally {
@@ -259,7 +249,7 @@ export function PerspectiveSelector() {
           )}
 
           {perspectives.map((p) => (
-            <div key={p.id}>
+            <div key={p.id} ref={confirmDeleteId === p.id ? confirmingRow : undefined}>
               <div className="flex items-center hover:bg-[var(--color-surface-alt)]">
                 <button
                   type="button"

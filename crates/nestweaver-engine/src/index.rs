@@ -5346,6 +5346,19 @@ fn prepare_index_resolution(
             included == targets,
             "could not hydrate package/function declaration targets before resolution"
         );
+        // Cold parsed caches can also omit an unchanged same-package
+        // candidate. Hydrate eligible target peers without enrolling them as
+        // sources whose outgoing edges will be replaced.
+        if resolve_filter.is_some() {
+            let fallback_targets = same_package_resolution_peers(&source_files, eligible_files);
+            include_missing_seeded_importer_parses(
+                reader,
+                parsed_files_for_resolver,
+                &mut type_envs,
+                file_languages,
+                &fallback_targets,
+            );
+        }
     }
 
     {
@@ -11392,7 +11405,46 @@ fn resolution_source_scope(
     let mut seeded = resolution_seeds_for_added_files(reader, deps, r_uid, added, eligible)?;
     seeded.extend(php_function_resolution_peers(changed_or_removed, eligible));
     affected.extend(deps.affected_files_for_repo(r_uid, &seeded));
+    // A candidate can change peers' outbound decisions without changing
+    // their declarations. Their importers do not depend on those decisions.
+    affected.extend(same_package_resolution_peers(changed_or_removed, eligible));
     Ok(affected)
+}
+
+/// A same-package fallback depends on eligible declarations that may have no
+/// graph edge to its caller, including files that have just appeared or left.
+fn same_package_resolution_peers(
+    changed_or_removed: &HashSet<String>,
+    eligible: &HashSet<String>,
+) -> HashSet<String> {
+    use nestweaver_resolver::{same_package_language_family, util::parent_dir};
+
+    let scopes: HashSet<_> = changed_or_removed
+        .iter()
+        .filter_map(|path| {
+            let family = same_package_language_family(detect_language(Path::new(path))?);
+            Some((parent_dir(path), family))
+        })
+        .collect();
+    if scopes.is_empty() {
+        return HashSet::new();
+    }
+    // A JVM package can extend beyond one directory. A removed or renamed
+    // file's old package clause may no longer be available to the scheduler.
+    // Let the resolver check package clauses and exact-language precedence
+    // for this family. Ordinary languages stay within a directory.
+    let jvm_changed = scopes.iter().any(|(_, family)| *family == Language::Java);
+    eligible
+        .iter()
+        .filter(|path| {
+            detect_language(Path::new(path)).is_some_and(|language| {
+                let family = same_package_language_family(language);
+                (jvm_changed && matches!(language, Language::Java | Language::Kotlin))
+                    || scopes.contains(&(parent_dir(path), family))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn php_function_resolution_peers(
@@ -12031,22 +12083,33 @@ fn reresolve_affected_dependents(
 
     let db_symbols = nestweaver_store::GraphStore::lookup_symbols_by_repo_on(conn, r_uid)
         .with_context(|| "lookup_symbols_by_repo_on for forward edge resolution")?;
-    let known_files: HashSet<String> =
-        nestweaver_store::GraphStore::list_files_by_repo_on(conn, r_uid)
-            .with_context(|| "list_files_by_repo_on for forward edge resolution")?
-            .into_iter()
-            .map(|(_, path)| path)
-            .collect();
+    let published_hashes = GraphStore::list_file_hashes_by_repo_on(conn, r_uid)
+        .context("list file hashes for forward edge resolution")?;
+    let known_files: HashSet<String> = published_hashes
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
     let changed_or_removed: HashSet<String> = changed.union(removed).cloned().collect();
     let php_peers = php_function_resolution_peers(&changed_or_removed, &known_files);
-    let insertable = build_reresolve_edges(
+    let fallback_peers = same_package_resolution_peers(&changed_or_removed, &known_files);
+    let mut fallback = LegacyFallbackRefresh {
+        expected_hashes: published_hashes
+            .into_iter()
+            .filter(|(path, _)| fallback_peers.contains(path) && !changed_or_removed.contains(path))
+            .collect(),
+        ..Default::default()
+    };
+    let insertable = build_reresolve_edges_with_options(
         reader,
         r_uid,
         &changed_or_removed,
         rdeps,
         &db_symbols,
         &known_files,
-        None,
+        LegacyReresolveOptions {
+            fallback: Some(&mut fallback),
+            ..Default::default()
+        },
     )?;
 
     // Rebuild PHP function/static-method CALLS. A new/removed duplicate can invalidate
@@ -12063,7 +12126,17 @@ fn reresolve_affected_dependents(
         nestweaver_store::GraphStore::batch_insert_edges_on(conn, &insertable)
             .with_context(|| "batch_insert_edges (transitive re-resolution)")?;
     }
-    Ok(count)
+    GraphStore::replace_same_package_calls_on(
+        conn,
+        r_uid,
+        &fallback
+            .reparsed
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        &fallback.calls,
+    )?;
+    Ok(count + fallback.calls.len())
 }
 
 /// One source a code watcher batch parsed, as the batch will publish it.
@@ -12574,6 +12647,7 @@ pub(crate) fn prepare_watcher_batch_resolution(
 /// have no symbols at all, such as a barrel `index.js` that only re-exports:
 /// without them an import through the barrel cannot resolve, and the
 /// hydration below can never reach the barrel's forwarding references.
+#[cfg(test)]
 fn build_reresolve_edges(
     reader: &dyn crate::content_reader::ContentReader,
     r_uid: &str,
@@ -12583,6 +12657,42 @@ fn build_reresolve_edges(
     known_files: &std::collections::HashSet<String>,
     prepared_file_data: Option<&PreparedFileData>,
 ) -> Result<Vec<nestweaver_schema::ResolvedEdge>, anyhow::Error> {
+    build_reresolve_edges_with_options(
+        reader,
+        r_uid,
+        changed,
+        rdeps,
+        db_symbols,
+        known_files,
+        LegacyReresolveOptions {
+            prepared_file_data,
+            fallback: None,
+        },
+    )
+}
+
+#[derive(Default)]
+struct LegacyReresolveOptions<'a> {
+    prepared_file_data: Option<&'a PreparedFileData>,
+    fallback: Option<&'a mut LegacyFallbackRefresh>,
+}
+
+#[derive(Default)]
+struct LegacyFallbackRefresh {
+    expected_hashes: HashMap<String, String>,
+    reparsed: HashSet<String>,
+    calls: Vec<nestweaver_schema::ResolvedEdge>,
+}
+
+fn build_reresolve_edges_with_options(
+    reader: &dyn crate::content_reader::ContentReader,
+    r_uid: &str,
+    changed: &HashSet<String>,
+    rdeps: &HashSet<String>,
+    db_symbols: &[nestweaver_schema::Symbol],
+    known_files: &HashSet<String>,
+    options: LegacyReresolveOptions<'_>,
+) -> Result<Vec<nestweaver_schema::ResolvedEdge>, anyhow::Error> {
     let started = std::time::Instant::now();
     let edges = build_reresolve_edges_unlogged(
         reader,
@@ -12591,7 +12701,7 @@ fn build_reresolve_edges(
         rdeps,
         db_symbols,
         known_files,
-        prepared_file_data,
+        options,
     );
     // The direct dependents are uncapped below `MAX_DIRECT_DEPENDENTS`, so a
     // large set is logged with its cost.
@@ -12612,18 +12722,26 @@ fn build_reresolve_edges_unlogged(
     rdeps: &std::collections::HashSet<String>,
     db_symbols: &[nestweaver_schema::Symbol],
     known_files: &std::collections::HashSet<String>,
-    prepared_file_data: Option<&PreparedFileData>,
+    LegacyReresolveOptions {
+        prepared_file_data,
+        mut fallback,
+    }: LegacyReresolveOptions<'_>,
 ) -> Result<Vec<nestweaver_schema::ResolvedEdge>, anyhow::Error> {
     // S = changed ∪ rdeps — files whose references need re-resolution.
     let mut scope: std::collections::HashSet<String> = changed.clone();
     scope.extend(rdeps.iter().cloned());
     let php_peers = php_function_resolution_peers(changed, known_files);
     scope.extend(php_peers.iter().cloned());
+    let legacy_scope = scope.clone();
+    if let Some(refresh) = &fallback {
+        scope.extend(refresh.expected_hashes.keys().cloned());
+    }
 
     let mut file_data: Vec<(String, Vec<RawSymbol>, Vec<RawReference>)> = Vec::new();
     let mut uid_to_file: HashMap<String, String> = HashMap::new();
     let mut file_languages: HashMap<String, Language> = HashMap::new();
     let mut type_envs = HashMap::new();
+    let mut fallback_sources = HashMap::new();
 
     for rel_str in &scope {
         let rel_path = Path::new(rel_str.as_str());
@@ -12635,11 +12753,14 @@ fn build_reresolve_edges_unlogged(
             // Removed paths also include contracts and other non-code inputs.
             continue;
         };
+        let expected_hash = fallback
+            .as_ref()
+            .and_then(|refresh| refresh.expected_hashes.get(rel_str));
         let (raw_symbols, raw_references) = if let Some((symbols, references)) =
             prepared_file_data.and_then(|prepared| prepared.get(rel_str))
         {
             (symbols.clone(), references.clone())
-        } else if language == Language::Go {
+        } else if language == Language::Go && expected_hash.is_none() {
             // Selecting a typed Go importer is insufficient without the
             // environment built from that very parse. Reuse the canonical
             // seeded-parse helper rather than a second AST-binding policy.
@@ -12655,10 +12776,36 @@ fn build_reresolve_edges_unlogged(
                 Ok(s) => s,
                 Err(_) => continue, // deleted/unreadable — nothing to re-resolve from
             };
+            let matches_published =
+                expected_hash.is_some_and(|hash| *hash == content_hash_hex(&source));
+            if !matches_published && !legacy_scope.contains(rel_str) {
+                continue;
+            }
             let parsed = match parse_source(&abs_path, &source) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
+            let verified_fallback =
+                matches_published && parsed.unparsable_skip(rel_str.clone()).is_none();
+            if verified_fallback && let Some(refresh) = &mut fallback {
+                refresh.reparsed.insert(rel_str.clone());
+            } else if !legacy_scope.contains(rel_str) {
+                continue;
+            }
+            if verified_fallback || language == Language::Go {
+                let env = nestweaver_resolver::types::TypeEnvironment::build(
+                    &source,
+                    language,
+                    &parsed.symbols,
+                    &parsed.type_bindings,
+                );
+                if env.binding_count() > 0 || env.has_scoped_call_assignments() {
+                    type_envs.insert(rel_str.clone(), env);
+                    if verified_fallback {
+                        fallback_sources.insert(rel_str.clone(), source);
+                    }
+                }
+            }
             (parsed.symbols, parsed.references)
         };
         file_languages.insert(rel_str.clone(), language);
@@ -12691,7 +12838,7 @@ fn build_reresolve_edges_unlogged(
         if !reader.accepts_path(Path::new(&sym.file_path)) {
             continue;
         }
-        if scope.contains(&sym.file_path) {
+        if file_languages.contains_key(&sym.file_path) {
             // Already in file_data from re-parsing above; just ensure
             // uid_to_file has the DB uid (the re-parsed uid should match,
             // but belt-and-suspenders).
@@ -12900,6 +13047,27 @@ fn build_reresolve_edges_unlogged(
         frontier = next;
     }
 
+    // Give verified fallback sources the same type and return propagation as
+    // the full resolver. Graph-only stubs carry no declaration return types.
+    if !fallback_sources.is_empty() {
+        let return_symbols: HashMap<&str, &RawSymbol> = file_data
+            .iter()
+            .flat_map(|(_, symbols, _)| symbols)
+            .filter(|symbol| {
+                symbol
+                    .type_info
+                    .as_ref()
+                    .is_some_and(|facts| facts.return_type.is_some())
+            })
+            .map(|symbol| (symbol.name.as_str(), symbol))
+            .collect();
+        for (path, source) in fallback_sources {
+            if let Some(env) = type_envs.get_mut(&path) {
+                env.seed_return_types(&source, &return_symbols);
+            }
+        }
+    }
+
     let resolved_edges = resolve_references_with_file_languages(
         &file_data,
         Language::JavaScript,
@@ -12924,15 +13092,15 @@ fn build_reresolve_edges_unlogged(
     // (edge insert is CREATE, not MERGE — duplicates would result).
     let insertable: Vec<_> = resolved_edges
         .into_iter()
-        .filter(|e| {
+        .filter_map(|e| {
             if e.target_uid.starts_with("unresolved:") {
-                return false;
+                return None;
             }
             let (Some(tf), Some(sf)) = (
                 uid_to_file.get(&e.target_uid),
                 uid_to_file.get(&e.source_uid),
             ) else {
-                return false;
+                return None;
             };
             if php_peers.contains(sf)
                 && e.evidence.iter().any(|e| {
@@ -12942,9 +13110,23 @@ fn build_reresolve_edges_unlogged(
                     )
                 })
             {
-                return true;
+                return Some(e);
             }
-            sf != tf && (changed.contains(tf.as_str()) || changed.contains(sf.as_str()))
+            if let Some(refresh) = &mut fallback
+                && refresh.reparsed.contains(sf)
+                && e.edge_type == nestweaver_schema::EdgeType::Calls
+                && e.evidence.iter().any(|evidence| {
+                    matches!(
+                        evidence.kind.as_str(),
+                        "same_package" | "same_package_ambiguous"
+                    )
+                })
+            {
+                refresh.calls.push(e);
+                return None;
+            }
+            (sf != tf && (changed.contains(tf.as_str()) || changed.contains(sf.as_str())))
+                .then_some(e)
         })
         .collect();
 

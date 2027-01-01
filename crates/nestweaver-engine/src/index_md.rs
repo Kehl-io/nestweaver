@@ -1906,35 +1906,36 @@ fn replace_reconciliation_debt(db_path: &Path, key: String, mut owed: Vec<Skippe
 /// deleted — so a "could not read" or owed entry does not outlive the
 /// problem until the next restart. Other entries, and other roots, stay.
 pub(crate) fn clear_code_reconciliation_paths(db_path: &Path, repo_root: &Path, paths: &[PathBuf]) {
-    clear_reconciliation_paths(db_path, code_watch_key(repo_root), paths);
+    if !paths.is_empty() {
+        clear_reconciliation_paths(db_path, code_watch_key(repo_root), |owed| {
+            paths.iter().any(|landed| owed.starts_with(landed))
+        });
+    }
 }
 
-/// nw-668: the vault twin of [`clear_code_reconciliation_paths`] — drop
-/// `vault_root`'s owed entries for `paths` once a batch has landed them
-/// (text AND code links), so a disclosure does not outlive the problem until
-/// the scheduled retry. The vault-root entry (an uncomputable drift) is never
-/// under a note path, so it stays.
+/// Settle exactly the notes whose text and code links landed. A path ending
+/// in `.md` can also be a directory. Its own settlement cannot settle a note
+/// below it, and the vault-root entry records a separate drift failure.
 pub(crate) fn clear_vault_reconciliation_paths(
     db_path: &Path,
     vault_root: &Path,
     paths: &[PathBuf],
 ) {
-    clear_reconciliation_paths(db_path, vault_root.to_string_lossy().into_owned(), paths);
-}
-
-/// One implementation behind both watchers' clears.
-fn clear_reconciliation_paths(db_path: &Path, key: String, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
+    let landed: HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+    clear_reconciliation_paths(db_path, vault_root.to_string_lossy().into_owned(), |owed| {
+        owed != vault_root && landed.contains(owed)
+    });
+}
+
+/// One implementation behind both watchers' clears.
+fn clear_reconciliation_paths(db_path: &Path, key: String, matches: impl Fn(&Path) -> bool) {
     update_skipped_notes_sidecar(db_path, |mut sidecar| {
         let entries = sidecar.reconciliation_pending.get_mut(&key)?;
         let before = entries.len();
-        entries.retain(|file| {
-            !paths
-                .iter()
-                .any(|path| Path::new(&file.path).starts_with(path))
-        });
+        entries.retain(|file| !matches(Path::new(&file.path)));
         if entries.len() == before {
             return None;
         }
@@ -15043,6 +15044,32 @@ mod watch_reconciliation_disclosure_tests {
             skipped["paths"][0],
             serde_json::json!(vault_root.join("z-owed.md").to_string_lossy()),
             "{skipped}"
+        );
+    }
+
+    #[test]
+    fn vault_reconciliation_settlement_preserves_root_and_descendant_debt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("brain.lbug");
+        let root = dir.path().join("vault");
+        let landed = root.join("former-note.md");
+        let nested = landed.join("still-owed.md");
+        record_vault_reconciliation_debt(
+            Some(&db_path),
+            &root,
+            &[root.clone(), landed.clone(), nested.clone()],
+            Some("earlier collision"),
+        );
+
+        clear_vault_reconciliation_paths(&db_path, &root, &[root.clone(), landed]);
+
+        let sidecar = load_skipped_notes_sidecar(&db_path);
+        let rows = &sidecar.reconciliation_pending[root.to_string_lossy().as_ref()];
+        let owed: Vec<_> = rows.iter().map(|row| Path::new(&row.path)).collect();
+        assert_eq!(owed, vec![root.as_path(), nested.as_path()]);
+        assert!(
+            rows.iter()
+                .all(|row| row.reason.contains("earlier collision"))
         );
     }
 

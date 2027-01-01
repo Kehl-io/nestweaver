@@ -3773,6 +3773,14 @@ impl GraphStore {
         repo_uid: &str,
     ) -> Result<Vec<(String, String)>, StoreError> {
         let conn = self.conn()?;
+        Self::list_file_hashes_by_repo_on(&conn, repo_uid)
+    }
+
+    /// Read file hashes from the caller's in-flight transaction.
+    pub fn list_file_hashes_by_repo_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
         let q = "MATCH (f:File) WHERE f.repo_uid = $repo RETURN f.path, f.content_hash";
         let mut stmt = conn
             .prepare(q)

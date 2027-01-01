@@ -1779,6 +1779,19 @@ impl BrainWatcher {
         batch: Vec<PathBuf>,
         on_change: &Option<Box<dyn Fn() + Send>>,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
+        self.process_batch_with_debt_settlement(store, tantivy, v_uid, batch, on_change, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_batch_with_debt_settlement(
+        &self,
+        store: &GraphStore,
+        tantivy: Option<&TantivyIndex>,
+        v_uid: &str,
+        batch: Vec<PathBuf>,
+        on_change: &Option<Box<dyn Fn() + Send>>,
+        settle_mixed_replay: bool,
+    ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         // nw-0rmg: classify the root before any planning or write, and before
         // the policy check (which reads `.brainignore` under the root and
         // would fail the same way for an unreachable one).
@@ -1905,6 +1918,13 @@ impl BrainWatcher {
             build_symbol_index_started.elapsed().as_millis() as u64;
 
         let mut batch_failures = Vec::new();
+        // A mixed replay settles debt only after mandatory publication. An
+        // ordinary batch can still settle successful sidecar chunks as it runs.
+        let sidecar_settlement_db = if settle_mixed_replay {
+            None
+        } else {
+            store.db_path()
+        };
         let mut sidecar_debt = None;
         let mut refresh_debt: Option<SidecarDebt> = None;
         if graph_batch {
@@ -1992,6 +2012,7 @@ impl BrainWatcher {
                         &note_tags,
                         &HashMap::new(),
                         &mut phase_timings,
+                        sidecar_settlement_db,
                     )?;
                     phase_timings.sidecars_ms = sidecars_started.elapsed().as_millis() as u64;
                     None
@@ -2023,6 +2044,7 @@ impl BrainWatcher {
                     &note_tags,
                     &committed_sources,
                     &mut phase_timings,
+                    sidecar_settlement_db,
                 )?;
                 phase_timings.sidecars_ms = sidecars_started.elapsed().as_millis() as u64;
             }
@@ -2083,6 +2105,22 @@ impl BrainWatcher {
                 // shows the actual last-indexed time, not max(modified_at).
                 if let Err(e) = crate::extensions::record_last_indexed_at(&self.db_path, v_uid) {
                     batch_failures.push(format!("record last_indexed_at: {e:#}"));
+                }
+
+                // A successful mixed replay settles the notes it actually processed,
+                // even when there was no code-link chunk to flush. Persist settlement
+                // after mandatory publication, leaving deferred paths and reasons intact.
+                if settle_mixed_replay
+                    && batch_failures.is_empty()
+                    && refresh_debt.is_none()
+                    && sidecar_debt.is_none()
+                    && let Some(db_path) = store.db_path()
+                {
+                    crate::index_md::clear_vault_reconciliation_paths(
+                        db_path,
+                        &self.vault_root,
+                        &graph_paths,
+                    );
                 }
 
                 if let Some(cb) = on_change {
@@ -2245,7 +2283,14 @@ impl BrainWatcher {
                     notes = paths.len(),
                     "BrainWatcher startup: reconciling notes changed while no watcher ran"
                 );
-                match self.process_batch(store, tantivy, v_uid, paths.clone(), on_change) {
+                match self.process_batch_with_debt_settlement(
+                    store,
+                    tantivy,
+                    v_uid,
+                    paths.clone(),
+                    on_change,
+                    !deferred.is_empty(),
+                ) {
                     Ok(Some(debt)) => {
                         let pending = PendingReconciliation {
                             paths: Some(deferred),
@@ -2524,6 +2569,7 @@ impl BrainWatcher {
         note_tags: &HashMap<String, Vec<String>>,
         sources: &HashMap<PathBuf, String>,
         timings: &mut BatchPhaseTimings,
+        settlement_db: Option<&Path>,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         let setup_started = Instant::now();
         let mut targets = Vec::with_capacity(paths.len());
@@ -2564,7 +2610,7 @@ impl BrainWatcher {
         let mut chunk: Vec<crate::cross_domain::ScannedNote> = Vec::new();
         let mut chunk_paths: Vec<PathBuf> = Vec::new();
         let mut removals = Vec::new();
-        let mut removed_paths: Vec<PathBuf> = Vec::new();
+        let mut removed_paths = Vec::new();
         let mut docs: Vec<nestweaver_store::tantivy_index::NoteDocBatchEntry> = Vec::new();
         let total_chunks = targets.len().div_ceil(crate::cross_domain::NOTES_PER_TXN);
         let mut completed_chunks = 0;
@@ -2573,7 +2619,14 @@ impl BrainWatcher {
             // chunk of scanned edges is ever held.
             if chunk.len() == crate::cross_domain::NOTES_PER_TXN {
                 let _lease = self.try_acquire_batch_lease(true, "watch_vault_sidecars")?;
-                self.flush_sidecar_chunk(store, &chunk, &chunk_paths, timings, &mut debt);
+                self.flush_sidecar_chunk(
+                    store,
+                    &chunk,
+                    &chunk_paths,
+                    timings,
+                    &mut debt,
+                    settlement_db,
+                );
                 completed_chunks += 1;
                 tracing::info!(
                     completed_chunks,
@@ -2656,7 +2709,14 @@ impl BrainWatcher {
         let tantivy_work = tantivy.filter(|_| !docs.is_empty() || !removals.is_empty());
         if !chunk.is_empty() || tantivy_work.is_some() {
             let _lease = self.try_acquire_batch_lease(true, "watch_vault_sidecars")?;
-            self.flush_sidecar_chunk(store, &chunk, &chunk_paths, timings, &mut debt);
+            self.flush_sidecar_chunk(
+                store,
+                &chunk,
+                &chunk_paths,
+                timings,
+                &mut debt,
+                settlement_db,
+            );
             tracing::info!(
                 completed_chunks = completed_chunks + 1,
                 total_chunks,
@@ -2669,7 +2729,7 @@ impl BrainWatcher {
             }
         }
         // A deleted note owes nothing any more.
-        if let Some(db_path) = store.db_path() {
+        if let Some(db_path) = settlement_db {
             crate::index_md::clear_vault_reconciliation_paths(
                 db_path,
                 &self.vault_root,
@@ -2688,6 +2748,7 @@ impl BrainWatcher {
         chunk_paths: &[PathBuf],
         timings: &mut BatchPhaseTimings,
         debt: &mut Option<SidecarDebt>,
+        settlement_db: Option<&Path>,
     ) {
         if chunk.is_empty() {
             return;
@@ -2708,9 +2769,8 @@ impl BrainWatcher {
                 Ok(stats) => {
                     timings.sidecar_transactions += stats.transactions;
                     timings.sidecar_statements += stats.statements;
-                    // These notes' text and links have both landed: settle
-                    // any owed disclosure now rather than at the next retry.
-                    if let Some(db_path) = store.db_path() {
+                    // These notes' text and links have both landed.
+                    if let Some(db_path) = settlement_db {
                         crate::index_md::clear_vault_reconciliation_paths(
                             db_path,
                             &self.vault_root,
@@ -8074,6 +8134,22 @@ mod tests {
             &[a.clone(), b.clone()],
             Some("earlier collision"),
         );
+        crate::index_md::record_vault_owed_paths(
+            Some(&fx.db_path),
+            &fx.root,
+            std::slice::from_ref(&b),
+            "retained read failure",
+            false,
+            crate::index_md::OWED_UNREADABLE_NOTE,
+        );
+        let other_root = fx._db_dir.path().join("other-vault");
+        let other_note = other_root.join("other.md");
+        crate::index_md::record_vault_reconciliation_debt(
+            Some(&fx.db_path),
+            &other_root,
+            std::slice::from_ref(&other_note),
+            Some("unrelated collision"),
+        );
         let _restore = Restore(fx.root.join("locked"));
         fs::set_permissions(fx.root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
 
@@ -8109,6 +8185,37 @@ mod tests {
             vec![b.clone()],
             "only the unreadable note stays owed"
         );
+        let sidecar = crate::index_md::load_skipped_notes_sidecar(&fx.db_path);
+        let rows = &sidecar.reconciliation_pending[fx.root.to_string_lossy().as_ref()];
+        assert!(
+            rows[0]
+                .reason
+                .contains(crate::index_md::OWED_UNREADABLE_NOTE)
+        );
+        assert!(rows[0].reason.contains("retained read failure"));
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&fx.db_path, &other_root),
+            vec![other_note],
+        );
+
+        // Recreate the watcher and retry from persisted paths while access
+        // is still denied. The published sibling must not trigger another batch.
+        let generation = fx.store.graph_generation();
+        let watcher = BrainWatcher::new(&fx.db_path, &fx.root, "default", "test");
+        let pending = watcher
+            .attempt_reconciliation(
+                &fx.store,
+                None,
+                &fx.v_uid,
+                &None,
+                Some(Vec::new()),
+                still_owed,
+                0,
+            )
+            .unwrap()
+            .expect("the unreadable note is still owed after restart");
+        assert_eq!(pending.paths.as_deref(), Some(std::slice::from_ref(&b)));
+        assert_eq!(fx.store.graph_generation(), generation);
 
         // Permission returns: the retry replays only `b`, lands it, and the
         // debt clears (T-N666s1 fix list, item 3).

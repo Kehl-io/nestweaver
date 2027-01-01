@@ -6186,7 +6186,14 @@ fn index_setup_retries_secondary_before_writing_done_marker() {
         .assert()
         .success();
 
-    assert!(repo.join(".cursor/mcp.json").exists());
+    let registration_path = repo.join(".cursor/mcp.json");
+    let registration = std::fs::read(&registration_path).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&registration).unwrap();
+    assert_eq!(config["mcpServers"]["nestweaver"]["command"], "nestweaver");
+    assert_eq!(
+        std::fs::read(&rules_path).unwrap(),
+        b"blocks directory creation"
+    );
     assert!(!rules_path.join("nestweaver.mdc").exists());
     assert!(!marker.exists());
 
@@ -6204,6 +6211,7 @@ fn index_setup_retries_secondary_before_writing_done_marker() {
 
     assert!(rules_path.join("nestweaver.mdc").exists());
     assert!(marker.exists());
+    assert_eq!(std::fs::read(registration_path).unwrap(), registration);
 }
 
 // ── nw-087: missing-DB guard matrix ───────────────────────────────────
