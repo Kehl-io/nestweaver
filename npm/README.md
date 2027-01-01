@@ -88,15 +88,15 @@ Use the same database and configuration bindings throughout the upgrade.
 1. Validate your instance config with the new binary using
    `nestweaver config validate <config>`.
 2. Run `nestweaver stale-check --db <db> --config <config>`. This release uses
-   resolver generation 33 and parsed cache 26. Force-index each repository
+   resolver generation 34 and parsed cache 27. Force-index each repository
    reported as `outdated_resolver` with
    `nestweaver index --repo <path> --db <db> --config <config> --force`.
-   Repositories indexed by 12.4.5 or earlier require the resolver upgrade. An incremental index at the same
-   Git commit can leave old edges in place. Inspect any repository reported as
+   Repositories indexed by 12.4.6 or earlier need the resolver upgrade. An
+   incremental index at the same Git commit can leave old edges in place. Inspect any repository reported as
    `unverifiable`: restore the intended checkout, or for an intentionally
    indexed Git-backed subdirectory, verify its identity and explicitly index
    that directory again with the same database and config.
-3. The daemon re-derives eligible vaults for Markdown derivation 7. If a vault
+3. The daemon re-derives eligible vaults for Markdown derivation 8. If a vault
    still needs a refresh, run
    `nestweaver brain refresh <vault> --db <db> --config <config>`.
 4. Restart editors and agents after the reindex and vault checks. Compare

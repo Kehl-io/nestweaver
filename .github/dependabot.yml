@@ -13,6 +13,11 @@ updates:
       rust-dependencies:
         patterns:
           - "*"
+        # Native storage/TLS and traversal changes need separate qualification.
+        exclude-patterns:
+          - "lbug"
+          - "openssl-sys"
+          - "walkdir"
 
   - package-ecosystem: "github-actions"
     directory: "/"

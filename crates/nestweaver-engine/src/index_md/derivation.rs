@@ -19,7 +19,9 @@ use std::time::Duration;
 /// block references.
 /// 7: Comrak 1.4 fixes nested Markdown links and heading text; refresh notes
 /// to remove invalid outer links and replace old heading identities.
-pub const MARKDOWN_LINK_DERIVATION_VERSION: u32 = 7;
+/// 8: Comrak 1.5 preserves inline code after an unmatched backtick run.
+/// Re-derive notes whose heading text and link masking came from older parses.
+pub const MARKDOWN_LINK_DERIVATION_VERSION: u32 = 8;
 const MAX_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CAPTURE_NOTES: usize = 100_000;
 const PREPARATION_BUDGET: Duration = Duration::from_secs(60);
