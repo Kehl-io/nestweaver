@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+## [12.4.6](https://github.com/Kehl-io/nestweaver/compare/v12.4.5...v12.4.6) (2027-01-01)
+
+
+### Bug Fixes
+
+* **brain:** confirm saved perspective deletion ([69efd34](https://github.com/Kehl-io/nestweaver/commit/69efd348e5b29d0accd90096952103f76620ede0))
+* **brain:** isolate corrupt saved views and publish updates atomically ([983cd2c](https://github.com/Kehl-io/nestweaver/commit/983cd2ccb2b1858d5b8a8c3e2614c940a2c790f7))
+* **brain:** render note details before related reads finish ([8e8c63f](https://github.com/Kehl-io/nestweaver/commit/8e8c63ff40c64f8ef205f40847adf47831cca54a))
+* **brain:** report persisted admin queue and current write ownership ([71b8fb4](https://github.com/Kehl-io/nestweaver/commit/71b8fb4d3aa09d3c5773ac93c8267b0daaeedb1d))
+* **brain:** use displayed admin repository names for removal ([b8f9cb2](https://github.com/Kehl-io/nestweaver/commit/b8f9cb27d1874abb2dc07c215c911899d5cf0603))
+* classify shared Git exclude failure as a source change ([dfe5481](https://github.com/Kehl-io/nestweaver/commit/dfe5481d8fa025ae60d4af1c048a4a85c22761b5))
+* **cli:** explain interrupted indexing and vault recovery ([9349013](https://github.com/Kehl-io/nestweaver/commit/93490136f23b582eaa1812e18e29b3893be4407f))
+* **cli:** stop supervision when authorization disallows serving ([a460744](https://github.com/Kehl-io/nestweaver/commit/a460744fce352a2e6573a4e3bc13f5ab3b250db2))
+* **clusters:** qualify cached sidecars and stale membership coverage (nw-1025) ([429b2a0](https://github.com/Kehl-io/nestweaver/commit/429b2a051fe37b750ef99cb5afd0961f4b120a49))
+* **daemon:** close inherited caller descriptors at startup ([9dda06a](https://github.com/Kehl-io/nestweaver/commit/9dda06a75155bc0397af31473bc92f9bcca71b8d))
+* **daemon:** disclose effective authorization policy to operators ([8a067eb](https://github.com/Kehl-io/nestweaver/commit/8a067ebe54a3c474c1c52723ee531375ed4ceec6))
+* **daemon:** identify automatic reindex retry costs ([a056262](https://github.com/Kehl-io/nestweaver/commit/a0562629509f658dab8f373746429546e42309a8))
+* **daemon:** pin automatic vault policy to the watched root ([d6456aa](https://github.com/Kehl-io/nestweaver/commit/d6456aaa6107c36bf69a27b9db038937001e5cd6))
+* **daemon:** reject vault root changes during policy inventory ([3e6f52d](https://github.com/Kehl-io/nestweaver/commit/3e6f52d305bf9fcd67ba0edda63df2363c9011dd))
+* **daemon:** renew search debt before publishing vault policy ([d5eee55](https://github.com/Kehl-io/nestweaver/commit/d5eee55bc056b78f8a56a0bfea919b13f0072610))
+* **daemon:** require opt-in to unrestricted loopback UI ([93bef84](https://github.com/Kehl-io/nestweaver/commit/93bef84dbfc4addbf9e96249eb1a370d2a8692c0))
+* **daemon:** resume vault watching when its root returns ([1b46ea8](https://github.com/Kehl-io/nestweaver/commit/1b46ea8a5df991be03c65d503dfe3a67ca9eef7c))
+* **daemon:** retain excluded vault debt until policy publication ([52bc9eb](https://github.com/Kehl-io/nestweaver/commit/52bc9eb58e527a241e0058832a0ef70b7c39a5d7))
+* **daemon:** reuse a proven vault policy search rebuild ([7f22861](https://github.com/Kehl-io/nestweaver/commit/7f228613dc7689d8294c8bf8c19d3a78bee97056))
+* **docs:** match full HTTPS repository URLs in authorization example ([7e49a5b](https://github.com/Kehl-io/nestweaver/commit/7e49a5b5a1d0d6f4c01da4c9e6bce25a9123b36b))
+* **docs:** show one configured query token in authorization examples ([7966503](https://github.com/Kehl-io/nestweaver/commit/796650375e2e72c7bcec850d4a08be9c1bd46f22))
+* **engine:** invalidate pre-recovery SQLite parser facts ([f849212](https://github.com/Kehl-io/nestweaver/commit/f849212865f12cb4228cfc10bd4b03d69da0d434))
+* exclude retired Tantivy writers from rebuild proof ([f3bbf7c](https://github.com/Kehl-io/nestweaver/commit/f3bbf7cbcf3971a689f32eff664c70466c390335))
+* **federation:** require usable upstream replies on fallback routes ([ad6accc](https://github.com/Kehl-io/nestweaver/commit/ad6accc499218f3985fe93d349bf697f82424333))
+* **graph:** normalize changed-file paths at admission (nw-1055) ([40e855d](https://github.com/Kehl-io/nestweaver/commit/40e855d020217a71d4ca0e37ce34fe3c3424db5d))
+* **impact:** bound stale resolver details by complete remedies ([28ce08c](https://github.com/Kehl-io/nestweaver/commit/28ce08ced059476e409835819d50ac935e1f337d))
+* **impact:** keep refusal details on coalesced reads ([3453ec9](https://github.com/Kehl-io/nestweaver/commit/3453ec92f1c923ff742b5a5755d98abd944405ae))
+* **impact:** report structured stale resolver refusals ([e282377](https://github.com/Kehl-io/nestweaver/commit/e282377111e561aca4ef0c15025735fcf2371cf3))
+* keep unreadable vault retries out of graph publication ([4e540a7](https://github.com/Kehl-io/nestweaver/commit/4e540a7f3877f797b23bf9b3fb800f11fbb809c8))
+* **markdown:** stop rescanning unterminated wikilinks (nw-1065) ([2e70d69](https://github.com/Kehl-io/nestweaver/commit/2e70d69bf2313b2a423ef1616ec88b5e15463bd1))
+* **mcp:** share the initialize result across transports ([05bafb0](https://github.com/Kehl-io/nestweaver/commit/05bafb0e82fd1a4e6c541d57e04e9996fde4ca51))
+* **parser:** fence repeated SQLite trigger recovery ([f34d833](https://github.com/Kehl-io/nestweaver/commit/f34d833db0f462735ee4fbba7b98cfdadf1da6e3))
+* **parser:** recover statements after SQLite triggers ([3775f91](https://github.com/Kehl-io/nestweaver/commit/3775f9184da97820c68b362209361081704f5fd1))
+* preserve regression-sensitive indexing, setup, and web state ([a58d84e](https://github.com/Kehl-io/nestweaver/commit/a58d84e44f85ce72bbf7aa64f871a80c35695628))
+* refresh stale startup unreadable directory details ([8e11aad](https://github.com/Kehl-io/nestweaver/commit/8e11aad5f1e588df39fe3e4e56d5f37a8656a8d8))
+* **resolver:** disclose ambiguous same-package call guesses (nw-1038) ([2b75ad6](https://github.com/Kehl-io/nestweaver/commit/2b75ad6f1ca474fef76913dc49c4a83c3c2dc2fd))
+* retry tracked unwatchable directories while idle ([7f069e0](https://github.com/Kehl-io/nestweaver/commit/7f069e02c163d36aa7f9ed4d3796db5ffc7bb863))
+* reuse bounded automatic reindex preparation on one retry ([58051dd](https://github.com/Kehl-io/nestweaver/commit/58051dda7005586feb174acd919186be1d4d2b7a))
+* **setup:** explain blocked paths and accept blank configuration ([259db90](https://github.com/Kehl-io/nestweaver/commit/259db90ff643b65c0df3baeaeed3b77b3fbad7ea))
+* **vault:** distinguish retries for interrupted first adds ([cece611](https://github.com/Kehl-io/nestweaver/commit/cece611b8322d27d84fd94b851734b0d1bef458a))
+* verify the selected daemon before attaching the macOS UI ([57d4b06](https://github.com/Kehl-io/nestweaver/commit/57d4b060f0dd2b17f9aad7787485e2249a80bd1b))
+* **watcher:** keep deferred wikilink sources separate from landed notes ([d4b3daf](https://github.com/Kehl-io/nestweaver/commit/d4b3daf42cab27eeb3cad7d24aba27f7547331dd))
+* **watcher:** retain code-link debt when symbol lookup fails ([76c18ee](https://github.com/Kehl-io/nestweaver/commit/76c18ee87c62b67e5dbfbbb2f21296a3044827e9))
+* **web:** retain shared state in Context timing helper ([de452c3](https://github.com/Kehl-io/nestweaver/commit/de452c3e8dc38138eef8e1a8fd33fd233de1b7cb))
+
 ## [12.4.5](https://github.com/Kehl-io/nestweaver/compare/v12.4.4...v12.4.5) (2026-12-26)
 
 ### Upgrade notes
