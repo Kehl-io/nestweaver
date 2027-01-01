@@ -297,11 +297,19 @@ pub(crate) enum DebtKind {
     PolicyChanged,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DebtSettlement {
+    Live,
+    Replay,
+    MixedReplay,
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test failpoint (nw-668): fail this many upcoming note-structure reads
     /// in the sidecar phase.
     static FAIL_NOTE_STRUCTURE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_SYMBOL_INDEX_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// A committed note's sections, and its headings when `with_headings`, for
@@ -1779,7 +1787,14 @@ impl BrainWatcher {
         batch: Vec<PathBuf>,
         on_change: &Option<Box<dyn Fn() + Send>>,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
-        self.process_batch_with_debt_settlement(store, tantivy, v_uid, batch, on_change, false)
+        self.process_batch_with_debt_settlement(
+            store,
+            tantivy,
+            v_uid,
+            batch,
+            on_change,
+            DebtSettlement::Live,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1790,7 +1805,7 @@ impl BrainWatcher {
         v_uid: &str,
         batch: Vec<PathBuf>,
         on_change: &Option<Box<dyn Fn() + Send>>,
-        settle_mixed_replay: bool,
+        settlement: DebtSettlement,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         // nw-0rmg: classify the root before any planning or write, and before
         // the policy check (which reads `.brainignore` under the root and
@@ -1912,19 +1927,11 @@ impl BrainWatcher {
         let mut phase_timings = BatchPhaseTimings::default();
 
         let build_symbol_index_started = Instant::now();
-        let symbol_index =
-            crate::cross_domain::build_symbol_index_with_config(store, &self.cross_domain).ok();
+        let symbol_index = self.build_sidecar_symbol_index(store).ok();
         phase_timings.build_symbol_index_ms =
             build_symbol_index_started.elapsed().as_millis() as u64;
 
         let mut batch_failures = Vec::new();
-        // A mixed replay settles debt only after mandatory publication. An
-        // ordinary batch can still settle successful sidecar chunks as it runs.
-        let sidecar_settlement_db = if settle_mixed_replay {
-            None
-        } else {
-            store.db_path()
-        };
         let mut sidecar_debt = None;
         let mut refresh_debt: Option<SidecarDebt> = None;
         if graph_batch {
@@ -2012,7 +2019,7 @@ impl BrainWatcher {
                         &note_tags,
                         &HashMap::new(),
                         &mut phase_timings,
-                        sidecar_settlement_db,
+                        settlement,
                     )?;
                     phase_timings.sidecars_ms = sidecars_started.elapsed().as_millis() as u64;
                     None
@@ -2044,7 +2051,7 @@ impl BrainWatcher {
                     &note_tags,
                     &committed_sources,
                     &mut phase_timings,
-                    sidecar_settlement_db,
+                    settlement,
                 )?;
                 phase_timings.sidecars_ms = sidecars_started.elapsed().as_millis() as u64;
             }
@@ -2110,7 +2117,7 @@ impl BrainWatcher {
                 // A successful mixed replay settles the notes it actually processed,
                 // even when there was no code-link chunk to flush. Persist settlement
                 // after mandatory publication, leaving deferred paths and reasons intact.
-                if settle_mixed_replay
+                if settlement == DebtSettlement::MixedReplay
                     && batch_failures.is_empty()
                     && refresh_debt.is_none()
                     && sidecar_debt.is_none()
@@ -2289,7 +2296,11 @@ impl BrainWatcher {
                     v_uid,
                     paths.clone(),
                     on_change,
-                    !deferred.is_empty(),
+                    if deferred.is_empty() {
+                        DebtSettlement::Replay
+                    } else {
+                        DebtSettlement::MixedReplay
+                    },
                 ) {
                     Ok(Some(debt)) => {
                         let pending = PendingReconciliation {
@@ -2569,7 +2580,7 @@ impl BrainWatcher {
         note_tags: &HashMap<String, Vec<String>>,
         sources: &HashMap<PathBuf, String>,
         timings: &mut BatchPhaseTimings,
-        settlement_db: Option<&Path>,
+        settlement: DebtSettlement,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         let setup_started = Instant::now();
         let mut targets = Vec::with_capacity(paths.len());
@@ -2585,27 +2596,34 @@ impl BrainWatcher {
             .map(|note| (note.uid.clone(), note))
             .collect();
         let built_index;
+        let mut symbol_index_error = None;
         let index = match symbols {
             Some(index) => Some(index),
-            None => {
-                match crate::cross_domain::build_symbol_index_with_config(store, &self.cross_domain)
-                {
-                    Ok(index) => {
-                        built_index = index;
-                        Some(&built_index)
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "watcher cross-domain refresh failed");
-                        None
-                    }
+            None => match self.build_sidecar_symbol_index(store) {
+                Ok(index) => {
+                    built_index = index;
+                    Some(&built_index)
                 }
-            }
+                Err(error) => {
+                    tracing::warn!(%error, "watcher cross-domain refresh failed");
+                    if settlement != DebtSettlement::Live {
+                        symbol_index_error = Some(format!("{error:#}"));
+                    }
+                    None
+                }
+            },
         }
         // No code indexed: nothing to bridge to, and existing edges are left
         // alone, as the per-note path did.
         .filter(|index| !index.is_empty());
         timings.sidecar_scan_ms += setup_started.elapsed().as_millis() as u64;
 
+        // Mixed replay settles debt only after mandatory publication.
+        let settlement_db = if settlement == DebtSettlement::MixedReplay {
+            None
+        } else {
+            store.db_path()
+        };
         let mut debt: Option<SidecarDebt> = None;
         let mut chunk: Vec<crate::cross_domain::ScannedNote> = Vec::new();
         let mut chunk_paths: Vec<PathBuf> = Vec::new();
@@ -2666,13 +2684,17 @@ impl BrainWatcher {
             // Every note still in the graph was read by this refresh (an
             // oversized one is dropped, a read failure fails the refresh), so
             // its committed source is here.
-            if let Some(index) = index
-                && let Some(source) = sources.get(relative)
-            {
-                chunk.push(crate::cross_domain::scan_note_source(
-                    uid, source, &sections, index,
-                ));
-                chunk_paths.push((*path).clone());
+            if let Some(source) = sources.get(relative) {
+                if let Some(index) = index {
+                    chunk.push(crate::cross_domain::scan_note_source(
+                        uid, source, &sections, index,
+                    ));
+                    chunk_paths.push((*path).clone());
+                } else if let Some(error) = &symbol_index_error {
+                    // Text and search can still publish. Unlike a successful
+                    // empty index, the failed lookup cannot settle code links.
+                    owe(&mut debt, std::slice::from_ref(*path), error);
+                }
             }
             if tantivy.is_some() {
                 let section_docs: Vec<_> = sections
@@ -2737,6 +2759,21 @@ impl BrainWatcher {
             );
         }
         Ok(debt)
+    }
+
+    fn build_sidecar_symbol_index(
+        &self,
+        store: &GraphStore,
+    ) -> anyhow::Result<crate::cross_domain::SymbolIndex> {
+        #[cfg(test)]
+        if FAIL_SYMBOL_INDEX_BUILDS.with(|fail| {
+            let armed = fail.get();
+            fail.set(armed.saturating_sub(1));
+            armed > 0
+        }) {
+            anyhow::bail!("injected watcher symbol index failure");
+        }
+        crate::cross_domain::build_symbol_index_with_config(store, &self.cross_domain)
     }
 
     /// Flush one chunk of scanned notes (caller holds the lease), retrying
@@ -8156,6 +8193,39 @@ mod tests {
         let watcher = BrainWatcher::new(&fx.db_path, &fx.root, "default", "test");
         let owed = crate::index_md::vault_owed_note_paths(&fx.db_path, &fx.root);
         assert_eq!(owed.len(), 2, "precondition: both notes are owed");
+
+        // Both symbol lookups fail on this replay, rather than succeeding
+        // with an empty index. The readable note's text can land, but its
+        // code-link debt must survive in memory and on disk.
+        FAIL_SYMBOL_INDEX_BUILDS.with(|fail| fail.set(2));
+        let failed_lookup = watcher.attempt_reconciliation(
+            &fx.store,
+            None,
+            &fx.v_uid,
+            &None,
+            Some(Vec::new()),
+            owed.clone(),
+            0,
+        );
+        let unused_failures = FAIL_SYMBOL_INDEX_BUILDS.with(|fail| fail.replace(0));
+        assert_eq!(unused_failures, 0, "both symbol lookups were attempted");
+        let pending = failed_lookup.unwrap().expect("code links are still owed");
+        assert_eq!(pending.paths, Some(owed.clone()));
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&fx.db_path, &fx.root),
+            owed,
+        );
+        let sidecar = crate::index_md::load_skipped_notes_sidecar(&fx.db_path);
+        let rows = &sidecar.reconciliation_pending[fx.root.to_string_lossy().as_ref()];
+        assert!(rows[0].reason.contains(crate::index_md::OWED_CODE_LINKS));
+        assert!(
+            rows[0]
+                .reason
+                .contains("injected watcher symbol index failure")
+        );
+
+        // The next lookup succeeds with an empty index, which is enough to
+        // settle the readable note without settling its unreadable sibling.
         let pending = watcher
             .attempt_reconciliation(&fx.store, None, &fx.v_uid, &None, Some(Vec::new()), owed, 0)
             .expect("an unreadable owed note must not fail the replay")
