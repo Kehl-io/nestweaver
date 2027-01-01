@@ -16,6 +16,7 @@ pub mod paths;
 pub mod perspectives;
 pub mod presentations;
 pub mod repos;
+mod saved_sidecar;
 pub mod snapshot;
 pub mod source;
 pub mod symbols;

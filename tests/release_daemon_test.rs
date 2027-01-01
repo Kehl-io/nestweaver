@@ -132,6 +132,14 @@ fn daemon_exits_within_the_grace_when_a_client_never_answers_the_close() {
     run_shutdown_connections("silent-client");
 }
 
+// A real TCP gRPC peer reaches the network drain, which must both bound
+// a silent peer and avoid depending on its timer for a promptly closed one.
+#[test]
+fn daemon_tcp_grpc_shutdown_distinguishes_silent_and_closed_peers() {
+    run_shutdown_connections("silent-network-client");
+    run_shutdown_connections("closing-network-client");
+}
+
 // With a long connection grace, a second SIGTERM after the drain ends the wait
 // for a client that never closes. Same route as above.
 #[test]

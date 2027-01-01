@@ -195,9 +195,9 @@ use nestweaver_engine::{
     generate_cursor_rule_with_rules, generate_guide_with_tools, generate_summaries,
     index_markdown_directory_since_with_ignore_and_write_lease_and_note_limits,
     index_markdown_directory_with_ignore_and_deletion_count_and_write_lease_and_note_limits,
-    list_repos, list_services, load_alias_sidecar, load_clusters, load_clusters_with_generation,
-    lookup_symbol, record_last_indexed_at, render_text, save_clusters, save_cochange_sidecar,
-    save_summaries, search_symbols, suggest_links,
+    list_repos, list_services, load_alias_sidecar, load_clusters, lookup_symbol,
+    record_last_indexed_at, render_text, save_clusters, save_cochange_sidecar, save_summaries,
+    search_symbols, suggest_links,
 };
 use nestweaver_schema::{DEFAULT_DRAIN_CEILING_SECS, Symbol};
 use nestweaver_store::{GraphStore, QueryIntent, TantivyIndex};
@@ -493,6 +493,12 @@ fn daemon_route_model_override_is_honored(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The connection to the indexing daemon was interrupted before completion could be confirmed. Check daemon status, then retry the original command if the work is still pending."
+)]
+struct IndexProgressConnectionInterrupted(#[source] nestweaver_proto::IndexProgressStreamError);
+
 // ── Daemon index-stream phases ────────────────────────────────────────────────
 /// Drain one daemon index stream with the shared fail-closed terminal-state
 /// classifier while letting each CLI command preserve its progress rendering.
@@ -505,7 +511,15 @@ where
 {
     nestweaver_proto::consume_index_progress(stream, on_progress)
         .await
-        .map_err(Into::into)
+        .map_err(|error| {
+            if let nestweaver_proto::IndexProgressStreamError::Transport(status) = &error
+                && (status.code() == tonic::Code::Unavailable
+                    || std::error::Error::source(status).is_some())
+            {
+                return IndexProgressConnectionInterrupted(error).into();
+            }
+            error.into()
+        })
 }
 
 // ── Rich diagnostics ─────────────────────────────────────────────────────────
@@ -4341,7 +4355,7 @@ impl ClusterStaleDisclosure {
             |g| format!("generation {g}"),
         );
         format!(
-            "Note: the clusters sidecar was computed at {generation}, not the current graph; \
+            "Note: the clusters sidecar computed at {generation} is stale; \
              cluster ids are the stored ones. Run `nestweaver clusters` to refresh."
         )
     }
@@ -24898,14 +24912,13 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
             let effective_resolution =
                 resolution.unwrap_or_else(|| nestweaver_engine::default_cluster_resolution(&store));
 
-            let cached = load_clusters_with_generation(&db_path).ok().flatten();
-            let cache_is_fresh = !staleness.rankings_stale
-                && cached.as_ref().is_some_and(|(cached_output, generation)| {
-                    (cached_output.resolution - effective_resolution).abs() < f64::EPSILON
-                        && *generation == Some(current_generation)
-                });
-
-            if cache_is_fresh && let Some((cached_output, _)) = cached {
+            let cached = nestweaver_engine::load_clusters_checked(&db_path, current_generation)
+                .ok()
+                .flatten();
+            if !staleness.rankings_stale
+                && let Some((cached_output, None)) = cached
+                && (cached_output.resolution - effective_resolution).abs() < f64::EPSILON
+            {
                 out.status(&format!(
                     "Using cached clusters (resolution={effective_resolution}, generation={current_generation}) from sidecar."
                 ));
@@ -28557,7 +28570,18 @@ fn run(cli: Cli, out: &OutputConfig) -> anyhow::Result<(i32, Option<String>)> {
                     Err(error) if error_is_unresolved_repo_filter(&error) => {
                         return Ok((report_unresolved_repo_filter(&error, json), None));
                     }
-                    other => other?,
+                    Err(error) => {
+                        let Some(refusal) = impact_resolver_refusal(&error) else {
+                            return Err(error);
+                        };
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&refusal)?);
+                        } else if let Some(note) = refusal["note"].as_str() {
+                            eprintln!("{note}");
+                        }
+                        return Ok((EXIT_NOT_FOUND, None));
+                    }
+                    Ok(answer) => answer,
                 };
                 if let Some(value) = answer {
                     // nw-451: unwrap a two-tier envelope BEFORE anything reads
@@ -43218,6 +43242,7 @@ mod server_status_tests {
                 stale: 1,
                 dead_letter: 0,
             },
+            writer_operation: None,
             db_size_bytes: 0,
             symbols: SymbolStats { total: 8192 },
             queue: QueueStats {
@@ -44437,9 +44462,28 @@ mod daemon_index_phase_tests {
             |_| {},
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(transport.contains("connection reset"));
+        .unwrap_err();
+        assert!(
+            transport
+                .to_string()
+                .starts_with("The connection to the indexing daemon")
+        );
+        assert!(
+            transport
+                .chain()
+                .any(|cause| cause.to_string().contains("connection reset"))
+        );
+
+        let server_error = consume_cli_index_progress(
+            tonic::codegen::tokio_stream::iter(vec![Err(tonic::Status::permission_denied(
+                "not allowed",
+            ))]),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(!server_error.is::<IndexProgressConnectionInterrupted>());
+        assert!(server_error.to_string().contains("not allowed"));
 
         let mut forwarded = Vec::new();
         let malformed = consume_cli_index_progress(

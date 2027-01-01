@@ -1139,7 +1139,7 @@ impl CodeWatcher {
                                 self.repo_root.display()
                             ));
                         }
-                        continue;
+                        tree.retry_unwatchable_on_idle(Instant::now(), &self.stop_flag)
                     }
                     WatchReceive::Disconnected => {
                         tracing::warn!("code debouncer disconnected; exiting");
@@ -1160,6 +1160,9 @@ impl CodeWatcher {
             if tree.unwatchable() != subscribed_unwatchable.as_slice() {
                 subscribed_unwatchable = tree.unwatchable().to_vec();
                 self.sync_unwatched_dirs(&repo_url, &subscribed_unwatchable, false);
+            }
+            if batch.is_empty() {
+                continue;
             }
             // nw-808: `.git` is not source. A commit that changes no indexable
             // file only updates HEAD and refs, so it must still be able to
@@ -8949,6 +8952,81 @@ mod tests {
                 .iter()
                 .any(|s| s.name == "helper" || s.name == "gamma"),
         );
+    }
+
+    #[test]
+    fn watcher_reconciles_same_package_call_evidence_when_candidate_files_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(
+            root.join("caller.py"),
+            "def exercise():\n    return helper()\n",
+        )
+        .unwrap();
+        let helper = "def helper():\n    return 1\n";
+        std::fs::write(root.join("a.py"), helper).unwrap();
+        std::fs::write(root.join("other/control.py"), helper).unwrap();
+
+        let db = dir.path().join("watch.lbug");
+        let url = format!("file://{}", root.display());
+        let repo = nestweaver_schema::repo_uid("test", &url);
+        crate::index::index_directory(&root, &db, "test", &url, "initial").unwrap();
+        let store = GraphStore::open_or_create(&db).unwrap();
+        let watcher = CodeWatcher::new(&db, &root, "test");
+        let caller = nestweaver_schema::symbol_uid(&repo, "caller.py", "exercise", 1);
+        let winner = nestweaver_schema::symbol_uid(&repo, "a.py", "helper", 1);
+        let assert_call = |count| {
+            let calls = |store: &GraphStore| {
+                store
+                    .load_typed_edges()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|(source, _, kind, _, _)| source == &caller && kind == "CALLS")
+                    .collect::<Vec<_>>()
+            };
+            let (_, fresh) =
+                crate::index::index_directory_in_memory(&root, "test", &url, "fresh").unwrap();
+            let actual = calls(&store);
+            assert_eq!(actual, calls(&fresh), "incremental and fresh CALLS differ");
+            if count == 0 {
+                assert!(actual.is_empty(), "{actual:?}");
+                return;
+            }
+            let [(_, target, _, confidence, evidence)] = actual.as_slice() else {
+                panic!("expected exactly one call: {actual:?}");
+            };
+            assert_eq!(target, &winner);
+            if count == 1 {
+                assert!((confidence - 0.35).abs() < 0.000_001);
+                assert!(!evidence.contains("same_package_ambiguous"));
+            } else {
+                assert!((confidence - 0.30).abs() < 0.000_001);
+                assert!(evidence.contains(&format!("{count} equally ranked candidate files")));
+            }
+        };
+        assert_call(1);
+        for (name, contents, count) in [
+            ("b.py", Some(helper), 2),
+            ("z.py", Some(helper), 3),
+            ("z.py", Some("def something_else():\n    return 1\n"), 2),
+            ("b.py", None, 1),
+            ("z.py", Some(helper), 2),
+            ("z.py", None, 1),
+            ("a.py", None, 0),
+            ("a.py", Some(helper), 1),
+        ] {
+            let file = root.join(name);
+            match contents {
+                Some(text) => std::fs::write(&file, text).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            assert!(matches!(
+                process_fixture_batch(&watcher, &store, &repo, &root, &[file]),
+                WatchBatchOutcome::Published { .. }
+            ));
+            assert_call(count);
+        }
     }
 
     #[test]

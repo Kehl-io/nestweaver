@@ -61,6 +61,16 @@ When connected to a NestWeaver server (not a local daemon):
 - blast_radius returns local_impact + org_wide_impact when upstream is available
 - Results include _meta.sources indicating which data sources contributed";
 
+/// The initialize result advertised by each MCP transport.
+pub fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+        "instructions": SERVER_INSTRUCTIONS,
+    })
+}
+
 /// Canonical sidecar location for the Tantivy index. Lives next to the
 /// LadybugDB file: `<db>.tantivy/`.
 pub fn tantivy_sidecar_path(db_path: &Path) -> std::path::PathBuf {
@@ -458,20 +468,7 @@ fn dispatch_method_daemon_cancellable(
         return Frame::Error(error(id, error_code::INVALID_PARAMS, message));
     }
     match req.method.as_str() {
-        "initialize" => Frame::Success(success(
-            id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION,
-                },
-                "instructions": SERVER_INSTRUCTIONS
-            }),
-        )),
+        "initialize" => Frame::Success(success(id, initialize_result())),
 
         "notifications/initialized" | "initialized" => Frame::Success(success(id, Value::Null)),
 
@@ -736,20 +733,7 @@ fn dispatch_method_cancellable(
         return Frame::Error(error(id, error_code::INVALID_PARAMS, message));
     }
     match req.method.as_str() {
-        "initialize" => Frame::Success(success(
-            id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION,
-                },
-                "instructions": SERVER_INSTRUCTIONS
-            }),
-        )),
+        "initialize" => Frame::Success(success(id, initialize_result())),
 
         "notifications/initialized" | "initialized" => {
             // Notification — never reaches a sent frame, but we still need
@@ -1102,6 +1086,7 @@ mod tests {
                 assert!(resp.result["capabilities"]["tools"].is_object());
                 assert_eq!(resp.result["serverInfo"]["name"], SERVER_NAME);
                 assert!(resp.result["serverInfo"]["version"].is_string());
+                assert_eq!(resp.result["instructions"], SERVER_INSTRUCTIONS);
             }
             Frame::Error(e) => panic!("initialize should succeed: {}", e.error.message),
         }

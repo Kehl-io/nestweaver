@@ -2,7 +2,7 @@
 use super::{
     ConnectionGuard, DaemonState, IndexedSearchMutation, establish_search_reconciliation_debt,
     establish_search_reconciliation_debt_after, finish_search_reconciliation_with_proof,
-    run_full_vault_refresh_with_bridge_debt,
+    run_full_vault_refresh_with_bridge_debt, search_rebuild_covers_policy_write,
 };
 use nestweaver_engine::index_limits::NoteLimits;
 use nestweaver_engine::index_md::MarkdownRefreshResult;
@@ -754,12 +754,21 @@ fn reconcile_policy_named(
                 )?,
             "vault ignore policy changed before derivation stamping"
         );
-        let mutation = IndexedSearchMutation::Unknown;
         anyhow::ensure!(!cancelled(state), "vault policy reconciliation cancelled");
-        // This postflight owns the write gate for the complete rebuild. The
-        // proof helper also requires a clean, unchanged graph generation and
-        // a successfully cleared debt before another vault postflight can reuse it.
-        finish_search_reconciliation_with_proof(state, mutation, "vault_policy", admission, true)?;
+        if search_rebuild_covers_policy_write(state, admission, &result.publication) {
+            tracing::info!(
+                generation = result.publication.generation_after,
+                "a full search rebuild already covers the committed vault policy"
+            );
+        } else {
+            finish_search_reconciliation_with_proof(
+                state,
+                IndexedSearchMutation::Unknown,
+                "vault_policy",
+                admission,
+                true,
+            )?;
+        }
         stamp_from_refresh(
             state,
             &vault,

@@ -44,26 +44,35 @@ export function NoteDetail({ uid }: NoteDetailProps) {
     setLoading(!revalidating);
     setError(null);
 
+    const isCurrent = () => {
+      const current = useStore.getState();
+      return !controller.signal.aborted &&
+        current.graphEpoch === graphEpoch &&
+        current.activeWorkspaceId === workspaceId;
+    };
     const init = { signal: controller.signal };
-    Promise.all([
-      fetchNote(uid, controller.signal),
-      api.brainBacklinks(uid, 1000, init).catch(() => [] as BacklinkRow[]),
-      api.brainUnlinkedMentions(uid, init).catch(() => [] as UnlinkedMention[]),
-    ])
-      .then(([note, bl, um]) => {
-        if (!controller.signal.aborted && useStore.getState().graphEpoch === graphEpoch && useStore.getState().activeWorkspaceId === workspaceId) {
-          loadedNote.current = noteKey;
-          setDetail(note);
-          setBacklinks(bl);
-          setUnlinked(um);
-        }
+    void fetchNote(uid, controller.signal)
+      .then((note) => {
+        if (!isCurrent()) return;
+        loadedNote.current = noteKey;
+        setDetail(note);
       })
-      .catch((e) => {
-        if (!controller.signal.aborted && useStore.getState().graphEpoch === graphEpoch && useStore.getState().activeWorkspaceId === workspaceId) { errorNote.current = noteKey; setError(e.message ?? "Failed to load note"); }
+      .catch((error) => {
+        if (!isCurrent()) return;
+        errorNote.current = noteKey;
+        setError(error instanceof Error ? error.message : "Failed to load note");
       })
       .finally(() => {
-        if (!controller.signal.aborted && useStore.getState().graphEpoch === graphEpoch && useStore.getState().activeWorkspaceId === workspaceId) setLoading(false);
+        if (isCurrent()) setLoading(false);
       });
+
+    // Related lists can arrive independently of the selected note and each other.
+    void api.brainBacklinks(uid, 1000, init).catch(() => []).then((rows) => {
+      if (isCurrent()) setBacklinks(rows);
+    });
+    void api.brainUnlinkedMentions(uid, init).catch(() => []).then((rows) => {
+      if (isCurrent()) setUnlinked(rows);
+    });
     return () => { navigationSeq.current += 1; controller.abort(); };
   }, [uid, graphEpoch, workspaceId]);
 

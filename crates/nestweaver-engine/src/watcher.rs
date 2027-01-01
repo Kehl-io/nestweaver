@@ -275,6 +275,9 @@ pub(crate) struct SidecarDebt {
     pub(crate) error: String,
     /// What is owed, which decides the logged and disclosed reason.
     pub(crate) kind: DebtKind,
+    /// A mixed batch can owe both unreadable notes and committed code links.
+    /// Each group keeps its own reason when written to the status sidecar.
+    also_code_links: Option<Box<SidecarDebt>>,
 }
 
 /// Why a [`SidecarDebt`] is owed.
@@ -294,11 +297,31 @@ pub(crate) enum DebtKind {
     PolicyChanged,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DebtSettlement<'a> {
+    Live,
+    Replay,
+    /// Sorted paths excluded from this replay by its readability check.
+    MixedReplay(&'a [PathBuf]),
+}
+
+impl DebtSettlement<'_> {
+    fn was_deferred(self, path: &Path) -> bool {
+        match self {
+            Self::MixedReplay(paths) => paths
+                .binary_search_by(|candidate| candidate.as_path().cmp(path))
+                .is_ok(),
+            Self::Live | Self::Replay => false,
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test failpoint (nw-668): fail this many upcoming note-structure reads
     /// in the sidecar phase.
     static FAIL_NOTE_STRUCTURE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_SYMBOL_INDEX_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// A committed note's sections, and its headings when `with_headings`, for
@@ -331,12 +354,47 @@ fn read_note_structure(
     Ok((sections, headings))
 }
 
+/// A known owed note that still cannot be read does not justify opening a
+/// graph publication. Missing and non-regular paths go through the normal
+/// replay, which decides whether to remove an old note or disclose a link.
+fn retry_note_can_be_read(root: &Path, path: &Path) -> bool {
+    use std::io::Read;
+
+    if crate::index_md::watched_symlink(root, path).is_some() {
+        return true;
+    }
+    let can_proceed = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return true,
+        Err(error) => return can_proceed(&error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The file may have changed since metadata was read.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match options.open(path).and_then(|mut file| file.read(&mut [0])) {
+        Ok(_) => true,
+        Err(error) => can_proceed(&error),
+    }
+}
+
 /// Add `paths` to the batch's [`SidecarDebt`], keeping the first error.
 fn owe(debt: &mut Option<SidecarDebt>, paths: &[PathBuf], error: &str) {
     debt.get_or_insert_with(|| SidecarDebt {
         paths: Vec::new(),
         error: error.to_string(),
         kind: DebtKind::CodeLinks,
+        also_code_links: None,
     })
     .paths
     .extend(paths.iter().cloned());
@@ -817,6 +875,7 @@ impl BrainWatcher {
             paths,
             error: format!("the vault root could not be reached: {detail}"),
             kind: DebtKind::UnreadableNote,
+            also_code_links: None,
         })
     }
 
@@ -866,6 +925,43 @@ impl BrainWatcher {
             &self.ignore_set,
             &dirs,
         );
+    }
+
+    /// On a backend that watches the root as one subscription, a startup
+    /// directory row has no subscription failure to retire it. On relevant
+    /// events, probe only those already-disclosed directories.
+    fn retire_recovered_startup_rows(&self, store: &GraphStore, batch: &[PathBuf]) {
+        let mut startup = self
+            .startup_unreadable_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = startup.len();
+        startup.retain(|row| {
+            let directory = self.vault_root.join(&row.path);
+            if !batch
+                .iter()
+                .any(|changed| changed.starts_with(&directory) || directory.starts_with(changed))
+            {
+                return true;
+            }
+            if crate::index_md::watched_symlink(&self.vault_root, &directory).is_some() {
+                return false;
+            }
+            match std::fs::read_dir(directory) {
+                Ok(mut entries) => entries.next().is_some_and(|entry| entry.is_err()),
+                Err(error) => !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
+            }
+        });
+        if startup.len() != before {
+            crate::index_md::disclose_startup_unreadable_dirs(
+                store.db_path(),
+                &self.vault_root,
+                &startup,
+            );
+        }
     }
 
     /// The subscription's rows first, then the startup walk's rows for any
@@ -1628,7 +1724,7 @@ impl BrainWatcher {
                         }
                         .into());
                     }
-                    continue;
+                    tree.retry_unwatchable_on_idle(Instant::now(), &self.stop_flag)
                 }
                 WatchReceive::Disconnected => {
                     tracing::warn!("debouncer disconnected; exiting");
@@ -1652,6 +1748,10 @@ impl BrainWatcher {
                 subscribed_unwatchable = tree.unwatchable().to_vec();
                 self.disclose_unwatchable_dirs(store, &subscribed_unwatchable, true);
             }
+            if batch.is_empty() {
+                continue;
+            }
+            self.retire_recovered_startup_rows(store, &batch);
             let replay_paths = batch.clone();
             let processed = self.process_batch(store, tantivy.as_deref(), &v_uid, batch, on_change);
             // Backstop: a graph batch's own merge already carries the current
@@ -1698,6 +1798,26 @@ impl BrainWatcher {
         v_uid: &str,
         batch: Vec<PathBuf>,
         on_change: &Option<Box<dyn Fn() + Send>>,
+    ) -> Result<Option<SidecarDebt>, anyhow::Error> {
+        self.process_batch_with_debt_settlement(
+            store,
+            tantivy,
+            v_uid,
+            batch,
+            on_change,
+            DebtSettlement::Live,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_batch_with_debt_settlement(
+        &self,
+        store: &GraphStore,
+        tantivy: Option<&TantivyIndex>,
+        v_uid: &str,
+        batch: Vec<PathBuf>,
+        on_change: &Option<Box<dyn Fn() + Send>>,
+        settlement: DebtSettlement<'_>,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         // nw-0rmg: classify the root before any planning or write, and before
         // the policy check (which reads `.brainignore` under the root and
@@ -1819,8 +1939,7 @@ impl BrainWatcher {
         let mut phase_timings = BatchPhaseTimings::default();
 
         let build_symbol_index_started = Instant::now();
-        let symbol_index =
-            crate::cross_domain::build_symbol_index_with_config(store, &self.cross_domain).ok();
+        let symbol_index = self.build_sidecar_symbol_index(store).ok();
         phase_timings.build_symbol_index_ms =
             build_symbol_index_started.elapsed().as_millis() as u64;
 
@@ -1862,14 +1981,19 @@ impl BrainWatcher {
                 Ok(refresh) => {
                     // nw-666: notes retained without a refresh stay owed, so
                     // the replay does not clear their debt as landed.
-                    if !refresh.not_landed.is_empty() {
-                        let mut paths = refresh.not_landed;
+                    let mut paths = refresh.not_landed;
+                    // A refreshed note can pull a deferred wikilink source
+                    // back into planning. Its existing retry and reason still
+                    // apply, even when we rediscover it while publishing a peer.
+                    paths.retain(|path| !settlement.was_deferred(path));
+                    if !paths.is_empty() {
                         paths.sort();
                         paths.dedup();
                         refresh_debt = Some(SidecarDebt {
                             paths,
                             error: "a watched note could not be read".to_string(),
                             kind: DebtKind::UnreadableNote,
+                            also_code_links: None,
                         });
                     }
                     Some(refresh.captured)
@@ -1887,12 +2011,14 @@ impl BrainWatcher {
                             &self.vault_root,
                         ));
                     }
+                    paths.retain(|path| !settlement.was_deferred(path));
                     paths.sort();
                     paths.dedup();
                     refresh_debt = Some(SidecarDebt {
                         paths,
                         error: format!("{error:#}"),
                         kind: DebtKind::BatchCollision,
+                        also_code_links: None,
                     });
                     // Notes committed before the collision have new
                     // sections: re-queue their BM25 documents now from what
@@ -1910,6 +2036,7 @@ impl BrainWatcher {
                         &note_tags,
                         &HashMap::new(),
                         &mut phase_timings,
+                        settlement,
                     )?;
                     phase_timings.sidecars_ms = sidecars_started.elapsed().as_millis() as u64;
                     None
@@ -1941,6 +2068,7 @@ impl BrainWatcher {
                     &note_tags,
                     &committed_sources,
                     &mut phase_timings,
+                    settlement,
                 )?;
                 phase_timings.sidecars_ms = sidecars_started.elapsed().as_millis() as u64;
             }
@@ -2003,6 +2131,27 @@ impl BrainWatcher {
                     batch_failures.push(format!("record last_indexed_at: {e:#}"));
                 }
 
+                // A successful mixed replay settles the notes it actually processed,
+                // even when there was no code-link chunk to flush. Persist settlement
+                // after mandatory publication, leaving deferred paths and reasons intact.
+                if matches!(settlement, DebtSettlement::MixedReplay(_))
+                    && batch_failures.is_empty()
+                    && refresh_debt.is_none()
+                    && sidecar_debt.is_none()
+                    && let Some(db_path) = store.db_path()
+                {
+                    let settled: Vec<_> = graph_paths
+                        .iter()
+                        .filter(|path| !settlement.was_deferred(path))
+                        .cloned()
+                        .collect();
+                    crate::index_md::clear_vault_reconciliation_paths(
+                        db_path,
+                        &self.vault_root,
+                        &settled,
+                    );
+                }
+
                 if let Some(cb) = on_change {
                     cb();
                 }
@@ -2055,7 +2204,9 @@ impl BrainWatcher {
             );
         }
         if let Some(mut owed) = refresh_debt {
-            if let Some(debt) = sidecar_debt {
+            if owed.kind == DebtKind::UnreadableNote {
+                owed.also_code_links = sidecar_debt.map(Box::new);
+            } else if let Some(debt) = sidecar_debt {
                 owed.paths.extend(debt.paths);
                 owed.paths.sort();
                 owed.paths.dedup();
@@ -2081,6 +2232,10 @@ impl BrainWatcher {
         failures: u32,
     ) -> Result<Option<PendingReconciliation>, anyhow::Error> {
         self.require_subscription_root(false)?;
+        let replaying = known.is_some() || !also_replay.is_empty();
+        let failures = failures.saturating_add(1);
+        let delay = reconcile_retry_delay(self.reconcile_retry_base, failures);
+        let mut deferred = Vec::new();
         let drift = match known {
             Some(paths) => Ok(paths),
             None => crate::index_md::vault_startup_drift(
@@ -2115,14 +2270,31 @@ impl BrainWatcher {
             paths.extend(also_replay.iter().cloned());
             paths.sort();
             paths.dedup();
+            if replaying {
+                paths.retain(|path| {
+                    if is_markdown(path) && !retry_note_can_be_read(&self.vault_root, path) {
+                        deferred.push(path.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             paths
         });
         self.require_subscription_root(false)?;
-        // nw-668: a replay whose text landed but whose code links did not is
-        // disclosed as owed links, not as a failed startup reconciliation.
-        let mut link_failure = false;
         let (paths, error) = match drift {
             Ok(paths) if paths.is_empty() => {
+                if !deferred.is_empty() {
+                    // Keep the published graph and the existing per-path
+                    // disclosure while none of the owed notes can be read.
+                    return Ok(Some(PendingReconciliation {
+                        paths: Some(deferred),
+                        also_replay: Vec::new(),
+                        failures,
+                        next_attempt: Instant::now() + delay,
+                    }));
+                }
                 // Nothing left to reconcile: settle any debt an earlier
                 // attempt disclosed (including an uncomputable drift), or
                 // status reports it pending forever.
@@ -2140,17 +2312,36 @@ impl BrainWatcher {
                     notes = paths.len(),
                     "BrainWatcher startup: reconciling notes changed while no watcher ran"
                 );
-                match self.process_batch(store, tantivy, v_uid, paths.clone(), on_change) {
-                    // nw-668: the text landed but some notes' code links did
-                    // not; only those are still owed.
-                    Ok(Some(debt)) if debt.kind == DebtKind::CodeLinks => {
-                        link_failure = true;
-                        (Some(debt.paths), anyhow::anyhow!(debt.error))
+                match self.process_batch_with_debt_settlement(
+                    store,
+                    tantivy,
+                    v_uid,
+                    paths.clone(),
+                    on_change,
+                    if deferred.is_empty() {
+                        DebtSettlement::Replay
+                    } else {
+                        DebtSettlement::MixedReplay(&deferred)
+                    },
+                ) {
+                    Ok(Some(debt)) => {
+                        let pending = PendingReconciliation {
+                            paths: Some(deferred),
+                            also_replay: Vec::new(),
+                            failures,
+                            next_attempt: Instant::now() + delay,
+                        };
+                        return Ok(Some(self.owe_sidecar_retry(store, Some(pending), debt)));
                     }
-                    // V1: a replay stopped part way by a collision is a
-                    // failed reconciliation of those notes, not owed links.
-                    Ok(Some(debt)) => (Some(debt.paths), anyhow::anyhow!(debt.error)),
                     Ok(None) => {
+                        if !deferred.is_empty() {
+                            return Ok(Some(PendingReconciliation {
+                                paths: Some(deferred),
+                                also_replay: Vec::new(),
+                                failures,
+                                next_attempt: Instant::now() + delay,
+                            }));
+                        }
                         // Clearing the vault's WHOLE debt key, not only
                         // `paths`, is safe: batches are serial per vault (this
                         // watcher's one thread runs them one at a time), so no
@@ -2177,30 +2368,15 @@ impl BrainWatcher {
             }
             Err(error) => (None, error),
         };
-        let failures = failures.saturating_add(1);
-        let delay = reconcile_retry_delay(self.reconcile_retry_base, failures);
         let message = format!("{error:#}");
-        if link_failure {
-            tracing::error!(
-                vault = %self.vault_root.display(),
-                error = %message,
-                failures,
-                retry_in_ms = delay.as_millis() as u64,
-                "BrainWatcher reconciled the notes' text but could not write their code \
-                 links; they have none until the retry lands (retrying; `nestweaver brain \
-                 refresh` also heals it)"
-            );
-        } else {
-            tracing::error!(
-                vault = %self.vault_root.display(),
-                error = %message,
-                failures,
-                retry_in_ms = delay.as_millis() as u64,
-                "BrainWatcher startup reconciliation failed; notes changed while no watcher \
-                 ran are missing or stale until it succeeds (retrying; `nestweaver brain \
-                 refresh` also heals it)"
-            );
-        }
+        tracing::error!(
+            vault = %self.vault_root.display(),
+            error = %message,
+            failures,
+            retry_in_ms = delay.as_millis() as u64,
+            "BrainWatcher startup reconciliation failed; notes changed while no watcher ran \
+             are missing or stale until it succeeds"
+        );
         // An uncomputable drift is disclosed against the vault root itself,
         // plus any owed links it must still replay on top (nw-668).
         let also_replay = if paths.is_some() {
@@ -2212,22 +2388,27 @@ impl BrainWatcher {
             .clone()
             .unwrap_or_else(|| vec![self.vault_root.clone()]);
         disclosed.extend(also_replay.iter().cloned());
-        if link_failure {
-            crate::index_md::record_vault_link_debt(
-                store.db_path(),
-                &self.vault_root,
-                &disclosed,
-                &message,
-                true,
-            );
-        } else {
+        if deferred.is_empty() {
             crate::index_md::record_vault_reconciliation_debt(
                 store.db_path(),
                 &self.vault_root,
                 &disclosed,
                 Some(&message),
             );
+        } else {
+            crate::index_md::record_vault_owed_paths(
+                store.db_path(),
+                &self.vault_root,
+                &disclosed,
+                &message,
+                false,
+                "brain watcher startup reconciliation failed",
+            );
         }
+        let paths = paths.map(|mut paths| {
+            paths.extend(deferred);
+            paths
+        });
         Ok(Some(PendingReconciliation {
             paths,
             also_replay,
@@ -2247,8 +2428,9 @@ impl BrainWatcher {
         &self,
         store: &GraphStore,
         pending: Option<PendingReconciliation>,
-        debt: SidecarDebt,
+        mut debt: SidecarDebt,
     ) -> PendingReconciliation {
+        let also_code_links = debt.also_code_links.take();
         let merge = |mut owed: Vec<PathBuf>| {
             owed.extend(debt.paths.iter().cloned());
             owed.sort();
@@ -2318,7 +2500,10 @@ impl BrainWatcher {
             false,
             subject,
         );
-        next
+        match also_code_links {
+            Some(links) => self.owe_sidecar_retry(store, Some(next), *links),
+            None => next,
+        }
     }
 
     fn owe_policy_replay(
@@ -2334,6 +2519,7 @@ impl BrainWatcher {
                 paths,
                 error: WatchPolicyChanged.to_string(),
                 kind: DebtKind::PolicyChanged,
+                also_code_links: None,
             },
         );
         replay.next_attempt = Instant::now();
@@ -2416,6 +2602,7 @@ impl BrainWatcher {
         note_tags: &HashMap<String, Vec<String>>,
         sources: &HashMap<PathBuf, String>,
         timings: &mut BatchPhaseTimings,
+        settlement: DebtSettlement<'_>,
     ) -> Result<Option<SidecarDebt>, anyhow::Error> {
         let setup_started = Instant::now();
         let mut targets = Vec::with_capacity(paths.len());
@@ -2431,32 +2618,39 @@ impl BrainWatcher {
             .map(|note| (note.uid.clone(), note))
             .collect();
         let built_index;
+        let mut symbol_index_error = None;
         let index = match symbols {
             Some(index) => Some(index),
-            None => {
-                match crate::cross_domain::build_symbol_index_with_config(store, &self.cross_domain)
-                {
-                    Ok(index) => {
-                        built_index = index;
-                        Some(&built_index)
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "watcher cross-domain refresh failed");
-                        None
-                    }
+            None => match self.build_sidecar_symbol_index(store) {
+                Ok(index) => {
+                    built_index = index;
+                    Some(&built_index)
                 }
-            }
+                Err(error) => {
+                    tracing::warn!(%error, "watcher cross-domain refresh failed");
+                    if settlement != DebtSettlement::Live {
+                        symbol_index_error = Some(format!("{error:#}"));
+                    }
+                    None
+                }
+            },
         }
         // No code indexed: nothing to bridge to, and existing edges are left
         // alone, as the per-note path did.
         .filter(|index| !index.is_empty());
         timings.sidecar_scan_ms += setup_started.elapsed().as_millis() as u64;
 
+        // Mixed replay settles debt only after mandatory publication.
+        let settlement_db = if matches!(settlement, DebtSettlement::MixedReplay(_)) {
+            None
+        } else {
+            store.db_path()
+        };
         let mut debt: Option<SidecarDebt> = None;
         let mut chunk: Vec<crate::cross_domain::ScannedNote> = Vec::new();
         let mut chunk_paths: Vec<PathBuf> = Vec::new();
         let mut removals = Vec::new();
-        let mut removed_paths: Vec<PathBuf> = Vec::new();
+        let mut removed_paths = Vec::new();
         let mut docs: Vec<nestweaver_store::tantivy_index::NoteDocBatchEntry> = Vec::new();
         let total_chunks = targets.len().div_ceil(crate::cross_domain::NOTES_PER_TXN);
         let mut completed_chunks = 0;
@@ -2465,7 +2659,14 @@ impl BrainWatcher {
             // chunk of scanned edges is ever held.
             if chunk.len() == crate::cross_domain::NOTES_PER_TXN {
                 let _lease = self.try_acquire_batch_lease(true, "watch_vault_sidecars")?;
-                self.flush_sidecar_chunk(store, &chunk, &chunk_paths, timings, &mut debt);
+                self.flush_sidecar_chunk(
+                    store,
+                    &chunk,
+                    &chunk_paths,
+                    timings,
+                    &mut debt,
+                    settlement_db,
+                );
                 completed_chunks += 1;
                 tracing::info!(
                     completed_chunks,
@@ -2505,13 +2706,17 @@ impl BrainWatcher {
             // Every note still in the graph was read by this refresh (an
             // oversized one is dropped, a read failure fails the refresh), so
             // its committed source is here.
-            if let Some(index) = index
-                && let Some(source) = sources.get(relative)
-            {
-                chunk.push(crate::cross_domain::scan_note_source(
-                    uid, source, &sections, index,
-                ));
-                chunk_paths.push((*path).clone());
+            if let Some(source) = sources.get(relative) {
+                if let Some(index) = index {
+                    chunk.push(crate::cross_domain::scan_note_source(
+                        uid, source, &sections, index,
+                    ));
+                    chunk_paths.push((*path).clone());
+                } else if let Some(error) = &symbol_index_error {
+                    // Text and search can still publish. Unlike a successful
+                    // empty index, the failed lookup cannot settle code links.
+                    owe(&mut debt, std::slice::from_ref(*path), error);
+                }
             }
             if tantivy.is_some() {
                 let section_docs: Vec<_> = sections
@@ -2548,7 +2753,14 @@ impl BrainWatcher {
         let tantivy_work = tantivy.filter(|_| !docs.is_empty() || !removals.is_empty());
         if !chunk.is_empty() || tantivy_work.is_some() {
             let _lease = self.try_acquire_batch_lease(true, "watch_vault_sidecars")?;
-            self.flush_sidecar_chunk(store, &chunk, &chunk_paths, timings, &mut debt);
+            self.flush_sidecar_chunk(
+                store,
+                &chunk,
+                &chunk_paths,
+                timings,
+                &mut debt,
+                settlement_db,
+            );
             tracing::info!(
                 completed_chunks = completed_chunks + 1,
                 total_chunks,
@@ -2561,7 +2773,7 @@ impl BrainWatcher {
             }
         }
         // A deleted note owes nothing any more.
-        if let Some(db_path) = store.db_path() {
+        if let Some(db_path) = settlement_db {
             crate::index_md::clear_vault_reconciliation_paths(
                 db_path,
                 &self.vault_root,
@@ -2569,6 +2781,21 @@ impl BrainWatcher {
             );
         }
         Ok(debt)
+    }
+
+    fn build_sidecar_symbol_index(
+        &self,
+        store: &GraphStore,
+    ) -> anyhow::Result<crate::cross_domain::SymbolIndex> {
+        #[cfg(test)]
+        if FAIL_SYMBOL_INDEX_BUILDS.with(|fail| {
+            let armed = fail.get();
+            fail.set(armed.saturating_sub(1));
+            armed > 0
+        }) {
+            anyhow::bail!("injected watcher symbol index failure");
+        }
+        crate::cross_domain::build_symbol_index_with_config(store, &self.cross_domain)
     }
 
     /// Flush one chunk of scanned notes (caller holds the lease), retrying
@@ -2580,6 +2807,7 @@ impl BrainWatcher {
         chunk_paths: &[PathBuf],
         timings: &mut BatchPhaseTimings,
         debt: &mut Option<SidecarDebt>,
+        settlement_db: Option<&Path>,
     ) {
         if chunk.is_empty() {
             return;
@@ -2600,9 +2828,8 @@ impl BrainWatcher {
                 Ok(stats) => {
                     timings.sidecar_transactions += stats.transactions;
                     timings.sidecar_statements += stats.statements;
-                    // These notes' text and links have both landed: settle
-                    // any owed disclosure now rather than at the next retry.
-                    if let Some(db_path) = store.db_path() {
+                    // These notes' text and links have both landed.
+                    if let Some(db_path) = settlement_db {
                         crate::index_md::clear_vault_reconciliation_paths(
                             db_path,
                             &self.vault_root,
@@ -3112,6 +3339,148 @@ mod tests {
     use std::time::Duration;
 
     static WATCHER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn nw_qe7k_unreadable_retry_does_not_publish_until_restored() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root can read chmod 000 files.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let _guard = serial_watcher_test();
+        let (_dir, root) = make_vault(&[("blocked.md", "# Old"), ("ok.md", "# Good")]);
+        let path = root.join("blocked.md");
+        let db = root.parent().unwrap().join("graph.lbug");
+        crate::index_md::index_markdown_directory(&root, &db, "test", "vault").unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let v_uid = store.list_vaults(None).unwrap().remove(0).uid;
+        let watcher = BrainWatcher::new(&db, &root, "test", "vault");
+        fs::write(&path, "# New content").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let before = store.graph_generation();
+        let mut pending = watcher.owe_sidecar_retry(
+            &store,
+            None,
+            SidecarDebt {
+                paths: vec![path.clone()],
+                error: "unreadable".into(),
+                kind: DebtKind::UnreadableNote,
+                also_code_links: None,
+            },
+        );
+        let mut results = Vec::new();
+        for _ in 0..3 {
+            let next = watcher
+                .attempt_reconciliation(
+                    &store,
+                    None,
+                    &v_uid,
+                    &None,
+                    pending.paths,
+                    pending.also_replay,
+                    pending.failures,
+                )
+                .unwrap()
+                .expect("unreadable note stays owed");
+            results.push(store.graph_generation());
+            pending = next;
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(results, vec![before; 3]);
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&db, &root),
+            vec![path]
+        );
+        let landed = watcher
+            .attempt_reconciliation(
+                &store,
+                None,
+                &v_uid,
+                &None,
+                pending.paths,
+                pending.also_replay,
+                pending.failures,
+            )
+            .unwrap();
+        assert!(landed.is_none());
+        assert!(store.graph_generation() > before);
+        assert!(crate::index_md::vault_owed_note_paths(&db, &root).is_empty());
+        assert_eq!(store.list_notes(Some(&v_uid)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn nw_qe7k_mixed_debt_keeps_each_reason_and_startup_rows_can_retire() {
+        let _guard = serial_watcher_test();
+        let (_dir, root) = make_vault(&[("recovered/a.md", "# A"), ("b.md", "# B")]);
+        let db = root.parent().unwrap().join("graph.lbug");
+        crate::index_md::index_markdown_directory(&root, &db, "test", "vault").unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let watcher = BrainWatcher::new(&db, &root, "test", "vault");
+        let blocked = root.join("recovered/a.md");
+        let missing_links = root.join("b.md");
+        watcher.owe_sidecar_retry(
+            &store,
+            None,
+            SidecarDebt {
+                paths: vec![blocked.clone()],
+                error: "unavailable".into(),
+                kind: DebtKind::UnreadableNote,
+                also_code_links: Some(Box::new(SidecarDebt {
+                    paths: vec![missing_links.clone()],
+                    error: "flush failed".into(),
+                    kind: DebtKind::CodeLinks,
+                    also_code_links: None,
+                })),
+            },
+        );
+        let rows = crate::index_md::load_skipped_notes_sidecar(&db).merged_skipped();
+        assert!(rows.iter().any(|row| Path::new(&row.path) == blocked
+            && row.reason.contains(crate::index_md::OWED_UNREADABLE_NOTE)));
+        assert!(rows.iter().any(|row| Path::new(&row.path) == missing_links
+            && row.reason.contains(crate::index_md::OWED_CODE_LINKS)));
+
+        let startup = crate::index_md::startup_unreadable_dir_rows(
+            &GlobSet::empty(),
+            &[crate::content_reader::SkippedDir {
+                path: "recovered".to_string(),
+                reason: crate::content_reader::UNREADABLE_DIR_REASON.into(),
+                matched_pattern: None,
+                detail: Some("Input/output error (os error 5)".into()),
+            }],
+        );
+        assert!(startup[0].reason.contains("Input/output error"));
+        assert!(!startup[0].reason.contains("permission denied"));
+        let old_startup = crate::index_md::startup_unreadable_dir_rows(
+            &GlobSet::empty(),
+            &[crate::content_reader::SkippedDir {
+                path: "recovered".to_string(),
+                reason: crate::content_reader::UNREADABLE_DIR_REASON.into(),
+                matched_pattern: None,
+                detail: Some("permission denied".into()),
+            }],
+        );
+        crate::index_md::disclose_startup_unreadable_dirs(Some(&db), &root, &old_startup);
+        crate::index_md::disclose_startup_unreadable_dirs(Some(&db), &root, &startup);
+        assert!(
+            crate::index_md::load_skipped_notes_sidecar(&db)
+                .merged_skipped()
+                .iter()
+                .any(|row| row.path == "recovered" && row.reason.contains("Input/output error"))
+        );
+        *watcher.startup_unreadable_rows.lock().unwrap() = startup;
+        watcher.retire_recovered_startup_rows(&store, &[missing_links]);
+        assert_eq!(watcher.startup_unreadable_rows.lock().unwrap().len(), 1);
+        watcher.retire_recovered_startup_rows(&store, &[blocked]);
+        assert!(watcher.startup_unreadable_rows.lock().unwrap().is_empty());
+        assert!(
+            !crate::index_md::load_skipped_notes_sidecar(&db)
+                .merged_skipped()
+                .iter()
+                .any(|row| row.path == "recovered")
+        );
+    }
 
     #[test]
     fn watcher_reloads_ignore_policy_and_refuses_stale_policy_mutations() {
@@ -7447,6 +7816,7 @@ mod tests {
                 paths: vec![path.clone()],
                 error: "injected".to_string(),
                 kind: DebtKind::CodeLinks,
+                also_code_links: None,
             },
         );
         assert!(merged.paths.is_none(), "still recomputes drift");
@@ -7823,12 +8193,61 @@ mod tests {
             &[a.clone(), b.clone()],
             Some("earlier collision"),
         );
+        crate::index_md::record_vault_owed_paths(
+            Some(&fx.db_path),
+            &fx.root,
+            std::slice::from_ref(&b),
+            "retained read failure",
+            false,
+            crate::index_md::OWED_UNREADABLE_NOTE,
+        );
+        let other_root = fx._db_dir.path().join("other-vault");
+        let other_note = other_root.join("other.md");
+        crate::index_md::record_vault_reconciliation_debt(
+            Some(&fx.db_path),
+            &other_root,
+            std::slice::from_ref(&other_note),
+            Some("unrelated collision"),
+        );
         let _restore = Restore(fx.root.join("locked"));
         fs::set_permissions(fx.root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
 
         let watcher = BrainWatcher::new(&fx.db_path, &fx.root, "default", "test");
         let owed = crate::index_md::vault_owed_note_paths(&fx.db_path, &fx.root);
         assert_eq!(owed.len(), 2, "precondition: both notes are owed");
+
+        // Both symbol lookups fail on this replay, rather than succeeding
+        // with an empty index. The readable note's text can land, but its
+        // code-link debt must survive in memory and on disk.
+        FAIL_SYMBOL_INDEX_BUILDS.with(|fail| fail.set(2));
+        let failed_lookup = watcher.attempt_reconciliation(
+            &fx.store,
+            None,
+            &fx.v_uid,
+            &None,
+            Some(Vec::new()),
+            owed.clone(),
+            0,
+        );
+        let unused_failures = FAIL_SYMBOL_INDEX_BUILDS.with(|fail| fail.replace(0));
+        assert_eq!(unused_failures, 0, "both symbol lookups were attempted");
+        let pending = failed_lookup.unwrap().expect("code links are still owed");
+        assert_eq!(pending.paths, Some(owed.clone()));
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&fx.db_path, &fx.root),
+            owed,
+        );
+        let sidecar = crate::index_md::load_skipped_notes_sidecar(&fx.db_path);
+        let rows = &sidecar.reconciliation_pending[fx.root.to_string_lossy().as_ref()];
+        assert!(rows[0].reason.contains(crate::index_md::OWED_CODE_LINKS));
+        assert!(
+            rows[0]
+                .reason
+                .contains("injected watcher symbol index failure")
+        );
+
+        // The next lookup succeeds with an empty index, which is enough to
+        // settle the readable note without settling its unreadable sibling.
         let pending = watcher
             .attempt_reconciliation(&fx.store, None, &fx.v_uid, &None, Some(Vec::new()), owed, 0)
             .expect("an unreadable owed note must not fail the replay")
@@ -7858,6 +8277,37 @@ mod tests {
             vec![b.clone()],
             "only the unreadable note stays owed"
         );
+        let sidecar = crate::index_md::load_skipped_notes_sidecar(&fx.db_path);
+        let rows = &sidecar.reconciliation_pending[fx.root.to_string_lossy().as_ref()];
+        assert!(
+            rows[0]
+                .reason
+                .contains(crate::index_md::OWED_UNREADABLE_NOTE)
+        );
+        assert!(rows[0].reason.contains("retained read failure"));
+        assert_eq!(
+            crate::index_md::vault_owed_note_paths(&fx.db_path, &other_root),
+            vec![other_note],
+        );
+
+        // Recreate the watcher and retry from persisted paths while access
+        // is still denied. The published sibling must not trigger another batch.
+        let generation = fx.store.graph_generation();
+        let watcher = BrainWatcher::new(&fx.db_path, &fx.root, "default", "test");
+        let pending = watcher
+            .attempt_reconciliation(
+                &fx.store,
+                None,
+                &fx.v_uid,
+                &None,
+                Some(Vec::new()),
+                still_owed,
+                0,
+            )
+            .unwrap()
+            .expect("the unreadable note is still owed after restart");
+        assert_eq!(pending.paths.as_deref(), Some(std::slice::from_ref(&b)));
+        assert_eq!(fx.store.graph_generation(), generation);
 
         // Permission returns: the retry replays only `b`, lands it, and the
         // debt clears (T-N666s1 fix list, item 3).

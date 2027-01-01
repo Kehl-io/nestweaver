@@ -137,6 +137,31 @@ struct DatabaseSelectionTests {
         try write(invalidMultilineDB)
         try write(parserConfig, "db = '\(invalidMultilineDB)'\r\n")
         check(select(parserHome) == nil, "raw CRLF inside single-line string cannot select a path")
+        // A probe must run status for the selected logical DB. A running
+        // response for another DB and a stale selected socket are not enough.
+        let probeURL = root.appendingPathComponent("status-probe")
+        try write(probeURL.path, """
+        #!/bin/sh
+        [ "$1" = daemon ] && [ "$2" = --db ] && [ "$4" = status ] && [ "$5" = --json ] || exit 2
+        case "$3" in
+          */alias.lbug) printf '%s' '{"state":"running","evidence":"kernel_socket_peer"}' ;;
+          */unreachable.lbug) printf '%s' '{"state":"running_but_unreachable","evidence":"database_write_lock"}' ;;
+          *) printf '%s' '{"state":"not_running","evidence":"no_observed_owner"}' ;;
+        esac
+        """)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: probeURL.path)
+        if let aliasSelection = aliasSelection {
+            check(SelectedDaemonProbe.isReady(selection: aliasSelection, binary: probeURL),
+                  "healthy probe receives the selected logical alias, not a physical slot")
+        } else {
+            check(false, "fixture must select the publication alias")
+        }
+        check(!SelectedDaemonProbe.isReady(
+            selection: DatabaseSelection(databasePath: db, configPath: config), binary: probeURL),
+            "stale selected socket is not ready while another database reports running")
+        check(!SelectedDaemonProbe.isReady(
+            selection: DatabaseSelection(databasePath: aliasHome + "/unreachable.lbug", configPath: nil),
+            binary: probeURL), "database write lock does not prove daemon readiness")
         print("\(checks - failures)/\(checks) checks passed")
         if failures > 0 { exit(1) }
     }

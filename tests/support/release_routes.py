@@ -16,7 +16,7 @@ import time
 from isolated_daemon import IsolatedDaemon
 
 
-SECTIONS = ("auth", "selectors", "gates", "unavailable", "context", "notes")
+SECTIONS = ("auth", "selectors", "gates", "unavailable", "context", "notes", "hybrid")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
@@ -486,6 +486,63 @@ def notes_cases(fixture):
     def uniform():
         assert len(refusals) == 6 and len(set(refusals)) == 1, refusals
     fixture.case("notes", "query-refusal-is-the-same-for-present-and-absent-notes", uniform)
+
+
+def hybrid_cases(upstream):
+    """Use the authenticated local-only fixture as a real restricted upstream."""
+    with IsolatedDaemon(upstream.binary, upstream.timeout) as local:
+        vault = local.root / "local-vault"
+        vault.mkdir()
+        (vault / "Local fixture.md").write_text("# Local fixture\n\nOwned local result.\n")
+        local.run("brain", "add", vault, "--db", local.db)
+
+        config = Path(local.env["XDG_CONFIG_HOME"]) / "nestweaver" / "upstreams.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            '[[upstream]]\nname = "restricted-fixture"\n'
+            f'url = "grpc://127.0.0.1:{upstream.grpc_port}"\n'
+            f'token = {json.dumps(upstream.tokens["query"])}\nmode = "fallback"\n'
+        )
+        config.chmod(0o600)
+        initialize = {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                       "clientInfo": {"name": "vault-isolation-fixture", "version": "1"}},
+        }
+        titles = ["Local fixture", "Unique", "Nonexistent remote fixture"]
+        requests = [initialize, *(
+            {"jsonrpc": "2.0", "id": identifier, "method": "tools/call",
+             "params": {"name": "note_get", "arguments": {"title": title}}}
+            for identifier, title in enumerate(titles, start=2)
+        )]
+        completed = subprocess.run(
+            [str(local.binary), "mcp", "--db", str(local.db)],
+            input="".join(json.dumps(request) + "\n" for request in requests),
+            env=local.env, cwd=local.root, text=True, capture_output=True,
+            timeout=local.timeout,
+        )
+        assert completed.returncode == 0, completed.returncode
+        responses = {frame["id"]: frame for frame in map(json.loads, completed.stdout.splitlines())}
+        assert responses[1]["result"]["protocolVersion"] == "2024-11-05"
+
+        def payload(identifier):
+            result = responses[identifier]["result"]
+            return json.loads(result["content"][0]["text"])
+
+        found, hidden, missing = (payload(identifier) for identifier in [2, 3, 4])
+        assert "Owned local result" in found["body"], found
+        assert found["_meta"]["sources"] == ["local"], found
+        for reply in (hidden, missing):
+            assert reply["status"] == "not_found", reply
+            assert reply["_meta"]["sources"] == ["local"], reply
+            assert reply["_meta"]["upstream_attempts"] == [{
+                "name": "restricted-fixture", "outcome": "rejected", "ejected": False
+            }], reply
+            assert "Unique route note" not in json.dumps(reply), reply
+        upstream.record(kind="release_route_hybrid_vault_isolation",
+                        local_sources=found["_meta"]["sources"],
+                        upstream_attempts=hidden["_meta"]["upstream_attempts"],
+                        hidden_status=hidden["status"], absent_status=missing["status"])
 
 
 def main():

@@ -5051,6 +5051,63 @@ impl GraphStore {
         )
     }
 
+    /// Replace same-package fallback calls for the explicitly verified source
+    /// files in the caller's transaction. A stronger surviving relationship
+    /// for the same pair retains its evidence and prevents a duplicate edge.
+    pub fn replace_same_package_calls_on(
+        conn: &crate::db::StoreConnection<'_>,
+        repo_uid: &str,
+        file_paths: &[&str],
+        edges: &[ResolvedEdge],
+    ) -> Result<(), StoreError> {
+        if file_paths.is_empty() {
+            return Ok(());
+        }
+        exec_params(
+            conn,
+            "MATCH (s:Symbol)-[r:CALLS]->(:Symbol) \
+             WHERE s.repo_uid = $repo AND s.file_path IN $paths \
+             AND (r.evidence CONTAINS $unique OR r.evidence CONTAINS $ambiguous) DELETE r",
+            vec![
+                ("repo", repo_uid.to_string().into()),
+                ("paths", string_list(file_paths)),
+                ("unique", r#""kind":"same_package""#.to_string().into()),
+                (
+                    "ambiguous",
+                    r#""kind":"same_package_ambiguous""#.to_string().into(),
+                ),
+            ],
+        )?;
+        if edges.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = conn
+            .prepare(
+                "MATCH (s:Symbol {uid: $src}), (t:Symbol {uid: $tgt}) \
+                 MERGE (s)-[r:CALLS]->(t) \
+                 ON CREATE SET r.confidence = $confidence, r.evidence = $evidence",
+            )
+            .map_err(|e| StoreError::Query(format!("prepare same-package CALLS: {e}")))?;
+        for edge in edges {
+            let evidence = serde_json::to_string(&edge.evidence)
+                .map_err(|e| StoreError::Query(format!("serialize same-package CALLS: {e}")))?;
+            conn.execute(
+                &mut stmt,
+                vec![
+                    ("src", edge.source_uid.clone().into()),
+                    ("tgt", edge.target_uid.clone().into()),
+                    (
+                        "confidence",
+                        lbug::Value::Double(f64::from(edge.confidence)),
+                    ),
+                    ("evidence", evidence.into()),
+                ],
+            )
+            .map_err(|e| StoreError::Query(format!("insert same-package CALLS: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// [`Self::delete_resolved_edges_for_file`] on a caller-held connection,
     /// so a write transaction (a code watcher batch) clears and re-inserts a
     /// file's resolved edges atomically.
@@ -10663,6 +10720,65 @@ mod tests {
         }
         rows.sort();
         rows
+    }
+
+    #[test]
+    fn legacy_fallback_refresh_keeps_stronger_and_out_of_scope_calls() {
+        use nestweaver_schema::EdgeEvidence;
+
+        let store = GraphStore::in_memory().unwrap();
+        let mut symbols: Vec<_> = (1..=4).map(plain_symbol).collect();
+        symbols[1].file_path = "other.rs".into();
+        store.batch_insert_symbols(&symbols).unwrap();
+        let call = |source: usize, target: usize, kind: &str, confidence| ResolvedEdge {
+            source_uid: symbols[source].uid.clone(),
+            target_uid: symbols[target].uid.clone(),
+            edge_type: EdgeType::Calls,
+            confidence,
+            link_type: None,
+            evidence: vec![EdgeEvidence {
+                kind: kind.into(),
+                weight: confidence,
+                note: None,
+            }],
+        };
+        store
+            .batch_insert_edges(&[
+                call(0, 2, "same_package", 0.35),
+                call(0, 3, "type_aware", 0.90),
+                call(1, 2, "same_package", 0.35),
+            ])
+            .unwrap();
+        let txn = store.begin_transaction().unwrap();
+        GraphStore::replace_same_package_calls_on(
+            &txn,
+            &symbols[0].repo_uid,
+            &[&symbols[0].file_path],
+            &[
+                call(0, 2, "same_package_ambiguous", 0.30),
+                call(0, 3, "same_package_ambiguous", 0.30),
+            ],
+        )
+        .unwrap();
+        store.commit_transaction(&txn).unwrap();
+        drop(txn);
+
+        let edges = store.load_typed_edges().unwrap();
+        assert_eq!(edges.len(), 3, "{edges:?}");
+        for (source, target, evidence) in [
+            (0, 2, r#""kind":"same_package_ambiguous""#),
+            (0, 3, r#""kind":"type_aware""#),
+            (1, 2, r#""kind":"same_package""#),
+        ] {
+            assert!(
+                edges.iter().any(|edge| {
+                    edge.0 == symbols[source].uid
+                        && edge.1 == symbols[target].uid
+                        && edge.4.contains(evidence)
+                }),
+                "{edges:?}"
+            );
+        }
     }
 
     #[test]

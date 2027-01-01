@@ -6186,7 +6186,14 @@ fn index_setup_retries_secondary_before_writing_done_marker() {
         .assert()
         .success();
 
-    assert!(repo.join(".cursor/mcp.json").exists());
+    let registration_path = repo.join(".cursor/mcp.json");
+    let registration = std::fs::read(&registration_path).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&registration).unwrap();
+    assert_eq!(config["mcpServers"]["nestweaver"]["command"], "nestweaver");
+    assert_eq!(
+        std::fs::read(&rules_path).unwrap(),
+        b"blocks directory creation"
+    );
     assert!(!rules_path.join("nestweaver.mdc").exists());
     assert!(!marker.exists());
 
@@ -6204,6 +6211,7 @@ fn index_setup_retries_secondary_before_writing_done_marker() {
 
     assert!(rules_path.join("nestweaver.mdc").exists());
     assert!(marker.exists());
+    assert_eq!(std::fs::read(registration_path).unwrap(), registration);
 }
 
 // ── nw-087: missing-DB guard matrix ───────────────────────────────────
@@ -12059,6 +12067,17 @@ fn clusters_cache_is_gated_on_graph_generation_not_just_resolution() {
         serde_json::json!(true),
         "a genuine cache hit must disclose `cached: true` in the JSON payload: {hit_payload}"
     );
+
+    // A sidecar stamped for this graph by an older clustering implementation
+    // still has valid IDs for readers, but cannot satisfy the compute cache.
+    let sidecar = nestweaver_engine::sidecar_path(&db_path, ".clusters.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("algorithm_version");
+    std::fs::write(&sidecar, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let old_algorithm = nw662_json(&["clusters", "--json", "--resolution", "1.0"], &db_path);
+    assert_eq!(old_algorithm["graph_generation"], serde_json::json!(5));
+    assert_eq!(old_algorithm["cached"], serde_json::json!(false));
 
     // Advance the graph generation (simulating a reindex) WITHOUT touching
     // resolution or the sidecar file directly.

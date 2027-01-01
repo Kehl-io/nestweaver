@@ -1598,6 +1598,7 @@ fn rebuild_full_index_write_set_from_disk(
             set.ast_bindings_by_file,
             cpu_throttle,
             cancel,
+            None,
         )?;
     }
     let contract_plan_result = if *set.files_unchanged == 0 {
@@ -3398,14 +3399,37 @@ pub fn index_directory_with_store_opts(
 /// The automatic job's source or graph changed during preparation. Requeue it
 /// without counting this as a failed indexing attempt.
 #[derive(Debug, thiserror::Error)]
-#[error("automatic index preparation must be retried: {0}")]
-pub struct BackgroundIndexInputsChanged(&'static str);
+pub enum BackgroundIndexInputsChanged {
+    #[error("automatic index preparation must be retried: graph changed during preparation")]
+    GraphSnapshot,
+    #[error("automatic index preparation must be retried: {0}")]
+    Other(&'static str),
+}
 
 struct BackgroundIndex<'a> {
     graph_generation: u64,
     publication_revision: u64,
     source: std::sync::Arc<crate::content_reader::WorktreeObservation>,
     validate_claim: &'a dyn Fn() -> anyhow::Result<()>,
+    type_env_retry: Option<&'a std::sync::Mutex<TypeEnvironmentRetry>>,
+    prior_source: Option<&'a crate::content_reader::WorktreeObservation>,
+}
+
+impl<'a> BackgroundIndex<'a> {
+    fn capture(
+        store: &GraphStore,
+        validate_claim: &'a dyn Fn() -> anyhow::Result<()>,
+        type_env_retry: Option<&'a std::sync::Mutex<TypeEnvironmentRetry>>,
+    ) -> Self {
+        Self {
+            graph_generation: store.graph_generation(),
+            publication_revision: store.index_publication_revision(),
+            source: Default::default(),
+            validate_claim,
+            type_env_retry,
+            prior_source: None,
+        }
+    }
 }
 
 struct WatcherDebtInput {
@@ -3432,7 +3456,9 @@ impl WatcherDebtInput {
 
     fn ensure_current(&self) -> anyhow::Result<()> {
         if crate::watch_code::read_resolution_debt(&self.path)? != self.bytes {
-            return Err(BackgroundIndexInputsChanged("watcher resolution debt changed").into());
+            return Err(
+                BackgroundIndexInputsChanged::Other("watcher resolution debt changed").into(),
+            );
         }
         Ok(())
     }
@@ -3448,22 +3474,80 @@ pub fn index_directory_in_background(
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     validate_claim: &dyn Fn() -> anyhow::Result<()>,
 ) -> Result<IndexResult, anyhow::Error> {
+    let background = BackgroundIndex::capture(store, validate_claim, None);
+    run_background_index_attempt(store, repo_path, db_path, opts, cancel, &background)
+}
+
+/// Give the automatic worker at most one immediate retry on graph snapshot
+/// loss. The scheduler retains its claim until this returns, and can decline
+/// a retry to yield its dispatch slot. The validation callback also runs at
+/// retry admission, outside the write gate, and again before publication.
+pub fn index_directory_in_background_with_retry(
+    store: &GraphStore,
+    repo_path: &Path,
+    db_path: &Path,
+    opts: &IndexOptions,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    validate_claim: &dyn Fn() -> anyhow::Result<()>,
+    retry_slot_available: &dyn Fn() -> bool,
+) -> Result<IndexResult, anyhow::Error> {
+    let uid = repo_uid(&opts.instance_id, &opts.repo_url);
+    // This prototype admits no peer targets. Broader reuse would require
+    // proving the peer inputs stayed unchanged between attempts.
+    let standalone = || {
+        store
+            .list_repos(None)
+            .is_ok_and(|repos| repos.len() == 1 && repos[0].uid == uid)
+    };
+    let retained = std::sync::Mutex::new(TypeEnvironmentRetry::default());
+    let first = BackgroundIndex::capture(store, validate_claim, standalone().then_some(&retained));
+    let result = run_background_index_attempt(store, repo_path, db_path, opts, cancel, &first);
+    if !matches!(
+        result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<BackgroundIndexInputsChanged>()),
+        Some(BackgroundIndexInputsChanged::GraphSnapshot)
+    ) || first.type_env_retry.is_none()
+        || retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .is_empty()
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        || !retry_slot_available()
+        || !first.source.is_current(repo_path)
+    {
+        return result;
+    }
+    validate_claim()?;
+    let mut second = BackgroundIndex::capture(store, validate_claim, Some(&retained));
+    if !standalone() {
+        return result;
+    }
+    second.prior_source = Some(&first.source);
+    tracing::debug!(repo_uid = %uid, "retrying automatic reindex with a fresh graph snapshot");
+    run_background_index_attempt(store, repo_path, db_path, opts, cancel, &second)
+}
+
+fn run_background_index_attempt(
+    store: &GraphStore,
+    repo_path: &Path,
+    db_path: &Path,
+    opts: &IndexOptions,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    background: &BackgroundIndex<'_>,
+) -> Result<IndexResult, anyhow::Error> {
     anyhow::ensure!(
         opts.write_gate.is_some(),
         "automatic index requires a daemon write gate"
     );
     anyhow::ensure!(!opts.force, "automatic index uses warm local publication");
-    let background = BackgroundIndex {
-        graph_generation: store.graph_generation(),
-        publication_revision: store.index_publication_revision(),
-        source: Default::default(),
-        validate_claim,
-    };
     let uid = repo_uid(&opts.instance_id, &opts.repo_url);
     if store.lookup_repo(&uid)?.is_none() {
-        return Err(BackgroundIndexInputsChanged("repository is no longer indexed").into());
+        return Err(BackgroundIndexInputsChanged::Other("repository is no longer indexed").into());
     }
-    index_directory_impl(store, repo_path, db_path, opts, cancel, Some(&background))
+    index_directory_impl(store, repo_path, db_path, opts, cancel, Some(background))
 }
 
 /// Index a directory with an explicit validated source-input ceiling.
@@ -4810,6 +4894,63 @@ impl IndexResolution {
     }
 }
 
+/// The worker keeps only a small subset of pristine environments and drops
+/// them at the end of this claim. A second attempt compares the exact inputs
+/// before looking up an environment, including metadata loaded from parse
+/// caches. The per-file names are the keys, so no other path can reuse it.
+#[derive(Default)]
+struct TypeEnvironmentRetry {
+    entries: HashMap<
+        String,
+        (
+            TypeEnvironmentInput,
+            nestweaver_resolver::types::TypeEnvironment,
+        ),
+    >,
+}
+
+#[derive(PartialEq, Eq)]
+struct TypeEnvironmentInput {
+    language: Language,
+    source: String,
+    parsed: Vec<u8>,
+}
+
+fn retry_type_environment_inputs<'a>(
+    parsed_files: &'a [ParsedFileEntry],
+    languages: &HashMap<String, Language>,
+    bindings: &HashMap<String, Vec<AstTypeBinding>>,
+) -> HashMap<&'a str, TypeEnvironmentInput> {
+    const MAX_FILES: usize = 16;
+    const MAX_FILE_SOURCE_BYTES: usize = 32 * 1024;
+    const MAX_FILE_PARSED_BYTES: usize = 64 * 1024;
+
+    parsed_files
+        .iter()
+        .filter_map(|(path, symbols, _, source)| {
+            let source = source.as_deref()?;
+            (source.len() <= MAX_FILE_SOURCE_BYTES).then_some((path, symbols, source))
+        })
+        .take(MAX_FILES)
+        .filter_map(|(path, symbols, source)| {
+            let ast = bindings.get(path).map_or(&[][..], Vec::as_slice);
+            let parsed = serde_json::to_vec(&(symbols, ast)).ok()?;
+            if parsed.len() > MAX_FILE_PARSED_BYTES {
+                return None;
+            }
+            let language = *languages.get(path)?;
+            Some((
+                path.as_str(),
+                TypeEnvironmentInput {
+                    language,
+                    source: source.to_owned(),
+                    parsed,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// Build per-file type environments on the parse pool (nw-812: split out of
 /// [`prepare_index_resolution`] so it runs BEFORE the write gate). It is the
 /// only CPU-throttled step after parse; throttling may sleep, and sleeping
@@ -4821,8 +4962,10 @@ fn build_type_environments(
     ast_bindings_by_file: &HashMap<String, Vec<AstTypeBinding>>,
     cpu_throttle: &crate::cpu_throttle::CpuThrottle,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    retry: Option<&mut TypeEnvironmentRetry>,
 ) -> Result<HashMap<String, nestweaver_resolver::types::TypeEnvironment>, anyhow::Error> {
     use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     for (file_path, _, _, _) in parsed_files_for_resolver {
         anyhow::ensure!(
@@ -4831,7 +4974,25 @@ fn build_type_environments(
         );
     }
 
+    let candidate_inputs = if retry.is_some() {
+        retry_type_environment_inputs(
+            parsed_files_for_resolver,
+            file_languages,
+            ast_bindings_by_file,
+        )
+    } else {
+        HashMap::new()
+    };
+    let retained = retry.as_ref().map(|retry| &retry.entries);
+    let reused_files = AtomicUsize::new(0);
     let build_env = |(file_path, symbols, _references, source_opt): &ParsedFileEntry| {
+        if let Some((previous, env)) = retained.and_then(|entries| entries.get(file_path))
+            && candidate_inputs.get(file_path.as_str()) == Some(previous)
+            && !cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            reused_files.fetch_add(1, Ordering::Relaxed);
+            return Some((file_path.clone(), env.clone()));
+        }
         cpu_throttle.check_with_cancel(cancel);
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             // The index is abandoned at the pre-write cancellation check;
@@ -4874,6 +5035,25 @@ fn build_type_environments(
                 .filter_map(build_env)
                 .collect()
         });
+    if let Some(retry) = retry {
+        if retry.entries.is_empty() && !cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            retry.entries = candidate_inputs
+                .into_iter()
+                .filter_map(|(path, input)| {
+                    type_envs
+                        .get(path)
+                        .map(|env| (path.to_owned(), (input, env.clone())))
+                })
+                .collect();
+        } else {
+            retry.entries.clear();
+        }
+        tracing::debug!(
+            reused_files = reused_files.load(Ordering::Relaxed),
+            retained_files = retry.entries.len(),
+            "automatic reindex type environment reuse"
+        );
+    }
     tracing::info!(
         files_with_bindings = type_envs.len(),
         total_bindings = type_envs.values().map(|e| e.binding_count()).sum::<usize>(),
@@ -5166,6 +5346,19 @@ fn prepare_index_resolution(
             included == targets,
             "could not hydrate package/function declaration targets before resolution"
         );
+        // Cold parsed caches can also omit an unchanged same-package
+        // candidate. Hydrate eligible target peers without enrolling them as
+        // sources whose outgoing edges will be replaced.
+        if resolve_filter.is_some() {
+            let fallback_targets = same_package_resolution_peers(&source_files, eligible_files);
+            include_missing_seeded_importer_parses(
+                reader,
+                parsed_files_for_resolver,
+                &mut type_envs,
+                file_languages,
+                &fallback_targets,
+            );
+        }
     }
 
     {
@@ -5412,10 +5605,10 @@ fn verify_automatic_head(root: &Path, expected: &str) -> anyhow::Result<()> {
     )
     .map_err(|error| {
         tracing::debug!(error = %format_args!("{error:#}"), "automatic Git HEAD probe failed");
-        BackgroundIndexInputsChanged("could not verify Git HEAD promptly")
+        BackgroundIndexInputsChanged::Other("could not verify Git HEAD promptly")
     })?;
     if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != expected {
-        return Err(BackgroundIndexInputsChanged("Git HEAD moved").into());
+        return Err(BackgroundIndexInputsChanged::Other("Git HEAD moved").into());
     }
     Ok(())
 }
@@ -5680,7 +5873,7 @@ where
                 .and_then(|path| crate::repo_head::plain_directory_provenance(Path::new(path)))
                 != proof
         {
-            return Err(BackgroundIndexInputsChanged("registered directory changed").into());
+            return Err(BackgroundIndexInputsChanged::Other("registered directory changed").into());
         }
         proof
     };
@@ -5784,7 +5977,7 @@ where
             Ok(proof) => proof,
             Err(error) if background.is_some() => {
                 tracing::warn!(repo_uid = %r_uid, error = %format_args!("{error:#}"), "deferred automatic index until shared Git exclude is readable");
-                return Err(BackgroundIndexInputsChanged(
+                return Err(BackgroundIndexInputsChanged::Other(
                     "shared Git exclude could not be read safely",
                 )
                 .into());
@@ -6404,7 +6597,15 @@ where
     // nw-812: type environments are CPU-throttled parse-pool work. Build
     // them before taking the write gate so a throttle wait can never hold it.
     let type_env_started = Instant::now();
+    if background
+        .and_then(|background| background.prior_source)
+        .is_some_and(|prior| !prior.is_current(reader.root()))
+    {
+        return Err(BackgroundIndexInputsChanged::Other("retry source inputs changed").into());
+    }
+    let type_env_retry = background.and_then(|background| background.type_env_retry);
     let build_environments = || {
+        let mut retry = type_env_retry.map(|retry| retry.lock().unwrap_or_else(|e| e.into_inner()));
         build_type_environments(
             reader,
             &parsed_files_for_resolver,
@@ -6412,6 +6613,7 @@ where
             &ast_bindings_by_file,
             cpu_throttle,
             cancel.map(|c| c.as_ref()),
+            retry.as_deref_mut(),
         )
     };
     let mut type_envs = if background.is_some() {
@@ -6430,7 +6632,7 @@ where
             verify_automatic_head(reader.root(), indexed_sha)?;
         }
         if reidentify_old_uid.is_some() {
-            return Err(BackgroundIndexInputsChanged("repository identity changed").into());
+            return Err(BackgroundIndexInputsChanged::Other("repository identity changed").into());
         }
         disclose_unobserved_committed_files(
             reader,
@@ -6495,9 +6697,10 @@ where
             )
         })??;
         if !background.source.is_current(reader.root()) {
-            return Err(
-                BackgroundIndexInputsChanged("working tree changed during preparation").into(),
-            );
+            return Err(BackgroundIndexInputsChanged::Other(
+                "working tree changed during preparation",
+            )
+            .into());
         }
         let previous_services = store.repo_service_uids(&r_uid)?;
         tracing::info!(
@@ -6570,7 +6773,9 @@ where
 
     let publication = if let Some(background) = background {
         let Some(lease) = store.try_acquire_index_publication_lease()? else {
-            return Err(BackgroundIndexInputsChanged("another publication is active").into());
+            return Err(
+                BackgroundIndexInputsChanged::Other("another publication is active").into(),
+            );
         };
         let observed_generation = store.graph_generation();
         let observed_revision = store.index_publication_revision();
@@ -6586,10 +6791,12 @@ where
                 observed_revision,
                 "automatic reindex publication snapshot changed"
             );
-            return Err(BackgroundIndexInputsChanged("graph changed during preparation").into());
+            return Err(BackgroundIndexInputsChanged::GraphSnapshot.into());
         }
         if store.lookup_repo(&r_uid)?.is_none() {
-            return Err(BackgroundIndexInputsChanged("repository is no longer indexed").into());
+            return Err(
+                BackgroundIndexInputsChanged::Other("repository is no longer indexed").into(),
+            );
         }
         (background.validate_claim)()?;
         if directory_provenance_before_scan.is_some()
@@ -6597,7 +6804,7 @@ where
                 .and_then(|path| crate::repo_head::plain_directory_provenance(Path::new(path)))
                 != directory_provenance_before_scan
         {
-            return Err(BackgroundIndexInputsChanged("registered directory changed").into());
+            return Err(BackgroundIndexInputsChanged::Other("registered directory changed").into());
         }
         if let Some(debt) = &watcher_debt {
             debt.ensure_current()?;
@@ -6606,9 +6813,10 @@ where
             verify_automatic_head(reader.root(), indexed_sha)?;
         }
         if !background.source.is_current(reader.root()) {
-            return Err(
-                BackgroundIndexInputsChanged("working tree changed before publication").into(),
-            );
+            return Err(BackgroundIndexInputsChanged::Other(
+                "working tree changed before publication",
+            )
+            .into());
         }
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
             anyhow::bail!("index cancelled");
@@ -11197,7 +11405,46 @@ fn resolution_source_scope(
     let mut seeded = resolution_seeds_for_added_files(reader, deps, r_uid, added, eligible)?;
     seeded.extend(php_function_resolution_peers(changed_or_removed, eligible));
     affected.extend(deps.affected_files_for_repo(r_uid, &seeded));
+    // A candidate can change peers' outbound decisions without changing
+    // their declarations. Their importers do not depend on those decisions.
+    affected.extend(same_package_resolution_peers(changed_or_removed, eligible));
     Ok(affected)
+}
+
+/// A same-package fallback depends on eligible declarations that may have no
+/// graph edge to its caller, including files that have just appeared or left.
+fn same_package_resolution_peers(
+    changed_or_removed: &HashSet<String>,
+    eligible: &HashSet<String>,
+) -> HashSet<String> {
+    use nestweaver_resolver::{same_package_language_family, util::parent_dir};
+
+    let scopes: HashSet<_> = changed_or_removed
+        .iter()
+        .filter_map(|path| {
+            let family = same_package_language_family(detect_language(Path::new(path))?);
+            Some((parent_dir(path), family))
+        })
+        .collect();
+    if scopes.is_empty() {
+        return HashSet::new();
+    }
+    // A JVM package can extend beyond one directory. A removed or renamed
+    // file's old package clause may no longer be available to the scheduler.
+    // Let the resolver check package clauses and exact-language precedence
+    // for this family. Ordinary languages stay within a directory.
+    let jvm_changed = scopes.iter().any(|(_, family)| *family == Language::Java);
+    eligible
+        .iter()
+        .filter(|path| {
+            detect_language(Path::new(path)).is_some_and(|language| {
+                let family = same_package_language_family(language);
+                (jvm_changed && matches!(language, Language::Java | Language::Kotlin))
+                    || scopes.contains(&(parent_dir(path), family))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn php_function_resolution_peers(
@@ -11836,22 +12083,33 @@ fn reresolve_affected_dependents(
 
     let db_symbols = nestweaver_store::GraphStore::lookup_symbols_by_repo_on(conn, r_uid)
         .with_context(|| "lookup_symbols_by_repo_on for forward edge resolution")?;
-    let known_files: HashSet<String> =
-        nestweaver_store::GraphStore::list_files_by_repo_on(conn, r_uid)
-            .with_context(|| "list_files_by_repo_on for forward edge resolution")?
-            .into_iter()
-            .map(|(_, path)| path)
-            .collect();
+    let published_hashes = GraphStore::list_file_hashes_by_repo_on(conn, r_uid)
+        .context("list file hashes for forward edge resolution")?;
+    let known_files: HashSet<String> = published_hashes
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
     let changed_or_removed: HashSet<String> = changed.union(removed).cloned().collect();
     let php_peers = php_function_resolution_peers(&changed_or_removed, &known_files);
-    let insertable = build_reresolve_edges(
+    let fallback_peers = same_package_resolution_peers(&changed_or_removed, &known_files);
+    let mut fallback = LegacyFallbackRefresh {
+        expected_hashes: published_hashes
+            .into_iter()
+            .filter(|(path, _)| fallback_peers.contains(path) && !changed_or_removed.contains(path))
+            .collect(),
+        ..Default::default()
+    };
+    let insertable = build_reresolve_edges_with_options(
         reader,
         r_uid,
         &changed_or_removed,
         rdeps,
         &db_symbols,
         &known_files,
-        None,
+        LegacyReresolveOptions {
+            fallback: Some(&mut fallback),
+            ..Default::default()
+        },
     )?;
 
     // Rebuild PHP function/static-method CALLS. A new/removed duplicate can invalidate
@@ -11868,7 +12126,17 @@ fn reresolve_affected_dependents(
         nestweaver_store::GraphStore::batch_insert_edges_on(conn, &insertable)
             .with_context(|| "batch_insert_edges (transitive re-resolution)")?;
     }
-    Ok(count)
+    GraphStore::replace_same_package_calls_on(
+        conn,
+        r_uid,
+        &fallback
+            .reparsed
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        &fallback.calls,
+    )?;
+    Ok(count + fallback.calls.len())
 }
 
 /// One source a code watcher batch parsed, as the batch will publish it.
@@ -12316,6 +12584,7 @@ pub(crate) fn prepare_watcher_batch_resolution(
         &ast_bindings_by_file,
         crate::cpu_throttle::CpuThrottle::inert(),
         None,
+        None,
     )?;
     drop(env_files);
     let resolution = prepare_index_resolution(
@@ -12378,6 +12647,7 @@ pub(crate) fn prepare_watcher_batch_resolution(
 /// have no symbols at all, such as a barrel `index.js` that only re-exports:
 /// without them an import through the barrel cannot resolve, and the
 /// hydration below can never reach the barrel's forwarding references.
+#[cfg(test)]
 fn build_reresolve_edges(
     reader: &dyn crate::content_reader::ContentReader,
     r_uid: &str,
@@ -12387,6 +12657,42 @@ fn build_reresolve_edges(
     known_files: &std::collections::HashSet<String>,
     prepared_file_data: Option<&PreparedFileData>,
 ) -> Result<Vec<nestweaver_schema::ResolvedEdge>, anyhow::Error> {
+    build_reresolve_edges_with_options(
+        reader,
+        r_uid,
+        changed,
+        rdeps,
+        db_symbols,
+        known_files,
+        LegacyReresolveOptions {
+            prepared_file_data,
+            fallback: None,
+        },
+    )
+}
+
+#[derive(Default)]
+struct LegacyReresolveOptions<'a> {
+    prepared_file_data: Option<&'a PreparedFileData>,
+    fallback: Option<&'a mut LegacyFallbackRefresh>,
+}
+
+#[derive(Default)]
+struct LegacyFallbackRefresh {
+    expected_hashes: HashMap<String, String>,
+    reparsed: HashSet<String>,
+    calls: Vec<nestweaver_schema::ResolvedEdge>,
+}
+
+fn build_reresolve_edges_with_options(
+    reader: &dyn crate::content_reader::ContentReader,
+    r_uid: &str,
+    changed: &HashSet<String>,
+    rdeps: &HashSet<String>,
+    db_symbols: &[nestweaver_schema::Symbol],
+    known_files: &HashSet<String>,
+    options: LegacyReresolveOptions<'_>,
+) -> Result<Vec<nestweaver_schema::ResolvedEdge>, anyhow::Error> {
     let started = std::time::Instant::now();
     let edges = build_reresolve_edges_unlogged(
         reader,
@@ -12395,7 +12701,7 @@ fn build_reresolve_edges(
         rdeps,
         db_symbols,
         known_files,
-        prepared_file_data,
+        options,
     );
     // The direct dependents are uncapped below `MAX_DIRECT_DEPENDENTS`, so a
     // large set is logged with its cost.
@@ -12416,18 +12722,26 @@ fn build_reresolve_edges_unlogged(
     rdeps: &std::collections::HashSet<String>,
     db_symbols: &[nestweaver_schema::Symbol],
     known_files: &std::collections::HashSet<String>,
-    prepared_file_data: Option<&PreparedFileData>,
+    LegacyReresolveOptions {
+        prepared_file_data,
+        mut fallback,
+    }: LegacyReresolveOptions<'_>,
 ) -> Result<Vec<nestweaver_schema::ResolvedEdge>, anyhow::Error> {
     // S = changed ∪ rdeps — files whose references need re-resolution.
     let mut scope: std::collections::HashSet<String> = changed.clone();
     scope.extend(rdeps.iter().cloned());
     let php_peers = php_function_resolution_peers(changed, known_files);
     scope.extend(php_peers.iter().cloned());
+    let legacy_scope = scope.clone();
+    if let Some(refresh) = &fallback {
+        scope.extend(refresh.expected_hashes.keys().cloned());
+    }
 
     let mut file_data: Vec<(String, Vec<RawSymbol>, Vec<RawReference>)> = Vec::new();
     let mut uid_to_file: HashMap<String, String> = HashMap::new();
     let mut file_languages: HashMap<String, Language> = HashMap::new();
     let mut type_envs = HashMap::new();
+    let mut fallback_sources = HashMap::new();
 
     for rel_str in &scope {
         let rel_path = Path::new(rel_str.as_str());
@@ -12439,11 +12753,14 @@ fn build_reresolve_edges_unlogged(
             // Removed paths also include contracts and other non-code inputs.
             continue;
         };
+        let expected_hash = fallback
+            .as_ref()
+            .and_then(|refresh| refresh.expected_hashes.get(rel_str));
         let (raw_symbols, raw_references) = if let Some((symbols, references)) =
             prepared_file_data.and_then(|prepared| prepared.get(rel_str))
         {
             (symbols.clone(), references.clone())
-        } else if language == Language::Go {
+        } else if language == Language::Go && expected_hash.is_none() {
             // Selecting a typed Go importer is insufficient without the
             // environment built from that very parse. Reuse the canonical
             // seeded-parse helper rather than a second AST-binding policy.
@@ -12459,10 +12776,36 @@ fn build_reresolve_edges_unlogged(
                 Ok(s) => s,
                 Err(_) => continue, // deleted/unreadable — nothing to re-resolve from
             };
+            let matches_published =
+                expected_hash.is_some_and(|hash| *hash == content_hash_hex(&source));
+            if !matches_published && !legacy_scope.contains(rel_str) {
+                continue;
+            }
             let parsed = match parse_source(&abs_path, &source) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
+            let verified_fallback =
+                matches_published && parsed.unparsable_skip(rel_str.clone()).is_none();
+            if verified_fallback && let Some(refresh) = &mut fallback {
+                refresh.reparsed.insert(rel_str.clone());
+            } else if !legacy_scope.contains(rel_str) {
+                continue;
+            }
+            if verified_fallback || language == Language::Go {
+                let env = nestweaver_resolver::types::TypeEnvironment::build(
+                    &source,
+                    language,
+                    &parsed.symbols,
+                    &parsed.type_bindings,
+                );
+                if env.binding_count() > 0 || env.has_scoped_call_assignments() {
+                    type_envs.insert(rel_str.clone(), env);
+                    if verified_fallback {
+                        fallback_sources.insert(rel_str.clone(), source);
+                    }
+                }
+            }
             (parsed.symbols, parsed.references)
         };
         file_languages.insert(rel_str.clone(), language);
@@ -12495,7 +12838,7 @@ fn build_reresolve_edges_unlogged(
         if !reader.accepts_path(Path::new(&sym.file_path)) {
             continue;
         }
-        if scope.contains(&sym.file_path) {
+        if file_languages.contains_key(&sym.file_path) {
             // Already in file_data from re-parsing above; just ensure
             // uid_to_file has the DB uid (the re-parsed uid should match,
             // but belt-and-suspenders).
@@ -12704,6 +13047,27 @@ fn build_reresolve_edges_unlogged(
         frontier = next;
     }
 
+    // Give verified fallback sources the same type and return propagation as
+    // the full resolver. Graph-only stubs carry no declaration return types.
+    if !fallback_sources.is_empty() {
+        let return_symbols: HashMap<&str, &RawSymbol> = file_data
+            .iter()
+            .flat_map(|(_, symbols, _)| symbols)
+            .filter(|symbol| {
+                symbol
+                    .type_info
+                    .as_ref()
+                    .is_some_and(|facts| facts.return_type.is_some())
+            })
+            .map(|symbol| (symbol.name.as_str(), symbol))
+            .collect();
+        for (path, source) in fallback_sources {
+            if let Some(env) = type_envs.get_mut(&path) {
+                env.seed_return_types(&source, &return_symbols);
+            }
+        }
+    }
+
     let resolved_edges = resolve_references_with_file_languages(
         &file_data,
         Language::JavaScript,
@@ -12728,15 +13092,15 @@ fn build_reresolve_edges_unlogged(
     // (edge insert is CREATE, not MERGE — duplicates would result).
     let insertable: Vec<_> = resolved_edges
         .into_iter()
-        .filter(|e| {
+        .filter_map(|e| {
             if e.target_uid.starts_with("unresolved:") {
-                return false;
+                return None;
             }
             let (Some(tf), Some(sf)) = (
                 uid_to_file.get(&e.target_uid),
                 uid_to_file.get(&e.source_uid),
             ) else {
-                return false;
+                return None;
             };
             if php_peers.contains(sf)
                 && e.evidence.iter().any(|e| {
@@ -12746,9 +13110,23 @@ fn build_reresolve_edges_unlogged(
                     )
                 })
             {
-                return true;
+                return Some(e);
             }
-            sf != tf && (changed.contains(tf.as_str()) || changed.contains(sf.as_str()))
+            if let Some(refresh) = &mut fallback
+                && refresh.reparsed.contains(sf)
+                && e.edge_type == nestweaver_schema::EdgeType::Calls
+                && e.evidence.iter().any(|evidence| {
+                    matches!(
+                        evidence.kind.as_str(),
+                        "same_package" | "same_package_ambiguous"
+                    )
+                })
+            {
+                refresh.calls.push(e);
+                return None;
+            }
+            (sf != tf && (changed.contains(tf.as_str()) || changed.contains(sf.as_str())))
+                .then_some(e)
         })
         .collect();
 
@@ -25067,6 +25445,7 @@ module.exports = { check, plain };\n";
             &bindings,
             throttle,
             Some(&live),
+            None,
         )
         .unwrap();
         assert_eq!(built.len(), 1, "control: the file has type bindings");
@@ -25079,11 +25458,69 @@ module.exports = { check, plain };\n";
             &bindings,
             throttle,
             Some(&cancelled),
+            None,
         )
         .unwrap();
         assert!(
             built.is_empty(),
             "a cancelled index must not build type envs"
+        );
+    }
+
+    #[test]
+    fn automatic_type_environment_retry_reuses_exact_inputs_only() {
+        use crate::cpu_throttle::test_seam::{checks, install_counting_throttle};
+
+        let throttle = install_counting_throttle();
+        let tmp = tempfile::tempdir().unwrap();
+        let reader = ThrottleProbeReader {
+            root: tmp.path().to_path_buf(),
+        };
+        let path = "src/handler.ts";
+        let code =
+            "class Foo { bar() {} }\nfunction f() { const foo: Foo = new Foo(); foo.bar(); }";
+        let parsed = parse_source(Path::new(path), code).unwrap();
+        let files = vec![(
+            path.to_owned(),
+            parsed.symbols,
+            parsed.references,
+            Some(code.to_owned()),
+        )];
+        let languages = HashMap::from([(path.to_owned(), Language::TypeScript)]);
+        let bindings = HashMap::from([(path.to_owned(), parsed.type_bindings)]);
+        let build = |files: &[ParsedFileEntry], retry: &mut TypeEnvironmentRetry| {
+            build_type_environments(
+                &reader,
+                files,
+                &languages,
+                &bindings,
+                throttle,
+                None,
+                Some(retry),
+            )
+            .unwrap()
+        };
+
+        let mut retry = TypeEnvironmentRetry::default();
+        assert_eq!(build(&files, &mut retry).len(), 1);
+        assert_eq!(retry.entries.len(), 1);
+        let before = checks(throttle);
+        assert_eq!(build(&files, &mut retry).len(), 1);
+        assert_eq!(
+            checks(throttle),
+            before,
+            "a hit skips the environment build"
+        );
+        assert!(retry.entries.is_empty());
+
+        assert_eq!(build(&files, &mut retry).len(), 1);
+        let mut changed = files;
+        changed[0].3 = Some(format!("{code}\n// changed working tree"));
+        let before = checks(throttle);
+        assert_eq!(build(&changed, &mut retry).len(), 1);
+        assert!(
+            checks(throttle) > before,
+            "new bytes require a new environment"
         );
     }
 
@@ -26577,6 +27014,114 @@ module.exports = { check, plain };\n";
             store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
             "after"
         );
+    }
+
+    #[test]
+    fn automatic_index_retries_one_claim_and_yields_to_waiting_work() {
+        use crate::jobs::LocalIndexQueue;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("automatic.lbug");
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let source = repo.join("source.ts");
+        fs::write(&source, "export function original() {}").unwrap();
+        let url = "https://example.invalid/automatic-claim-retry";
+        let uid = repo_uid("test", url);
+        index_directory(&repo, &db_path, "test", url, "before").unwrap();
+        let store = GraphStore::open_or_create(&db_path).unwrap();
+        fs::write(
+            &source,
+            "export class Handler { run() {} }\nexport function caller() { const h: Handler = new Handler(); h.run(); }",
+        )
+        .unwrap();
+        let queue_path = tmp.path().join("queue.sqlite");
+        let queue = LocalIndexQueue::open(&queue_path).unwrap();
+        queue.enqueue(&uid, "test", &repo).unwrap();
+        let gate = crate::WriteGate::new();
+        let opts = IndexOptions::new("test", url, "after").write_gate(gate.clone(), "automatic");
+
+        for pending_peer in [true, false] {
+            let claim = queue.claim_next().unwrap().unwrap();
+            assert_eq!(claim.repo_uid, uid);
+            if pending_peer {
+                queue.enqueue("second", "test", &repo).unwrap();
+            }
+            let held = gate.blocking_lock("unrelated writer");
+            let validated = AtomicUsize::new(0);
+            let result = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let owned_queue = LocalIndexQueue::open(&queue_path).unwrap();
+                    index_directory_in_background_with_retry(
+                        &store,
+                        &repo,
+                        &db_path,
+                        &opts,
+                        None,
+                        &|| {
+                            assert!(owned_queue.is_current(&claim)?);
+                            assert_eq!(store.lookup_repo(&uid)?.unwrap().indexed_sha, "before");
+                            assert!(!store.lookup_symbols_by_name("original")?.is_empty());
+                            assert!(!store.is_index_publication_dirty());
+                            validated.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        },
+                        &|| owned_queue.can_retry_inline(&claim).unwrap(),
+                    )
+                });
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while gate.waiting() == 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let reached_gate = gate.waiting() != 0;
+                let changed = store.try_bump_graph_generation();
+                drop(held);
+                assert!(reached_gate, "first attempt must prepare outside the gate");
+                changed.unwrap();
+                worker.join().unwrap()
+            });
+
+            if pending_peer {
+                assert!(result.unwrap_err().is::<BackgroundIndexInputsChanged>());
+                assert_eq!(validated.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+                    "before"
+                );
+                // Send the follow-up while its older claim still owns the
+                // slot. Sending it after a failed finish would coalesce with
+                // the queued generation and retain that generation's backoff.
+                queue.enqueue(&uid, "test", &repo).unwrap();
+                queue.finish(&claim, false).unwrap();
+                let peer = queue.claim_next().unwrap().unwrap();
+                assert_eq!(peer.repo_uid, "second");
+                queue.finish(&peer, true).unwrap();
+            } else {
+                assert!(!result.unwrap().publication_deferred);
+                assert_eq!(validated.load(Ordering::Relaxed), 2);
+                assert_eq!(
+                    store.lookup_repo(&uid).unwrap().unwrap().indexed_sha,
+                    "after"
+                );
+                queue.finish(&claim, true).unwrap();
+            }
+        }
+        let edges = || {
+            let mut rows: Vec<_> = store
+                .load_typed_edges()
+                .unwrap()
+                .into_iter()
+                .map(|(src, dst, kind, conf, evidence)| (src, dst, kind, conf.to_bits(), evidence))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let reused = edges();
+        assert!(reused.iter().any(|row| row.2 == "CALLS"));
+        index_directory_with_store_opts(&store, &repo, &db_path, &opts.force(true), None).unwrap();
+        assert_eq!(edges(), reused);
     }
 
     #[test]

@@ -31,6 +31,7 @@ async function openWithDelete(page: Page, status: number, body: unknown) {
   const row = page.getByRole("button", { name: "view-one", exact: true });
   await expect(row).toBeVisible();
   await page.getByRole("button", { name: "Delete perspective view-one", exact: true }).click();
+  await page.getByRole("button", { name: "Confirm delete perspective view-one", exact: true }).click();
 }
 
 test("perspective delete: a 403 keeps the view and shows the server message", async ({ page }) => {
@@ -86,6 +87,12 @@ test("perspective delete: reachable by keyboard without hover and named after it
   await page.keyboard.press("Tab");
   await expect(remove).toBeFocused();
   await page.keyboard.press("Enter");
+  await expect(restore).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await page.keyboard.press("Tab");
+  const confirm = page.getByRole("button", { name: "Confirm delete perspective view-one", exact: true });
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Enter");
   await expect(restore).toHaveCount(0);
   const next = page.getByRole("button", { name: "view-two", exact: true });
   await expect(next).toBeVisible();
@@ -109,8 +116,109 @@ test("perspective delete: deleting the last row focuses the previous row, then t
   await page.getByRole("button", { name: "Perspectives" }).click();
   await page.getByRole("button", { name: "Delete perspective view-two", exact: true }).focus();
   await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "Confirm delete perspective view-two", exact: true }).click();
   await expect(page.getByRole("button", { name: "view-one", exact: true })).toBeFocused();
   await page.getByRole("button", { name: "Delete perspective view-one", exact: true }).focus();
   await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "Confirm delete perspective view-one", exact: true }).click();
   await expect(page.getByRole("button", { name: "Perspectives" })).toBeFocused();
 });
+
+
+test("perspective delete: touch asks first and cancel never writes", async ({ browser, baseURL }) => {
+  const context = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 }, hasTouch: true });
+  try {
+    const page = await context.newPage();
+    const deleted: string[] = [];
+    let finishDelete!: () => void;
+    const response = new Promise<void>((resolve) => {
+      finishDelete = resolve;
+    });
+    await page.route("**/api/v1/perspectives", (route) => route.fulfill({ json: PERSPECTIVES }));
+    await page.route("**/api/v1/perspectives/*", async (route) => {
+      if (route.request().method() !== "DELETE") return route.fallback();
+      deleted.push(new URL(route.request().url()).pathname.split("/").pop()!);
+      await response;
+      await route.fulfill({ status: 204 });
+    });
+    try {
+      await page.goto("/");
+      await page.getByRole("button", { name: "View", exact: true }).tap();
+      const remove = page.getByRole("button", { name: "Delete perspective view-one", exact: true });
+      const confirm = page.getByRole("button", { name: "Confirm delete perspective view-one", exact: true });
+      const first = page.getByRole("button", { name: "view-one", exact: true });
+      const second = page.getByRole("button", { name: "view-two", exact: true });
+
+      await remove.tap();
+      await expect(confirm).toBeVisible();
+      expect(deleted).toEqual([]);
+      await page.keyboard.press("Escape");
+      await expect(confirm).toHaveCount(0);
+      await expect(remove).toBeFocused();
+
+      await remove.tap();
+      await second.focus();
+      await expect(confirm).toHaveCount(0);
+      await expect(first).toBeVisible();
+      expect(deleted).toEqual([]);
+
+      await remove.tap();
+      await confirm.tap();
+      await expect(confirm).toHaveAttribute("aria-disabled", "true");
+      await expect.poll(() => deleted).toEqual(["p-1"]);
+      await confirm.tap({ force: true });
+      finishDelete();
+      await expect(first).toHaveCount(0);
+      await expect(second).toBeVisible();
+      expect(deleted).toEqual(["p-1"]);
+    } finally {
+      finishDelete();
+    }
+  } finally {
+    await context.close();
+  }
+});
+
+for (const focusTarget of ["another control in the popover", "the workspace selector"]) {
+  test(`perspective delete: a delayed completion preserves focus on ${focusTarget}`, async ({ page }) => {
+    await page.route("**/api/v1/perspectives", (route) => route.fulfill({ json: PERSPECTIVES }));
+    let finishDelete!: () => void;
+    const pending = new Promise<void>((resolve) => { finishDelete = resolve; });
+    await page.route("**/api/v1/perspectives/p-1", async (route) => {
+      if (route.request().method() !== "DELETE") return route.fallback();
+      await pending;
+      await route.fulfill({ status: 204 });
+    });
+
+    try {
+      await page.goto("/");
+      const toggle = page.getByRole("button", { name: "Perspectives", exact: true });
+      await toggle.click();
+      await page.getByRole("button", { name: "view-one", exact: true }).click();
+      await page.getByRole("button", { name: "view-one", exact: true }).click();
+
+      const remove = page.getByRole("button", { name: "Delete perspective view-one", exact: true });
+      await remove.click();
+      const confirm = page.getByRole("button", { name: "Confirm delete perspective view-one", exact: true });
+      await confirm.click();
+      await expect(confirm).toHaveAttribute("aria-disabled", "true");
+
+      const workspaceFocus = focusTarget === "the workspace selector";
+      if (workspaceFocus) await page.keyboard.press("Escape");
+      const target = workspaceFocus
+        ? page.getByRole("combobox", { name: "Workspace", exact: true })
+        : page.getByRole("button", { name: "Save current view", exact: true });
+      await target.focus();
+      finishDelete();
+
+      // The toggle changes from the active view's name when deletion completes.
+      await expect(toggle).toBeVisible();
+      await expect(target).toBeFocused();
+      if (workspaceFocus) await toggle.click();
+      await expect(page.getByRole("button", { name: "view-two", exact: true })).toBeVisible();
+      await expect(remove).toHaveCount(0);
+    } finally {
+      finishDelete();
+    }
+  });
+}

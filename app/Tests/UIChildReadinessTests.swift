@@ -39,15 +39,23 @@ struct UIChildReadinessTests {
         let live = child("echo NW_UI_READY:$NESTWEAVER_LAUNCHER_READY_TOKEN:supervised:9377; exec sleep 10")
         let ready = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
+        let servingTerminated = DispatchSemaphore(value: 0)
         let liveObserver = UIChildReadiness()
         let started = Date()
         try liveObserver.launch(live, timeout: 3,
             probe: { port in port == 9377 && Date().timeIntervalSince(started) > 0.3 },
-            onReady: { port in precondition(port == 9377); ready.signal() }, onFailure: { _ in stopped.signal() })
+            onReady: { port in precondition(port == 9377); ready.signal() },
+            onFailure: { _ in stopped.signal() },
+            onTermination: { receipt in
+                precondition(receipt.pid == live.processIdentifier && receipt.mode == "supervised")
+                precondition(receipt.port == 9377 && receipt.wasReady && receipt.reason == .uncaughtSignal)
+                servingTerminated.signal()
+            })
         precondition(ready.wait(timeout: .now() + 0.1) == .timedOut, "wait for listener proof")
         precondition(ready.wait(timeout: .now() + 3) == .success)
         live.terminate()
         precondition(stopped.wait(timeout: .now() + 4) == .success, "post-ready exit observed")
+        precondition(servingTerminated.wait(timeout: .now() + 1) == .success, "serving child receipt")
         live.waitUntilExit()
         // An unrelated healthy listener cannot satisfy readiness without the
         // token, even while the child is alive and eventually exits in failure.
@@ -78,12 +86,20 @@ struct UIChildReadinessTests {
         }
         let attached = child("echo NW_UI_READY:$NESTWEAVER_LAUNCHER_READY_TOKEN:attached:1234; exit 0")
         let attachReady = DispatchSemaphore(value: 0)
+        let attachTerminated = DispatchSemaphore(value: 0)
         let attachObserver = UIChildReadiness()
         try attachObserver.launch(attached, timeout: 2, probe: { $0 == 1234 },
             onReady: { port in precondition(port == 1234); attachReady.signal() },
-            onFailure: { _ in preconditionFailure("verified daemon attachment rejected") })
+            onFailure: { _ in preconditionFailure("verified daemon attachment rejected") },
+            onTermination: { receipt in
+                precondition(receipt.pid == attached.processIdentifier && receipt.mode == "attached")
+                precondition(receipt.port == 1234 && receipt.reason == .exit && receipt.status == 0)
+                attachTerminated.signal()
+            })
         precondition(attachReady.wait(timeout: .now() + 4) == .success)
         attached.waitUntilExit()
+        precondition(attachTerminated.wait(timeout: .now() + 1) == .success, "attach helper receipt")
+        precondition(attachObserver.permitsReady(attached), "healthy attachment survives helper exit")
         print("UI child startup, ownership, attachment, timeout, and termination fixtures passed")
     }
 }

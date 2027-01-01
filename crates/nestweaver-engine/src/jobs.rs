@@ -139,6 +139,13 @@ pub struct QueueDepth {
     pub dead_letter: i64,
 }
 
+impl QueueDepth {
+    /// Number of pending and running jobs, excluding completed work.
+    pub fn active_count(&self) -> u32 {
+        u32::try_from(self.pending.saturating_add(self.running)).unwrap_or(u32::MAX)
+    }
+}
+
 /// Info about a currently running job, for admin API reporting.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RunningJobInfo {
@@ -766,6 +773,14 @@ impl JobQueue {
             }
         }
         Ok(depth)
+    }
+
+    /// Read counts and the running details from the same SQLite snapshot.
+    pub fn queue_snapshot(&self) -> Result<(QueueDepth, Vec<RunningJobInfo>), rusqlite::Error> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let snapshot = (self.queue_depth()?, self.running_jobs()?);
+        transaction.commit()?;
+        Ok(snapshot)
     }
 
     /// Return info about currently running jobs.

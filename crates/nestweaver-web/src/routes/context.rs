@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::error::ApiError;
+use crate::read_timing::ReadTiming;
 use crate::routes::workspaces::{self, P1Provenance, ResolvedWorkspace, WorkspaceKind};
 use crate::state::AppState;
 
@@ -160,29 +161,39 @@ pub async fn code_context(
 ) -> Result<Response, ApiError> {
     validate_context_seeds(&body.seeds)?;
     let read_state = state.clone();
-    crate::rank_events::with_rank_event(&state, move || {
-        let state = read_state;
-        // Admission can write; never interrupt it with the read deadline.
-        state.admit_vault_derivation()?;
-        context_read_boundary(
-            &state.store,
-            Instant::now() + CONTEXT_READ_BUDGET,
-            body.seeds.len(),
-            || {
-                reject_unresolved_http_seeds(&state.store, &body.seeds)?;
-                context_read_checkpoint()?;
-                let result = nestweaver_engine::build_context(&state.store, &body.seeds)
-                    .map_err(map_context_engine_error)?;
-                context_read_checkpoint()?;
-                let mut json = serde_json::to_value(&result)?;
-                crate::bridge::annotate_context_payload(&state, &mut json);
-                context_read_checkpoint()?;
-                stamp_http_watcher_batch_disclosure(&state, &mut json);
-                Ok(Json(json).into_response())
-            },
-        )
-    })
-    .await
+    let timing = ReadTiming::new("code_context");
+    let response = timing
+        .blocking(&state, move |timing| {
+            let state = read_state;
+            // Admission can write; never interrupt it with the read deadline.
+            timing.measure("derivation_admission", || state.admit_vault_derivation())?;
+            let deadline = Instant::now() + CONTEXT_READ_BUDGET;
+            let timing = timing.within_budget(deadline);
+            timing.measure("read_render", || {
+                context_read_boundary(&state.store, deadline, body.seeds.len(), || {
+                    timing.measure("seed_lookup", || {
+                        reject_unresolved_http_seeds(&state.store, &body.seeds)
+                    })?;
+                    context_read_checkpoint()?;
+                    let result = timing
+                        .measure("code_context_build", || {
+                            nestweaver_engine::build_context(&state.store, &body.seeds)
+                        })
+                        .map_err(map_context_engine_error)?;
+                    context_read_checkpoint()?;
+                    let json = timing.measure("prepare_payload", || {
+                        let mut json = serde_json::to_value(&result)?;
+                        crate::bridge::annotate_context_payload(&state, &mut json);
+                        context_read_checkpoint()?;
+                        stamp_http_watcher_batch_disclosure(&state, &mut json);
+                        Ok::<_, ApiError>(json)
+                    })?;
+                    Ok(timing.measure("serialize", || Json(json).into_response()))
+                })
+            })
+        })
+        .await;
+    timing.finish(response)
 }
 
 #[derive(Deserialize)]
@@ -202,109 +213,146 @@ pub async fn brain_context(
 ) -> Result<Response, ApiError> {
     validate_context_seeds(&body.seeds)?;
     let read_state = state.clone();
-    crate::rank_events::with_rank_event(&state, move || {
-        let state = read_state;
-        // Complete any derivation publication before starting cancellable reads.
-        state.admit_vault_derivation()?;
-        context_read_boundary(
-            &state.store,
-            Instant::now() + CONTEXT_READ_BUDGET,
-            body.seeds.len(),
-            || {
-            let generation = state.store.graph_generation();
+    let timing = ReadTiming::new("brain_context");
+    let response = timing
+        .blocking(&state, move |timing| {
+            // Complete any derivation publication before starting cancellable reads.
+            timing.measure("derivation_admission", || {
+                read_state.admit_vault_derivation()
+            })?;
+            let deadline = Instant::now() + CONTEXT_READ_BUDGET;
+            let timing = timing.within_budget(deadline);
+            timing.measure("read_render", || {
+                context_read_boundary(&read_state.store, deadline, body.seeds.len(), || {
+                    brain_context_response(&read_state, &body, &timing)
+                })
+            })
+        })
+        .await;
+    timing.finish(response)
+}
+
+fn brain_context_response(
+    state: &Arc<AppState>,
+    body: &BrainContextRequest,
+    timing: &ReadTiming,
+) -> Result<Response, ApiError> {
+    let generation = state.store.graph_generation();
+    timing
+        .measure("generation_check", || {
             nestweaver_engine::context_graph::ensure_context_generation(&state.store, generation)
-                .map_err(ApiError::from_context_read)?;
-            reject_unresolved_http_seeds(&state.store, &body.seeds)?;
-            context_read_checkpoint()?;
-            let workspace = resolve_context_workspace(
-                &state.store,
-                workspaces::workspace_param(body.workspace.as_deref(), body.scope.as_deref()),
-            )?;
-            context_read_checkpoint()?;
-            let config = nestweaver_engine::HybridSearchConfig::default();
-            let mut result = match nestweaver_engine::build_brain_context_hybrid(
-                &state.store,
-                &body.seeds,
-                state.tantivy.as_deref(),
-                &config,
-                None,
-                None,
-            ) {
-                Ok(result) => result,
-                // Vault workspaces do not admit code results. An unresolved `sym:`
-                // seed would 404 before the vault filter can return the documented
-                // empty no-match body.
-                Err(err)
-                    if workspace.kind == WorkspaceKind::Vault
-                        && err
-                            .chain()
-                            .any(|cause| cause.to_string().contains("No seeds resolved")) =>
-                {
-                    nestweaver_engine::BrainContextResult {
-                        unresolved_seeds: body.seeds.clone(),
-                        ..Default::default()
-                    }
-                }
-                Err(err) => return Err(map_context_engine_error(err)),
-            };
-            context_read_checkpoint()?;
-            filter_brain_context_result(&state, &workspace, &mut result)?;
-            // This router is the existing trusted loopback UI, not a remote policy
-            // boundary. Remote callers must supply their own resolved VisibleRepos.
-            context_read_checkpoint()?;
-            let graph = nestweaver_engine::context_graph::attach_context_graph(
+        })
+        .map_err(ApiError::from_context_read)?;
+    timing.measure("seed_lookup", || {
+        reject_unresolved_http_seeds(&state.store, &body.seeds)
+    })?;
+    context_read_checkpoint()?;
+    let workspace = timing.measure("workspace_resolution", || {
+        resolve_context_workspace(
+            &state.store,
+            workspaces::workspace_param(body.workspace.as_deref(), body.scope.as_deref()),
+        )
+    })?;
+    context_read_checkpoint()?;
+    let config = nestweaver_engine::HybridSearchConfig::default();
+    let mut result = match timing.measure("hybrid_context_build", || {
+        nestweaver_engine::build_brain_context_hybrid(
+            &state.store,
+            &body.seeds,
+            state.tantivy.as_deref(),
+            &config,
+            None,
+            None,
+        )
+    }) {
+        Ok(result) => result,
+        // Vault workspaces do not admit code results. An unresolved `sym:`
+        // seed would 404 before the vault filter can return the documented
+        // empty no-match body.
+        Err(err)
+            if workspace.kind == WorkspaceKind::Vault
+                && err
+                    .chain()
+                    .any(|cause| cause.to_string().contains("No seeds resolved")) =>
+        {
+            nestweaver_engine::BrainContextResult {
+                unresolved_seeds: body.seeds.clone(),
+                ..Default::default()
+            }
+        }
+        Err(err) => return Err(map_context_engine_error(err)),
+    };
+    context_read_checkpoint()?;
+    timing.measure("workspace_filter", || {
+        filter_brain_context_result(state, &workspace, &mut result)
+    })?;
+    // This router is the existing trusted loopback UI, not a remote policy
+    // boundary. Remote callers must supply their own resolved VisibleRepos.
+    context_read_checkpoint()?;
+    let graph = timing
+        .measure("context_graph", || {
+            nestweaver_engine::context_graph::attach_context_graph(
                 &state.store,
                 &mut result,
                 &nestweaver_engine::authz::VisibleRepos::All,
                 generation,
             )
-            .map_err(ApiError::from_context_read)?;
-            // This surface supplies no embedder. Describe the route capability,
-            // regardless of a healthy model/vector pipeline available elsewhere.
-            result.semantic_applied = false;
-            result.semantic_unavailable = Some(serde_json::json!({
-                "component": "semantic", "reason": "web_surface_unsupported",
-                "stage": "route_capability",
-                "remediation": "Use a configured CLI or MCP surface for semantic context."
-            }));
-            if !result.degraded_components.iter().any(|component| component == "semantic") {
-                result.degraded_components.push("semantic".into());
-            }
-            context_read_checkpoint()?;
-            let empty_result = result.seeds.is_empty() && result.connected.is_empty();
-            let mut meta = brain_context_meta(&workspace, body.token_budget, empty_result);
-            if graph.meta.truncated {
-                meta.trust.partial = true;
-                meta.trust.result = "partial".to_string();
-                meta.trust.message.push_str(" Context graph limits omitted nodes or relationships; graph_meta describes their populations.");
-                meta.truncation.truncated = true;
-                // Nodes and edges are different populations. Do not combine their
-                // counts or describe a lower-bound edge count as an exact total.
-                meta.truncation.limit = None;
-                meta.truncation.omitted_count = None;
-                meta.continuation.has_more = false;
-                meta.continuation.reason =
-                    Some("Narrow the context seeds to inspect omitted relationships.".to_string());
-            }
-            context_read_checkpoint()?;
-            let mut json = serde_json::to_value(&result)?;
-            // Scene-level bridge emphasis: seeds + connected form one scene, so
-            // the top-12 cap and 0..=1 normalization span the whole response.
-            crate::bridge::annotate_context_payload(&state, &mut json);
-            if let serde_json::Value::Object(ref mut object) = json {
-                object.insert("edges".to_string(), serde_json::to_value(graph.edges)?);
-                object.insert("graph_meta".to_string(), serde_json::to_value(graph.meta)?);
-                object.insert("_meta".to_string(), serde_json::to_value(meta)?);
-            }
-            context_read_checkpoint()?;
+        })
+        .map_err(ApiError::from_context_read)?;
+    // This surface supplies no embedder. Describe the route capability,
+    // regardless of a healthy model/vector pipeline available elsewhere.
+    result.semantic_applied = false;
+    result.semantic_unavailable = Some(serde_json::json!({
+        "component": "semantic", "reason": "web_surface_unsupported",
+        "stage": "route_capability",
+        "remediation": "Use a configured CLI or MCP surface for semantic context."
+    }));
+    if !result
+        .degraded_components
+        .iter()
+        .any(|component| component == "semantic")
+    {
+        result.degraded_components.push("semantic".into());
+    }
+    context_read_checkpoint()?;
+    let empty_result = result.seeds.is_empty() && result.connected.is_empty();
+    let mut meta = brain_context_meta(&workspace, body.token_budget, empty_result);
+    if graph.meta.truncated {
+        meta.trust.partial = true;
+        meta.trust.result = "partial".to_string();
+        meta.trust.message.push_str(" Context graph limits omitted nodes or relationships; graph_meta describes their populations.");
+        meta.truncation.truncated = true;
+        // Nodes and edges are different populations. Do not combine their
+        // counts or describe a lower-bound edge count as an exact total.
+        meta.truncation.limit = None;
+        meta.truncation.omitted_count = None;
+        meta.continuation.has_more = false;
+        meta.continuation.reason =
+            Some("Narrow the context seeds to inspect omitted relationships.".to_string());
+    }
+    context_read_checkpoint()?;
+    let mut json = timing.measure("prepare_payload", || {
+        let mut json = serde_json::to_value(&result)?;
+        // Scene-level bridge emphasis: seeds + connected form one scene, so
+        // the top-12 cap and 0..=1 normalization span the whole response.
+        crate::bridge::annotate_context_payload(state, &mut json);
+        if let serde_json::Value::Object(ref mut object) = json {
+            object.insert("edges".to_string(), serde_json::to_value(graph.edges)?);
+            object.insert("graph_meta".to_string(), serde_json::to_value(graph.meta)?);
+            object.insert("_meta".to_string(), serde_json::to_value(meta)?);
+        }
+        Ok::<_, ApiError>(json)
+    })?;
+    context_read_checkpoint()?;
+    timing
+        .measure("final_generation_check", || {
             nestweaver_engine::context_graph::ensure_context_generation(&state.store, generation)
-                .map_err(ApiError::from_context_read)?;
-            stamp_http_watcher_batch_disclosure(&state, &mut json);
-            Ok(Json(json).into_response())
-            },
-        )
-    })
-    .await
+        })
+        .map_err(ApiError::from_context_read)?;
+    timing.measure("watcher_disclosure", || {
+        stamp_http_watcher_batch_disclosure(state, &mut json);
+    });
+    Ok(timing.measure("serialize", || Json(json).into_response()))
 }
 
 fn resolve_context_workspace(

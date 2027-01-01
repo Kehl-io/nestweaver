@@ -117,6 +117,8 @@ fn absolute_db_path(db_path: &Path) -> Result<std::path::PathBuf, anyhow::Error>
 /// `items`. Does NOT print — callers own the output so a failure can be
 /// reported together with what was already written (nw-051).
 fn configure_tool(name: &str, ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error> {
+    // Unsafe links refuse the whole tool. Ordinary write failures are handled
+    // at the affected output so an independent registration can still succeed.
     for relative in project_paths(name, ctx.base)? {
         refuse_directory_escape(ctx.base, &relative)?;
     }
@@ -133,7 +135,7 @@ fn configure_tool(name: &str, ctx: &SetupCtx, items: &mut Items) -> Result<(), a
                 anyhow::bail!("unknown tool '{other}'");
             };
             if let Some(parent) = target.path.parent() {
-                std::fs::create_dir_all(parent)?;
+                ensure_directory(parent)?;
             }
             register_json(ctx, items, &target, false, "MCP server configured")?;
             Ok(())
@@ -181,33 +183,61 @@ fn refuse_directory_escape(base: &Path, relative: &Path) -> Result<(), anyhow::E
     let mut current = base.to_path_buf();
     // Include the final file: following an external dotfiles link is a write
     // outside the project just as following a directory link is.
-    for component in relative.components() {
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
         current.push(component);
         let Ok(metadata) = std::fs::symlink_metadata(&current) else {
-            // Absent: everything below it will be created inside `current`'s
-            // already-checked parent.
+            // Absent: everything below it will be created inside its checked parent.
             return Ok(());
         };
-        if !metadata.file_type().is_symlink() {
-            continue;
-        }
-        let inside = current
-            .canonicalize()
-            .is_ok_and(|resolved| resolved.starts_with(&canonical_base));
-        if !inside {
-            anyhow::bail!(
-                "{} is a symbolic link that leads outside the project ({}). NestWeaver \
-                 changed nothing for this tool: it will not create directories or write \
-                 files outside {} through a link. Replace the link with a directory, or \
-                 add the registration by hand.",
-                current.display(),
-                std::fs::read_link(&current)
-                    .map_or_else(|_| "unresolvable".to_string(), |t| t.display().to_string()),
-                base.display(),
-            );
+        let expects_directory = components.peek().is_some();
+        if metadata.is_symlink() {
+            let inside = current
+                .canonicalize()
+                .is_ok_and(|resolved| resolved.starts_with(&canonical_base));
+            if !inside {
+                let expected = if expects_directory {
+                    "directory"
+                } else {
+                    "file"
+                };
+                anyhow::bail!(
+                    "{} is a symbolic link that leads outside the project ({}). NestWeaver \
+                     changed nothing for this tool: it will not create directories or write \
+                     files outside {} through a link. Replace the link with a {expected}, or \
+                     add the registration by hand.",
+                    current.display(),
+                    std::fs::read_link(&current)
+                        .map_or_else(|_| "unresolvable".to_string(), |t| t.display().to_string()),
+                    base.display(),
+                );
+            }
         }
     }
     Ok(())
+}
+
+/// Create a directory at the write stage and name any ancestor blocking it.
+fn ensure_directory(path: &Path) -> Result<(), anyhow::Error> {
+    let Err(error) = std::fs::create_dir_all(path) else {
+        return Ok(());
+    };
+    for ancestor in path.ancestors() {
+        if let Ok(metadata) = ancestor.metadata()
+            && !metadata.is_dir()
+        {
+            let reason = if metadata.is_file() {
+                "is a file"
+            } else {
+                "is not a directory"
+            };
+            anyhow::bail!(
+                "{} {reason}. Setup needs a directory at this path. Move it aside, then run setup again.",
+                ancestor.display()
+            );
+        }
+    }
+    Err(error).with_context(|| format!("create directory {}", path.display()))
 }
 
 /// Where a tool's JSON MCP registration lives and under which key.
@@ -696,12 +726,12 @@ fn register_json(
 
 fn setup_claude_code(ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error> {
     let base = ctx.base;
-    std::fs::create_dir_all(base.join(".claude"))?;
+    ensure_directory(&base.join(".claude"))?;
     let target =
         json_registration("claude-code", base)?.context("claude-code has a JSON registration")?;
     let outcome = register_json(ctx, items, &target, false, "MCP server configured")?;
 
-    std::fs::create_dir_all(base.join(".claude/skills/nestweaver"))?;
+    ensure_directory(&base.join(".claude/skills/nestweaver"))?;
     let skill_path = base.join(".claude/skills/nestweaver/SKILL.md");
     let skill_status = if skill_path.exists() && !ctx.force {
         "already exists (not overwritten)"
@@ -996,7 +1026,7 @@ fn install_claude_hooks(db_str: &str, base: &Path) -> Result<&'static str, anyho
     }
     guard_user_owned_write(&settings_path, &existing)?;
 
-    std::fs::create_dir_all(base.join(".claude"))?;
+    ensure_directory(&base.join(".claude"))?;
     let formatted = serde_json::to_string_pretty(&settings)?;
     user_config::replace_file_atomically(&settings_path, &formatted, SETUP_COMMAND)?;
 
@@ -1009,11 +1039,11 @@ fn install_claude_hooks(db_str: &str, base: &Path) -> Result<&'static str, anyho
 
 fn setup_cursor(ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error> {
     let base = ctx.base;
-    std::fs::create_dir_all(base.join(".cursor"))?;
+    ensure_directory(&base.join(".cursor"))?;
     let target = json_registration("cursor", base)?.context("cursor has a JSON registration")?;
     register_json(ctx, items, &target, true, "MCP server (lite: 6 tools)")?;
 
-    std::fs::create_dir_all(base.join(".cursor/rules"))?;
+    ensure_directory(&base.join(".cursor/rules"))?;
     let rule_path = base.join(".cursor/rules/nestweaver.mdc");
     let rule_status = if rule_path.exists() && !ctx.force {
         "already exists (not overwritten)"
@@ -1030,7 +1060,7 @@ fn setup_cursor(ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error> 
 
 fn setup_codex(ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error> {
     let base = ctx.base;
-    std::fs::create_dir_all(base.join(".codex"))?;
+    ensure_directory(&base.join(".codex"))?;
     let db_str = ctx.db_str();
     let config_path = base.join(".codex/config.toml");
     let toml_section = format!(
@@ -1085,7 +1115,7 @@ fn setup_windsurf(ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error
         probe: ctx.probe,
     };
     if let Some(parent) = target.path.parent() {
-        std::fs::create_dir_all(parent)?;
+        ensure_directory(parent)?;
     }
     register_json(ctx, items, &target, false, "MCP server configured")?;
     // The file is per-user, not per-project, and holds ONE `nestweaver`
@@ -1103,11 +1133,11 @@ fn setup_windsurf(ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error
 
 fn setup_copilot(ctx: &SetupCtx, items: &mut Items) -> Result<(), anyhow::Error> {
     let base = ctx.base;
-    std::fs::create_dir_all(base.join(".vscode"))?;
+    ensure_directory(&base.join(".vscode"))?;
     let target = json_registration("copilot", base)?.context("copilot has a JSON registration")?;
     register_json(ctx, items, &target, false, "MCP server configured")?;
 
-    std::fs::create_dir_all(base.join(".github"))?;
+    ensure_directory(&base.join(".github"))?;
     let instructions_path = base.join(".github/copilot-instructions.md");
     let instructions_status = if instructions_path.exists() {
         "already exists (not overwritten)"
@@ -2126,7 +2156,13 @@ mod setup_base_dir_tests {
         std::fs::write(&rules_path, "blocks directory creation").unwrap();
         let db = tmp.path().join("test.lbug");
 
-        setup_cursor(&test_ctx(&db, &base), &mut Items::new()).unwrap_err();
+        let error = run_auto_setup_for_tools(&db, &base, true, &["cursor"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{} is a file", rules_path.display())),
+            "{error:#}"
+        );
         let mcp_path = base.join(".cursor/mcp.json");
         let primary_before_retry = std::fs::read_to_string(&mcp_path).unwrap();
         assert!(!rules_path.join("nestweaver.mdc").exists());
@@ -3606,6 +3642,33 @@ mod integration_fix_tests {
         }
     }
 
+    #[test]
+    fn setup_reports_the_file_blocking_a_config_directory() {
+        for (tool, blocked_relative, registration, expect_registration) in [
+            ("cursor", ".cursor", ".cursor/mcp.json", false),
+            ("cursor", ".cursor/rules", ".cursor/mcp.json", true),
+            ("devin", ".devin", ".devin/mcp_config.json", false),
+            ("kiro", ".kiro", ".kiro/settings/mcp.json", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path();
+            let blocked = base.join(blocked_relative);
+            std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            std::fs::write(&blocked, "keep").unwrap();
+            let db = base.join("test.lbug");
+            let ctx = test_ctx(&db, base);
+            let error = configure_tool(tool, &ctx, &mut Items::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("{} is a file", blocked.display())),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(blocked).unwrap(), "keep");
+            assert_eq!(base.join(registration).is_file(), expect_registration);
+        }
+    }
+
     /// A repository can ship `.continue -> <somewhere outside>`; following it
     /// made setup create directories and write files outside the project.
     #[test]
@@ -3651,6 +3714,38 @@ mod integration_fix_tests {
 
     #[test]
     #[cfg(unix)]
+    fn unsafe_secondary_rule_link_refuses_the_whole_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let cursor = project.join(".cursor");
+        std::fs::create_dir_all(&cursor).unwrap();
+        let external = tmp.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        let dangling = project.join("missing");
+        let rules = cursor.join("rules");
+        let db = tmp.path().join("t.lbug");
+
+        for target in [&external, &dangling] {
+            std::os::unix::fs::symlink(target, &rules).unwrap();
+            let mut items = Items::new();
+            let error = configure_tool("cursor", &test_ctx(&db, &project), &mut items)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Replace the link with a directory"),
+                "{error}"
+            );
+            assert!(items.is_empty());
+            assert!(!cursor.join("mcp.json").exists());
+            assert_eq!(std::fs::read_link(&rules).unwrap(), *target);
+            assert!(std::fs::read_dir(&external).unwrap().next().is_none());
+            assert!(!dangling.exists());
+            std::fs::remove_file(&rules).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn final_config_link_outside_project_is_refused_before_any_tool_write() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
@@ -3661,7 +3756,12 @@ mod integration_fix_tests {
         let db = tmp.path().join("t.lbug");
         let error =
             configure_tool("claude-code", &test_ctx(&db, &project), &mut Items::new()).unwrap_err();
-        assert!(error.to_string().contains("outside the project"));
+        let message = error.to_string();
+        assert!(message.contains("outside the project"), "{message}");
+        assert!(
+            message.contains("Replace the link with a file"),
+            "{message}"
+        );
         assert_eq!(std::fs::read_to_string(&external).unwrap(), "{}");
         assert!(!project.join(".claude").exists());
         std::fs::remove_file(project.join(".mcp.json")).unwrap();
