@@ -69,7 +69,7 @@ jobs:
           shared-key: coverage-deps-only
           cache-targets: false
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-llvm-cov
       - name: Install build dependencies
