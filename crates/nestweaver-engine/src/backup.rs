@@ -1611,10 +1611,10 @@ fn restore_directory_identity(path: &Path) -> Option<(u64, u64)> {
 }
 
 fn restore_tree_paths(path: &Path) -> anyhow::Result<Vec<String>> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(Vec::new());
     }
-    walkdir::WalkDir::new(path)
+    crate::bounded_walk(path)
         .min_depth(1)
         .into_iter()
         .map(|entry| {
@@ -1697,10 +1697,10 @@ fn journal_proves_complete_owned_tree(
 /// inode/path proofs alone cannot distinguish later same-name replacements.
 fn restore_tree_witnesses(path: &Path) -> anyhow::Result<HashMap<String, RestoreFileWitness>> {
     let mut witnesses = HashMap::new();
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(witnesses);
     }
-    for entry in walkdir::WalkDir::new(path).min_depth(1) {
+    for entry in crate::bounded_walk(path).min_depth(1) {
         let entry = entry?;
         anyhow::ensure!(
             entry.file_type().is_file() || entry.file_type().is_dir(),
@@ -1907,10 +1907,8 @@ fn clear_restore_journal(data_dir: &Path) {
 /// for are still only in the page cache — a marker that survives the crash its
 /// data does not is worse than no marker at all.
 fn fsync_tree(root: &Path) -> std::io::Result<()> {
-    for entry in walkdir::WalkDir::new(root)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
+    for entry in crate::bounded_walk(root) {
+        let entry = entry?;
         if entry.file_type().is_file() {
             std::fs::File::open(entry.path())?.sync_all()?;
         } else if entry.file_type().is_dir() {
@@ -3107,11 +3105,8 @@ fn restore_archive_under_authority(
             serde_json::from_slice(&publication_bytes)?;
         let mut sizes = HashMap::new();
         let mut hashes = HashMap::new();
-        for entry in walkdir::WalkDir::new(temp_dir.path())
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-        {
+        for entry in backup_files(temp_dir.path()) {
+            let entry = entry?;
             let path = normalized_relative_path(temp_dir.path(), entry.path())?;
             let (byte_size, digest) = crate::hash::blake3_file(entry.path())?;
             sizes.insert(path.clone(), byte_size);
@@ -3522,11 +3517,7 @@ fn build_backup_publication_bundle_inner(
         .ok_or_else(|| anyhow::anyhow!("db_path has no filename"))?
         .to_string_lossy()
         .to_string();
-    let mut entries: Vec<_> = walkdir::WalkDir::new(staging)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .collect();
+    let mut entries = backup_files(staging).collect::<Result<Vec<_>, _>>()?;
     entries.sort_by(|left, right| left.path().cmp(right.path()));
     let mut artifacts = Vec::with_capacity(entries.len());
     // nw-289. Two lists, because the two failure modes are not the same thing
@@ -3967,7 +3958,7 @@ fn build_backup_manifest(
         let mut s = std::ffi::OsString::from(&db_filename);
         s.push(".tantivy");
         s
-    }));
+    }))?;
 
     let parsed_cache_size = staging
         .join({
@@ -3979,7 +3970,7 @@ fn build_backup_manifest(
         .map(|m| m.len())
         .unwrap_or(0);
 
-    let total_uncompressed = dir_size(staging);
+    let total_uncompressed = dir_size(staging)?;
 
     let tier = if config.include_clones {
         "full"
@@ -4370,7 +4361,7 @@ fn recognisable_data_dir(data_dir: &Path, live: bool) -> anyhow::Result<bool> {
         if entry.file_type()?.is_dir() {
             let prefix = format!("{name}/");
             if inventory.iter().any(|path| path.starts_with(&prefix)) {
-                for child in walkdir::WalkDir::new(entry.path()).min_depth(1) {
+                for child in crate::bounded_walk(entry.path()).min_depth(1) {
                     let child = child?;
                     if child.file_type().is_symlink() {
                         return Ok(false);
@@ -4921,11 +4912,8 @@ fn checksum_sidecars(
     db_filename: &str,
     checksums: &mut HashMap<String, String>,
 ) -> anyhow::Result<()> {
-    for entry in walkdir::WalkDir::new(staging)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-    {
+    for entry in backup_files(staging) {
+        let entry = entry?;
         let rel = normalized_relative_path(staging, entry.path())?;
 
         // Skip the db file — already checksummed.
@@ -4961,19 +4949,23 @@ fn normalized_relative_path(root: &Path, path: &Path) -> anyhow::Result<String> 
     Ok(components.join("/"))
 }
 
-fn dir_size(path: &Path) -> u64 {
-    if !path.exists() {
-        return 0;
-    }
-    if path.is_file() {
-        return path.metadata().map(|m| m.len()).unwrap_or(0);
-    }
-    walkdir::WalkDir::new(path)
+/// Keep traversal errors in the stream. Dropping one would let the manifest,
+/// checksums and inventory agree on an incomplete backup.
+fn backup_files(root: &Path) -> impl Iterator<Item = Result<walkdir::DirEntry, walkdir::Error>> {
+    crate::bounded_walk(root)
         .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
-        .sum()
+        .filter(|entry| !matches!(entry, Ok(e) if !e.file_type().is_file()))
+}
+
+fn dir_size(path: &Path) -> anyhow::Result<u64> {
+    if !path.try_exists()? {
+        return Ok(0);
+    }
+    let mut size = 0;
+    for entry in backup_files(path) {
+        size += entry?.metadata()?.len();
+    }
+    Ok(size)
 }
 
 /// Convert a Unix timestamp to (year, month, day, hour, minute, second) in UTC.
@@ -5109,6 +5101,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_walk_is_complete_or_refuses_under_descriptor_pressure() {
+        crate::check_deep_walk(|root, enough| {
+            let mut checksums = HashMap::new();
+            let result = checksum_sidecars(root, "graph.lbug", &mut checksums);
+            if enough {
+                result.unwrap();
+                assert_eq!(checksums.len(), 1);
+                assert!(checksums.contains_key(&format!("{}note.md", "d/".repeat(40))));
+                assert_eq!(dir_size(root).unwrap(), 4);
+            } else {
+                assert!(result.is_err());
+                assert!(dir_size(root).is_err());
+                assert!(fsync_tree(root).is_err());
+                assert!(restore_tree_paths(root).is_err());
+            }
+        });
+    }
 
     fn backup_symbol(uid: &str, name: &str) -> nestweaver_schema::Symbol {
         nestweaver_schema::Symbol {
@@ -6817,7 +6829,7 @@ mod tests {
         let old_witnesses = |root: &Path| {
             walkdir::WalkDir::new(root).into_iter().map(Result::unwrap)
                 .filter(|entry| entry.file_type().is_file()).map(|entry| {
-                    let meta = entry.metadata().unwrap();
+                    let meta = std::fs::symlink_metadata(entry.path()).unwrap();
                     (normalized_relative_path(root, entry.path()).unwrap(), serde_json::json!({
                         "device":meta.dev(), "inode":meta.ino(), "length":meta.len(),
                         "modified_seconds":meta.mtime(), "modified_nanoseconds":meta.mtime_nsec(),
