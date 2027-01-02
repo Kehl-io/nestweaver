@@ -135,7 +135,7 @@ the build compiles Ladybug from source, rather than linking a prebuilt archive
 whose hidden ELF symbols cause zstd link errors.
 
 **Use the pinned `LBUG_SOURCE_DIR`.** The source build uses LadybugDB
-`v0.23.1`, matching the Rust dependency. `scripts/fetch-lbug-source.sh` makes a
+`v0.24.1`, matching the Rust dependency. `scripts/fetch-lbug-source.sh` makes a
 shallow clone of that tag (no submodules) under `target/`, verifies its commit,
 and prints the `export` line; `eval` applies it to the current shell. Pass a
 directory to put the clone elsewhere, or point `LBUG_SOURCE_DIR` at your own
@@ -196,17 +196,17 @@ database directory.
 nestweaver backup save <file> --db <db> --config <config>
 ```
 
-The first writable checkpoint with LadybugDB 0.23.1 upgrades storage format
-49 to 53. Older binaries using format 49 refuse the upgraded database. To roll
-back, stop the new daemon, install the version that saved the archive, and use
-it to restore into a fresh data directory.
+The first writable checkpoint with LadybugDB 0.24.1 upgrades eligible databases
+to storage format 55. NestWeaver 12.4.6 uses format 53 and refuses the upgraded
+database. To roll back, stop the new daemon, install the version that saved
+the archive, and use it to restore into a fresh data directory.
 
 ```sh
 nestweaver backup restore <file> --data-dir <fresh-dir>
 ```
 
 Verify the restored database before switching clients to it. See the
-[storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-023-upgrade)
+[storage and rollback guide](docs/guide/publication-rebuild.md#ladybugdb-024-upgrade)
 for the engine recovery copy and how to recognize it in status. A database
 built before LadybugDB 0.21 needs the
 [publication rebuild procedure](docs/guide/publication-rebuild.md#storage-engine-upgrade-ladybugdb-021-rebuild-required).

@@ -5,6 +5,29 @@ Upgrading an existing brain requires one complete graph reindex and re-embed.
 NestWeaver builds that replacement beside the incumbent database and does not
 change `CURRENT` until every artifact validates.
 
+## LadybugDB 0.24 upgrade
+
+The storage upgrade works in place. The regex and embedding rebuild above
+applies to its own publication-format change.
+
+The first writable checkpoint with LadybugDB 0.24.1 upgrades the database to
+storage format 55. NestWeaver 12.4.6 uses format 53 and refuses a database
+already moved to 55. Before upgrading, stop the old daemon and save a backup
+with that release. Keep the archive outside the database directory.
+
+NestWeaver attempts to retain an engine recovery copy at
+`<db>.pre-format-55/`. If the graph is in a publication slot, the directory
+is beside the stable database anchor. Check `storage_upgrade_snapshot` in
+`brain status` for the path or a copy warning. Any existing
+`<db>.pre-format-53/` copy is retained. The same
+`NESTWEAVER_UPGRADE_SNAPSHOT=0` opt-out applies.
+
+For a supported downgrade, stop the new daemon. Use the old binary and
+`nestweaver backup restore <file> --data-dir <fresh-dir>` to restore the
+pre-upgrade archive. Verify the restored graph before reconnecting clients.
+Upgrade read-only snapshot replicas before or together with their origin.
+An older replica cannot load a snapshot whose graph uses format 55.
+
 ## LadybugDB 0.23 upgrade
 
 The first writable checkpoint with LadybugDB 0.23.1 upgrades the database to

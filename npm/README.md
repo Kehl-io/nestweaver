@@ -27,10 +27,10 @@ its service), and run `nestweaver backup save <file> --db <db> --config <config>
 Save the archive outside the database directory. Update any editor or service
 that pins an older binary before restarting it.
 
-NestWeaver 12.4.0 and later use LadybugDB 0.23.1. The first writable checkpoint
-upgrades a format-49 database to storage format 53. To roll back, stop the new daemon
-and restore the pre-upgrade archive into a fresh data directory using the old
-binary. Then point verified clients at the restored database. See
+This build uses LadybugDB 0.24.1. The first writable checkpoint upgrades an
+eligible database to storage format 55. NestWeaver 12.4.6 uses format 53. To roll
+back, stop the new daemon and restore the pre-upgrade archive into a fresh data
+directory using the old binary. Then point verified clients at the restored database. See
 [After you upgrade](#after-you-upgrade) for the resolver and vault checks.
 
 ```sh
@@ -115,7 +115,7 @@ The engine recovery directory next to an upgraded database is for manual
 recovery. Use your backup archive for a supported downgrade.
 
 See the [installation and upgrade guides](https://docs.nestweaver.kehl.io/getting-started/)
-for the current release, including applicable generation changes, and the [storage and rollback guide](https://github.com/Kehl-io/nestweaver/blob/v12.4.0/docs/guide/publication-rebuild.md#ladybugdb-023-upgrade).
+for the current release, including applicable generation changes, and the [storage and rollback guide](https://github.com/Kehl-io/nestweaver/blob/main/docs/guide/publication-rebuild.md#ladybugdb-024-upgrade).
 
 ## License
 

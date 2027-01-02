@@ -689,11 +689,10 @@ enum CliDiagnostic {
     #[diagnostic(
         code(nestweaver::db_corrupt),
         help(
-            "{cause}\nThe file exists and its header is intact, but its contents \
-             do not describe a readable database.\n\
-             Recover it: restore the most recent backup with `nestweaver backup \
-             restore <archive>`, or delete this database and re-index the \
-             repositories it held.\n\
+            "{cause}\nThe storage engine could not read data for this database.\n\
+             Keep the original database and its sidecars for recovery. Restore the most \
+             recent backup with `nestweaver backup restore <archive>` into a fresh \
+             directory using `--data-dir`, or re-index into a new database.\n\
              Do not keep retrying: this is deterministic, not transient."
         )
     )]
@@ -35576,10 +35575,8 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
         }
     }
 
-    /// V2: an engine read that races a LIVE writer (the daemon) is not proof
-    /// the file is damaged, so it must not say "delete this database". The
-    /// verdict-free counterweight below keeps a quiet database's corruption
-    /// report intact.
+    /// A checkpoint read can race a live writer. Confirm the diagnostic
+    /// distinguishes that race from damage with a usable recovery path.
     #[cfg(unix)]
     #[test]
     fn corruption_seen_while_another_process_writes_is_not_called_deterministic() {
@@ -35592,6 +35589,8 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
              file with 1696 pages",
             "Assertion failed in file \"<crate>/column.cpp\" on line 289: x <= y",
             "Runtime exception: The database file may be corrupted.",
+            "Runtime exception: Corrupted data: read a length of 90 at offset 80, \
+             but only 32 bytes remain.",
         ];
         let render = |engine: &str| {
             let report = into_diagnostic(anyhow::anyhow!(
@@ -35607,7 +35606,11 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
         for engine in messages {
             let (code, help) = render(engine);
             assert_eq!(code, "nestweaver::db_corrupt", "{engine}");
-            assert!(help.contains("delete this database"), "{help}");
+            assert!(help.contains("re-index into a new database"), "{help}");
+            assert!(
+                help.contains("Keep the original database and its sidecars"),
+                "{help}"
+            );
         }
 
         // A live writer holds the lease (a raw flock, as another process would).
@@ -35626,7 +35629,7 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
         // downgraded, and it names the step that makes a retry conclusive.
         let (code, help) = render(messages[0]);
         assert_ne!(code, "nestweaver::db_corrupt", "{}", messages[0]);
-        assert!(!help.contains("delete this database"), "{help}");
+        assert!(!help.contains("re-index into a new database"), "{help}");
         assert!(!help.contains("deterministic"), "{help}");
         assert!(
             help.contains(&format!(
@@ -35640,7 +35643,7 @@ lbug-0.19.1/lbug-src/src/storage/table/column.cpp\" on line 289: \
         for engine in &messages[1..] {
             let (code, help) = render(engine);
             assert_eq!(code, "nestweaver::db_corrupt", "{engine}");
-            assert!(help.contains("delete this database"), "{help}");
+            assert!(help.contains("re-index into a new database"), "{help}");
         }
     }
 
