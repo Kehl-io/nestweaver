@@ -9895,13 +9895,16 @@ impl NestWeaverDaemon for DaemonService {
             // the archive.
             instance_id: self.state.effective_data_instance_id(),
             workspace_path: if req.include_clones {
-                Some(bare_clone_root(
-                    &self.state.db_path,
-                    self.state
-                        .instance_cfg
-                        .as_ref()
-                        .map(|c| c.workspace.path.as_str()),
-                ))
+                Some(
+                    nestweaver_engine::bare_clone::try_bare_clone_root(
+                        &self.state.db_path,
+                        self.state
+                            .instance_cfg
+                            .as_ref()
+                            .map(|c| c.workspace.path.as_str()),
+                    )
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?,
+                )
             } else {
                 None
             },
@@ -9912,8 +9915,27 @@ impl NestWeaverDaemon for DaemonService {
         // the live database and deliberately does not retain the write lease.
         let store = self.state.store.clone();
         let cfg = config.clone();
+        let provenance = self.state.effective_config.clone();
         let staged = self
             .run_unary_mutation("backup", move || {
+                // A matching config filename does not rule out an in-place edit.
+                // Refuse to overwrite a full archive from a stale clone workspace.
+                if let (Some(root), EffectiveConfigProvenance::Configured(path)) =
+                    (&cfg.workspace_path, &provenance)
+                {
+                    let current = nestweaver_engine::InstanceConfig::from_file(path)
+                        .map_err(backup_error_status)?;
+                    let requested = nestweaver_engine::bare_clone::try_bare_clone_root(
+                        &cfg.db_path,
+                        Some(&current.workspace.path),
+                    )
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    if root != &requested {
+                        return Err(Status::failed_precondition(
+                            "workspace path changed since startup; restart the daemon before backing up clones",
+                        ));
+                    }
+                }
                 tracing::info!("backup: staging under write lock");
                 nestweaver_engine::stage_backup_from_store(&store, &cfg)
                     .map_err(backup_error_status)

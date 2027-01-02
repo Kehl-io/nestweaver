@@ -227,28 +227,29 @@ pub fn with_credential_hint(stderr: &str, credential_method: Option<&str>) -> St
 /// matching the default. Every consumer of the clone root must come through here
 /// (or [`effective_clone_root`]) so the worker, backup and recovery agree.
 pub fn bare_clone_root(db_path: &Path, workspace_path: Option<&str>) -> PathBuf {
-    let db_dir = db_path.parent().unwrap_or(Path::new("."));
-    let default = db_dir.join("workspace");
-    let Some(p) = workspace_path.map(str::trim).filter(|p| !p.is_empty()) else {
-        return default;
-    };
-    if p == "~" || p.starts_with("~/") {
-        return match crate::resolve_user_path(p) {
-            Ok(path) => path,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "[workspace] path cannot be expanded; using the default clone root"
-                );
-                default
-            }
-        };
+    try_bare_clone_root(db_path, workspace_path).unwrap_or_else(|error| {
+        tracing::warn!(
+            %error,
+            "[workspace] path cannot be expanded; using the default clone root"
+        );
+        db_path.parent().unwrap_or(Path::new(".")).join("workspace")
+    })
+}
+
+/// Backups must fail if expansion fails rather than copy a different workspace.
+pub fn try_bare_clone_root(
+    db_path: &Path,
+    workspace_path: Option<&str>,
+) -> Result<PathBuf, crate::ResolveUserPathError> {
+    let path = workspace_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("workspace");
+    if path == "~" || path.starts_with("~/") {
+        return crate::resolve_user_path(path);
     }
-    if Path::new(p).is_absolute() {
-        PathBuf::from(p)
-    } else {
-        db_dir.join(p)
-    }
+    // Path::join also handles an absolute path by replacing the base.
+    Ok(db_path.parent().unwrap_or(Path::new(".")).join(path))
 }
 
 static CLONE_ROOTS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, PathBuf>>> =

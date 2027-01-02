@@ -174,8 +174,7 @@ fn backing_file_admission_release_fixture() {
     );
 }
 
-#[test]
-fn typed_backup_refusal_across_daemon_and_direct_routes() {
+fn run_backup_fixture(args: &[&str]) {
     let _fixture_guard = release_fixture_guard();
     let result = Command::new("python3")
         .arg(concat!(
@@ -184,8 +183,9 @@ fn typed_backup_refusal_across_daemon_and_direct_routes() {
         ))
         .arg("--binary")
         .arg(env!("CARGO_BIN_EXE_nestweaver"))
+        .args(args)
         .output()
-        .expect("run typed backup-refusal fixture");
+        .expect("run backup fixture");
     assert!(
         result.status.success(),
         "stdout: {}\nstderr: {}",
@@ -195,24 +195,18 @@ fn typed_backup_refusal_across_daemon_and_direct_routes() {
 }
 
 #[test]
+fn typed_backup_refusal_across_daemon_and_direct_routes() {
+    run_backup_fixture(&[]);
+}
+
+#[test]
 fn live_daemon_artifacts_allow_repeated_restore_with_complete_retained_copies() {
-    let _fixture_guard = release_fixture_guard();
-    let result = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/backup_refusal.py"
-        ))
-        .arg("--binary")
-        .arg(env!("CARGO_BIN_EXE_nestweaver"))
-        .arg("--live-repeat")
-        .output()
-        .expect("run live repeat-restore fixture");
-    assert!(
-        result.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+    run_backup_fixture(&["--live-repeat"]);
+}
+
+#[test]
+fn full_backup_uses_the_same_clone_workspace_with_or_without_daemon() {
+    run_backup_fixture(&["--clone-workspace"]);
 }
 
 #[test]

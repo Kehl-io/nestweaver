@@ -12946,7 +12946,7 @@ fn resolve_db_with_config_source(
 fn resolve_db_with_config_allowing_legacy_engine(
     db: Option<PathBuf>,
     config: Option<&Path>,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<(PathBuf, Option<nestweaver_engine::InstanceConfig>)> {
     let (resolved, cfg, _) = resolve_base_db_with_config_source(db, config)?;
     let selected =
         nestweaver_engine::publication::resolve_selected_database_allowing_legacy_engine(
@@ -12968,7 +12968,7 @@ fn resolve_db_with_config_allowing_legacy_engine(
     } else if let Some(config) = cfg.as_ref() {
         assert_config_expected_brain(config, &selected)?;
     }
-    Ok(selected)
+    Ok((selected, cfg))
 }
 
 /// Resolve the stable database anchor without following publication

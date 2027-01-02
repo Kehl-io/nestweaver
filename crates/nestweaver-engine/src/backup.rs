@@ -451,13 +451,12 @@ fn stage_backup_with_statistics(
     }
 
     // Copy files while the caller holds the write lock (sidecars are non-atomic).
-    copy_db_files(
-        store_db_path,
-        staged_db_filename,
-        staging.path(),
-        config.include_clones,
-        config.workspace_path.as_deref(),
-    )?;
+    copy_db_files(store_db_path, staged_db_filename, staging.path())?;
+    if config.include_clones
+        && let Some(root) = &config.workspace_path
+    {
+        copy_workspace_clones(root, &config.db_path, staging.path())?;
+    }
 
     // Gather graph statistics for the manifest while the store is open.
     let symbol_count = statistics
@@ -3404,8 +3403,6 @@ fn copy_db_files(
     db_path: &Path,
     staged_db_filename: &std::ffi::OsStr,
     staging: &Path,
-    include_clones: bool,
-    workspace_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     // Copy the main database file.
     std::fs::copy(db_path, staging.join(staged_db_filename))?;
@@ -3463,27 +3460,69 @@ fn copy_db_files(
         }
     }
 
-    // Full-tier: copy workspace .git directories.
-    // Handles both regular clones (entry/<name>/.git/) and bare clones
-    // (entry/<name>.git/ with HEAD file directly inside).
-    if include_clones && let Some(ws) = workspace_path {
-        let clones_dir = staging.join("clones");
-        if ws.exists() {
-            std::fs::create_dir_all(&clones_dir)?;
-            for entry in std::fs::read_dir(ws)? {
-                let entry = entry?;
-                let path = entry.path();
-                let git_dir = path.join(".git");
-                if git_dir.is_dir() {
-                    // Regular clone: copy only the .git subdirectory.
-                    let dest = clones_dir.join(entry.file_name()).join(".git");
-                    nestweaver_storage::copy_dir_all(&git_dir, &dest)?;
-                } else if crate::bare_clone::BareClone::is_valid_at(&path) {
-                    // Bare clone (e.g. <name>.git): the entry IS the git dir.
-                    // Copy the entire directory.
-                    let dest = clones_dir.join(entry.file_name());
+    Ok(())
+}
+
+/// Probe only the candidate repository. Git's normal parent discovery would
+/// mistake an unrelated HEAD file inside a versioned workspace for a clone.
+fn is_backup_bare_clone(path: &Path) -> anyhow::Result<bool> {
+    for marker in ["HEAD", "objects", "refs"] {
+        match std::fs::symlink_metadata(path.join(marker)) {
+            Ok(meta) if marker == "HEAD" && meta.is_file() => {}
+            Ok(meta) if marker != "HEAD" && meta.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut cmd = crate::git_cmd::git_for_registered_checkout(path);
+    cmd.args(["--git-dir=.", "rev-parse", "--is-bare-repository"]);
+    let output = crate::git_cmd::run_git_with_timeout(cmd, crate::git_cmd::git_net_timeout())?;
+    // An unborn or unreadable ref must not silently exclude a repository.
+    // Copy the entire bare repo and propagate errors from reading its files.
+    anyhow::ensure!(
+        output.status.success(),
+        "cannot inspect bare clone at {} ({})",
+        path.display(),
+        output.status,
+    );
+    Ok(output.stdout.trim_ascii() == b"true")
+}
+
+/// A configured workspace can itself be a symlink, but never follow links
+/// *inside* it to include unrelated repositories in a full backup.
+fn copy_workspace_clones(root: &Path, db: &Path, staging: &Path) -> anyhow::Result<()> {
+    // A never-used default workspace may not exist. A dangling link,
+    // inaccessible directory or missing custom workspace is an error.
+    if root == crate::bare_clone::bare_clone_root(db, None)
+        && std::fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(root)
+        .with_context(|| format!("read backup workspace {}", root.display()))?;
+    let clones_dir = staging.join("clones");
+    std::fs::create_dir_all(&clones_dir)?;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == ".git" || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let git_dir = path.join(".git");
+        let dest = clones_dir.join(entry.file_name());
+        match std::fs::symlink_metadata(&git_dir) {
+            Ok(meta) if meta.is_dir() => {
+                nestweaver_storage::copy_dir_all(&git_dir, &dest.join(".git"))?;
+            }
+            Ok(_) => {} // A worktree pointer or symlink is not an owned Git directory.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if is_backup_bare_clone(&path)? {
                     nestweaver_storage::copy_dir_all(&path, &dest)?;
                 }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", git_dir.display()));
             }
         }
     }
