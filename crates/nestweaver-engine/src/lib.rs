@@ -2,6 +2,54 @@
 
 use std::path::{Path, PathBuf};
 
+/// Walkdir 3 keeps one descriptor per ancestor by default. Keep the Walkdir 2
+/// budget even for deeply nested vaults and backups. Callers must still
+/// propagate errors if other work exhausts the remaining descriptors.
+fn bounded_walk(root: impl AsRef<Path>) -> walkdir::WalkDir {
+    walkdir::WalkDir::new(root).max_open(10)
+}
+
+/// Exercise real descriptor pressure in a private process. A limit applied in
+/// the parent would also break unrelated tests running in parallel.
+#[cfg(all(test, unix))]
+fn check_deep_walk(check: impl Fn(&Path, bool)) {
+    const FIXTURE: &str = "NW_TEST_DEEP_WALK";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        let root = Path::new(&root);
+        let mut held = Vec::new();
+        // Leave space for the bounded walk, then force an error *mid-walk*.
+        for _ in 0..32 {
+            let Ok(file) = std::fs::File::open("/dev/null") else {
+                break;
+            };
+            held.push(file);
+        }
+        assert!((16..32).contains(&held.len()));
+        held.truncate(held.len() - 16);
+        check(root, true);
+        held.extend((0..12).map(|_| std::fs::File::open("/dev/null").unwrap()));
+        check(root, false);
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let leaf = fixture.path().join("d/".repeat(40));
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(leaf.join("note.md"), b"deep").unwrap();
+    std::os::unix::fs::symlink(fixture.path(), leaf.join("loop")).unwrap();
+    let output = std::process::Command::new("sh")
+        .args(["-c", r#"ulimit -n 32 && exec "$@""#, "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(std::thread::current().name().unwrap())
+        .env(FIXTURE, fixture.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
 /// Canonical sidecar path: appends `suffix` to the database path.
 ///
 /// All sidecars live alongside the database file using the convention

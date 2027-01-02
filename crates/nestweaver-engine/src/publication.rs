@@ -1566,7 +1566,7 @@ pub(crate) fn validate_slot_contents(
     // compare the bare directory name `<db>.tantivy` against those paths,
     // match nothing, and fail every real publication permanently.
     let mut present: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for entry in walkdir::WalkDir::new(slot).into_iter() {
+    for entry in crate::bounded_walk(slot) {
         let entry = entry
             .map_err(|error| anyhow::anyhow!("read target slot {}: {error}", slot.display()))?;
         // `WalkDir` does not follow symlinks, so a link reports neither file

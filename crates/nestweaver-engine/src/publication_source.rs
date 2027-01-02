@@ -229,7 +229,7 @@ fn hash_repo_tree(
             .filter(|path| !path.is_empty())
             .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
             .collect::<Vec<_>>();
-        return hash_relative_files(root, paths, prior);
+        return hash_relative_files(root, paths, prior, true);
     }
     let walker = ignore::WalkBuilder::new(root)
         // Global excludes are anchored at the worktree top, as git does.
@@ -253,12 +253,14 @@ fn hash_repo_tree(
                 })
         })
         .build();
-    let paths = walker
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .filter_map(|entry| entry.path().strip_prefix(root).ok().map(Path::to_path_buf))
-        .collect();
-    hash_relative_files(root, paths, prior)
+    let mut paths = Vec::new();
+    for entry in walker {
+        let entry = entry.with_context(|| format!("walk repository {}", root.display()))?;
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            paths.push(entry.path().strip_prefix(root)?.to_path_buf());
+        }
+    }
+    hash_relative_files(root, paths, prior, false)
 }
 
 fn hash_markdown_tree(
@@ -281,25 +283,27 @@ fn hash_walk(
     include: impl Fn(&Path) -> bool,
     prior: Option<&[PublicationSourceFile]>,
 ) -> anyhow::Result<(String, u64, Vec<PublicationSourceFile>)> {
-    let mut paths = walkdir::WalkDir::new(root)
-        .follow_links(false)
+    let mut paths = Vec::new();
+    for entry in crate::bounded_walk(root)
         .into_iter()
         .filter_entry(|entry| entry.file_name() != ".git")
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| {
-            let relative = entry.path().strip_prefix(root).ok()?.to_path_buf();
-            include(&relative).then_some(relative)
-        })
-        .collect::<Vec<_>>();
-    paths.sort();
-    hash_relative_files(root, paths, prior)
+    {
+        let entry = entry.with_context(|| format!("walk publication source {}", root.display()))?;
+        if entry.file_type().is_file() {
+            let relative = entry.path().strip_prefix(root)?;
+            if include(relative) {
+                paths.push(relative.to_path_buf());
+            }
+        }
+    }
+    hash_relative_files(root, paths, prior, false)
 }
 
 fn hash_relative_files(
     root: &Path,
     mut paths: Vec<PathBuf>,
     prior: Option<&[PublicationSourceFile]>,
+    git_listing: bool,
 ) -> anyhow::Result<(String, u64, Vec<PublicationSourceFile>)> {
     paths.sort();
     paths.dedup();
@@ -312,11 +316,27 @@ fn hash_relative_files(
     let mut hasher = blake3::Hasher::new();
     for relative in paths {
         let path = root.join(&relative);
-        if !path.is_file() {
+        // Git lists tracked deletions and submodule directories. A walk
+        // supplied only existing files, so any disappearance invalidates it.
+        let inspection = if git_listing {
+            std::fs::metadata(&path)
+        } else {
+            std::fs::symlink_metadata(&path)
+        };
+        let metadata = match inspection {
+            Err(error) if git_listing && error.kind() == std::io::ErrorKind::NotFound => continue,
+            result => {
+                result.with_context(|| format!("inspect publication source {}", path.display()))?
+            }
+        };
+        if !metadata.is_file() {
+            anyhow::ensure!(
+                git_listing,
+                "publication source changed while walking {}",
+                path.display()
+            );
             continue;
         }
-        let metadata = std::fs::metadata(&path)
-            .with_context(|| format!("inspect publication source {}", path.display()))?;
         let byte_size = metadata.len();
         let change_token = strong_change_token(&metadata);
         let relative = relative.to_string_lossy().to_string();
@@ -411,6 +431,34 @@ static HASH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_git_listings_allow_deleted_files() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = vec![PathBuf::from("gone.md")];
+        assert!(hash_relative_files(root.path(), paths.clone(), None, false).is_err());
+        assert_eq!(
+            hash_relative_files(root.path(), paths, None, true)
+                .unwrap()
+                .1,
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn markdown_walk_is_complete_or_refuses_under_descriptor_pressure() {
+        crate::check_deep_walk(|root, enough| {
+            let result = hash_markdown_tree(root, None);
+            if enough {
+                let (_, count, files) = result.unwrap();
+                assert_eq!(count, 1);
+                assert_eq!(files[0].path, format!("{}note.md", "d/".repeat(40)));
+            } else {
+                assert!(result.is_err());
+            }
+        });
+    }
 
     #[test]
     fn markdown_source_fingerprint_is_stable_and_content_sensitive() {
