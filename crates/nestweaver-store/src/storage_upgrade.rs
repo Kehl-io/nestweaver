@@ -1,4 +1,4 @@
-//! Pre-open rollback snapshot for the format-53 migration.
+//! Pre-open rollback snapshots for LadybugDB storage format upgrades.
 //!
 //! The caller must already hold the database's exclusive writer authority and
 //! must call this before opening the engine. This module does not open a graph.
@@ -8,9 +8,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-const TARGET_FORMAT: u64 = 53;
+pub(crate) const TARGET_FORMAT: u64 = 55;
 const PAGE_SIZE: u64 = 4096;
-const SUFFIXES: [&str; 5] = ["", ".wal", ".wal.checkpoint", ".shadow", ".engine-format"];
+// The pinned checkpoint marker is durable replay evidence when the shadow is gone.
+const SUFFIXES: [&str; 6] = [
+    "",
+    ".wal",
+    ".wal.checkpoint",
+    ".shadow",
+    ".pinned.tmp",
+    ".engine-format",
+];
 
 #[derive(Debug)]
 pub enum SnapshotOutcome {
@@ -72,7 +80,7 @@ pub fn existing_snapshot_info(db_path: &Path) -> SnapshotOutcome {
         if id == (0, 0) {
             return Err(io::Error::other("database identity is unavailable"));
         }
-        let path = snapshot_path(&db);
+        let path = snapshot_path(&db, TARGET_FORMAT);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(SnapshotOutcome::NotNeeded);
@@ -88,7 +96,7 @@ pub fn existing_snapshot_info(db_path: &Path) -> SnapshotOutcome {
     })
 }
 
-/// Create or validate the single pre-format-53 copy using only the borrowed
+/// Create or validate the copy for the current target using only the borrowed
 /// descriptor held by `lease`. Failure is disclosed and never blocks open.
 pub fn prepare_snapshot(db_path: &Path, lease: &DbWriteLease) -> SnapshotOutcome {
     match prepare(
@@ -207,7 +215,8 @@ fn suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// A publication slot is collectible; retain its copy beside the stable base.
-fn snapshot_path(db: &Path) -> PathBuf {
+fn snapshot_path(db: &Path, target_format: u64) -> PathBuf {
+    let suffix_name = format!(".pre-format-{target_format}");
     if db.file_name().is_some_and(|n| n == "graph.lbug")
         && let Some(slot) = db.parent()
         && let Some(slots) = slot.parent()
@@ -221,9 +230,9 @@ fn snapshot_path(db: &Path) -> PathBuf {
     {
         // SAFETY: the prefix was split at an ASCII suffix boundary.
         let anchor = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(base) };
-        return suffix(Path::new(anchor), ".pre-format-53");
+        return suffix(Path::new(anchor), &suffix_name);
     }
-    suffix(db, ".pre-format-53")
+    suffix(db, &suffix_name)
 }
 
 #[cfg(unix)]
@@ -337,7 +346,7 @@ fn prepare(
     if id == (0, 0) {
         return Err(io::Error::other("database identity is unavailable"));
     }
-    let destination = snapshot_path(&db);
+    let destination = snapshot_path(&db, TARGET_FORMAT);
     if fs::symlink_metadata(&destination).is_ok() {
         let bytes = validate_existing(&destination, &db, Some(version), id)?;
         return Ok(SnapshotOutcome::Existing {
@@ -387,7 +396,7 @@ fn prepare(
         ));
     }
     let staging = tempfile::Builder::new()
-        .prefix(".nestweaver-format-53-")
+        .prefix(&format!(".nestweaver-format-{TARGET_FORMAT}-"))
         .tempdir_in(parent)?;
     let mut files = Vec::new();
     for (source, expected) in &sources {
@@ -525,6 +534,11 @@ fn rename_noreplace(_: &Path, _: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn snapshot_target_matches_the_linked_storage_engine() {
+        assert_eq!(TARGET_FORMAT, lbug::get_storage_version());
+    }
+
     fn old_graph(path: &Path) -> Vec<u8> {
         let mut data = vec![42; 8192];
         data[..4].copy_from_slice(b"LBUG");
@@ -656,7 +670,7 @@ mod tests {
         let lease = crate::write_lease::acquire_existing_db_write_lease(&db).unwrap();
         let error = prepare(&db, &lease, true, |_| Ok(u64::MAX)).unwrap_err();
         assert!(error.to_string().contains("aliases the database"));
-        assert!(!snapshot_path(&db).exists());
+        assert!(!snapshot_path(&db, TARGET_FORMAT).exists());
     }
 
     #[test]
@@ -666,6 +680,8 @@ mod tests {
         let original = old_graph(&db);
         fs::write(suffix(&db, ".wal"), b"committed WAL").unwrap();
         fs::write(suffix(&db, ".engine-format"), b"zero-extend-v1\n").unwrap();
+        fs::write(suffix(&db, ".pinned.tmp"), [2]).unwrap();
+        fs::write(suffix(&db, ".checkpoint.apply.lock"), b"excluded").unwrap();
         fs::write(suffix(&db, ".extensions.json"), b"excluded").unwrap();
         let lease = crate::write_lease::acquire_existing_db_write_lease(&db).unwrap();
         let result = prepare(&db, &lease, true, |_| Ok(u64::MAX)).unwrap();
@@ -677,8 +693,10 @@ mod tests {
             fs::read(path.join("brain.lbug.wal")).unwrap(),
             b"committed WAL"
         );
+        assert_eq!(fs::read(path.join("brain.lbug.pinned.tmp")).unwrap(), [2]);
+        assert!(!path.join("brain.lbug.checkpoint.apply.lock").exists());
         assert!(!path.join("brain.lbug.extensions.json").exists());
-        assert_eq!(bytes, 8192 + 13 + 15);
+        assert_eq!(bytes, 8192 + 13 + 15 + 1);
         assert!(matches!(
             prepare(&db, &lease, true, |_| Ok(u64::MAX)).unwrap(),
             SnapshotOutcome::Existing { .. }
@@ -701,17 +719,64 @@ mod tests {
         lease
             .checked_database_file(&db)
             .unwrap()
-            .write_all_at(&53u64.to_le_bytes(), 4)
+            .write_all_at(&TARGET_FORMAT.to_le_bytes(), 4)
             .unwrap();
-        assert_eq!(read_storage_version(&db, &lease).unwrap(), Some(53));
+        assert_eq!(
+            read_storage_version(&db, &lease).unwrap(),
+            Some(TARGET_FORMAT)
+        );
         assert!(matches!(
             existing_snapshot_info(&db),
             SnapshotOutcome::Existing { .. }
         ));
-        fs::remove_file(snapshot_path(&db).join("brain.lbug")).unwrap();
+        fs::remove_file(snapshot_path(&db, TARGET_FORMAT).join("brain.lbug")).unwrap();
         assert!(matches!(
             existing_snapshot_info(&db),
             SnapshotOutcome::Skipped { .. }
+        ));
+    }
+
+    #[test]
+    fn format_55_snapshot_preserves_the_previous_snapshot() {
+        use std::os::unix::fs::FileExt;
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("brain.lbug");
+        let format_49 = old_graph(&db);
+        let lease = crate::write_lease::acquire_existing_db_write_lease(&db).unwrap();
+        let SnapshotOutcome::Created { path: current, .. } =
+            prepare(&db, &lease, true, |_| Ok(u64::MAX)).unwrap()
+        else {
+            panic!("expected a snapshot");
+        };
+        let previous = snapshot_path(&db, 53);
+        fs::rename(&current, &previous).unwrap();
+        lease
+            .checked_database_file(&db)
+            .unwrap()
+            .write_all_at(&53u64.to_le_bytes(), 4)
+            .unwrap();
+        assert!(matches!(
+            prepare(&db, &lease, false, |_| Ok(u64::MAX)).unwrap(),
+            SnapshotOutcome::Skipped { .. }
+        ));
+        assert!(matches!(
+            existing_snapshot_info(&db),
+            SnapshotOutcome::NotNeeded
+        ));
+
+        let SnapshotOutcome::Created { path, .. } =
+            prepare(&db, &lease, true, |_| Ok(u64::MAX)).unwrap()
+        else {
+            panic!("expected the format-55 snapshot");
+        };
+        assert_eq!(path, current);
+        let mut format_53 = format_49.clone();
+        format_53[4..12].copy_from_slice(&53u64.to_le_bytes());
+        assert_eq!(fs::read(current.join("brain.lbug")).unwrap(), format_53);
+        assert_eq!(fs::read(previous.join("brain.lbug")).unwrap(), format_49);
+        assert!(matches!(
+            existing_snapshot_info(&db),
+            SnapshotOutcome::Existing { path, .. } if path == current
         ));
     }
 
@@ -722,12 +787,12 @@ mod tests {
         old_graph(&db);
         let lease = crate::write_lease::acquire_existing_db_write_lease(&db).unwrap();
         assert!(prepare(&db, &lease, true, |_| Ok(0)).is_err());
-        assert!(!snapshot_path(&db).exists());
+        assert!(!snapshot_path(&db, TARGET_FORMAT).exists());
         assert!(matches!(
             prepare(&db, &lease, false, |_| Ok(u64::MAX)).unwrap(),
             SnapshotOutcome::Skipped { .. }
         ));
-        let path = snapshot_path(&db);
+        let path = snapshot_path(&db, TARGET_FORMAT);
         fs::create_dir(&path).unwrap();
         assert!(prepare(&db, &lease, true, |_| Ok(u64::MAX)).is_err());
         fs::remove_dir(&path).unwrap();
@@ -760,7 +825,7 @@ mod tests {
             root.path()
                 .canonicalize()
                 .unwrap()
-                .join("brain.lbug.pre-format-53")
+                .join("brain.lbug.pre-format-55")
         );
         assert!(path.join("graph.lbug").exists());
     }
@@ -777,7 +842,7 @@ mod tests {
         ));
         drop(lease);
         let mut current = old_graph(&db);
-        current[4..12].copy_from_slice(&53u64.to_le_bytes());
+        current[4..12].copy_from_slice(&TARGET_FORMAT.to_le_bytes());
         fs::write(&db, current).unwrap();
         let lease = crate::write_lease::acquire_existing_db_write_lease(&db).unwrap();
         assert!(matches!(
