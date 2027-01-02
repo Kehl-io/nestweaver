@@ -1,20 +1,11 @@
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use nestweaver_schema::embedding::EmbeddingResponse;
+use serde::Serialize;
 
 #[derive(Serialize)]
 struct EmbeddingRequest<'a> {
     model: &'a str,
     input: Vec<&'a str>,
-}
-
-#[derive(Deserialize)]
-struct EmbeddingResponse {
-    data: Vec<EmbeddingData>,
-}
-
-#[derive(Deserialize)]
-struct EmbeddingData {
-    embedding: Vec<f32>,
 }
 
 pub fn embed_via_api(endpoint: &str, model: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -47,15 +38,7 @@ pub fn embed_via_api(endpoint: &str, model: &str, texts: &[&str]) -> Result<Vec<
         .json()
         .context("Failed to parse embedding response")?;
 
-    let mut embeddings: Vec<Vec<f32>> = response.data.into_iter().map(|d| d.embedding).collect();
-
-    if embeddings.len() != texts.len() {
-        anyhow::bail!(
-            "API returned {} embeddings for {} inputs",
-            embeddings.len(),
-            texts.len()
-        );
-    }
+    let mut embeddings = response.into_ordered(texts.len())?;
 
     // L2 normalize
     for emb in &mut embeddings {

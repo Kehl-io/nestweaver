@@ -7,6 +7,8 @@ import time
 import os
 from pathlib import Path
 import shutil
+import subprocess
+from unittest.mock import patch
 
 from isolated_daemon import IsolatedDaemon
 from backing_file import settle_graph
@@ -165,11 +167,147 @@ def live_repeat_restore(binary):
         source.record(kind='typed_restore_refusal_vs_operational_io', passed=True)
 
 
+def clone_workspace_parity(binary, configured):
+    """nw-issues.57: a stopped daemon must not change the archived Git inventory."""
+    fixture = IsolatedDaemon(binary)
+    default = fixture.db.parent / 'workspace'
+    workspace = fixture.root / 'custom clones' if configured else default
+    args = []
+    if configured:
+        actual = fixture.root / 'storage'
+        actual.mkdir()
+        workspace.symlink_to(actual, target_is_directory=True)
+        fixture.daemon_config = fixture.root / 'custom.toml'
+        fixture.daemon_config.write_text(f'''instance_id = "default"
+db = {json.dumps(str(fixture.db))}
+[snapshot_storage]
+backend = "local"
+path = "snapshots"
+[workspace]
+backend = "local"
+path = {json.dumps(str(workspace))}
+[inference]
+endpoint = "http://127.0.0.1:1"
+embedding_model = "unused"
+summary_model = "unused"
+[git]
+credential_method = "gh"
+''')
+        args = ['--config', fixture.daemon_config]
+    else:
+        fixture.env['NESTWEAVER_DB'] = str(fixture.db)
+
+    def git(*command):
+        return subprocess.run(['git', *command], cwd=fixture.root, env=fixture.env,
+                              check=True, capture_output=True, timeout=30).stdout
+
+    with fixture:
+        fixture.create_repository()
+        fixture.run('index', '--repo', fixture.repo, '--db', fixture.db, *args)
+        settle_graph(fixture)
+        git('clone', '--no-local', '--bare', fixture.repo, workspace / 'bare.git')
+        git('clone', '--no-local', fixture.repo, workspace / 'regular')
+        git('-C', workspace / 'bare.git', 'branch', 'bare-only')
+        git('-C', workspace / 'bare.git', 'symbolic-ref', 'HEAD', 'refs/heads/bare-only')
+        git('-C', workspace / 'regular', 'branch', 'regular-only')
+        git('init', '--bare', workspace / 'empty.git')
+        git('init', workspace)
+        # A HEAD-only folder cannot borrow a parent repo's Git metadata.
+        (workspace / 'unrelated').mkdir()
+        (workspace / 'unrelated' / 'HEAD').write_text('unrelated document')
+        if configured:
+            git('-C', workspace, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '--allow-empty', '-m', 'workspace parent')
+            git('-C', workspace / 'unrelated', 'rev-parse', '--verify', 'HEAD')
+            git('clone', '--no-local', '--bare', fixture.repo, default / 'decoy.git')
+            (workspace / 'external.git').symlink_to(default / 'decoy.git', target_is_directory=True)
+            (workspace / 'linked').mkdir()
+            (workspace / 'linked' / '.git').symlink_to(default / 'decoy.git', target_is_directory=True)
+        expected = {name: git('-C', workspace / name, 'show-ref', '--head')
+                    for name in ['bare.git', 'regular']}
+        paths = None
+        for route in ['daemon', 'direct']:
+            if route == 'direct':
+                fixture.stop_owned_daemon()
+            for explicit_db in [False, True]:
+                label = f'{route}-{explicit_db}'
+                archive = fixture.root / f'{label}.nwsnap.zst'
+                target = fixture.root / label
+                save = ['backup', 'save', archive, '--include-clones', *args]
+                if explicit_db:
+                    save.extend(['--db', fixture.db])
+                # Git hooks may export a work tree unrelated to the clone root.
+                with patch.dict(fixture.env, GIT_WORK_TREE=str(fixture.repo)):
+                    result = fixture.run(*save)
+                assert ('via the running daemon' in result.stderr) == (route == 'daemon'), result
+                fixture.run('backup', 'restore', archive, '--data-dir', target)
+                restored = target / 'workspace'
+                assert {p.name for p in restored.iterdir()} == set(expected) | {'empty.git'}, label
+                assert git('-C', restored / 'empty.git', 'rev-parse', '--is-bare-repository') == b'true\n'
+                for name, refs in expected.items():
+                    assert git('-C', restored / name, 'show-ref', '--head') == refs, label
+                manifest = json.loads((target / 'manifest.json').read_text())
+                clones = {p for p in manifest['checksums'] if p.startswith('clones/')}
+                assert clones and (paths is None or paths == clones), label
+                paths = clones
+                fixture.record(kind='clone_workspace_parity', configured=configured,
+                               route=route, explicit_db=explicit_db, clone_files=len(paths))
+            before = digest(archive)
+            for item in [workspace / 'regular', workspace / 'bare.git' / 'HEAD',
+                         workspace / 'bare.git' / 'refs' / 'heads' / 'bare-only']:
+                mode = item.stat().st_mode
+                try:
+                    item.chmod(0)
+                    if not os.access(item, os.R_OK):
+                        fixture.run(*save, '--force', expected=1)
+                        assert digest(archive) == before
+                finally:
+                    item.chmod(mode)
+            # A missing custom root is a refusal. An unused default is empty.
+            parked = fixture.root / 'parked'
+            workspace.rename(parked)
+            try:
+                if configured:
+                    fixture.run(*save, '--force', expected=1)
+                    assert digest(archive) == before
+                else:
+                    fixture.run('backup', 'save', fixture.root / f'empty-{route}.nwsnap.zst',
+                                '--db', fixture.db, '--include-clones')
+            finally:
+                parked.rename(workspace)
+            if configured and route == 'daemon':
+                different = fixture.root / 'different.toml'
+                different.write_text(fixture.daemon_config.read_text().replace(
+                    str(workspace), str(default)))
+                fixture.run('backup', 'save', archive, '--include-clones', '--force',
+                            '--config', different, '--db', fixture.db, expected=1)
+                assert digest(archive) == before
+                original = fixture.daemon_config.read_text()
+                try:
+                    fixture.daemon_config.write_text(different.read_text())
+                    result = fixture.run(*save, '--force', expected=1)
+                    assert 'restart' in result.stderr, result
+                    assert digest(archive) == before
+                finally:
+                    fixture.daemon_config.write_text(original)
+            if configured:
+                invalid = fixture.root / 'invalid.toml'
+                invalid.write_text('[workspace')
+                fixture.run('backup', 'save', archive, '--include-clones', '--force',
+                            '--config', invalid, '--db', fixture.db, expected=1)
+                assert digest(archive) == before
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True)
     parser.add_argument('--live-repeat', action='store_true')
+    parser.add_argument('--clone-workspace', action='store_true')
     args = parser.parse_args()
+    if args.clone_workspace:
+        for configured in (True, False):
+            clone_workspace_parity(args.binary, configured)
+        return 0
     if args.live_repeat:
         live_repeat_restore(args.binary)
         return 0

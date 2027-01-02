@@ -123,9 +123,15 @@ logs the effective clone root at startup (`bare clone root`). `~` and `~/...`
 expand to the home directory; an absolute path is used as is; any other
 relative path is relative to the database directory. The value is read at
 startup: a change takes effect at the next restart and does not move existing
-clones (the worker re-clones into the new root). A backup restore places clones
-under `workspace/` beside the database, so with a custom `path` either point
-`path` at that directory or let the worker re-clone after a restore.
+clones (the worker re-clones into the new root).
+
+For a full backup, pass `--config <instance.toml>` to `backup save --include-clones`
+even when you specify `--db`. A stopped daemon leaves the CLI to select the
+clone root from that config. Restart a running daemon after changing the clone
+root or it will refuse a full backup. Without a config, the offline CLI uses `workspace/`
+beside the database. A missing or unreadable custom workspace fails the backup
+and leaves an existing archive intact. Restore places clones under `workspace/`
+beside the database, so either point `path` there or let the worker re-clone.
 
 ```toml
 [workspace]
@@ -291,6 +297,16 @@ Download:  <done> of <total> (automatic repair, attempt N of M)
 Download:  <done> of <total> (requested by nestweaver embed)
 Download:  retry N of M in <duration>
 ```
+
+##### External embedding batches
+
+An external provider must return one vector per input. It may omit every
+`index` and return vectors in request order, or include each zero-based index
+exactly once in any order. NestWeaver rejects the entire batch if the count
+or indices are invalid. After correcting the provider, rerun the same embed
+command to fill missing vectors. If an older version already saved vectors
+against the wrong inputs, use `--force` with the same endpoint and model to
+regenerate the affected scope.
 
 ##### Switching backends on purpose
 

@@ -15,7 +15,8 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
             // artifact integrity checks.
             force,
         } => {
-            let db_path = resolve_db_with_config_allowing_legacy_engine(db, config.as_deref())?;
+            let (db_path, instance) =
+                resolve_db_with_config_allowing_legacy_engine(db, config.as_deref())?;
             if !db_path.exists() {
                 if anchor_served_by_read_only_replica(&db_path) {
                     return Err(database_not_found_error(&db_path));
@@ -31,35 +32,31 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
 
             let instance_id = nestweaver_daemon::lifecycle::instance_id_from_db_path(&db_path);
 
-            let workspace_path = if include_clones {
-                db_path.parent().map(|p| p.join("workspace"))
-            } else {
-                None
-            };
-
             // Absolute, lexically (a symlink at the destination is replaced,
             // not followed): the daemon route resolves a relative path in the
             // daemon's working directory, not the caller's.
             let output = std::path::absolute(&output).with_context(|| {
                 format!("failed to resolve backup destination {}", output.display())
             })?;
-            let config = nestweaver_engine::BackupConfig {
-                db_path: db_path.clone(),
-                output_path: output,
-                include_clones,
-                instance_id: instance_id.clone(),
-                workspace_path,
-                overwrite: force,
-            };
-
             let rt = tokio::runtime::Runtime::new()?;
             #[cfg(target_os = "macos")]
             let launchd_running = nestweaver_daemon::launchd::is_running(&instance_id);
             #[cfg(not(target_os = "macos"))]
             let launchd_running = false;
-            let existing_daemon =
-                rt.block_on(nestweaver_client::DaemonClient::connect_existing(&db_path));
-            let daemon_running = launchd_running || existing_daemon.is_ok();
+            // A configured full backup must not pick up a different daemon's
+            // workspace. Never autostart when the offline route is needed.
+            let existing_daemon = if include_clones && config.is_some() {
+                rt.block_on(
+                    nestweaver_client::DaemonClient::connect_existing_verified_read(
+                        &db_path,
+                        config.as_deref(),
+                    ),
+                )?
+            } else {
+                rt.block_on(nestweaver_client::DaemonClient::connect_existing(&db_path))
+                    .ok()
+            };
+            let daemon_running = launchd_running || existing_daemon.is_some();
 
             if daemon_running {
                 // The daemon owns the files and performs the whole backup
@@ -67,16 +64,16 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
                 // it — no client-side quiesce/copy, and it works even when the
                 // client does not share the daemon's filesystem.
                 eprintln!("Backing up via the running daemon...");
-                let mut client = existing_daemon
-                    .map_err(|e| anyhow::anyhow!("failed to connect to daemon: {e}"))?;
+                let mut client =
+                    existing_daemon.context("failed to connect to running daemon for backup")?;
                 let resp = rt
                     .block_on(async {
                         client
                             .inner_mut()
                             .backup(nestweaver_proto::BackupRequest {
-                                output_path: config.output_path.to_string_lossy().into_owned(),
+                                output_path: output.to_string_lossy().into_owned(),
                                 include_clones,
-                                overwrite: config.overwrite,
+                                overwrite: force,
                             })
                             .await
                     })
@@ -110,6 +107,22 @@ pub(crate) fn run_backup(command: BackupCommands) -> anyhow::Result<i32> {
                 return Ok(EXIT_SUCCESS);
             }
 
+            let workspace_path = include_clones
+                .then(|| {
+                    nestweaver_engine::bare_clone::try_bare_clone_root(
+                        &db_path,
+                        instance.as_ref().map(|cfg| cfg.workspace.path.as_str()),
+                    )
+                })
+                .transpose()?;
+            let config = nestweaver_engine::BackupConfig {
+                db_path,
+                output_path: output,
+                include_clones,
+                instance_id,
+                workspace_path,
+                overwrite: force,
+            };
             eprintln!("Creating backup...");
             let result = nestweaver_engine::backup_save(&config)?;
             let m = &result.manifest;

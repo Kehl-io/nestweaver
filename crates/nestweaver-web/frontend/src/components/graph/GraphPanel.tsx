@@ -388,7 +388,8 @@ export function GraphPanel() {
       <WorkspaceToolbar />
       <ModeTabs />
       <OverviewKindFilter />
-      <div className="flex-1 relative bg-[var(--color-surface)]">
+      {/* Keep graph controls below the header's search popup, even at the same z-index. */}
+      <div className="flex-1 relative isolate bg-[var(--color-surface)]">
         <div
           ref={graphPanelRef}
           aria-label={

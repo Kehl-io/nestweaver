@@ -109,6 +109,7 @@ class IsolatedDaemon:
         self.timeout = timeout
         self.root = Path(tempfile.mkdtemp(prefix="nw-release-", dir=self.scratch)).resolve()
         self.db = self.root / "fixture.lbug"
+        self.daemon_config = None
         self.repo = self.root / "repo"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("NESTWEAVER_", "GIT_"))}
         for name, folder in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
@@ -377,6 +378,8 @@ class IsolatedDaemon:
         self.run("--version")
         self.log = (self.root / "daemon.log").open("w")
         command = [str(self.binary), "daemon", "--db", str(self.db), "run"]
+        if self.daemon_config is not None:
+            command.extend(["--config", str(self.daemon_config)])
         self.spawn_owned_child(command)
         self.record(kind="daemon_start", request=command, daemon_pid=self.child.pid)
         deadline = time.monotonic() + self.timeout

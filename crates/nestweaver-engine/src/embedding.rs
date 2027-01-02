@@ -1,3 +1,4 @@
+use nestweaver_schema::embedding::EmbeddingResponse;
 use std::path::Path;
 
 pub async fn generate_embedding(
@@ -15,17 +16,13 @@ pub async fn generate_embedding(
         .send()
         .await?
         .error_for_status()?
-        .json::<serde_json::Value>()
+        .json::<EmbeddingResponse>()
         .await?;
 
-    let embedding = response["data"][0]["embedding"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("unexpected response format from embedding endpoint"))?
-        .iter()
-        .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-        .collect();
-
-    Ok(embedding)
+    response
+        .into_ordered(1)?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing embedding"))
 }
 
 /// Batch-embed multiple texts in a single API call. The endpoint must be
@@ -47,20 +44,6 @@ pub async fn generate_embeddings_batch(
         model: &'a str,
         input: Vec<&'a str>,
     }
-    #[derive(serde::Deserialize)]
-    struct Resp {
-        data: Vec<RespData>,
-    }
-    #[derive(serde::Deserialize)]
-    struct RespData {
-        embedding: Vec<f32>,
-        // OpenAI does NOT guarantee `data` is returned in input order; realign by
-        // this field. Providers that omit it (e.g. Ollama, which is in-order)
-        // default to 0, so the stable sort is a no-op and preserves order.
-        #[serde(default)]
-        index: usize,
-    }
-
     let mut builder = client.post(&url).json(&Req {
         model,
         input: texts.to_vec(),
@@ -72,20 +55,8 @@ pub async fn generate_embeddings_batch(
     {
         builder = builder.bearer_auth(key);
     }
-    let resp: Resp = builder.send().await?.error_for_status()?.json().await?;
-
-    // A short/long response would silently misalign every embedding with the
-    // wrong input (or drop some), corrupting the index. Fail loudly instead.
-    if resp.data.len() != texts.len() {
-        anyhow::bail!(
-            "embedding API returned {} vectors for {} inputs",
-            resp.data.len(),
-            texts.len()
-        );
-    }
-    let mut data = resp.data;
-    data.sort_by_key(|d| d.index);
-    Ok(data.into_iter().map(|d| d.embedding).collect())
+    let response: EmbeddingResponse = builder.send().await?.error_for_status()?.json().await?;
+    Ok(response.into_ordered(texts.len())?)
 }
 
 pub fn cache_embedding(
@@ -126,6 +97,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(vec.len(), 768);
+    }
+
+    #[tokio::test]
+    async fn provider_indices_are_checked_before_returning_vectors() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        for (data, valid) in [
+            (
+                json!([{"index":1,"embedding":[0.,3.]},{"index":0,"embedding":[2.,0.]}]),
+                true,
+            ),
+            (
+                json!([{"index":0,"embedding":[0.,3.]},{"index":0,"embedding":[2.,0.]}]),
+                false,
+            ),
+        ] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":data})))
+                .mount(&server)
+                .await;
+
+            let result = generate_embeddings_batch(&uri, "test", &["a", "b"]).await;
+            if valid {
+                assert_eq!(result.unwrap(), [vec![2., 0.], vec![0., 3.]]);
+            } else {
+                assert!(result.is_err());
+            }
+            // A scalar request must reject extra rows, even if the first is valid.
+            assert!(generate_embedding(&uri, "test", "a").await.is_err());
+
+            #[cfg(feature = "embed")]
+            {
+                let config = nestweaver_embed::EmbedConfig {
+                    external_endpoint: Some(uri.clone()),
+                    ..Default::default()
+                };
+                let result = tokio::task::spawn_blocking(move || {
+                    nestweaver_embed::EmbedModel::load(&config)?.embed(&["a", "b"])
+                })
+                .await
+                .unwrap();
+                if valid {
+                    // The blocking client normalizes after reordering.
+                    assert_eq!(result.unwrap(), [vec![1., 0.], vec![0., 1.]]);
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
     }
 
     #[test]
