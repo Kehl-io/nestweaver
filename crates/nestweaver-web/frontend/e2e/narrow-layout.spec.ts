@@ -241,6 +241,37 @@ test.describe("Narrow layout (nw-566)", () => {
     await expectNoOverflow(page, "status-bar");
   });
 
+  test("phone search covers graph Settings until dismissed (nw-issues.58)", async ({ page }) => {
+    // Keep the WebGL scene still while checking the overlay's hit target.
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.route("**/api/v1/search?**", (route) =>
+      route.fulfill({
+        json: [{ uid: "sym:narrow:greet", name: "greet", kind: "Function", file_path: "src/a.rs", start_line: 1 }],
+      }),
+    );
+    await page.route("**/api/v1/brain/search?**", (route) => route.fulfill({ json: [] }));
+    await open(page, 390, 844);
+
+    const settings = page.getByTestId("control-dock").getByRole("button", { name: "Settings" });
+    const search = page.getByTestId("search-input");
+    const popup = page.getByTestId("search-popup");
+    await search.fill("greet");
+    const option = popup.getByRole("option", { name: /greet/ });
+    await expect(option).toBeVisible();
+
+    // Both layers have visible boxes. Check which one actually receives a tap.
+    const gear = (await settings.boundingBox())!;
+    const center = { x: gear.x + gear.width / 2, y: gear.y + gear.height / 2 };
+    expect(await popup.evaluate((el, { x, y }) => el.contains(document.elementFromPoint(x, y)), center)).toBe(true);
+
+    await search.press("ArrowDown");
+    await expect(option).toHaveAttribute("aria-selected", "true");
+    await search.press("Escape");
+    await expect(popup).toBeHidden();
+    await settings.click();
+    await expect(settings).toHaveAttribute("aria-pressed", "true");
+  });
+
   test("the Inspector toggle stays reachable by keyboard at 390px", async ({ page }) => {
     await open(page, 390, 844);
     const toggle = page.getByRole("button", { name: "Inspector", exact: true });
