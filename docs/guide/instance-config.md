@@ -292,6 +292,16 @@ Download:  <done> of <total> (requested by nestweaver embed)
 Download:  retry N of M in <duration>
 ```
 
+##### External embedding batches
+
+An external provider must return one vector per input. It may omit every
+`index` and return vectors in request order, or include each zero-based index
+exactly once in any order. NestWeaver rejects the entire batch if the count
+or indices are invalid. After correcting the provider, rerun the same embed
+command to fill missing vectors. If an older version already saved vectors
+against the wrong inputs, use `--force` with the same endpoint and model to
+regenerate the affected scope.
+
 ##### Switching backends on purpose
 
 Switching from an external backend to a local model requires more than removing

@@ -141,6 +141,104 @@ impl EmbeddingPipelineV2 {
     }
 }
 
+/// OpenAI-compatible embedding response shared by blocking and async clients.
+/// Keep rows private so a caller cannot zip an unchecked batch with its inputs.
+#[derive(Debug, Deserialize)]
+pub struct EmbeddingResponse {
+    data: Vec<EmbeddingRow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EmbeddingRow {
+    embedding: Vec<f32>,
+    #[serde(default, deserialize_with = "present_index")]
+    index: Option<usize>,
+}
+
+// Only an absent field means positional order. An explicit null is malformed.
+fn present_index<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EmbeddingResponseError {
+    #[error("embedding API returned {actual} vectors for {expected} inputs")]
+    Count { actual: usize, expected: usize },
+    #[error(
+        "embedding API must omit all indices or return each index in 0..{expected} exactly once"
+    )]
+    Indices { expected: usize },
+}
+
+impl EmbeddingResponse {
+    /// Accept positional providers or an exact permutation of the batch indices.
+    pub fn into_ordered(
+        mut self,
+        expected: usize,
+    ) -> Result<Vec<Vec<f32>>, EmbeddingResponseError> {
+        if self.data.len() != expected {
+            return Err(EmbeddingResponseError::Count {
+                actual: self.data.len(),
+                expected,
+            });
+        }
+        if self.data.iter().any(|row| row.index.is_some()) {
+            self.data.sort_unstable_by_key(|row| row.index);
+            if self
+                .data
+                .iter()
+                .enumerate()
+                .any(|(i, row)| row.index != Some(i))
+            {
+                return Err(EmbeddingResponseError::Indices { expected });
+            }
+        }
+        Ok(self.data.into_iter().map(|row| row.embedding).collect())
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn orders_indexed_vectors_and_preserves_positional_vectors() {
+        for data in [
+            json!([{"index":1,"embedding":[2.]},{"index":0,"embedding":[1.]}]),
+            json!([{"embedding":[1.]},{"embedding":[2.]}]),
+        ] {
+            let response: EmbeddingResponse = serde_json::from_value(json!({"data":data})).unwrap();
+            assert_eq!(response.into_ordered(2).unwrap(), [vec![1.], vec![2.]]);
+        }
+    }
+
+    #[test]
+    fn refuses_incomplete_or_ambiguous_batches() {
+        for data in [
+            json!([]),
+            json!([{"embedding":[1.]}]),
+            json!([{"embedding":[1.]},{"embedding":[2.]},{"embedding":[3.]}]),
+            json!([{"embedding":[1.]},{"index":1,"embedding":[2.]}]),
+            json!([{"index":0,"embedding":[1.]},{"index":0,"embedding":[2.]}]),
+            json!([{"index":0,"embedding":[1.]},{"index":2,"embedding":[2.]}]),
+        ] {
+            let response: EmbeddingResponse = serde_json::from_value(json!({"data":data})).unwrap();
+            assert!(response.into_ordered(2).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_indices_must_be_unsigned_integers() {
+        for index in [json!(null), json!(-1), json!(0.5), json!("0"), json!(true)] {
+            let payload = json!({"data":[{"index":index,"embedding":[1.]}]});
+            assert!(serde_json::from_value::<EmbeddingResponse>(payload).is_err());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
