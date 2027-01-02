@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## [12.5.0](https://github.com/Kehl-io/nestweaver/compare/v12.4.6...v12.5.0) (2027-01-02)
+
+
+### Features
+
+* **store:** upgrade LadybugDB to 0.24.1 with format-55 recovery ([d9d5d5d](https://github.com/Kehl-io/nestweaver/commit/d9d5d5d43a183d9cc66e40f6c2a4c735228b04a9))
+
+
+### Bug Fixes
+
+* **cli:** honor the configured clone workspace in full backups ([9d6306f](https://github.com/Kehl-io/nestweaver/commit/9d6306f862a5a3bc4fdff2babbbd6cb052af7b5e))
+* **deps:** qualify Rust dependency updates and preserve runtime compatibility ([4c5ed8f](https://github.com/Kehl-io/nestweaver/commit/4c5ed8fe90b28da8cff02b9b1a0a4df18a5d7efb))
+* **engine:** bound Walkdir 3 and reject incomplete publication and backup walks ([7fd71b5](https://github.com/Kehl-io/nestweaver/commit/7fd71b5381825646d8e05f84d658759b94edc9fb))
+* **engine:** validate external embedding indices before storing vectors ([3ca56d8](https://github.com/Kehl-io/nestweaver/commit/3ca56d8df9df78642fd60d5b8f9407f0472ca567))
+* keep graph controls below mobile search results ([381262c](https://github.com/Kehl-io/nestweaver/commit/381262ca247a9c35e3ef0479c48094abcf3f7a57))
+* **store:** surface record bounds corruption recovery ([3cccdb7](https://github.com/Kehl-io/nestweaver/commit/3cccdb7583362757a6c1fd3d6142442b96b3d83a))
+
 ## [12.4.6](https://github.com/Kehl-io/nestweaver/compare/v12.4.5...v12.4.6) (2027-01-01)
 
 
